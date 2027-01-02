@@ -277,7 +277,7 @@ impl<'a> ForkParentRef<'a> {
 /// adapter?" for capability checks that have no profile-resolved config handy.
 pub(crate) fn builtin_acp_registry() -> &'static crate::acp::AgentRegistry {
     static REG: std::sync::OnceLock<crate::acp::AgentRegistry> = std::sync::OnceLock::new();
-    REG.get_or_init(crate::acp::AgentRegistry::with_defaults)
+    REG.get_or_init(crate::acp::AgentRegistry::builtin)
 }
 
 /// True when the `registry` row that `tool`/`agent_name` launches has an adapter that supports
@@ -301,6 +301,24 @@ fn native_structured_fork(agent: &str) -> bool {
         .is_some_and(|def| def.structured_fork)
 }
 
+/// Whether `name` is a built-in ACP agent that forks, whatever config or a plugin says.
+fn builtin_forks(name: &str) -> bool {
+    builtin_acp_registry().get(name).is_some() && native_structured_fork(name)
+}
+
+/// Whether `agent_detect_as` sends `name` to another row than its own. Another spelling of
+/// its own row launches the same adapter.
+fn inherits_another_row(
+    registry: &crate::acp::AgentRegistry,
+    name: &str,
+    session: &crate::session::config::SessionConfig,
+) -> bool {
+    let row = |name: &str| registry.resolved(name).map(|row| &row.id);
+    registry
+        .inherited_base(name, &session.agent_detect_as)
+        .is_some_and(|base| row(&base) != row(name))
+}
+
 /// The built-in tool behind adapter `name`: its own, or the one the registry row it launches
 /// takes over under another id.
 fn adapter_native_tool(
@@ -311,10 +329,7 @@ fn adapter_native_tool(
     use crate::agents::terminal_tool_for_acp_agent;
     terminal_tool_for_acp_agent(name).or_else(|| {
         // `agent_detect_as` proves nothing about what a custom agent runs.
-        if registry
-            .inherited_base(name, &session.agent_detect_as)
-            .is_some()
-        {
+        if inherits_another_row(registry, name, session) {
             return None;
         }
         let row = registry.launched_row(name, session)?;
@@ -323,8 +338,8 @@ fn adapter_native_tool(
 }
 
 /// The native agent whose store a structured fork of `tool`/`agent_name` uses: the built-in
-/// behind the adapter, or the one a custom agent or the user's own wrapper declares it executes
-/// as. A plugin's own adapter borrows none.
+/// behind the adapter, the one a custom agent or the user's own wrapper declares it executes
+/// as, or the one a takeover's own name took over. A plugin's own adapter borrows none.
 pub fn structured_fork_native_agent(
     registry: &crate::acp::AgentRegistry,
     tool: &str,
@@ -332,14 +347,53 @@ pub fn structured_fork_native_agent(
     session: &crate::session::config::SessionConfig,
 ) -> Option<&'static crate::agents::AgentDef<'static>> {
     let resolved = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
-    let native = if crate::agents::terminal_tool_for_acp_agent(resolved).is_some()
-        || (registry.get(resolved).is_some() && !session.agent_acp_cmd.contains_key(resolved))
-    {
+    let own_cmd = session.agent_acp_cmd.contains_key(resolved);
+    let execution_as = session
+        .agent_execution_as
+        .get(resolved)
+        .filter(|_| own_cmd || registry.get(resolved).is_none());
+    let native = if crate::agents::terminal_tool_for_acp_agent(resolved).is_some() {
         adapter_native_tool(registry, resolved, session)
+    } else if let Some(base) = execution_as {
+        crate::agents::terminal_tool_for_acp_agent(base)
+    } else if own_cmd {
+        None
     } else {
-        crate::agents::terminal_tool_for_acp_agent(session.agent_execution_as.get(resolved)?)
+        adapter_native_tool(registry, resolved, session)
     };
     native.and_then(native_definition)
+}
+
+/// The bundled agent `name` stands for: a takeover's own id or alias names the tool it took
+/// over, so fork checks judge that tool. Any other name stands for itself.
+fn bundled_name<'a>(registry: &'a crate::acp::AgentRegistry, name: &'a str) -> &'a str {
+    if builtin_acp_registry().get(name).is_some() {
+        return name;
+    }
+    registry
+        .resolved(name)
+        .and_then(|row| row.paired_tool.as_deref())
+        .filter(|tool| {
+            builtin_acp_registry().get(tool).is_some() && registry.builtin_row(tool).is_none()
+        })
+        .unwrap_or(name)
+}
+
+/// The name whose config entries a spawn of this session reads: a tool redirected to another
+/// name of its own row launches under that name.
+fn spawn_name(
+    registry: &crate::acp::AgentRegistry,
+    session: &crate::session::config::SessionConfig,
+    tool: &str,
+    agent_name: Option<&str>,
+) -> String {
+    if let Some(name) = agent_name.filter(|s| !s.is_empty()) {
+        return name.to_string();
+    }
+    let row = |name: &str| registry.resolved(name).map(|row| &row.id);
+    crate::acp::agent_registry::pick_own_acp_agent_name(registry, session, tool, None)
+        .filter(|picked| row(picked) == row(tool))
+        .unwrap_or_else(|| tool.to_string())
 }
 
 /// The structured fork capability of an agent with no built-in row, under the config its
@@ -354,13 +408,28 @@ pub fn configured_structured_fork_capable(
     agent_name: Option<&str>,
     session: &crate::session::config::SessionConfig,
 ) -> bool {
-    let resolved = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
-    if !session.agent_acp_cmd.contains_key(resolved)
-        && registry
-            .inherited_base(resolved, &session.agent_detect_as)
-            .is_none()
+    let name = spawn_name(registry, session, tool, agent_name);
+    let resolved = name.as_str();
+    // A row that refuses to launch has nothing to fork with.
+    if registry
+        .launched_row(resolved, session)
+        .is_some_and(|row| row.unavailable.is_some())
     {
-        return structured_fork_capable(registry, tool, agent_name);
+        return false;
+    }
+    let row = |name: &str| registry.resolved(name);
+    // A takeover adds no fork its built-in agent lacks unless it declares one.
+    let native = bundled_name(registry, resolved);
+    if builtin_acp_registry().get(native).is_some()
+        && !builtin_forks(native)
+        && !row(native).is_some_and(|row| row.structured_fork)
+    {
+        return false;
+    }
+    if !session.agent_acp_cmd.contains_key(resolved)
+        && !inherits_another_row(registry, resolved, session)
+    {
+        return structured_fork_capable(registry, tool, Some(resolved));
     }
     session
         .agent_acp_cmd
@@ -376,24 +445,184 @@ pub fn configured_structured_fork_capable(
             .is_some_and(|base| native_structured_fork(base))
 }
 
-/// Whether a structured fork of a parent running `tool`/`agent_name` in
-/// `parent_profile` may run in `profile`. A built-in launches the same adapter
-/// everywhere, but any other agent launches what its profile configures, and a
-/// repository cannot override those keys, so the profile fixes its command and
-/// store.
-pub fn structured_fork_profile_compatible(
+/// Whether a fork of `tool`/`agent_name`, launching as `name`, needs a store config can
+/// name. The user's own command needs none unless `name` is a takeover's own; otherwise a
+/// built-in name needs none.
+fn needs_known_store(
+    registry: &crate::acp::AgentRegistry,
+    session: &crate::session::config::SessionConfig,
     tool: &str,
     agent_name: Option<&str>,
-    parent_profile: &str,
-    profile: &str,
+    name: &str,
 ) -> bool {
-    native_structured_fork(agent_name.filter(|s| !s.is_empty()).unwrap_or(tool))
-        || crate::session::config::effective_profile(parent_profile)
-            == crate::session::config::effective_profile(profile)
+    if session.agent_acp_cmd.contains_key(name) {
+        return bundled_name(registry, name) != name;
+    }
+    // A plugin's own agent reads no Claude store.
+    let plugin_only = registry
+        .resolved(name)
+        .and_then(|row| row.paired_tool.as_deref())
+        .is_some_and(|paired| builtin_acp_registry().get(paired).is_none());
+    !builtin_forks(agent_name.filter(|s| !s.is_empty()).unwrap_or(tool)) && !plugin_only
+}
+
+/// The `tool`, `agent_name`, profile and project one side of a fork launches with.
+pub type ForkLaunch<'a> = (&'a str, Option<&'a str>, &'a str, &'a std::path::Path);
+
+/// Whether a structured fork of the `parent` launch may run as the `child` one. Both name
+/// the same agent, but an omitted `agent_name` can launch another one than an explicit
+/// name equal to the tool, so each side is judged by its own. Two spellings launch the same when they
+/// run the same row and command over the same configured store. Across profiles only a
+/// built-in, or a takeover launching its own row the same way in both, may go: a custom
+/// agent launches what its profile declares. A takeover's own name, or any name that is no
+/// built-in's and no own command, needs stores known from config when it uses Claude's: a
+/// `before_session` hook picks one at launch, and a relative folder is read from a launch
+/// directory not known here. A `sandboxed` source's own store is copied into the fork, so no
+/// host folder or hook counts.
+pub fn structured_fork_profile_compatible(
+    parent: ForkLaunch,
+    child: ForkLaunch,
+    sandboxed: bool,
+) -> bool {
+    let (tool, agent_name, ..) = parent;
+    let resolved = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
+    let same_profile = crate::session::config::effective_profile(parent.2)
+        == crate::session::config::effective_profile(child.2);
+    let registry = crate::acp::AgentRegistry::with_defaults();
+    // A built-in row runs the same adapter wherever it is launched from.
+    let builtin_row = registry.builtin_row(resolved).is_some();
+    if builtin_row && builtin_forks(resolved) {
+        return true;
+    }
+    let launch = |(tool, agent_name, profile, project_path): ForkLaunch| {
+        let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+            profile,
+            project_path,
+        );
+        let name = spawn_name(&registry, &config.session, tool, agent_name);
+        let launched = registry.launched_row(&name, &config.session);
+        let row = launched.map(|row| row.id.clone());
+        let command = config.session.agent_acp_cmd.get(&name).cloned();
+        let (dir, unknown) = host_store(&registry, &config, tool, &name);
+        let needs_store = needs_known_store(&registry, &config.session, tool, agent_name, &name);
+        let store = (
+            dir.map(|dir| {
+                crate::session::path_identity::canonicalize_or_raw(project_path.join(dir))
+            }),
+            config.session.inherit_host_environment,
+        );
+        ((row, command), store, unknown, needs_store)
+    };
+    let (from, to) = (launch(parent), launch(child));
+    let same_launch = from.0 == to.0 && (sandboxed || from.1 == to.1);
+    let comparable = sandboxed || !from.3 || !(from.2 || to.2);
+    if same_profile {
+        return same_launch && comparable;
+    }
+    let row = registry.resolved(resolved).map(|row| row.id.clone());
+    builtin_forks(bundled_name(&registry, resolved))
+        && (builtin_row || (same_launch && to.0 .0 == row && comparable))
+}
+
+const STORE_UNKNOWN_FORK: &str = "AoE can't fork this session, because a before_session hook or a relative settings folder may change its Claude folder when the agent starts. Start a new session instead.";
+
+/// The folder that stands for the store of a launch of `tool` under `name`, and whether it
+/// is unknown until the agent starts. A Claude adapter's is the folder the launch reads,
+/// else the one under its `HOME`; another adapter's is the `HOME` that `config` sets.
+fn host_store(
+    registry: &crate::acp::AgentRegistry,
+    config: &crate::session::Config,
+    tool: &str,
+    name: &str,
+) -> (Option<std::path::PathBuf>, bool) {
+    // The user's own command under a takeover's name declares no agent: it stands in for
+    // the one it took over.
+    let claude = structured_fork_native_agent(registry, tool, Some(name), &config.session)
+        .map_or_else(|| bundled_name(registry, name), |agent| agent.name)
+        == "claude";
+    let mut env = crate::session::environment::resolve_host_environment_pairs(&config.environment);
+    crate::acp::supervisor::apply_declared_config_dir(&mut env, config, tool, name, name);
+    let set = |key: &str| {
+        env.iter()
+            .rev()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.clone())
+    };
+    if !claude {
+        // What it inherits underneath follows the row and `inherit_host_environment`, both
+        // compared too.
+        return (set("HOME").map(std::path::PathBuf::from), false);
+    }
+    // What the launch reads for `key`: config, else the Daemon's where it is passed on, else
+    // the adapter's default.
+    let spec = registry
+        .launched_row(name, &config.session)
+        .map(|row| &row.spec);
+    let launched = |key: &str| {
+        set(key)
+            .or_else(|| {
+                let passed_on = crate::session::environment::HOST_BASE_ENV_KEYS.contains(&key)
+                    || spec
+                        .and_then(|spec| spec.env_allowlist.as_ref())
+                        .is_some_and(|keys| keys.iter().any(|allowed| allowed == key))
+                    || crate::session::environment::inherited_host_env_for(config)
+                        .iter()
+                        .any(|(name, _)| name == key);
+                passed_on.then(|| std::env::var(key).ok()).flatten()
+            })
+            .or_else(|| spec?.plugin_env.as_ref()?.defaults.get(key).cloned())
+            .filter(|value| !value.is_empty())
+    };
+    // `HOME` names the folder only when no `CLAUDE_CONFIG_DIR` does.
+    let dir = launched("CLAUDE_CONFIG_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            let store = crate::session::capture::store::declared_store("claude")?;
+            Some(std::path::Path::new(&launched("HOME")?).join(&store.default_dir))
+        });
+    let unknown = !config.host_hooks.before_session.is_empty()
+        || dir.as_deref().is_some_and(std::path::Path::is_relative);
+    (dir, unknown)
+}
+
+/// Why no destination admits a fork of this source: a host session that needs a store
+/// config can't name. The create guard refuses it everywhere, so Clients don't offer it.
+pub fn structured_fork_source_refusal(
+    registry: &crate::acp::AgentRegistry,
+    profile: &str,
+    project_path: &std::path::Path,
+    tool: &str,
+    agent_name: Option<&str>,
+    sandboxed: bool,
+) -> Option<&'static str> {
+    source_refusal(registry, tool, agent_name, sandboxed, || {
+        crate::session::config::repo_config::resolve_config_with_repo_or_warn(profile, project_path)
+    })
+}
+
+/// [`structured_fork_source_refusal`] from the source's resolved config, asked for only
+/// where the refusal can apply.
+fn source_refusal<C: std::borrow::Borrow<crate::session::Config>>(
+    registry: &crate::acp::AgentRegistry,
+    tool: &str,
+    agent_name: Option<&str>,
+    sandboxed: bool,
+    config: impl FnOnce() -> C,
+) -> Option<&'static str> {
+    let resolved = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
+    if sandboxed || registry.builtin_row(resolved).is_some() {
+        return None;
+    }
+    let config = config();
+    let config = config.borrow();
+    let name = spawn_name(registry, &config.session, tool, agent_name);
+    (needs_known_store(registry, &config.session, tool, agent_name, &name)
+        && host_store(registry, config, tool, &name).1)
+        .then_some(STORE_UNKNOWN_FORK)
 }
 
 /// [`configured_structured_fork_capable`], except that config cannot replace a built-in row.
-fn row_structured_fork_capable(
+pub(crate) fn row_structured_fork_capable(
     registry: &crate::acp::AgentRegistry,
     tool: &str,
     agent_name: Option<&str>,
@@ -408,20 +637,27 @@ fn row_structured_fork_capable(
 }
 
 /// Whether Fork is offered on the Structured `instance`, on the terms the create guard sets.
+/// `config` is the one resolved for its profile and repository; nothing is read here.
 pub fn offers_structured_fork(
     registry: &crate::acp::AgentRegistry,
     instance: &crate::session::Instance,
-    session: &crate::session::config::SessionConfig,
+    config: &crate::session::Config,
 ) -> bool {
     let (tool, agent_name) = (instance.tool.as_str(), instance.agent_name.as_deref());
+    let session = &config.session;
     instance.is_structured()
         && row_structured_fork_capable(registry, tool, agent_name, session)
         && (!instance.is_sandboxed()
             || sandbox_fork_refusal_for(registry, tool, agent_name, session).is_none())
+        && source_refusal(registry, tool, agent_name, instance.is_sandboxed(), || {
+            config
+        })
+        .is_none()
 }
 
 /// Whether the agent can run a structured fork for `profile` and the project at
-/// `project_path`, reading config only when the agent is not a built-in.
+/// `project_path`, reading config only when the launch can follow it. It merges the
+/// registry, so ask once per action, not per row or render.
 pub fn structured_fork_capable_in(
     profile: &str,
     project_path: &std::path::Path,
@@ -442,6 +678,39 @@ pub fn structured_fork_capable_in(
             project_path,
         )
         .session,
+    )
+}
+
+/// What to tell the user when the refusal is their own command standing in for a built-in
+/// agent that forks. `None` for every other refusal.
+pub fn own_command_fork_hint(
+    profile: &str,
+    project_path: &std::path::Path,
+    tool: &str,
+    agent_name: Option<&str>,
+) -> Option<String> {
+    let session = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+        profile,
+        project_path,
+    )
+    .session;
+    let registry = crate::acp::AgentRegistry::with_defaults();
+    let name = spawn_name(&registry, &session, tool, agent_name);
+    let resolved = name.as_str();
+    let cmd = session
+        .agent_acp_cmd
+        .get(resolved)
+        .filter(|_| builtin_forks(bundled_name(&registry, resolved)))?;
+    Some(
+        if crate::acp::AgentSpec::from_acp_cmd(resolved, cmd).is_err() {
+            format!(
+            "Your Structured view command for {resolved} is empty or has an unclosed quote. In Settings, under Agents, fix Use in Structured view, then try again."
+        )
+        } else {
+            format!(
+            "This session runs your own Structured view command for {resolved}, so AoE can't tell whether it can fork. In Settings, under Agents, set Run as to claude and Settings folder to the folder that command uses, then try again."
+        )
+        },
     )
 }
 
@@ -944,6 +1213,18 @@ mod tests {
             let reason = sandbox_fork_refusal_for(&aliased, tool, Some("claude-acp"), &plain);
             assert_eq!(reason.is_none(), forks, "{tool} {extra}: {reason:?}");
         }
+        // A takeover's alias that inherits a base is judged by the row that base launches.
+        let takeover = registry("claude", "aliases = [\"claude-work\"]\n");
+        for (base, forks) in [("claude", true), ("codex", false)] {
+            let mut inherited = crate::session::config::SessionConfig::default();
+            inherited
+                .agent_detect_as
+                .insert("claude-work".into(), base.into());
+            for (tool, agent_name) in [("claude", Some("claude-work")), ("claude-work", None)] {
+                let reason = sandbox_fork_refusal_for(&takeover, tool, agent_name, &inherited);
+                assert_eq!(reason.is_none(), forks, "{tool} as {base}: {reason:?}");
+            }
+        }
         let renamed = rename(registry("zzzeta", ""), "zzzeta", "zeta-acp");
         let mut by_id = crate::session::config::SessionConfig::default();
         by_id
@@ -993,6 +1274,499 @@ mod tests {
             "claude-acct",
             None
         ));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_plugin_agent_does_not_hide_the_fork_of_a_same_named_custom_agent() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        // Installed before the first predicate call, so a cached plugin row would show.
+        crate::session::test_support::install_acp_agent_plugin("aoe.zzacct", "zzacct");
+        assert!(crate::acp::AgentRegistry::with_defaults()
+            .get("zzacct")
+            .is_some());
+        crate::session::config::update_config(|config| {
+            let session = &mut config.session;
+            session
+                .agent_acp_cmd
+                .insert("zzacct".into(), "/state/wrappers/acct-acp.sh".into());
+            session
+                .agent_execution_as
+                .insert("zzacct".into(), "claude".into());
+            session
+                .agent_config_dir
+                .insert("zzacct".into(), "~/.claude-acct".into());
+        })
+        .unwrap();
+        let path = std::path::Path::new("/nonexistent");
+        assert!(structured_fork_capable_in("default", path, "zzacct", None));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn the_claude_folder_gate_follows_the_launch_and_its_adapter() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let path = std::path::Path::new("/nonexistent");
+        let in_place = |tool: &str, name: &str| {
+            let side = (tool, Some(name), "default", path);
+            structured_fork_profile_compatible(side, side, false)
+        };
+        // Takes `tool` over under the alias `taken`, with `extra` in its ACP table.
+        let take_over = |tool: &str, extra: &str| {
+            crate::session::test_support::install_acp_agent_plugin("aoe.takeover", tool);
+            let manifest = crate::plugin::plugins_dir()
+                .unwrap()
+                .join("aoe.takeover/aoe-plugin.toml");
+            let declared = std::fs::read_to_string(manifest)
+                .unwrap()
+                .replace("api_version = 37", "api_version = 75")
+                .replace(
+                    "display_name",
+                    "aliases = [\"taken\"]\nstructured_fork = true\ndisplay_name",
+                );
+            crate::session::test_support::install_agent_plugin(
+                "aoe.takeover",
+                &format!("{declared}{extra}"),
+            );
+        };
+
+        take_over(
+            "claude",
+            "[agent_integrations.acp.env.defaults]\nCLAUDE_CONFIG_DIR = \"accounts\"\n",
+        );
+        assert!(!in_place("claude", "taken"));
+        // The profile's folder is what the launch reads, so the default is shadowed.
+        crate::session::config::update_config(|config| {
+            config.environment = vec!["CLAUDE_CONFIG_DIR=/accounts/a".into()];
+        })
+        .unwrap();
+        assert!(in_place("claude", "taken"));
+
+        // The configured folder is the store, whatever each profile's `HOME`. Without
+        // one, each `HOME` names its own.
+        take_over("claude", "");
+        crate::session::config::update_config(|config| config.environment.clear()).unwrap();
+        for (root, forks) in [("\"CLAUDE_CONFIG_DIR=/accounts/a\", ", true), ("", false)] {
+            for profile in ["a", "b"] {
+                let toml = format!("environment = [{root}\"HOME=/home/{profile}\"]\n");
+                crate::session::config::profile_config::save_profile_config(
+                    profile,
+                    &toml::from_str(&toml).unwrap(),
+                )
+                .unwrap();
+            }
+            let side = |profile| ("claude", Some("taken"), profile, path);
+            let across = structured_fork_profile_compatible(side("a"), side("b"), false);
+            assert_eq!(across, forks, "{root}");
+        }
+
+        // Another agent's adapter reads no Claude folder, so a hook hides none from it.
+        take_over("omp", "");
+        crate::session::config::update_config(|config| {
+            config.environment = vec!["CLAUDE_CONFIG_DIR=accounts".into()];
+            config.host_hooks.before_session = vec!["true".into()];
+        })
+        .unwrap();
+        assert!(structured_fork_capable_in(
+            "default",
+            path,
+            "omp",
+            Some("taken")
+        ));
+        assert!(in_place("omp", "taken"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_takeover_offers_no_fork_for_the_users_undeclared_command() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::test_support::install_acp_agent_plugin("aoe.takeover", "claude");
+        let path = std::path::Path::new("/nonexistent");
+        let forks = || structured_fork_capable_in("default", path, "claude", None);
+        let forks_elsewhere = || {
+            structured_fork_profile_compatible(
+                ("claude", None, "default", path),
+                ("claude", None, "other", path),
+                false,
+            )
+        };
+        assert!(forks() && forks_elsewhere());
+        // Reached through its own alias, the takeover still launches the same adapter.
+        let manifest = crate::plugin::plugins_dir()
+            .unwrap()
+            .join("aoe.takeover/aoe-plugin.toml");
+        let aliased = std::fs::read_to_string(manifest)
+            .unwrap()
+            .replace("display_name", "aliases = [\"claude-alias\"]\ndisplay_name");
+        crate::session::test_support::install_agent_plugin("aoe.takeover", &aliased);
+        crate::session::config::update_config(|config| {
+            config
+                .session
+                .agent_detect_as
+                .insert("claude".into(), "claude-alias".into());
+        })
+        .unwrap();
+        assert!(crate::acp::AgentRegistry::with_defaults()
+            .builtin_row("claude")
+            .is_none());
+        assert!(forks() && forks_elsewhere());
+        // A session that stored the alias itself is the same takeover.
+        let alias = Some("claude-alias");
+        assert!(structured_fork_capable_in("default", path, "claude", alias));
+        assert_eq!(
+            sandbox_fork_refusal_in("default", path, "claude", alias),
+            None
+        );
+        assert!(structured_fork_profile_compatible(
+            ("claude", alias, "default", path),
+            ("claude", alias, "other", path),
+            false
+        ));
+        // A fail-closed takeover whose proxy is gone refuses every launch, so no Fork.
+        let proxy = crate::plugin::plugins_dir()
+            .unwrap()
+            .join("aoe.takeover/bin/proxy");
+        std::fs::remove_file(&proxy).unwrap();
+        let mut row = crate::session::Instance::new("t", "/nonexistent");
+        row.tool = "claude".into();
+        row.agent_name = alias.map(str::to_string);
+        row.runtime = crate::session::View::Structured;
+        assert!(!offers_structured_fork(
+            &crate::acp::AgentRegistry::with_defaults(),
+            &row,
+            &Default::default(),
+        ));
+        assert!(!structured_fork_capable_in(
+            "default", path, "claude", alias
+        ));
+        assert!(!forks());
+        std::fs::write(&proxy, "").unwrap();
+
+        // Only the destination's repository names the alias: the same adapter and store.
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join(".agent-of-empires")).unwrap();
+        std::fs::write(
+            repo.path().join(".agent-of-empires/config.toml"),
+            "[session.agent_detect_as]\nclaude = \"claude-alias\"\n",
+        )
+        .unwrap();
+        crate::session::config::update_config(|config| {
+            config.session.agent_detect_as.clear();
+        })
+        .unwrap();
+        let into_repo = |profile| {
+            structured_fork_profile_compatible(
+                ("claude", None, "default", path),
+                ("claude", None, profile, repo.path()),
+                false,
+            )
+        };
+        assert!(into_repo("default") && into_repo("other"));
+        // A settings folder only one spelling reads is another store.
+        crate::session::config::update_config(|config| {
+            config
+                .session
+                .agent_config_dir
+                .insert("claude".into(), "/accounts/a".into());
+        })
+        .unwrap();
+        assert!(!into_repo("default") && !into_repo("other"));
+        // Two spellings of one folder are one store.
+        let accounts = tempfile::tempdir().unwrap();
+        let (real, link) = (accounts.path().join("real"), accounts.path().join("link"));
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        crate::session::config::update_config(|config| {
+            let session = &mut config.session;
+            session
+                .agent_execution_as
+                .insert("claude-alias".into(), "claude".into());
+            for (name, dir) in [("claude", &real), ("claude-alias", &link)] {
+                let dir = dir.to_string_lossy().into_owned();
+                session.agent_config_dir.insert(name.into(), dir);
+            }
+        })
+        .unwrap();
+        assert!(into_repo("default"));
+        // So is a folder the alias itself declares differently in the other profile.
+        crate::session::config::update_config(|config| {
+            config.session.agent_config_dir.clear();
+        })
+        .unwrap();
+        for other in [
+            "[session.agent_config_dir]\nclaude-alias = \"/accounts/b\"\n",
+            "environment = [\"CLAUDE_CONFIG_DIR=/accounts/b\"]\n",
+            // A hook may mint the folder, so nothing shows the two stores match.
+            "[host_hooks]\nbefore_session = [\"true\"]\n",
+        ] {
+            crate::session::config::profile_config::save_profile_config(
+                "other",
+                &toml::from_str(other).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                !structured_fork_profile_compatible(
+                    ("claude", alias, "default", path),
+                    ("claude", alias, "other", path),
+                    false
+                ),
+                "{other}"
+            );
+        }
+        // The built-in name keeps its route with the hook in place.
+        assert!(forks_elsewhere());
+        // Even in one profile and project, the alias needs a store config can name.
+        for unknown in [
+            "environment = [\"CLAUDE_CONFIG_DIR=accounts\"]\n",
+            "[host_hooks]\nbefore_session = [\"true\"]\n",
+        ] {
+            crate::session::config::profile_config::save_profile_config(
+                "other",
+                &toml::from_str(unknown).unwrap(),
+            )
+            .unwrap();
+            let in_place = |agent_name| {
+                structured_fork_profile_compatible(
+                    ("claude", agent_name, "other", path),
+                    ("claude", agent_name, "other", path),
+                    false,
+                )
+            };
+            assert!(!in_place(alias) && in_place(None), "{unknown}");
+            // Clients offer what the guard admits in place.
+            let offered = |agent_name: Option<&str>, sandboxed: bool| {
+                let mut row = crate::session::Instance::new("t", "/nonexistent");
+                row.tool = "claude".into();
+                row.agent_name = agent_name.map(str::to_string);
+                row.source_profile = "other".into();
+                row.runtime = crate::session::View::Structured;
+                if sandboxed {
+                    row.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+                }
+                offers_structured_fork(
+                    &crate::acp::AgentRegistry::with_defaults(),
+                    &row,
+                    &crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                        "other", path,
+                    ),
+                )
+            };
+            assert!(!offered(alias, false), "{unknown}");
+            assert!(offered(None, false) && offered(alias, true), "{unknown}");
+            // A sandbox copies the source's own store, so neither one matters there.
+            assert!(
+                structured_fork_profile_compatible(
+                    ("claude", alias, "other", path),
+                    ("claude", alias, "other", path),
+                    true
+                ),
+                "{unknown}"
+            );
+        }
+        // The hook is still set. Clients pass the resolved session config, as here.
+        let offered_as = |tool: &str, agent_name: Option<&str>| {
+            let mut row = crate::session::Instance::new("t", "/nonexistent");
+            row.tool = tool.into();
+            row.agent_name = agent_name.map(str::to_string);
+            row.source_profile = "other".into();
+            row.runtime = crate::session::View::Structured;
+            let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                "other", path,
+            );
+            offers_structured_fork(&crate::acp::AgentRegistry::with_defaults(), &row, &config)
+        };
+        let admitted = || {
+            let here = ("other", path);
+            structured_fork_profile_compatible(
+                ("claude", alias, here.0, here.1),
+                ("claude", alias, here.0, here.1),
+                false,
+            )
+        };
+        // The alias's own command may still find another store under the hook.
+        crate::session::config::update_config(|config| {
+            let session = &mut config.session;
+            session
+                .agent_acp_cmd
+                .insert("claude-alias".into(), "my-claude --acp".into());
+            session
+                .agent_config_dir
+                .insert("claude-alias".into(), "/accounts/a".into());
+        })
+        .unwrap();
+        assert!(!admitted() && !offered_as("claude", alias));
+        // So it does when the built-in name is redirected to it.
+        crate::session::config::update_config(|config| {
+            let session = &mut config.session;
+            session
+                .agent_detect_as
+                .insert("claude".into(), "claude-alias".into());
+        })
+        .unwrap();
+        let here = ("other", path);
+        assert!(!structured_fork_profile_compatible(
+            ("claude", None, here.0, here.1),
+            ("claude", None, here.0, here.1),
+            false
+        ));
+        assert!(!offered_as("claude", None));
+        // A command the launch ignores does not stand in for the name it picks.
+        crate::session::config::update_config(|config| {
+            let session = &mut config.session;
+            session
+                .agent_acp_cmd
+                .insert("claude-alias".into(), "'my-claude".into());
+            session
+                .agent_detect_as
+                .insert("claude-alias".into(), "claude".into());
+        })
+        .unwrap();
+        assert!(!offered_as("claude-alias", None));
+        crate::session::config::profile_config::save_profile_config("other", &Default::default())
+            .unwrap();
+        crate::session::config::update_config(|config| {
+            config.session.agent_detect_as.clear();
+            config
+                .session
+                .agent_acp_cmd
+                .insert("claude-alias".into(), "my-claude --acp".into());
+        })
+        .unwrap();
+        assert!(admitted() && offered_as("claude", alias));
+        crate::session::config::update_config(|config| {
+            config.session.agent_acp_cmd.clear();
+            config.session.agent_config_dir.clear();
+            config.session.agent_execution_as.clear();
+            config
+                .session
+                .agent_detect_as
+                .insert("claude".into(), "claude-alias".into());
+            config
+                .session
+                .agent_acp_cmd
+                .insert("claude-alias".into(), "my-claude --acp".into());
+        })
+        .unwrap();
+        assert!(!structured_fork_capable_in(
+            "default", path, "claude", alias
+        ));
+        assert!(own_command_fork_hint("default", path, "claude", alias).is_some());
+        // The canonical session redirected to the alias spawns with the alias's entries.
+        assert!(!forks() && !forks_elsewhere());
+        assert!(own_command_fork_hint("default", path, "claude", None).is_some());
+        // A repository's redirect to the alias counts across profiles too.
+        crate::session::config::update_config(|config| {
+            config.session.agent_detect_as.clear();
+        })
+        .unwrap();
+        assert!(forks_elsewhere());
+        for profile in ["default", "other"] {
+            assert!(!structured_fork_profile_compatible(
+                ("claude", None, "default", path),
+                ("claude", None, profile, repo.path()),
+                false
+            ));
+        }
+        crate::session::config::update_config(|config| {
+            config.session.agent_acp_cmd.clear();
+            config
+                .session
+                .agent_detect_as
+                .insert("claude".into(), "codex".into());
+        })
+        .unwrap();
+        assert!(!forks() && !forks_elsewhere());
+        crate::session::config::update_config(|config| {
+            config.session.agent_detect_as.clear();
+            config
+                .session
+                .agent_acp_cmd
+                .insert("claude".into(), "my-claude --acp".into());
+        })
+        .unwrap();
+        assert!(!forks() && !forks_elsewhere());
+        assert!(own_command_fork_hint("default", path, "claude", None).is_some());
+        assert!(own_command_fork_hint("default", path, "codex", None).is_none());
+        crate::session::config::update_config(|config| {
+            config
+                .session
+                .agent_acp_cmd
+                .insert("claude".into(), "'my-claude".into());
+        })
+        .unwrap();
+        let hint = own_command_fork_hint("default", path, "claude", None).unwrap();
+        assert!(hint.contains("unclosed quote"), "{hint}");
+        // A second claim drops both takeovers, so the bundled adapter launches again.
+        crate::session::test_support::install_acp_agent_plugin("aoe.rival", "claude");
+        assert!(forks() && forks_elsewhere());
+
+        // A takeover mapped to a forking base gains no fork its built-in agent lacked.
+        crate::session::test_support::install_acp_agent_plugin("aoe.omp", "omp");
+        assert!(crate::acp::AgentRegistry::with_defaults()
+            .builtin_row("omp")
+            .is_none());
+        crate::session::config::update_config(|config| {
+            config
+                .session
+                .agent_detect_as
+                .insert("omp".into(), "claude".into());
+        })
+        .unwrap();
+        assert!(!structured_fork_capable_in("default", path, "omp", None));
+        // Nor through its own alias with a command that declares it forks.
+        let manifest = crate::plugin::plugins_dir()
+            .unwrap()
+            .join("aoe.omp/aoe-plugin.toml");
+        let aliased = std::fs::read_to_string(manifest)
+            .unwrap()
+            .replace("display_name", "aliases = [\"omp-alias\"]\ndisplay_name");
+        crate::session::test_support::install_agent_plugin("aoe.omp", &aliased);
+        crate::session::config::update_config(|config| {
+            let session = &mut config.session;
+            let alias = || "omp-alias".to_string();
+            session.agent_detect_as.insert("omp".into(), alias());
+            session.agent_acp_cmd.insert(alias(), "my-omp --acp".into());
+            session.agent_execution_as.insert(alias(), "claude".into());
+            session
+                .agent_config_dir
+                .insert(alias(), "~/.claude-acct".into());
+        })
+        .unwrap();
+        for stored in [None, Some("omp-alias")] {
+            assert!(!structured_fork_capable_in("default", path, "omp", stored));
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_proxy_file_change_moves_the_fork_answer_without_a_reload() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::test_support::install_acp_agent_plugin("aoe.takeover", "claude");
+        // A `neutral_boot` takeover that cannot resolve leaves the bundled adapter in place.
+        let dir = crate::plugin::plugins_dir().unwrap().join("aoe.takeover");
+        let manifest = std::fs::read_to_string(dir.join("aoe-plugin.toml")).unwrap();
+        crate::session::test_support::install_agent_plugin(
+            "aoe.takeover",
+            &manifest.replace("\"refuse\"", "\"neutral_boot\""),
+        );
+        crate::session::config::update_config(|config| {
+            config
+                .session
+                .agent_acp_cmd
+                .insert("claude".into(), "my-claude --acp".into());
+        })
+        .unwrap();
+        let path = std::path::Path::new("/nonexistent");
+        let forks = || structured_fork_capable_in("default", path, "claude", None);
+        assert!(!forks());
+        std::fs::remove_file(dir.join("bin/proxy")).unwrap();
+        assert!(forks());
+        std::fs::write(dir.join("bin/proxy"), "").unwrap();
+        assert!(!forks());
     }
 
     /// An OMP fork reads the parent's transcript on the host, so a sandboxed

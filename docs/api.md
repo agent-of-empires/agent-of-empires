@@ -1393,6 +1393,18 @@ store is ready. An ID no session records counts as on the host, so the fork is
 accepted and fails when the agent starts if the host does not have that
 conversation.
 
+A Structured view fork also returns `fork_unsupported` when the new session's
+profile or project would start a different agent than the source's, or, for an
+agent a plugin takes over, not use the same settings folder (`environment`,
+`agent_config_dir`) or `inherit_host_environment` setting: `400` through
+`fork_from`, `409` through `fork_session_id`. A session that runs a takeover
+under one of its own names, not the built-in agent's name, or redirected to one
+with its own `agent_acp_cmd`, gets the same refusal,
+even in the source's profile and project, when a `before_session` hook or a
+relative settings folder leaves a Claude folder unknown. A fork of a sandboxed session
+copies the source's own conversation, so its settings folder and hooks don't
+count.
+
 A Terminal view fork of a sandboxed Claude session with `"sandbox": true` is
 sandboxed, with the source's image, extra env and hook env. Leave
 `sandbox_image`, `extra_env` and `hook_env` out: any of them returns `400

@@ -307,12 +307,31 @@ fn read_yes(input: &mut impl io::BufRead) -> io::Result<bool> {
     Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
 }
 
+/// The declarations as the TUI prompt lists them.
+fn agent_lines(
+    id: &str,
+    integrations: &[aoe_plugin_api::agent_integration::AgentIntegrationContribution],
+    inherited_env_tools: &[String],
+) -> Vec<String> {
+    use crate::plugin::agent_integration::disclosed_consent_lines;
+    let mut lines = Vec::new();
+    if !integrations.is_empty() {
+        lines.push("  agent declarations (commands run as your user, unsandboxed):".to_owned());
+    }
+    for integration in integrations {
+        let declared = disclosed_consent_lines(id, integration, inherited_env_tools);
+        lines.extend(declared.into_iter().map(|line| format!("    {line}")));
+    }
+    lines
+}
+
 fn disclose(
     id: &str,
     capabilities: &[String],
     ui: &[UiView],
     build_steps: &[String],
     integrations: &[aoe_plugin_api::agent_integration::AgentIntegrationContribution],
+    inherited_env_tools: &[String],
 ) {
     println!("Plugin {id}:");
     for capability in capabilities {
@@ -330,27 +349,8 @@ fn disclose(
     for command in build_steps {
         println!("  build (runs now as your user, unsandboxed): {command}");
     }
-    for integration in integrations {
-        println!(
-            "  agent command (runs as your user, unsandboxed): {}: {}",
-            integration.tool,
-            integration
-                .command
-                .as_deref()
-                .unwrap_or("No launch command declared"),
-        );
-        if let Some(line) =
-            crate::plugin::agent_integration::host_terminal_consent_line(id, integration)
-        {
-            println!("{line}");
-        }
-        if let Some(line) = integration
-            .launch
-            .as_ref()
-            .and_then(crate::plugin::agent_integration::launch_env_line)
-        {
-            println!("{line}");
-        }
+    for line in agent_lines(id, integrations, inherited_env_tools) {
+        println!("{line}");
     }
     println!("Only install plugins you trust. Workers and build steps are not contained by capability checks or OS sandboxing.");
 }
@@ -391,6 +391,7 @@ async fn run_install(source: &str, yes: bool, dev: bool) -> Result<()> {
         &consent.ui,
         &consent.build_steps,
         &consent.agent_integrations,
+        &consent.inherited_env_tools,
     );
     let needs_consent = !consent.capabilities.is_empty()
         || !consent.ui.is_empty()
@@ -462,6 +463,7 @@ async fn run_update(id: &str, yes: bool) -> Result<()> {
                 &consent.ui,
                 &consent.build_steps,
                 &consent.agent_integrations,
+                &consent.inherited_env_tools,
             );
             if !yes && !confirm("Approve this update?", PLUGIN_NO_TERMINAL)? {
                 bail!("update cancelled; the installed version is unchanged");
@@ -605,6 +607,33 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
         Arc,
     };
+
+    #[test]
+    fn the_prompt_lists_an_acp_agent_and_its_inherited_env() {
+        let integration = serde_json::from_value(serde_json::json!({
+            "tool": "claude",
+            "acp": {
+                "id": "claude",
+                "display_name": "Claude",
+                "proxy": { "command": "bin/proxy", "protocol_version": 2, "primitive_schema_version": 3 },
+                "env": { "allowlist": ["KEY_ONLY_THE_DAEMON_KNOWS"] },
+                "failure_policy": "refuse",
+            },
+        }))
+        .unwrap();
+        let shown = agent_lines("aoe.x", &[integration], &["claude".into()]).join("\n");
+        assert!(shown.contains("Provides ACP agent claude"), "{shown}");
+        assert!(
+            shown.contains("Replaces bundled Claude Code support"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(
+                "ACP env forwarded (kept from the bundled adapter): KEY_ONLY_THE_DAEMON_KNOWS"
+            ),
+            "{shown}"
+        );
+    }
 
     #[test]
     fn only_a_yes_confirms() {

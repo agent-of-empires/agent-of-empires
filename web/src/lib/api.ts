@@ -1172,6 +1172,7 @@ export interface PluginAgentProfile {
   memory_path_regex?: string | null;
   mobile_monitor_only?: boolean;
   free_text_options?: FreeTextOptions | null;
+  tool_presentations?: Record<string, unknown>;
   clear_aliases?: string[];
   compact_aliases?: string[];
   clear_requires_driven_reset?: boolean | null;
@@ -1245,6 +1246,10 @@ export interface PluginUpdateConsent {
   removed_capabilities: string[];
   ui: PluginUpdateUiView[];
   agent_integrations: PluginAgentIntegration[];
+  /** Tools whose ACP env is kept from the bundled adapter. */
+  inherited_env_tools?: string[];
+  /** Declaration lines shown as the daemon sends them, by tool. */
+  agent_notes?: Record<string, string[]>;
   build_steps: string[];
   /** Container path a sandboxed provider's integration reports are read from. */
   sandbox_report_dir: string;
@@ -1326,6 +1331,10 @@ export interface PluginInstallConsent {
   capabilities: string[];
   ui: PluginUpdateUiView[];
   agent_integrations: PluginAgentIntegration[];
+  /** Tools whose ACP env is kept from the bundled adapter. */
+  inherited_env_tools?: string[];
+  /** Declaration lines shown as the daemon sends them, by tool. */
+  agent_notes?: Record<string, string[]>;
   build_steps: string[];
   /** Container path a sandboxed provider's integration reports are read from. */
   sandbox_report_dir: string;

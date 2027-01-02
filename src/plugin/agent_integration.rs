@@ -257,17 +257,21 @@ pub(crate) fn acp_declaration_applies(
     if let Some(builtin) = reserved {
         warn_reserved(plugin.id(), &entry.tool, builtin, reason);
     }
-    reserved.is_none() && takeover_keeps_builtin_id(entry)
+    reserved.is_none() && takeover_keeps_builtin_id(plugin.id(), entry)
 }
 
 /// A takeover of a bundled tool keeps the built-in id, because sessions, profiles and pins
 /// key on it. An `acp` table on any other tool is not a takeover.
-pub(crate) fn takeover_keeps_builtin_id(entry: &AgentIntegrationContribution) -> bool {
+fn takeover_keeps_builtin_id(plugin: &str, entry: &AgentIntegrationContribution) -> bool {
     let id_differs = entry.acp.as_ref().is_some_and(|acp| acp.id != entry.tool);
     let ok = !(super::bundled_agents::contains(&entry.tool) && id_differs);
     if !ok {
-        tracing::warn!(target: "plugin.agents", tool = %entry.tool,
-            "a takeover of a bundled agent must use the tool name as its acp id; ignoring it");
+        warn_reserved(
+            plugin,
+            &entry.tool,
+            &entry.tool,
+            "a takeover of a bundled agent must use the tool name as its acp id",
+        );
     }
     ok
 }
@@ -1315,13 +1319,12 @@ pub(crate) fn applies_sandbox_mounts(
         && crate::session::config::container_config::sandbox_mounts_apply(integration)
 }
 
-/// Digest of the bundled env every inheriting takeover in `integrations` keeps,
-/// so a grant is bound to it. `None` when no takeover inherits.
-pub(crate) fn inherited_env_policy(
+/// The tools whose takeover declares no env, with the bundled env each one keeps.
+pub(crate) fn inherited_envs(
     plugin_id: &str,
     integrations: &[AgentIntegrationContribution],
-) -> Option<String> {
-    let inherited: Vec<(String, AcpEnv)> = integrations
+) -> Vec<(String, AcpEnv)> {
+    integrations
         .iter()
         .filter(|integration| {
             integration
@@ -1334,8 +1337,16 @@ pub(crate) fn inherited_env_policy(
             let env = crate::acp::AgentRegistry::builtin_env_for(&integration.tool)?;
             Some((integration.tool.clone(), env))
         })
-        .collect();
-    inherited_env_digest(inherited)
+        .collect()
+}
+
+/// Digest of the bundled env every inheriting takeover in `integrations` keeps,
+/// so a grant is bound to it. `None` when no takeover inherits.
+pub(crate) fn inherited_env_policy(
+    plugin_id: &str,
+    integrations: &[AgentIntegrationContribution],
+) -> Option<String> {
+    inherited_env_digest(inherited_envs(plugin_id, integrations))
 }
 
 /// Digest of each declared ACP adapter's install inputs, by ACP agent id.
@@ -1548,8 +1559,160 @@ pub fn host_terminal_consent_line(
     })
 }
 
+fn takeover_lines(plugin_id: &str, integration: &AgentIntegrationContribution) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.extend(host_terminal_consent_line(plugin_id, integration));
+    if let Some(bundled) = super::bundled_agents::definition(&integration.tool)
+        .filter(|_| takes_over(plugin_id, integration))
+    {
+        lines.push(format!(
+            "  Replaces bundled {} support",
+            display_command(bundled.display_name)
+        ));
+    }
+    lines
+}
+
+fn marker_lines(launch: &aoe_plugin_api::agent_integration::AgentLaunchDeclaration) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !launch.ready_markers.is_empty() {
+        lines.push(format!(
+            "  ready markers: {}",
+            launch
+                .ready_markers
+                .iter()
+                .map(|value| display_command(value))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !launch.blocked_markers.is_empty() {
+        lines.push(format!(
+            "  blocked markers: {}",
+            launch
+                .blocked_markers
+                .iter()
+                .map(|value| display_command(value))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    lines
+}
+
+/// The files a declaration makes AoE write in the user's home.
+fn write_lines(integration: &AgentIntegrationContribution) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(hooks) = &integration.hooks {
+        let relocated = hooks.config_dir_env_var.as_ref().and_then(|var| {
+            let file = std::path::Path::new(&hooks.settings_rel_path).file_name()?;
+            Some(format!(
+                " or ${}/{}",
+                display_command(var),
+                display_command(&file.to_string_lossy())
+            ))
+        });
+        lines.push(format!(
+            "  hooks: writes AoE agent hooks into ~/{}{}",
+            display_command(&hooks.settings_rel_path),
+            relocated.unwrap_or_default()
+        ));
+        for event in &hooks.events {
+            let mut parts = Vec::new();
+            if let Some(matcher) = &event.matcher {
+                parts.push(format!("matcher {}", display_command(matcher)));
+            }
+            if let Some(status) = event.status {
+                parts.push(format!("writes {status:?}"));
+            }
+            if let Some(field) = event.identity_field {
+                parts.push(format!("publishes {field:?}"));
+            }
+            if !event.waiting_tools.is_empty() {
+                parts.push(format!(
+                    "waiting on {}",
+                    event
+                        .waiting_tools
+                        .iter()
+                        .map(|tool| display_command(tool))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            lines.push(format!(
+                "    {}: {}",
+                display_command(&event.event),
+                parts.join("; ")
+            ));
+        }
+    }
+    if let Some(trust) = &integration.trust {
+        let relocated = trust
+            .config_dir_env_var
+            .as_ref()
+            .map(|var| {
+                format!(
+                    " or ${}/{}",
+                    display_command(var),
+                    display_command(&trust.file)
+                )
+            })
+            .unwrap_or_default();
+        let write = match aoe_plugin_api::agent_integration::parse_trust_pointer(&trust.pointer) {
+            Some(aoe_plugin_api::agent_integration::TrustPointer::Append(list)) => format!(
+                "appends the project path to /{} in",
+                display_command(&list.join("/"))
+            ),
+            _ => format!(
+                "writes {} = {} into",
+                display_command(&trust.pointer),
+                match &trust.value {
+                    AgentTrustValue::Bool(value) => value.to_string(),
+                    AgentTrustValue::String(value) => format!("{:?}", display_command(value)),
+                }
+            ),
+        };
+        lines.push(format!(
+            "  trust: {write} ~/{}{} (sandbox: {:?}); kept on uninstall",
+            display_command(&trust.file),
+            relocated,
+            trust.sandbox
+        ));
+    }
+    lines
+}
+
+/// The [`consent_lines`] the web dashboard does not format itself. The daemon sends them, since
+/// some depend on what it bundles.
+pub fn web_consent_notes(
+    plugin_id: &str,
+    integration: &AgentIntegrationContribution,
+) -> Vec<String> {
+    let mut lines: Vec<String> = integration
+        .display_name
+        .iter()
+        .map(|name| format!("  display name: {}", display_command(name)))
+        .collect();
+    lines.extend(takeover_lines(plugin_id, integration));
+    lines.extend(integration.launch.iter().flat_map(marker_lines));
+    lines.extend(write_lines(integration));
+    lines
+        .into_iter()
+        .map(|line| line.trim().to_owned())
+        .collect()
+}
+
 /// Display every declaration without interpreting its contents as terminal control sequences.
 pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution) -> Vec<String> {
+    integration_consent_lines(plugin_id, integration, None)
+}
+
+/// `sent` is an inherited env already received with the entry; without it, this build's own.
+fn integration_consent_lines(
+    plugin_id: &str,
+    integration: &AgentIntegrationContribution,
+    sent: Option<AcpEnv>,
+) -> Vec<String> {
     let mut lines = vec![format!(
         "{}: {}",
         display_command(&integration.tool),
@@ -1563,15 +1726,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
         lines.push(format!("  display name: {}", display_command(name)));
     }
     let takes_over = takes_over(plugin_id, integration);
-    lines.extend(host_terminal_consent_line(plugin_id, integration));
-    if let Some(bundled) =
-        super::bundled_agents::definition(&integration.tool).filter(|_| takes_over)
-    {
-        lines.push(format!(
-            "  Replaces bundled {} support",
-            display_command(bundled.display_name)
-        ));
-    }
+    lines.extend(takeover_lines(plugin_id, integration));
     if let Some(launch) = &integration.launch {
         let mut flags = Vec::new();
         for (name, flag) in [
@@ -1598,28 +1753,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
         if let Some(delay) = launch.send_keys_enter_delay_ms {
             lines.push(format!("  enter delay: {delay} ms"));
         }
-        if !launch.ready_markers.is_empty() {
-            lines.push(format!(
-                "  ready markers: {}",
-                launch
-                    .ready_markers
-                    .iter()
-                    .map(|value| display_command(value))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
-        if !launch.blocked_markers.is_empty() {
-            lines.push(format!(
-                "  blocked markers: {}",
-                launch
-                    .blocked_markers
-                    .iter()
-                    .map(|value| display_command(value))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
+        lines.extend(marker_lines(launch));
         if !launch.aliases.is_empty() {
             lines.push(format!(
                 "  aliases: {}",
@@ -1799,82 +1933,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
     if let Some(profile) = &integration.profile {
         lines.extend(profile_consent_lines(profile));
     }
-    if let Some(hooks) = &integration.hooks {
-        let relocated = hooks.config_dir_env_var.as_ref().and_then(|var| {
-            let file = std::path::Path::new(&hooks.settings_rel_path).file_name()?;
-            Some(format!(
-                " or ${}/{}",
-                display_command(var),
-                display_command(&file.to_string_lossy())
-            ))
-        });
-        lines.push(format!(
-            "  hooks: writes AoE agent hooks into ~/{}{}",
-            display_command(&hooks.settings_rel_path),
-            relocated.unwrap_or_default()
-        ));
-        for event in &hooks.events {
-            let mut parts = Vec::new();
-            if let Some(matcher) = &event.matcher {
-                parts.push(format!("matcher {}", display_command(matcher)));
-            }
-            if let Some(status) = event.status {
-                parts.push(format!("writes {status:?}"));
-            }
-            if let Some(field) = event.identity_field {
-                parts.push(format!("publishes {field:?}"));
-            }
-            if !event.waiting_tools.is_empty() {
-                parts.push(format!(
-                    "waiting on {}",
-                    event
-                        .waiting_tools
-                        .iter()
-                        .map(|tool| display_command(tool))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            }
-            lines.push(format!(
-                "    {}: {}",
-                display_command(&event.event),
-                parts.join("; ")
-            ));
-        }
-    }
-    if let Some(trust) = &integration.trust {
-        let relocated = trust
-            .config_dir_env_var
-            .as_ref()
-            .map(|var| {
-                format!(
-                    " or ${}/{}",
-                    display_command(var),
-                    display_command(&trust.file)
-                )
-            })
-            .unwrap_or_default();
-        let write = match aoe_plugin_api::agent_integration::parse_trust_pointer(&trust.pointer) {
-            Some(aoe_plugin_api::agent_integration::TrustPointer::Append(list)) => format!(
-                "appends the project path to /{} in",
-                display_command(&list.join("/"))
-            ),
-            _ => format!(
-                "writes {} = {} into",
-                display_command(&trust.pointer),
-                match &trust.value {
-                    AgentTrustValue::Bool(value) => value.to_string(),
-                    AgentTrustValue::String(value) => format!("{:?}", display_command(value)),
-                }
-            ),
-        };
-        lines.push(format!(
-            "  trust: {write} ~/{}{} (sandbox: {:?}); kept on uninstall",
-            display_command(&trust.file),
-            relocated,
-            trust.sandbox
-        ));
-    }
+    lines.extend(write_lines(integration));
     let applied_mounts = if applies_sandbox_mounts(plugin_id, integration) {
         &integration.sandbox_mounts[..]
     } else {
@@ -1927,12 +1986,41 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
         ));
     }
     if let Some(acp) = &integration.acp {
-        let inherited = takes_over
-            .then(|| crate::acp::AgentRegistry::builtin_env_for(&integration.tool))
-            .flatten();
+        let inherited = sent.or_else(|| {
+            takes_over
+                .then(|| crate::acp::AgentRegistry::builtin_env_for(&integration.tool))
+                .flatten()
+        });
         lines.extend(acp_consent_lines(acp, inherited));
     }
     lines
+}
+
+/// [`consent_lines`] for a consent entry, whose inherited env the Daemon has already filled
+/// in. `inherited_tools` names those entries; the label goes on the env the Daemon sent, which
+/// is what it grants, not on this build's own copy.
+pub fn disclosed_consent_lines(
+    plugin_id: &str,
+    integration: &AgentIntegrationContribution,
+    inherited_tools: &[String],
+) -> Vec<String> {
+    let mut declared = integration.clone();
+    let sent = take_inherited_env(&mut declared, inherited_tools);
+    integration_consent_lines(plugin_id, &declared, sent)
+}
+
+/// Moves an inherited entry's env out, leaving the undeclared one [`acp_consent_lines`] labels.
+fn take_inherited_env(
+    integration: &mut AgentIntegrationContribution,
+    inherited_tools: &[String],
+) -> Option<AcpEnv> {
+    if !inherited_tools.contains(&integration.tool) {
+        return None;
+    }
+    integration
+        .acp
+        .as_mut()
+        .map(|acp| std::mem::take(&mut acp.env))
 }
 
 /// `inherited` is the bundled adapter's env a takeover keeps when it declares none.
@@ -2051,7 +2139,13 @@ fn acp_consent_lines(acp: &AcpDeclaration, inherited: Option<AcpEnv>) -> Vec<Str
                 format!("{} from {}", display_command(name), display_command(min))
             }),
         );
-        lines.push(format!("    ACP compat: {}", parts.join("; ")));
+        // An empty table still replaces the built-in adapter checks, so it is listed.
+        let shown = if parts.is_empty() {
+            "declares no name or version floors".to_owned()
+        } else {
+            parts.join("; ")
+        };
+        lines.push(format!("    ACP compat: {shown}"));
     }
     if !acp.profile.modes.is_empty() {
         lines.push(format!(
@@ -5932,6 +6026,15 @@ api_version = 36
             );
         }
         assert!(!lines.contains('\u{202e}') && !lines.contains('\u{1b}'));
+        let mut empty_compat = integration.clone();
+        empty_compat.acp.as_mut().unwrap().compat = Some(AcpCompat {
+            expected_agent_name: None,
+            min_version: None,
+            capability_min_versions: Default::default(),
+        });
+        assert!(consent_lines("acme.helper", &empty_compat)
+            .iter()
+            .any(|line| line == "    ACP compat: declares no name or version floors"));
         for (declared, answer) in [
             (None, None),
             (Some(true), Some("yes")),
@@ -6089,6 +6192,12 @@ api_version = 36
         let mut renamed = acp("claude", false);
         renamed.acp.as_mut().unwrap().id = "claude-next".into();
         assert_eq!(count("aoe.x", &renamed), 0);
+        // The launch drops it with one warning per plugin, which names the plugin.
+        let log = crate::session::test_support::LogCapture::start();
+        for _ in 0..2 {
+            assert!(!takeover_keeps_builtin_id("aoe.renamed", &renamed));
+        }
+        assert_eq!(log.contents().matches("aoe.renamed").count(), 1);
         assert!(!consent_lines("aoe.x", &renamed)
             .iter()
             .any(|line| line.contains("kept from the bundled adapter")));

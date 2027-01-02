@@ -905,6 +905,12 @@ pub struct UpdateConsent {
     pub ui: Vec<UiView>,
     pub build_steps: Vec<String>,
     pub agent_integrations: Vec<AgentIntegrationContribution>,
+    /// Tools whose ACP env is the bundled adapter's, kept because the takeover declares none.
+    #[serde(default)]
+    pub inherited_env_tools: Vec<String>,
+    /// Declaration lines the web dashboard shows as sent, by tool.
+    #[serde(default)]
+    pub agent_notes: BTreeMap<String, Vec<String>>,
     /// Where a sandboxed provider's reports are read, as the container sees it.
     pub sandbox_report_dir: String,
     pub runtime_change: Option<String>,
@@ -1007,6 +1013,12 @@ pub struct InstallConsent {
     pub ui: Vec<UiView>,
     pub build_steps: Vec<String>,
     pub agent_integrations: Vec<AgentIntegrationContribution>,
+    /// Tools whose ACP env is the bundled adapter's, kept because the takeover declares none.
+    #[serde(default)]
+    pub inherited_env_tools: Vec<String>,
+    /// Declaration lines the web dashboard shows as sent, by tool.
+    #[serde(default)]
+    pub agent_notes: BTreeMap<String, Vec<String>>,
     /// Where a sandboxed provider's reports are read, as the container sees it.
     pub sandbox_report_dir: String,
     pub fingerprint: String,
@@ -1429,6 +1441,8 @@ pub async fn preview_install(input: &str, dev: bool) -> Result<InstallConsent> {
             .map(|s| s.command.join(" "))
             .collect(),
         agent_integrations: disclosure_integrations(&p.id, &p.fetched.manifest.agent_integrations),
+        inherited_env_tools: inherited_env_tools(&p.id, &p.fetched.manifest.agent_integrations),
+        agent_notes: agent_notes(&p.id, &p.fetched.manifest.agent_integrations),
         sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.to_string(),
         fingerprint: p.fingerprint,
     };
@@ -1518,6 +1532,30 @@ struct Prepared {
     needs_consent: bool,
     installed_matches_source: bool,
     stays_active_if_declined: bool,
+}
+
+fn agent_notes(
+    plugin_id: &str,
+    integrations: &[AgentIntegrationContribution],
+) -> BTreeMap<String, Vec<String>> {
+    integrations
+        .iter()
+        .map(|entry| {
+            let notes = super::agent_integration::web_consent_notes(plugin_id, entry);
+            (entry.tool.clone(), notes)
+        })
+        .filter(|(_, notes)| !notes.is_empty())
+        .collect()
+}
+
+fn inherited_env_tools(
+    plugin_id: &str,
+    integrations: &[AgentIntegrationContribution],
+) -> Vec<String> {
+    super::agent_integration::inherited_envs(plugin_id, integrations)
+        .into_iter()
+        .map(|(tool, _)| tool)
+        .collect()
 }
 
 /// The consent structures serialize to the CLI/TUI/web disclosures, so their
@@ -2103,6 +2141,8 @@ fn consent_of(p: &Prepared, changelog: UpdateChangelog) -> UpdateConsent {
             .map(|s| s.command.join(" "))
             .collect(),
         agent_integrations: disclosure_integrations(&p.id, &p.fetched.manifest.agent_integrations),
+        inherited_env_tools: inherited_env_tools(&p.id, &p.fetched.manifest.agent_integrations),
+        agent_notes: agent_notes(&p.id, &p.fetched.manifest.agent_integrations),
         sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.to_string(),
         runtime_change: p.runtime_change.clone(),
         trust_downgrade: p.trust_downgrade,
@@ -2220,6 +2260,8 @@ pub struct ReapproveConsent {
     pub capabilities: Vec<String>,
     pub ui: Vec<UiView>,
     pub agent_integrations: Vec<AgentIntegrationContribution>,
+    /// Tools whose ACP env is the bundled adapter's, kept because the takeover declares none.
+    pub inherited_env_tools: Vec<String>,
     pub fingerprint: String,
     /// The adapter input digests this approval grants.
     pub adapter_digests: BTreeMap<String, String>,
@@ -2285,6 +2327,7 @@ fn reapproval(id: &str) -> Result<(ReapproveConsent, CapabilityGrant)> {
         capabilities: grant.capabilities.clone(),
         ui: ui_views(&plugin.manifest.ui),
         agent_integrations: disclosure_integrations(id, &plugin.manifest.agent_integrations),
+        inherited_env_tools: inherited_env_tools(id, &plugin.manifest.agent_integrations),
         fingerprint: format!("{policy}|{files}"),
         adapter_digests: grant.adapter_digests.clone(),
         changed_files,
@@ -5603,6 +5646,34 @@ primitive_schema_version = 3
             .await
             .unwrap_err();
         assert!(error.to_string().contains("changed since it was shown"));
+    }
+
+    #[test]
+    fn disclosed_consent_labels_only_an_inherited_env() {
+        let mut inheriting = acp_integration();
+        inheriting.tool = "claude".into();
+        let acp = inheriting.acp.as_mut().unwrap();
+        acp.id = "claude".into();
+        acp.env = AcpEnv::default();
+        let mut declared = inheriting.clone();
+        declared.acp.as_mut().unwrap().env =
+            crate::acp::AgentRegistry::builtin_env_for("claude").unwrap();
+        for (entry, labelled) in [(inheriting, true), (declared, false)] {
+            let entries = std::slice::from_ref(&entry);
+            let lines = crate::plugin::agent_integration::disclosed_consent_lines(
+                "aoe.x",
+                &disclosure_integrations("aoe.x", entries)[0],
+                &inherited_env_tools("aoe.x", entries),
+            );
+            let kept = lines
+                .iter()
+                .any(|line| line.contains("(kept from the bundled adapter)"));
+            assert_eq!(kept, labelled, "{lines:?}");
+            assert_eq!(
+                agent_notes("aoe.x", entries)["claude"],
+                ["Replaces bundled Claude Code support"]
+            );
+        }
     }
 
     #[test]

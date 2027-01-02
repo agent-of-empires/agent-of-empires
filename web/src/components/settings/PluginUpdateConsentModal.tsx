@@ -110,7 +110,12 @@ export function PluginUpdateConsentModal({
                 <div className="whitespace-pre-wrap break-words">
                   {displayAgentText(agent.tool)}: {displayAgentText(agent.command ?? "No launch command declared")}
                 </div>
-                {agentIntegrationDetails(agent, consent.sandbox_report_dir).map((detail, index) => (
+                {agentIntegrationDetails(
+                  agent,
+                  consent.sandbox_report_dir,
+                  consent.inherited_env_tools?.includes(agent.tool),
+                  Object.hasOwn(consent.agent_notes ?? {}, agent.tool) ? consent.agent_notes?.[agent.tool] : undefined,
+                ).map((detail, index) => (
                   <div key={index} className="pl-4 whitespace-pre-wrap break-words">
                     {detail}
                   </div>

@@ -5408,6 +5408,7 @@ fn a_structured_fork_runs_the_parents_agent() {
         row("claude", Some("claude-acct"), "named-first"),
         row("claude-acct", None, "named-first"),
     ];
+    let path = rows[0].project_path.as_str();
     let ok = |agent: Option<&str>| Ok(agent.map(str::to_string));
     for (parent, tool, agent_name, want) in [
         ("tool-only", "claude-acct", None, ok(None)),
@@ -5433,8 +5434,15 @@ fn a_structured_fork_runs_the_parents_agent() {
         ("unrecorded", "claude", Some("x"), ok(Some("x"))),
     ] {
         assert_eq!(
-            create::structured_fork_agent_name(&rows, parent, "work", tool, agent_name)
-                .map_err(|_| ()),
+            create::structured_fork_agent_name(
+                &rows,
+                parent,
+                ("work", path.as_ref()),
+                None,
+                tool,
+                agent_name
+            )
+            .map_err(|_| ()),
             want,
             "{parent} / {tool} / {agent_name:?}"
         );
@@ -5442,16 +5450,72 @@ fn a_structured_fork_runs_the_parents_agent() {
     // Two profiles can share a custom alias with different commands and stores,
     // so only a built-in parent forks into another profile.
     for (parent, tool) in [("tool-only", "claude-acct"), ("named", "claude")] {
-        let refused = create::structured_fork_agent_name(&rows, parent, "home", tool, None);
+        let home = ("home", path.as_ref());
+        let refused = create::structured_fork_agent_name(&rows, parent, home, None, tool, None);
         assert!(
             refused.is_err_and(|message| message.contains("profile")),
             "{parent}"
         );
     }
     assert_eq!(
-        create::structured_fork_agent_name(&rows, "builtin", "home", "claude", None),
+        create::structured_fork_agent_name(
+            &rows,
+            "builtin",
+            ("home", path.as_ref()),
+            None,
+            "claude",
+            None
+        ),
         Ok(None)
     );
+}
+
+/// A workspace fork reads the parent's checkout however its directory is spelled.
+#[test]
+fn a_workspace_fork_reads_config_where_it_launches() {
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path().to_string_lossy().to_string();
+    let mut parent = make_test_instance();
+    parent.project_path = dir.clone();
+    parent.workspace_info = Some(crate::session::WorkspaceInfo {
+        branch: "main".to_string(),
+        workspace_dir: dir.clone(),
+        repos: vec![serde_json::from_value(serde_json::json!({
+            "name": "one", "source_path": "/src/one", "branch": "main",
+            "worktree_path": "/ws/one", "main_repo_path": "/src/one", "managed_by_aoe": true,
+        }))
+        .unwrap()],
+        created_at: crate::time::Timestamp::now(),
+        cleanup_on_delete: true,
+    });
+    for path in [dir.clone(), format!("{dir}/"), format!("{dir}/.")] {
+        assert_eq!(
+            create::fork_config_path(&parent, &path),
+            std::path::Path::new("/ws/one"),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        create::fork_config_path(&parent, "/elsewhere"),
+        std::path::Path::new("/elsewhere")
+    );
+    // Both fork routes find that parent; a plain create reads the path it names.
+    parent.acp_session_id = Some("recorded".into());
+    let rows = [parent];
+    for (field, source, want) in [
+        ("fork_from", "recorded", "/ws/one"),
+        ("fork_session_id", rows[0].id.as_str(), "/ws/one"),
+        ("title", "plain", dir.as_str()),
+    ] {
+        let body = create_body_from_json(serde_json::json!({
+            "path": dir, "tool": "claude", field: source,
+        }));
+        assert_eq!(
+            create::launch_config_path(&rows, &body),
+            std::path::Path::new(want),
+            "{field}"
+        );
+    }
 }
 
 /// Both fork routes hold a custom parent to its own agent and profile: two
@@ -5486,7 +5550,7 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
     // `fork_from`, from the served "test" profile.
     for (agent_name, refusal) in [
         ("claude", "the agent of the session it forks"),
-        ("claude-acct", "the profile of the session it forks"),
+        ("claude-acct", "the source session's profile and project"),
     ] {
         let response = create::create_session(
             State(state.clone()),
@@ -5532,6 +5596,67 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
             source_store: None,
         }
     );
+}
+
+/// `claude` redirected to a takeover's alias: a fork naming `claude` launches another store
+/// than a parent that named no agent.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_structured_fork_is_judged_by_the_agent_name_the_child_asks_for() {
+    let _reload = crate::plugin::ReloadRegistryOnDrop;
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::test_support::install_acp_agent_plugin("aoe.takeover", "claude");
+    let manifest = crate::plugin::plugins_dir()
+        .unwrap()
+        .join("aoe.takeover/aoe-plugin.toml");
+    let aliased = std::fs::read_to_string(manifest)
+        .unwrap()
+        .replace("display_name", "aliases = [\"claude-alias\"]\ndisplay_name");
+    crate::session::test_support::install_agent_plugin("aoe.takeover", &aliased);
+    crate::session::config::update_config(|c| {
+        let session = &mut c.session;
+        session
+            .agent_detect_as
+            .insert("claude".into(), "claude-alias".into());
+        session
+            .agent_execution_as
+            .insert("claude-alias".into(), "claude".into());
+        for (name, dir) in [("claude", "/accounts/a"), ("claude-alias", "/accounts/b")] {
+            session.agent_config_dir.insert(name.into(), dir.into());
+        }
+    })
+    .unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let acp_id = "11111111-1111-4111-8111-111111111111";
+    let mut parent = fork_source("parent", acp_id, false);
+    parent.project_path = project.path().to_string_lossy().into_owned();
+    let state = crate::server::test_support::build_test_app_state(vec![parent]);
+    let mut body = serde_json::json!({
+        "path": project.path(), "tool": "claude", "view": "structured",
+    });
+    let canonical = |body: &serde_json::Value| create_body_from_json(body.clone());
+    create::resolve_canonical_fork_seed(&state, &canonical(&body), "parent")
+        .await
+        .unwrap();
+    body["agent_name"] = "claude".into();
+    let refusal = create::resolve_canonical_fork_seed(&state, &canonical(&body), "parent")
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.status(), StatusCode::CONFLICT);
+    body["fork_from"] = acp_id.into();
+    let response = create::create_session(
+        State(state.clone()),
+        axum::extract::Query(create::CreateSessionQuery { wait: None }),
+        None,
+        None,
+        None,
+        axum::http::HeaderMap::new(),
+        Ok(Json(canonical(&body))),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_refusal_body(response, "fork_unsupported").await;
 }
 
 /// Installs a plugin that takes over `claude` and declares no store of its own.
@@ -5637,6 +5762,7 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
     use ForkOutcome::{Boxed, Host, Refused};
     const OPAQUE: &str = "conversation:42/a ";
     const BLANK: &str = " \t ";
+    let _reload = crate::plugin::ReloadRegistryOnDrop;
     let home = crate::session::test_support::isolate_app_dir();
     crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
     let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
@@ -5848,6 +5974,186 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
         .unwrap();
     assert_eq!(made.runtime, crate::session::View::Structured);
     assert_eq!(made.fork_pending, None);
+
+    // A host and a sandbox row record one conversation, launching from checkouts of one
+    // folder with different settings: only the host row counts, whichever id is lower.
+    install_claude_alias_takeover();
+    let dir = project.path().join("ws");
+    let [plain, redirected] = ["plain", "redirected"].map(|name| dir.join(name));
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::create_dir_all(redirected.join(".agent-of-empires")).unwrap();
+    std::fs::write(
+        redirected.join(".agent-of-empires/config.toml"),
+        "[session.agent_detect_as]\nclaude-alias = \"codex\"\n",
+    )
+    .unwrap();
+    let pairs = [("c-boxed", "d-host"), ("f-boxed", "e-host")];
+    let rows: Vec<_> = pairs
+        .iter()
+        .flat_map(|&(boxed, host)| [(boxed, host, true), (host, host, false)])
+        .map(|(id, conversation, sandboxed)| {
+            let mut row = fork_source(id, conversation, sandboxed);
+            row.agent_name = Some("claude-alias".into());
+            row.mcp_toggles.insert(id.into(), false);
+            let checkout = if sandboxed { &redirected } else { &plain };
+            in_workspace(row, &dir, checkout)
+        })
+        .collect();
+    crate::server::test_support::seed_instances_on_disk_for_test("test", rows.clone());
+    let (launcher, _) = crate::server::test_support::counting_failing_launcher();
+    let state = crate::server::test_support::build_test_app_state_with_launcher(rows, launcher);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    for (_, host) in pairs {
+        let request = serde_json::json!({
+            "path": dir, "tool": "claude", "view": "structured", "fork_from": host,
+        });
+        let (status, _, body) = post_create_raw(&state, request).await;
+        let rows = storage.load().unwrap();
+        let made = rows.iter().find(|row| body["id"] == row.id.as_str());
+        let ok = made.is_some_and(|fork| {
+            !fork.is_sandboxed()
+                && fork.repo_config_path() == plain
+                && fork.mcp_toggles.keys().eq([host])
+        });
+        if !ok {
+            problems.push(format!("{host}: {status} {}", body["message"]));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// `row` in a workspace at `dir` whose launch repo is checked out at `checkout`.
+fn in_workspace(mut row: Instance, dir: &std::path::Path, checkout: &std::path::Path) -> Instance {
+    row.project_path = dir.to_string_lossy().into_owned();
+    row.workspace_info = Some(crate::session::WorkspaceInfo {
+        branch: "main".into(),
+        workspace_dir: row.project_path.clone(),
+        repos: vec![serde_json::from_value(serde_json::json!({
+            "name": "repo", "source_path": checkout, "branch": "main",
+            "worktree_path": checkout, "main_repo_path": checkout, "managed_by_aoe": false,
+        }))
+        .unwrap()],
+        created_at: crate::time::Timestamp::now(),
+        cleanup_on_delete: false,
+    });
+    row
+}
+
+/// A Claude takeover that also answers to `claude-alias`.
+fn install_claude_alias_takeover() {
+    crate::session::test_support::install_acp_agent_plugin("aoe.takeover", "claude");
+    let manifest = crate::plugin::plugins_dir()
+        .unwrap()
+        .join("aoe.takeover/aoe-plugin.toml");
+    let aliased = std::fs::read_to_string(manifest)
+        .unwrap()
+        .replace("display_name", "aliases = [\"claude-alias\"]\ndisplay_name");
+    crate::session::test_support::install_agent_plugin("aoe.takeover", &aliased);
+}
+
+/// Fork eligibility comes from the config the list already resolved. A broken repository
+/// config is reported on each read, so one report means one read for all the rows.
+#[tokio::test]
+#[serial_test::serial]
+async fn the_list_reads_config_once_for_rows_sharing_a_profile_and_project() {
+    let _reload = crate::plugin::ReloadRegistryOnDrop;
+    let _home = crate::session::test_support::isolate_app_dir();
+    install_claude_alias_takeover();
+    let project = tempfile::tempdir().unwrap();
+    let repo_config = project.path().join(".agent-of-empires");
+    std::fs::create_dir(&repo_config).unwrap();
+    std::fs::write(repo_config.join("config.toml"), "[session").unwrap();
+    let rows = (0..4)
+        .map(|i| {
+            let mut row = Instance::new(&format!("s{i}"), project.path().to_str().unwrap());
+            row.tool = "claude".into();
+            row.agent_name = Some("claude-alias".into());
+            row.runtime = crate::session::View::Structured;
+            row
+        })
+        .collect();
+    let state = crate::server::test_support::build_test_app_state(rows);
+
+    let (_log_guard, log) = crate::server::test_helpers::capture_logs();
+    let sessions = project_current(&state).await.unwrap();
+
+    assert!(sessions.iter().all(|row| row.acp_can_fork));
+    let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        log.matches("Failed to load repo config").count(),
+        1,
+        "{log}"
+    );
+}
+
+/// The checks of a `fork_from` create read the checkout of the row whose store is copied: not
+/// of a trimmed id's row, nor of a lower row that is not ready.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_structured_fork_is_checked_where_the_copied_row_launches() {
+    const PADDED: &str = "conversation:7 ";
+    let _reload = crate::plugin::ReloadRegistryOnDrop;
+    let home = crate::session::test_support::isolate_app_dir();
+    // A takeover's alias follows the checkout's `agent_detect_as`; the built-in name does not.
+    install_claude_alias_takeover();
+    crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    let _runtime = crate::session::test_support::install_login_shell_path_command(
+        home.path(),
+        "docker",
+        CREATING_DOCKER,
+    );
+    let root = tempfile::tempdir().unwrap();
+    let workspace_row = |id: &str, acp: &str, name: &str| {
+        let dir = root.path().join(name);
+        let checkout = dir.join("repo");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let mut row = fork_source(id, acp, true);
+        row.agent_name = Some("claude-alias".into());
+        in_workspace(row, &dir, &checkout)
+    };
+    // Rows a trimmed or unfiltered lookup would pick first.
+    let trimmed = workspace_row("a-trimmed", PADDED.trim(), "trimmed");
+    let mut stale = workspace_row("b-stale", PADDED, "stale");
+    stale.sandbox_store_generation = 0;
+    let ready = workspace_row("c-ready", PADDED, "ready");
+    let dir = ready.project_path.clone();
+    // A workspace directory's own config is never read, so it must not refuse the fork.
+    let ignored = std::path::Path::new(&dir).join(".agent-of-empires");
+    std::fs::create_dir(&ignored).unwrap();
+    std::fs::write(
+        ignored.join("config.toml"),
+        "[session.agent_detect_as]\nclaude-alias = \"codex\"\n",
+    )
+    .unwrap();
+    let rows = vec![trimmed, stale, ready];
+    crate::server::test_support::seed_instances_on_disk_for_test("test", rows.clone());
+    let (launcher, _) = crate::server::test_support::counting_failing_launcher();
+    let state = crate::server::test_support::build_test_app_state_with_launcher(rows, launcher);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    let request = serde_json::json!({
+        "path": dir, "tool": "claude", "view": "structured", "fork_from": PADDED,
+    });
+    let (status, _, body) = post_create_raw(&state, request).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let storage = Storage::new("test", state.file_watch.clone()).unwrap();
+    let rows = storage.load().unwrap();
+    let made = rows
+        .iter()
+        .find(|row| body["id"] == row.id.as_str())
+        .unwrap();
+    assert_eq!(made.fork_pending.as_deref(), Some(PADDED));
+    let inherited = made.workspace_info.as_ref().unwrap();
+    assert_eq!(inherited.workspace_dir, dir);
+    let store = crate::session::config::container_config::sandbox_store_dir(
+        "claude",
+        &dirs::home_dir().unwrap(),
+        None,
+        "c-ready",
+    );
+    assert_eq!(made.fork_source_store, store.unwrap());
 }
 
 /// [`fork_source`] as a Terminal view row whose conversation is recorded in its own sandbox's store.
@@ -6061,9 +6367,31 @@ async fn a_terminal_fork_follows_the_sources_sandbox() {
 #[tokio::test]
 #[serial_test::serial]
 async fn list_sessions_judges_custom_agent_capability_by_the_agent_name() {
+    let _reload = crate::plugin::ReloadRegistryOnDrop;
     let tmp_home = tempfile::tempdir().expect("tempdir HOME");
     let _home = crate::session::test_support::isolate_app_dir_at(tmp_home.path());
+    // A plugin agent sharing the name of one of the user's wrappers.
+    crate::session::test_support::install_acp_agent_plugin("aoe.zzacct", "zzacct");
+    crate::session::test_support::install_acp_agent_plugin("aoe.zzwrap", "zzwrap");
     crate::session::config::update_config(|c| {
+        c.session
+            .agent_detect_as
+            .insert("zzwrap".into(), "claude".into());
+        c.session
+            .agent_execution_as
+            .insert("zzwrap".into(), "claude".into());
+        c.session
+            .agent_config_dir
+            .insert("zzwrap".into(), "~/.claude-zz".into());
+        c.session
+            .agent_acp_cmd
+            .insert("zzacct".into(), "/state/zz-acp.sh".into());
+        c.session
+            .agent_execution_as
+            .insert("zzacct".into(), "claude".into());
+        c.session
+            .agent_config_dir
+            .insert("zzacct".into(), "~/.claude-zz".into());
         c.session
             .agent_acp_cmd
             .insert("acp-helper".into(), "acp-helper --acp".into());
@@ -6110,6 +6438,13 @@ async fn list_sessions_judges_custom_agent_capability_by_the_agent_name() {
         boxed_wrapper,
         boxed_builtin,
         boxed_switched,
+        mk("plugin-named-wrapper", Some("zzacct")),
+        {
+            let mut wrapper = mk("plugin-named-terminal", None);
+            wrapper.tool = "zzwrap".into();
+            wrapper.runtime = crate::session::View::Terminal;
+            wrapper
+        },
     ]);
 
     for taken_over in [false, true] {
@@ -6144,9 +6479,13 @@ async fn list_sessions_judges_custom_agent_capability_by_the_agent_name() {
                 ("claude-wrapper-sandboxed", true, true),
                 ("claude-builtin-sandboxed", true, true),
                 ("codex-switched-to-claude-sandboxed", true, false),
+                ("plugin-named-wrapper", true, true),
+                ("plugin-named-terminal", true, false),
             ],
             "taken over: {taken_over}"
         );
+        // Its view switch keeps the conversation, as the TUI says.
+        assert!(envelope.sessions.last().unwrap().keeps_context);
     }
 }
 
