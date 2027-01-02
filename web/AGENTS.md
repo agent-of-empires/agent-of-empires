@@ -51,6 +51,12 @@ The Daemon owns persistent state; see "Daemon and Clients" in `../AGENTS.md`.
 - Live Playwright: backend persistence, auth, sessions, tmux, git, read-only
   behavior, and structured-view round trips.
 
+Vitest runs each file in a fresh VM context, but files share their worker's
+process: restore anything you change on a host object such as `AbortSignal` or
+`process.env`. A file that needs what a VM context lacks, such as replacing
+`window.location` ("Cannot redefine property"), goes in `forkTests` in
+`vite.config.ts`.
+
 Run `npm run test:unit` for Vitest,
 `npx playwright test --config=playwright.config.ts` for mocked browser tests,
 and `npx playwright test --config=playwright.live.config.ts` for live tests.
