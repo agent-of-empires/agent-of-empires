@@ -287,7 +287,7 @@ export const SETTINGS_GROUPS = [
         "id": "web-terminal",
         "label": "Web terminal",
         "blurb": "How the terminal in the Web dashboard looks and types.",
-        "intro": "How the terminal in this dashboard looks and types.",
+        "intro": "How the terminal in the Web dashboard looks and types.",
         "keywords": [
           "font",
           "terminal"

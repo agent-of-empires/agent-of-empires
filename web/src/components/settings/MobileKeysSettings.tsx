@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 
 import { useWebSettings } from "../../hooks/useWebSettings";
 import { ToggleRow } from "./FormFields";
-import { MOBILE_KEYS_ROW } from "./settingsSearchRows";
+import { MOBILE_KEYS_ROW, ARROW_JOYSTICK_ROW } from "./settingsSearchRows";
 import {
   DEFAULT_TOOLBAR_KEYS,
   MAX_TOOLBAR_KEYS,
@@ -73,16 +73,20 @@ export function MobileKeysSettings() {
                 <span className="flex-1 min-w-0 truncate text-[13px] md:text-body text-text-secondary">
                   {spec.name}
                 </span>
-                <RowButton label={`Move ${spec.name} up`} disabled={i === 0} onClick={() => move(i, i - 1)}>
-                  {"↑"}
-                </RowButton>
-                <RowButton
-                  label={`Move ${spec.name} down`}
-                  disabled={i === keys.length - 1}
-                  onClick={() => move(i, i + 1)}
-                >
-                  {"↓"}
-                </RowButton>
+                {keys.length > 1 && (
+                  <>
+                    <RowButton label={`Move ${spec.name} up`} disabled={i === 0} onClick={() => move(i, i - 1)}>
+                      {"↑"}
+                    </RowButton>
+                    <RowButton
+                      label={`Move ${spec.name} down`}
+                      disabled={i === keys.length - 1}
+                      onClick={() => move(i, i + 1)}
+                    >
+                      {"↓"}
+                    </RowButton>
+                  </>
+                )}
                 <RowButton label={`Remove ${spec.name}`} onClick={() => setKeys(keys.filter((k) => k !== id))}>
                   {"×"}
                 </RowButton>
@@ -108,12 +112,14 @@ export function MobileKeysSettings() {
         )}
       </div>
 
-      <ToggleRow
-        label="Arrow joystick on mobile"
-        description="Drag the pad to send arrow keys; drag further to repeat faster."
-        checked={settings.showArrowJoystick}
-        onChange={(v) => update({ showArrowJoystick: v })}
-      />
+      <div data-settings-anchor={ARROW_JOYSTICK_ROW.id}>
+        <ToggleRow
+          label={ARROW_JOYSTICK_ROW.label}
+          description="Drag the pad to send arrow keys; drag further to repeat faster."
+          checked={settings.showArrowJoystick}
+          onChange={(v) => update({ showArrowJoystick: v })}
+        />
+      </div>
     </>
   );
 }

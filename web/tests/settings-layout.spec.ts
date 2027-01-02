@@ -52,6 +52,31 @@ const SCHEMA = [
   web_write: { policy: "allow" },
   ...d,
 }));
+const KEY_BAR = {
+  ...SCHEMA[0]!,
+  section: "web",
+  field: "mobile_key_bar",
+  label: "Key bar",
+  web_tab: "terminal",
+  web_only: true,
+  summary: "The typing bar stays when the key row is hidden.",
+  widget: {
+    kind: "select",
+    options: [
+      {
+        value: "always",
+        label: "Always",
+        description: "Show the key row even when the keyboard is closed",
+      },
+      {
+        value: "keyboard",
+        label: "Only with keyboard",
+        description: "Show the key row while the keyboard is open",
+      },
+    ],
+  },
+};
+
 const SETTINGS = () => ({
   session: { trash_retention_minutes: 1440, auto_stop_idle_secs: 0, session_id_poller_max_threads: 50 },
   acp: { auto_stop_idle_secs: "1h" },
@@ -221,12 +246,13 @@ test("on a phone stacked plugin switches each keep their own taps", async ({ pag
 // surfaces, not cards; each is left to its own page issue.
 const EDGE_EXEMPT = new Set<string>(["logs", "mcp-servers", "plugins", "skills", "speech", "suggestions"]);
 // Hand-written pages and hand-written blocks: the headings the page shows with SWEEP's rows. Layout's "Panels" card
-// and Web terminal's "Every browser" card need rows SWEEP does not have. Defaults' "Profile" card has no schema row;
+// needs rows SWEEP does not have. Defaults' "Profile" card has no schema row;
 // "Agent" and "Structured view" are its two schema sections.
 const HEADINGS: Record<string, string[]> = {
   defaults: ["Profile", "Agent", "Structured view"],
   layout: ["Sidebar", "Files pane", "Diff"],
   trash: ["Deleted Sessions"],
+  "web-terminal": ["Text", "Phone keys", "Switching Sessions"],
 };
 const PAGES = SETTINGS_GROUPS.flatMap((g) => g.pages).filter((p) => !("unavailable" in p && p.unavailable));
 const SWEEP = [...new Set(PAGES.flatMap((p) => ("sections" in p ? (p.sections as readonly string[]) : [])))]
@@ -238,6 +264,7 @@ const SWEEP = [...new Set(PAGES.flatMap((p) => ("sections" in p ? (p.sections as
     ].map((d) => ({ ...SCHEMA[0]!, web_tab: undefined, summary: "What it does.", section, ...d })),
   )
   .concat([
+    KEY_BAR,
     // Trash and Layout take their rows by field name and `web_tab`, not by section.
     {
       ...SCHEMA[0]!,
@@ -330,6 +357,16 @@ test.describe("every page", () => {
           .poll(async () => (await edges()).length, `${id}: expected at least ${expected} cards`)
           .toBeGreaterThanOrEqual(expected);
       }
+      if (id === "web-terminal") {
+        await expect(root.locator("section")).toHaveCount(3);
+        await expect.poll(async () => (await edges()).length).toBe(3);
+        await expect(root.getByRole("radio", { name: /^Always/ })).toBeVisible();
+        await expect(root.getByRole("radio", { name: /^Only with keyboard/ })).toBeVisible();
+        await expect(root.getByRole("heading", { name: "Every browser" })).toHaveCount(0);
+        await expect(root.getByRole("heading", { name: "This browser" })).toHaveCount(0);
+        await expect(root.getByText("Web dashboard only", { exact: true })).toHaveCount(0);
+      }
+
       for (const width of [1280, 390, 1440]) {
         await page.setViewportSize({ width, height: 960 });
         await info.attach(`${id}-${width}`, {
@@ -484,3 +521,34 @@ for (const width of [375, 1280]) {
     expect(new Set(edges).size, edges.join(",")).toBe(1);
   });
 }
+
+test("Web terminal Key bar saves the existing values through Settings", async ({ page }) => {
+  await page.route("**/api/passkeys", (r) => r.fulfill({ json: [] }));
+  await mockSettingsApis(page, {
+    schema: [KEY_BAR],
+    settings: () => ({ web: { mobile_key_bar: "always" } }),
+  });
+  const saves: unknown[] = [];
+  await page.route(
+    (url) => url.pathname === "/api/settings",
+    (route) => {
+      if (route.request().method() !== "PATCH") return route.fallback();
+      const body = route.request().postDataJSON();
+      saves.push(body);
+      return route.fulfill({ json: body });
+    },
+  );
+  await page.goto("/settings/web-terminal");
+  const keyBar = row(page, "web.mobile_key_bar");
+  const always = keyBar.getByRole("radio", { name: /^Always/ });
+  const keyboard = keyBar.getByRole("radio", { name: /^Only with keyboard/ });
+  await expect(always).toBeChecked();
+  await keyboard.click();
+  await expect.poll(() => saves).toEqual([{ web: { mobile_key_bar: "keyboard" } }]);
+  await expect(keyboard).toBeChecked();
+  await always.click();
+  await expect
+    .poll(() => saves)
+    .toEqual([{ web: { mobile_key_bar: "keyboard" } }, { web: { mobile_key_bar: "always" } }]);
+  await expect(always).toBeChecked();
+});

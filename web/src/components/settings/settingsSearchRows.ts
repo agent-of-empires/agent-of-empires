@@ -51,9 +51,65 @@ export const TREE_DIFF_ROW: SettingsSearchRow = {
 export const MOBILE_KEYS_ROW: SettingsSearchRow = {
   id: "mobile-keys",
   tab: "web-terminal",
-  label: "Mobile key row",
+  label: "Keys in the row",
   summary: "Extra keys above a phone's keyboard in the live terminal.",
-  keywords: ["phone", "toolbar", "keyboard", "esc", "ctrl"],
+  keywords: ["mobile key row", "phone", "toolbar", "keyboard", "esc", "ctrl"],
+};
+
+export const PHONE_FONT_ROW: SettingsSearchRow = {
+  id: "terminal-phone-font",
+  tab: "web-terminal",
+  label: "Font size on a phone",
+  summary: "Change the terminal font size on a phone.",
+  keywords: ["mobile font size", "zoom", "pinch"],
+};
+
+export const COMPUTER_FONT_ROW: SettingsSearchRow = {
+  id: "terminal-computer-font",
+  tab: "web-terminal",
+  label: "Font size on a computer",
+  summary: "Change the terminal font size on a computer.",
+  keywords: ["desktop font size", "zoom", "scroll"],
+};
+
+export const ARROW_JOYSTICK_ROW: SettingsSearchRow = {
+  id: "terminal-arrow-joystick",
+  tab: "web-terminal",
+  label: "Arrow joystick",
+  summary: "Show the arrow joystick on a phone.",
+  keywords: ["mobile", "navigation", "arrow keys"],
+};
+
+export const AUTO_KEYBOARD_ROW: SettingsSearchRow = {
+  id: "terminal-auto-keyboard",
+  tab: "web-terminal",
+  label: "Open the keyboard when you pick a Session",
+  summary: "Automatically open the phone keyboard.",
+  keywords: ["auto-open keyboard", "mobile"],
+};
+
+export const KEEP_TERMINALS_ROW: SettingsSearchRow = {
+  id: "terminal-keep-open",
+  tab: "web-terminal",
+  label: "Keep terminals open",
+  summary: "Keep recent terminals ready for faster switching.",
+  keywords: ["keep terminals alive", "persistent terminals", "memory"],
+};
+
+export const TERMINAL_LIMIT_ROW: SettingsSearchRow = {
+  id: "terminal-limit",
+  tab: "web-terminal",
+  label: "Keep up to",
+  summary: "Limit how many recent terminals stay ready.",
+  keywords: ["terminal keep-alive limit", "maximum terminals"],
+};
+
+export const TERMINAL_SCROLLBAR_ROW: SettingsSearchRow = {
+  id: "terminal-scrollbar",
+  tab: "web-terminal",
+  label: "Scrollbar for full-screen apps",
+  summary: "Show scroll arrows and a drag handle.",
+  keywords: ["scroll", "full-screen", "terminal"],
 };
 
 export const FONT_ROW: SettingsSearchRow = {
@@ -80,6 +136,13 @@ export const SETTINGS_SEARCH_ROWS: readonly SettingsSearchRow[] = [
   SPLIT_DIFF_ROW,
   TREE_DIFF_ROW,
   MOBILE_KEYS_ROW,
+  PHONE_FONT_ROW,
+  COMPUTER_FONT_ROW,
+  ARROW_JOYSTICK_ROW,
+  AUTO_KEYBOARD_ROW,
+  KEEP_TERMINALS_ROW,
+  TERMINAL_LIMIT_ROW,
+  TERMINAL_SCROLLBAR_ROW,
   SUGGEST_WORDS_ROW,
 ];
 

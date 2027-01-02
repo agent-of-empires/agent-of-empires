@@ -48,6 +48,8 @@ interface Props extends Part {
   beside?: Partial<Record<string, ReactNode>>;
   /** Drawn inside the section, above its rows, such as a block's own browser preferences. */
   before?: ReactNode;
+  /** Hand-written rows following the schema rows in the same card. */
+  afterRows?: ReactNode;
   testId?: string;
   /** Names the section as a region, for a list that needs it. */
   label?: string;
@@ -259,6 +261,7 @@ export function SchemaSection({
   notes,
   beside,
   before,
+  afterRows,
   testId,
   label,
   loaded = true,
@@ -396,11 +399,14 @@ export function SchemaSection({
   };
 
   const card =
-    open.length > 0 ? (
+    open.length > 0 || afterRows ? (
       // One raised card of rows split by hairlines, as a phone groups its settings.
       // overflow-hidden keeps a row's edge-to-edge hover tint inside the card's corners.
       <div className={`${CARD} overflow-hidden`}>
-        <div className="divide-y divide-surface-700/40">{open.map((r) => wrap(r))}</div>
+        <div className="divide-y divide-surface-700/40">
+          {showRows && open.map((r) => wrap(r))}
+          {afterRows}
+        </div>
       </div>
     ) : null;
 
@@ -417,7 +423,10 @@ export function SchemaSection({
           label={label}
         >
           {before}
-          <div data-settings-section={own.section}>{guard ?? (loaded && card)}</div>
+          <div data-settings-section={own.section}>
+            {guard}
+            {(afterRows || showRows) && card}
+          </div>
         </SettingsGroup>
       )}
       {showRows &&

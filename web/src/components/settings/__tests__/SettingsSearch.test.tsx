@@ -66,4 +66,21 @@ describe("SettingsSearch", () => {
     fireEvent.click(hits[0]!);
     expect(onJump).toHaveBeenCalledWith(expect.objectContaining({ kind: "page", tab: "plugins", plugin: "acme.kit" }));
   });
+
+  it.each([
+    ["Font size on a phone", "terminal-phone-font"],
+    ["Font size on a computer", "terminal-computer-font"],
+    ["Keys in the row", "mobile-keys"],
+    ["Arrow joystick", "terminal-arrow-joystick"],
+    ["Open the keyboard when you pick a Session", "terminal-auto-keyboard"],
+    ["Keep terminals open", "terminal-keep-open"],
+    ["Keep up to", "terminal-limit"],
+    ["Scrollbar for full-screen apps", "terminal-scrollbar"],
+  ])("finds terminal preferences by their labels: %s", (query, id) => {
+    const { onJump } = search(query);
+    const hit = screen.getAllByRole("option").find((option) => option.textContent?.includes(query));
+    expect(hit).toBeDefined();
+    fireEvent.click(hit!);
+    expect(onJump).toHaveBeenCalledWith(expect.objectContaining({ kind: "row", tab: "web-terminal", anchor: id }));
+  });
 });
