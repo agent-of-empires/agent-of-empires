@@ -265,6 +265,7 @@ mod tests {
         let d = out.find('d').expect("d written");
         assert!(open < b, "link must open before its first cell");
         assert!(c < d, "cells stay in order");
+        #[allow(clippy::string_slice, reason = "c and d come from find on out")]
         let close_after = out[c..d].find("^[]8;;^[\\");
         assert!(
             close_after.is_some(),

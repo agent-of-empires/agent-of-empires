@@ -65,6 +65,10 @@ fn path_completion_base(parent_prefix: &str) -> Option<PathBuf> {
 
 /// Compute a path ghost completion for any Input field.
 /// Returns None if no completion is available.
+#[allow(
+    clippy::string_slice,
+    reason = "cursor uses char_indices, separators are ASCII, and matches start with current_segment"
+)]
 pub(super) fn compute_path_ghost(input: &Input) -> Option<PathGhostCompletion> {
     let value = input.value().to_string();
     let char_len = value.chars().count();

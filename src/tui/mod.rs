@@ -1,5 +1,7 @@
 //! Terminal user interface.
 
+#![deny(clippy::string_slice)]
+
 mod app;
 mod approval_poller;
 mod boot_spinner;

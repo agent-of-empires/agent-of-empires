@@ -98,7 +98,8 @@ pub async fn probe_option_catalog(
         child.finish().await;
         anyhow::bail!("agent has no stdio");
     };
-    let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
+    let (read_half, write_half) = tokio::io::split(super::batch::wrap(stdout, stdin));
+    let transport = ByteStreams::new(write_half.compat_write(), read_half.compat());
     let (snapshot_tx, mut snapshot_rx) = mpsc::channel(1);
     let notifications = snapshot_tx.clone();
     let result = Client

@@ -133,6 +133,10 @@ pub fn rendered_width(text: &str) -> usize {
 /// a cluster whose scalars do not sum to what it paints neither over- nor
 /// under-fills the budget. A control-carrying cluster costs nothing yet stays in
 /// the slice, so the result is still a borrowed prefix.
+#[allow(
+    clippy::string_slice,
+    reason = "end follows complete graphemes from this text"
+)]
 pub fn prefix_within_width(text: &str, max_width: usize) -> &str {
     use ratatui::buffer::CellWidth;
     use unicode_segmentation::UnicodeSegmentation;
@@ -152,6 +156,10 @@ pub fn prefix_within_width(text: &str, max_width: usize) -> &str {
 
 /// The longest suffix of `text` that fits in `max_width` display cells, cut at a cluster boundary
 /// and measured like [`prefix_within_width`].
+#[allow(
+    clippy::string_slice,
+    reason = "start comes from this text's grapheme_indices"
+)]
 pub fn suffix_within_width(text: &str, max_width: usize) -> &str {
     use ratatui::buffer::CellWidth;
     use unicode_segmentation::UnicodeSegmentation;

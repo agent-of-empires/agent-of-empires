@@ -889,6 +889,10 @@ fn haystack(cmd: &PaletteCommand) -> String {
 }
 
 /// `text` with every typed word of two letters or more underlined, whatever its case and accents.
+#[allow(
+    clippy::string_slice,
+    reason = "end returns text's grapheme_indices offsets or its length"
+)]
 fn marked(text: &str, query: &str, style: Style) -> Vec<Span<'static>> {
     use unicode_normalization::char::is_combining_mark;
     use unicode_normalization::UnicodeNormalization;
@@ -942,6 +946,10 @@ fn marked(text: &str, query: &str, style: Style) -> Vec<Span<'static>> {
 
 /// Truncate to `max_cols` terminal columns, appending "…" if cut. Counts
 /// Unicode display width and cuts only on char boundaries.
+#[allow(
+    clippy::string_slice,
+    reason = "cut_byte comes from this string's char_indices"
+)]
 fn truncate_with_ellipsis(s: &str, max_cols: usize) -> String {
     if max_cols == 0 {
         return String::new();

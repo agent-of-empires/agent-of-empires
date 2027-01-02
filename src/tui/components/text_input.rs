@@ -40,6 +40,10 @@ pub struct GroupGhostCompletion {
 impl GroupGhostCompletion {
     /// Compute a ghost completion for the given input against existing groups.
     /// Returns `None` if there is no matching suggestion.
+    #[allow(
+        clippy::string_slice,
+        reason = "matches and their common prefix start with value"
+    )]
     pub fn compute(input: &Input, existing_groups: &[String]) -> Option<Self> {
         if existing_groups.is_empty() {
             return None;

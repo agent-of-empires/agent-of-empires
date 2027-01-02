@@ -166,6 +166,10 @@ impl HomeView {
                 // Expand the repository header and every Group nested under it.
                 let path = project_view_path(instance);
                 for (at, _) in path.match_indices('/') {
+                    #[allow(
+                        clippy::string_slice,
+                        reason = "at comes from this path's match_indices"
+                    )]
                     self.project_group_collapsed
                         .insert(path[..at].to_string(), false);
                 }

@@ -35,6 +35,10 @@ pub enum Pick<T> {
 
 /// Split `label` around the first case-insensitive occurrence of `mnemonic`, so the letter
 /// that selects the option can be picked out where it already reads.
+#[allow(
+    clippy::string_slice,
+    reason = "at is a char_indices offset and end adds that scalar's len_utf8"
+)]
 fn split_at_mnemonic(label: &str, mnemonic: char) -> Option<(&str, &str, &str)> {
     let at = label
         .char_indices()

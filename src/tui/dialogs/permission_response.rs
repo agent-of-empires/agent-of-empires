@@ -64,6 +64,10 @@ struct TitleWindow {
 
 fn title_window(title: &str, offset: usize, width: usize) -> TitleWindow {
     let prefix = prefix_within_width(title, offset);
+    #[allow(
+        clippy::string_slice,
+        reason = "prefix_within_width returns a grapheme-aligned prefix of title"
+    )]
     let remaining = &title[prefix.len()..];
     let start = rendered_width(prefix);
     let left_width = if start > 0 { 2 } else { 0 };
