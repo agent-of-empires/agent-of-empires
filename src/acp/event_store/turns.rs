@@ -1341,9 +1341,11 @@ impl EventStore {
                 next += 1;
                 let kind = row.get_ref(1)?.as_str()?;
                 match kind {
-                    "Stopped" | "UserPromptSent" | "UserDiffCommentsPrompt" | "ToolCallStarted" => {
-                        return Ok(None);
-                    }
+                    "Stopped"
+                    | "UserPromptSent"
+                    | "UserDiffCommentsPrompt"
+                    | "ToolCallStarted"
+                    | "AgentMessageImage" => return Ok(None),
                     "AgentMessageChunk" | "UsageUpdated" => {}
                     _ => continue,
                 }
