@@ -236,6 +236,13 @@ final class DaemonControllerTests: XCTestCase {
             if invocation.arguments == ["serve", "--status"] {
                 return self.runningStatus
             }
+            if invocation.arguments == ["service", "status", "--json"] {
+                return CommandResult(
+                    stdout: "{\"installed\":false,\"active\":false,\"supervised\":false}",
+                    stderr: "",
+                    exitCode: 0
+                )
+            }
             return CommandResult(stdout: "", stderr: "", exitCode: 0)
         }
         let controller = DaemonController(
@@ -465,7 +472,8 @@ final class StorageTests: XCTestCase {
             homeDirectory: home,
             pathEnvironment: "/usr/bin",
             fileExists: fileExists,
-            isExecutable: { _ in true }
+            isExecutable: { _ in true },
+            isRegularFile: { _ in true }
         )
         XCTAssertEqual(found?.path, "/Users/ada/.local/bin/aoe")
 
@@ -474,7 +482,8 @@ final class StorageTests: XCTestCase {
             homeDirectory: home,
             pathEnvironment: "/usr/bin",
             fileExists: fileExists,
-            isExecutable: { $0 != "/Users/ada/.local/bin/aoe" }
+            isExecutable: { $0 != "/Users/ada/.local/bin/aoe" },
+            isRegularFile: { _ in true }
         )
         XCTAssertEqual(executable?.path, "/usr/local/bin/aoe")
 
@@ -483,7 +492,8 @@ final class StorageTests: XCTestCase {
             homeDirectory: home,
             pathEnvironment: "/usr/bin",
             fileExists: { $0 == "/Applications/Agent of Empires.app/Contents/Resources/bin/aoe" },
-            isExecutable: { _ in true }
+            isExecutable: { _ in true },
+            isRegularFile: { _ in true }
         )
         XCTAssertEqual(
             bundled?.path,
