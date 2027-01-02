@@ -2033,7 +2033,7 @@ impl Shared {
         let restored_title =
             restore_wake_tool_title(&self.tool_context_cache, &notification.update);
         let handled = self.aoe.handled();
-        // An untitled update may bring the input a declared card header reads.
+        // The name and arguments can arrive in either order.
         let restored_presentation = restore_presentation(
             &self.tool_context_cache,
             &self.tool_presentations,

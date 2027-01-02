@@ -3436,6 +3436,7 @@ mod tests {
                 started_at: crate::time::Timestamp::now(),
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_name: None,
                 tool_presentation: None,
                 diffs: Vec::new(),
             },
@@ -3563,6 +3564,7 @@ mod tests {
                         started_at: at,
                         parent_tool_call_id: None,
                         memory_recall: None,
+                        tool_name: None,
                         tool_presentation: Some(crate::acp::state::ToolPresentation {
                             label: Some("Deploy service".into()),
                             ..Default::default()
@@ -4390,6 +4392,7 @@ mod tests {
                     started_at: at,
                     parent_tool_call_id: None,
                     memory_recall: None,
+                    tool_name: None,
                     tool_presentation: None,
                     diffs: Vec::new(),
                 },
@@ -4796,6 +4799,7 @@ mod tests {
                 started_at: at,
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_name: None,
                 tool_presentation: None,
                 diffs: Vec::new(),
             };
@@ -4960,6 +4964,7 @@ mod tests {
                     started_at: crate::time::Timestamp::from_unix_secs(0).unwrap(),
                     parent_tool_call_id: None,
                     memory_recall: None,
+                    tool_name: None,
                     tool_presentation: None,
                     diffs: Vec::new(),
                 },
@@ -5061,6 +5066,7 @@ mod tests {
                 started_at: crate::time::Timestamp::from_unix_secs(0).unwrap(),
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_name: None,
                 tool_presentation: None,
                 diffs: Vec::new(),
             },
@@ -5558,6 +5564,7 @@ mod tests {
                 started_at: crate::time::Timestamp::from_unix_secs(0).unwrap(),
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_name: None,
                 tool_presentation: None,
                 diffs: Vec::new(),
             },
@@ -6521,6 +6528,7 @@ mod tests {
             started_at: Timestamp::now(),
             parent_tool_call_id: None,
             memory_recall: None,
+            tool_name: None,
             tool_presentation: None,
             diffs: Vec::new(),
         };
@@ -6543,6 +6551,7 @@ mod tests {
                 started_at: None,
                 diffs: None,
                 parent_tool_call_id: None,
+                tool_name: None,
                 tool_presentation: None,
             });
             events.push(Event::ToolCallCompleted {

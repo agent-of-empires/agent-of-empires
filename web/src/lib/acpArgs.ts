@@ -42,6 +42,21 @@ export function pickFirst(...candidates: Array<string | null | undefined>): stri
   return null;
 }
 
+const TARGET_KEYS = {
+  execute: ["command", "cmd", "args"],
+  fetch: ["url", "uri", "endpoint"],
+};
+
+/** A title can fill an empty header, but it does not make the input a command or URL. */
+export function pickToolTarget(kind: keyof typeof TARGET_KEYS, args: Record<string, unknown> | null): string | null {
+  if (!args) return null;
+  for (const key of TARGET_KEYS[kind]) {
+    const value = args[key];
+    if (typeof value === "string" && value.trim()) return value;
+  }
+  return null;
+}
+
 /** One-line primary argument, mirroring ToolCards.tsx; null when the payload has none. */
 export function previewFromArgs(argsPreview: string): string | null {
   const args = parseJsonObject(argsPreview);

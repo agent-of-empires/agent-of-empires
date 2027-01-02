@@ -241,6 +241,53 @@ describe("ToolCard headers", () => {
       [],
       ["deploy"],
     ],
+    // The tool name shows when the kind's card cannot say what ran.
+    [
+      "execute call without a command",
+      makeToolCall({ name: "[js] 1+1", tool_name: "eval", kind: "execute", args_preview: args({ code: "1+1" }) }),
+      undefined,
+      {},
+      ["eval", "[js] 1+1"],
+      ["bash", "$"],
+    ],
+    [
+      "fetch call without a URL",
+      makeToolCall({ name: "Rust news", tool_name: "web_search", kind: "fetch", args_preview: args({ query: "x" }) }),
+      undefined,
+      {},
+      ["web_search", "Rust news"],
+      ["fetch"],
+    ],
+    [
+      "named execute call with a command",
+      makeToolCall({ name: "List files", tool_name: "Bash", kind: "execute", args_preview: args({ command: "ls" }) }),
+      undefined,
+      {},
+      ["bash", "ls"],
+      ["Bash"],
+    ],
+    [
+      "MCP call known only by its tool name",
+      makeToolCall({ name: "Look up the issue", tool_name: "mcp__sentry__find_issues", kind: "other" }),
+      undefined,
+      {},
+      ["MCP · Sentry", "Find issues"],
+      [],
+    ],
+    // Claude names its todo call TodoWrite, so a declared role reaches a "think" call.
+    [
+      "todo_list role on a think call under a todos profile",
+      makeToolCall({
+        name: "Update TODOs: Step one",
+        kind: "think",
+        args_preview: args({ todos: [{ content: "Step one", status: "pending" }] }),
+        tool_presentation: { role: "todo_list" },
+      }),
+      undefined,
+      { toolKey: "claude" },
+      ["todos", "Step one"],
+      [],
+    ],
     [
       "workflow role on an edit call",
       makeToolCall({ name: "Edit", kind: "edit", tool_presentation: { role: "workflow" } }),
@@ -344,6 +391,32 @@ describe("withheld reply", () => {
 describe("ToolCard expanded bodies", () => {
   it.each<[string, ToolCall, ActivityRow | undefined, RenderOpts, string[], string[]]>([
     ["bash output", fixtures.bash, makeCompletion({ text: "hello world\n" }), {}, ["hello world"], []],
+    [
+      "eval with an args array keeps the code",
+      makeToolCall({
+        name: "Calculate",
+        tool_name: "eval",
+        kind: "execute",
+        args_preview: args({ code: "1+1", args: [] }),
+      }),
+      makeCompletion({ text: "2" }),
+      {},
+      ["eval", "1+1"],
+      ["bash"],
+    ],
+    [
+      "web_search with a null URL keeps the query",
+      makeToolCall({
+        name: "Look up",
+        tool_name: "web_search",
+        kind: "fetch",
+        args_preview: args({ query: "Rust news", url: null }),
+      }),
+      makeCompletion(),
+      {},
+      ["web_search", "Rust news"],
+      ["fetch"],
+    ],
     [
       "omitted input args",
       fixtures.scheduleWakeup,

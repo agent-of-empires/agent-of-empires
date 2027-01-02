@@ -558,6 +558,7 @@ impl Shared {
                     started_at: crate::time::Timestamp::now(),
                     parent_tool_call_id: outer,
                     memory_recall: None,
+                    tool_name: None,
                     tool_presentation: None,
                     diffs: Vec::new(),
                 },

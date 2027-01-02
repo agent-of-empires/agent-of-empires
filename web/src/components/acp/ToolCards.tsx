@@ -6,6 +6,7 @@ import type { ActivityRow, ToolCall } from "../../lib/acpTypes";
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import type { AgentProfile, CardKind } from "../../lib/agentProfile";
 import { classifyMcp } from "../../lib/mcpClassify";
+import { parseJsonObject, pickToolTarget } from "../../lib/acpArgs";
 import { classifyMemory } from "../../lib/memoryClassify";
 import { reclassifyBash } from "../../lib/toolReclassify";
 import {
@@ -31,7 +32,7 @@ import {
 import { useSubagentFor } from "./backgroundAgentsContext";
 import { SubagentCard } from "./GroupToolCards";
 import { classifyTodoWrite, TodoUpdateCard } from "./TodoCards";
-import { statusFor, toolOutput, WithheldReply } from "./ToolCardChrome";
+import { isAcpBookkeepingKey, statusFor, toolOutput, WithheldReply } from "./ToolCardChrome";
 import { ToolIdProvider } from "./ToolExpansion";
 import { ToolOutputMedia } from "./ToolOutputMedia";
 
@@ -93,6 +94,7 @@ function renderToolCard(tool: ToolCall, result: ActivityRow | undefined, profile
   if (todos.isTodoWrite) return <TodoUpdateCard tool={tool} result={result} todos={todos.todos} />;
   if (classifyWorkflow(tool, profile)) return <WorkflowToolCard tool={tool} result={result} />;
   if (tool.kind === "other" && tool.tool_presentation) return <PresentedToolCard tool={tool} result={result} />;
+  if (tool.tool_name && lacksTarget(tool)) return <GenericToolCard tool={tool} result={result} />;
   const { kind, provenance } = reclassifyBash(tool);
   const effectiveKind = resolveEffectiveKind(tool, kind, profile);
   if (effectiveKind === "search") return <SearchToolCard tool={tool} result={result} provenance={provenance} />;
@@ -101,6 +103,18 @@ function renderToolCard(tool: ToolCall, result: ActivityRow | undefined, profile
 }
 
 const KNOWN_KINDS: ReadonlySet<string> = new Set(["execute", "read", "edit", "delete", "search", "fetch", "think"]);
+
+const COMMAND_CONTEXT = ["cwd", "description", "timeout"];
+
+/** Keep the ordinary card while only context has arrived. */
+function lacksTarget(tool: ToolCall): boolean {
+  if (tool.kind !== "execute" && tool.kind !== "fetch") return false;
+  const args = parseJsonObject(tool.args_preview);
+  if (!args || pickToolTarget(tool.kind, args)) return false;
+  return Object.keys(args).some(
+    (key) => !isAcpBookkeepingKey(key) && (tool.kind !== "execute" || !COMMAND_CONTEXT.includes(key)),
+  );
+}
 
 /** Trust a concrete ACP kind; otherwise map the tool name through the profile's
  *  aliases (codex `shell`, gemini `run_shell_command`, ...). */

@@ -28,7 +28,7 @@ use super::pending::{
 };
 use super::plan::approval_plan_text;
 use super::tool_context::{permission_raw_input_with_context, ToolContextCache};
-use super::tool_output::{full_prompt, preview_optional_args, tool_kind_str};
+use super::tool_output::{clean_tool_name, full_prompt, preview_optional_args, tool_kind_str};
 
 /// A kind we cannot map back is dropped rather than guessed at, so no client
 /// offers a button whose meaning is unknown. Previews come from the envelopes on
@@ -202,25 +202,50 @@ pub(super) async fn handle_permission_request(
         .title
         .clone()
         .unwrap_or_else(|| "tool call".into());
+    let tool_name = clean_tool_name(request.tool_call.fields.name.as_deref());
     // Gemini can omit raw input, and opencode can reuse a call id.
-    let (enriched_raw_input, already_started) = {
-        let cache = tool_context_cache
+    let (enriched_raw_input, already_started, cached_title, cached_name) = {
+        let mut cache = tool_context_cache
             .as_ref()
             .map(|cache| cache.lock().expect("tool context cache mutex poisoned"));
+        let input = permission_raw_input_with_context(
+            request.tool_call.fields.raw_input.as_ref(),
+            cache.as_ref().and_then(|cache| cache.get(&tool_call_id)),
+        );
+        if let Some(cache) = cache.as_mut() {
+            cache.record_presentation_keys(
+                presentations,
+                &tool_call_id,
+                request.tool_call.fields.title.as_deref(),
+                tool_name.as_deref(),
+            );
+            if let Some(raw) = request.tool_call.fields.raw_input.as_ref() {
+                cache.record_permission_input(&tool_call_id, raw);
+            }
+        }
         (
-            permission_raw_input_with_context(
-                request.tool_call.fields.raw_input.as_ref(),
-                cache.as_ref().and_then(|cache| cache.get(&tool_call_id)),
-            ),
+            input,
             proxied
                 && cache
                     .as_ref()
                     .is_some_and(|cache| cache.is_started(&tool_call_id)),
+            cache
+                .as_ref()
+                .filter(|_| request.tool_call.fields.title.is_none())
+                .and_then(|c| c.presented_title(&tool_call_id)),
+            cache
+                .as_ref()
+                .filter(|_| tool_name.is_none())
+                .and_then(|c| c.presented_name(&tool_call_id)),
         )
     };
     let args_preview = preview_optional_args(enriched_raw_input.as_ref());
-    let tool_presentation =
-        agent_profiles::tool_presentation(presentations, &title, enriched_raw_input.as_ref());
+    let tool_presentation = agent_profiles::tool_presentation(
+        presentations,
+        cached_title.as_deref().unwrap_or(&title),
+        tool_name.as_deref().or(cached_name.as_deref()),
+        enriched_raw_input.as_ref(),
+    );
     let tool_call = ToolCall {
         prompt: enriched_raw_input.as_ref().and_then(full_prompt),
         id: request.tool_call.tool_call_id.0.to_string(),
@@ -239,6 +264,7 @@ pub(super) async fn handle_permission_request(
             .then(|| profile.parent_tool_use_id_from_meta(&request.tool_call.meta))
             .flatten(),
         memory_recall: None,
+        tool_name,
         tool_presentation,
         diffs: Vec::new(),
     };
@@ -248,10 +274,12 @@ pub(super) async fn handle_permission_request(
         let title = request.tool_call.fields.title.clone();
         let args_preview = Some(tool_call.args_preview.clone()).filter(|a| !a.trim().is_empty());
         let parent_tool_call_id = tool_call.parent_tool_call_id.clone();
+        let tool_name = tool_call.tool_name.clone();
         let tool_presentation = tool_call.tool_presentation.clone();
         (title.is_some()
             || args_preview.is_some()
             || parent_tool_call_id.is_some()
+            || tool_name.is_some()
             || tool_presentation.is_some())
         .then(|| Event::ToolCallUpdated {
             tool_call_id: tool_call_id.clone(),
@@ -261,6 +289,7 @@ pub(super) async fn handle_permission_request(
             started_at: None,
             diffs: None,
             parent_tool_call_id,
+            tool_name,
             tool_presentation,
         })
     } else {

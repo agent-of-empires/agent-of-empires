@@ -193,7 +193,8 @@ export function classifyWorkflow(tool: ToolCall, profile: AgentProfile): boolean
   const role = tool.tool_presentation?.role;
   if (role) return role === "workflow";
   const args = parseJsonObject(tool.args_preview);
-  // A permission start can retitle the call; the wire name survives.
+  if (tool.tool_name && profile.special_titles.workflow_names.includes(tool.tool_name)) return true;
+  // A permission start can retitle the call; the first title survives.
   const title = (
     pickStr(args, "_aoe_raw_tool_name") ??
     tool.raw_name ??
@@ -464,8 +465,8 @@ export function PresentedToolCard({ tool, result }: ToolCardProps) {
     <CardChrome
       status={status}
       icon={<Icon className={ICON} />}
-      label={label ?? tool.name}
-      primary={primary}
+      label={label ?? tool.tool_name ?? tool.name}
+      primary={primary ?? (!label && tool.tool_name && tool.tool_name !== tool.name ? tool.name : undefined)}
       meta={chips?.map((chip, i) => (
         <span key={`${i}-${chip}`} className={TABULAR_META}>
           {chip}
