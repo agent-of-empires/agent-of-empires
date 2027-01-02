@@ -223,7 +223,7 @@ jobs:
         run: |
           set -euo pipefail
           expected=""
-          for n in aoe-darwin-amd64 aoe-darwin-arm64 aoe-linux-amd64 aoe-linux-arm64; do
+          for n in aoe-darwin-amd64 aoe-darwin-arm64 aoe-linux-amd64 aoe-linux-arm64 aoe-web-dashboard; do
             expected="$expected$n.tar.gz"$'\n'"$n.tar.gz.sha256"$'\n'
           done
           if [ "$(printf '%s\n' * | sort)" != "$(printf '%s' "$expected" | sort)" ]; then
