@@ -3609,6 +3609,7 @@ fn status_policy_for_subject(
         | Event::ThinkingStarted
         | Event::AgentThoughtChunk { .. }
         | Event::AgentMessageChunk { .. }
+        | Event::AgentMessageImage { .. }
         | Event::ToolCallStarted { .. }
         | Event::Stopped { .. }
         | Event::PromptRuntimeError { .. }

@@ -40,6 +40,10 @@ enum ControlPayload<'a> {
         #[serde(rename = "text")]
         _text: IgnoredAny,
     },
+    AgentMessageImage {
+        #[serde(rename = "mime_type")]
+        _mime_type: IgnoredAny,
+    },
     AgentThoughtChunk {
         #[serde(rename = "text")]
         _text: IgnoredAny,
@@ -91,6 +95,7 @@ impl ControlPayload<'_> {
             Self::UserPromptSent { .. } => "UserPromptSent",
             Self::UserDiffCommentsPrompt { .. } => "UserDiffCommentsPrompt",
             Self::AgentMessageChunk { .. } => "AgentMessageChunk",
+            Self::AgentMessageImage { .. } => "AgentMessageImage",
             Self::AgentThoughtChunk { .. } => "AgentThoughtChunk",
             Self::ToolCallStarted { .. } => "ToolCallStarted",
             Self::TurnStarted {} => "TurnStarted",
@@ -138,6 +143,7 @@ impl ControlPayload<'_> {
             Self::UserPromptSent { .. } => ControlKind::Prompt,
             Self::UserDiffCommentsPrompt { .. } => ControlKind::DiffPrompt,
             Self::AgentMessageChunk { .. }
+            | Self::AgentMessageImage { .. }
             | Self::AgentThoughtChunk { .. }
             | Self::ToolCallStarted { .. } => ControlKind::AgentWork,
             Self::TurnStarted {} => ControlKind::TurnStart,
@@ -190,7 +196,8 @@ fn scan_controls(
          FROM acp_events WHERE session_id = ?1 AND seq >= ?2
            AND (discriminant IN (
                'ThinkingStarted', 'TurnStarted', 'PromptRuntimeError', 'Stopped', 'RateLimit',
-               'UserPromptSent', 'UserDiffCommentsPrompt', 'AgentMessageChunk', 'AgentThoughtChunk', 'ToolCallStarted',
+               'UserPromptSent', 'UserDiffCommentsPrompt', 'AgentMessageChunk', 'AgentMessageImage',
+               'AgentThoughtChunk', 'ToolCallStarted',
                'AgentSwitched', 'SessionCleared', 'SessionContextReset',
                'AcpConnectionUnavailable', 'AgentStartupError', 'RateLimitAutoResumed',
                'AvailableCommandsUpdated', 'ModesAvailable', 'CurrentModeChanged',
