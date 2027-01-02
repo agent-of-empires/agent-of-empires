@@ -140,22 +140,18 @@ pub(super) struct ProcessRecord {
     pub(super) pid: u32,
     pub(super) ppid: u32,
     pub(super) start_id: u64,
-    pub(super) rss_bytes: u64,
-    pub(super) cpu_seconds: f64,
+    pub(super) rss_bytes: Option<u64>,
+    pub(super) cpu_seconds: Option<f64>,
 }
 
-pub(super) type SystemReading = (
-    Option<(u64, u64)>,
-    Option<f64>,
-    Option<[f64; 3]>,
-    (u64, u64),
-);
+/// Cumulative host CPU `(total, idle)` ticks, load averages, swap `(total, used)` bytes.
+pub(super) type SystemReading = (Option<(u64, u64)>, Option<[f64; 3]>, (u64, u64));
 
 #[derive(Default)]
 pub struct MetricsSampler {
     last_at: Option<Instant>,
     last_host_cpu: Option<(u64, u64)>,
-    last_process_cpu: HashMap<(u32, u64), f64>,
+    last_process_cpu: CpuBaseline,
     last_pane_roots: PaneRoots,
 }
 
@@ -196,10 +192,14 @@ impl PaneRoots {
 impl MetricsSampler {
     pub fn sample(&mut self, instances: &[Instance]) -> MetricsSnapshot {
         let now = Instant::now();
+        let span = tracing::debug_span!(
+            target: "process.metrics", "metrics.sample", duration_ms = tracing::field::Empty
+        );
+        let _entered = span.enter();
         let elapsed = self.last_at.map(|at| now.duration_since(at).as_secs_f64());
         let memory = sample_memory();
-        let (host_cpu, direct_cpu, load_average, swap) = sample_system();
-        let cpu_fraction = direct_cpu.or_else(|| {
+        let (host_cpu, load_average, swap) = sample_system();
+        let cpu_fraction =
             self.last_host_cpu
                 .zip(host_cpu)
                 .and_then(|((old_total, old_idle), (total, idle))| {
@@ -208,8 +208,7 @@ impl MetricsSampler {
                     (total_delta > 0).then(|| {
                         (total_delta.saturating_sub(idle_delta)) as f64 / total_delta as f64
                     })
-                })
-        });
+                });
 
         let processes = process_snapshot();
         // `Err` means tmux could not answer, so the previous snapshot stands.
@@ -230,10 +229,10 @@ impl MetricsSampler {
 
         self.last_at = Some(now);
         self.last_host_cpu = host_cpu;
-        self.last_process_cpu = processes
-            .iter()
-            .map(|p| ((p.pid, p.start_id), p.cpu_seconds))
-            .collect();
+        self.last_process_cpu = cpu_baseline(&processes);
+        let duration_ms = now.elapsed().as_secs_f64() * 1000.0;
+        span.record("duration_ms", duration_ms);
+        tracing::debug!(target: "process.metrics", duration_ms, "metrics.sample");
 
         MetricsSnapshot {
             memory,
@@ -262,6 +261,16 @@ fn eligible_instance(inst: &Instance) -> bool {
 
 type RowFigures = (Option<f64>, Option<u64>, Option<usize>);
 
+/// Every identity seen, so that a counter unread last time is not taken for a new process.
+type CpuBaseline = HashMap<(u32, u64), Option<f64>>;
+
+fn cpu_baseline(processes: &[ProcessRecord]) -> CpuBaseline {
+    processes
+        .iter()
+        .map(|p| ((p.pid, p.start_id), p.cpu_seconds))
+        .collect()
+}
+
 fn sandbox_container_name(inst: &Instance) -> Option<&str> {
     inst.sandbox_info
         .as_ref()
@@ -285,25 +294,24 @@ fn host_figures(
     pids: &[u32],
     by_pid: &HashMap<u32, &ProcessRecord>,
     elapsed: Option<f64>,
-    previous: &HashMap<(u32, u64), f64>,
+    previous: &CpuBaseline,
 ) -> RowFigures {
     let rss_bytes = pids
         .iter()
         .filter_map(|pid| by_pid.get(pid))
         .map(|p| p.rss_bytes)
         .sum();
-    let cpu_fraction = elapsed.filter(|v| *v > 0.0).map(|seconds| {
-        pids.iter()
-            .filter_map(|pid| by_pid.get(pid))
-            .filter_map(|p| {
-                let old = previous.get(&(p.pid, p.start_id))?;
-                Some((p.cpu_seconds - old).max(0.0))
-            })
-            .sum::<f64>()
-            / seconds
-            / logical_cpus() as f64
+    let cpu_fraction = elapsed.filter(|v| *v > 0.0).and_then(|seconds| {
+        let mut delta = 0.0;
+        for p in pids.iter().filter_map(|pid| by_pid.get(pid)) {
+            let current = p.cpu_seconds?;
+            if let Some(old) = previous.get(&(p.pid, p.start_id)) {
+                delta += (current - (*old)?).max(0.0);
+            }
+        }
+        Some(delta / seconds / logical_cpus() as f64)
     });
-    (cpu_fraction, Some(rss_bytes), Some(pids.len()))
+    (cpu_fraction, rss_bytes, Some(pids.len()))
 }
 
 fn aggregate_agents(
@@ -311,7 +319,7 @@ fn aggregate_agents(
     processes: &[ProcessRecord],
     roots: &PaneRoots,
     elapsed: Option<f64>,
-    previous: &HashMap<(u32, u64), f64>,
+    previous: &CpuBaseline,
 ) -> Vec<AgentMetric> {
     let by_parent: HashMap<u32, Vec<u32>> = {
         let mut map: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -457,7 +465,7 @@ fn sample_system() -> SystemReading {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        (None, None, None, (0, 0))
+        (None, None, (0, 0))
     }
 }
 
@@ -485,8 +493,8 @@ mod tests {
             pid,
             ppid: 1,
             start_id,
-            rss_bytes: 0,
-            cpu_seconds: 0.0,
+            rss_bytes: Some(0),
+            cpu_seconds: Some(0.0),
         }
     }
 
@@ -506,6 +514,28 @@ mod tests {
             window_activity: None,
             window_size: None,
         }
+    }
+
+    #[test]
+    fn an_unreadable_member_keeps_the_count_but_not_fabricated_totals() {
+        let mut records = [record(100, 1), record(101, 2), record(102, 3)];
+        records[1].rss_bytes = None;
+        records[1].cpu_seconds = None;
+        let by_pid = records.iter().map(|p| (p.pid, p)).collect();
+        assert_eq!(
+            host_figures(&[100, 101, 102], &by_pid, Some(1.0), &HashMap::new()),
+            (None, None, Some(3))
+        );
+    }
+
+    #[test]
+    fn a_counter_that_was_unreadable_has_no_delta_until_the_next_sample() {
+        let mut records = [record(100, 1)];
+        records[0].cpu_seconds = None;
+        let previous = cpu_baseline(&records);
+        records[0].cpu_seconds = Some(500.0);
+        let by_pid = records.iter().map(|p| (p.pid, p)).collect();
+        assert_eq!(host_figures(&[100], &by_pid, Some(1.0), &previous).0, None);
     }
 
     #[test]
