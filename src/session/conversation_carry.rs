@@ -40,7 +40,7 @@ use crate::session::{
 };
 
 /// Claude refuses to open a transcript it cannot fit in memory long before
-/// this, so the cap only exists to keep [`AnchoredDir::open_regular`] bounded.
+/// this, so the cap only exists to keep `AnchoredDir::open_regular` bounded.
 pub const TRANSCRIPT_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 const NOT_SWITCHED: &str = "Could not copy your conversation to the new account, so the account \
