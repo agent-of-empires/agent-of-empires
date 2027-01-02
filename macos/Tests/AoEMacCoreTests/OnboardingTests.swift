@@ -50,6 +50,7 @@ final class OnboardingTests: XCTestCase {
             pathEnvironment: "/usr/bin",
             fileExists: { files.contains($0) },
             isExecutable: { files.contains($0) },
+            isRegularFile: { files.contains($0) },
             fileContents: { path in
                 files.contains(path) ? Data("{\"token\":\"x\"}".utf8) : nil
             },
@@ -101,7 +102,8 @@ final class OnboardingTests: XCTestCase {
             homeDirectory: home,
             pathEnvironment: "/usr/bin",
             fileExists: { $0 == "/Users/ada/.local/bin/tmux" },
-            isExecutable: { _ in false }
+            isExecutable: { _ in false },
+            isRegularFile: { _ in true }
         ).inspect().tmux
         XCTAssertEqual(nonExecutable.status, .needsSetup)
     }
@@ -121,6 +123,7 @@ final class OnboardingTests: XCTestCase {
             pathEnvironment: "/usr/bin",
             fileExists: { $0 == "/opt/homebrew/bin/claude" },
             isExecutable: { $0 == "/opt/homebrew/bin/claude" },
+            isRegularFile: { _ in true },
             declaredAgents: [candidate]
         ).inspect().agent.action
         XCTAssertEqual(
@@ -213,6 +216,7 @@ final class OnboardingTests: XCTestCase {
             pathEnvironment: "/usr/bin",
             fileExists: { $0 == "/opt/homebrew/bin/acmebot" },
             isExecutable: { $0 == "/opt/homebrew/bin/acmebot" },
+            isRegularFile: { _ in true },
             declaredAgents: [acme]
         ).inspect().agent
         XCTAssertEqual(item.status, .needsSetup)
@@ -236,6 +240,7 @@ final class OnboardingTests: XCTestCase {
             pathEnvironment: "/usr/bin",
             fileExists: { declared.contains($0) },
             isExecutable: { declared.contains($0) },
+            isRegularFile: { declared.contains($0) },
             fileContents: { _ in Data("{}".utf8) },
             keychainHas: { _ in false },
             declaredAgents: [acme]
@@ -295,6 +300,7 @@ final class OnboardingTests: XCTestCase {
             pathEnvironment: "/usr/bin",
             fileExists: { [aoe, claude, credentials].contains($0) },
             isExecutable: { [aoe, claude].contains($0) },
+            isRegularFile: { [aoe, claude, credentials].contains($0) },
             fileContents: { path in
                 path == credentials ? Data("{\"token\":\"x\"}".utf8) : nil
             },
