@@ -572,6 +572,24 @@ describe("structured output media", () => {
     expect(text()).toContain(visible);
   });
 
+  it.each(["/icons/a.png", "https://raw.githubusercontent.com/o/r/main/a.png"])(
+    "previews and enlarges the image at %s, and links it once the browser refuses it",
+    (uri) => {
+      const view = withOutput([{ kind: "image", mime_type: "image/png", uri }]);
+      const name = "image (image/png)";
+      const preview = view.getByRole("img", { name });
+      expect(preview.getAttribute("src")).toBe(uri);
+      expect(view.queryByRole("link", { name })).toBeNull();
+      fireEvent.click(preview);
+      expect(view.getByTestId("image-lightbox").querySelector("img")!.getAttribute("src")).toBe(uri);
+      fireEvent.click(view.getByRole("button", { name: "Close image" }));
+
+      fireEvent.error(view.getByRole("img", { name }));
+      expect(view.container.querySelector("img")).toBeNull();
+      expect(view.getByRole("link", { name }).getAttribute("href")).toBe(uri);
+    },
+  );
+
   // Agent-controlled uris never reach a sink; unusable blocks degrade to a placeholder.
   it.each<[string, ToolOutputBlock, string, string]>([
     ["image without data", { kind: "image", mime_type: "image/png" }, "img", "image (image/png)"],

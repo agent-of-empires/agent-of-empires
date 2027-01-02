@@ -382,21 +382,17 @@ mod permission_handlers {
                                 native.send(json!({"jsonrpc":"2.0","id":constructor_id,
                                     "result":{"sessionId":sid}})).await;
                                 client.ready().await;
-                            }
-                            // Installing the SDK lets creation finalize before Native readiness.
-                            // Wait in both cases so that finalizer cannot overwrite the discard fault.
-                            phase.set("awaiting creation finalization");
-                            let storage = crate::session::Storage::open_unwatched("test").unwrap();
-                            loop {
-                                let row = storage.load_instances_complete().unwrap().into_iter()
-                                    .find(|row| row.id == client.id).unwrap();
-                                if row.status == crate::session::Status::Idle {
-                                    drop(state.session_service.prompt_submission(&client.id).await);
-                                    break;
+                                phase.set("awaiting creation finalization");
+                                let storage = crate::session::Storage::open_unwatched("test").unwrap();
+                                loop {
+                                    let row = storage.load_instances_complete().unwrap().into_iter()
+                                        .find(|row| row.id == client.id).unwrap();
+                                    if row.status == crate::session::Status::Idle {
+                                        drop(state.session_service.prompt_submission(&client.id).await);
+                                        break;
+                                    }
+                                    tokio::task::yield_now().await;
                                 }
-                                tokio::task::yield_now().await;
-                            }
-                            if !original {
                                 client.send_prompt("one explicit prompt", &[]).await.unwrap();
                                 prompt_id = Some(prompt_rx.await.unwrap());
                             }
@@ -433,6 +429,7 @@ mod permission_handlers {
                             assert_eq!(publication.is_original(), original);
                             assert!(!publication.published_at(u64::MAX));
                             assert_unresolvable(&client, &nonce, question).await;
+                            let storage = crate::session::Storage::open_unwatched("test").unwrap();
                             let status = storage.load_instances_complete().unwrap().into_iter()
                                 .find(|row| row.id == client.id).unwrap().status;
                             let mut fault = PublicationFault {
@@ -1502,7 +1499,9 @@ done
                                     .await;
                                 }
                             }
-                            Event::Stopped { .. } => saw_stopped = true,
+                            Event::Stopped { reason, .. } if reason == "prompt_complete" => {
+                                saw_stopped = true;
+                            }
                             _ => {}
                         }
                         let completed = scope
@@ -1655,6 +1654,238 @@ done
     }
 }
 mod reset {
+    use crate::acp::acp_client::session_identity::RequestPolicy;
+    use crate::server::managed::with_managed;
+    use agent_client_protocol::v1::schema::SessionId;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn reset_continuation_waits_for_original_registry_without_reissuing_new() {
+        with_managed(|scope| Box::pin(async move {
+            let directory = scope.tempdir();
+            let requests = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+            let received = Arc::clone(&requests);
+            let mut new_sessions = 0;
+            let (config, _native) = scope.native_peer(
+                directory.path().into(), "gemini", "gemini", move |request| {
+                    received.lock().unwrap().push(request.clone());
+                    let result = match request["method"].as_str().unwrap() {
+                        "initialize" => serde_json::json!({"protocolVersion":1,"agentCapabilities":{}}),
+                        "session/new" => {
+                            new_sessions += 1;
+                            serde_json::json!({"sessionId":format!("reset-original-{new_sessions}")})
+                        }
+                        "session/prompt" => serde_json::json!({"stopReason":"end_turn"}),
+                        other => panic!("unexpected Native request: {other}"),
+                    };
+                    Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
+                },
+            );
+            let mut client = scope.spawn(config, "reset-original-contention").await.unwrap();
+            client.ready().await;
+            let actual = client.actual();
+            let (gate, release, entered) = scope.gate();
+            assert!(actual.test_connection_state().test_establishment_usable.lock().unwrap().replace(gate).is_none());
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let proposal = client.prepare_reset(deadline).await;
+            let reset = actual.reset_session("/clear", proposal, deadline, deadline + Duration::from_secs(5));
+            tokio::pin!(reset);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::select! {
+                    result = reset.as_mut() => panic!("reset completed before the gate: {result:?}"),
+                    result = entered => result.expect("the continuation reaches the gate"),
+                }
+            }).await.expect("reset continuation gate deadline");
+            let registry = crate::process::worker_registry::try_registry_lock(&client.id)
+                .unwrap().expect("hold the original physical runner's registry");
+            let (busy, observed) = oneshot::channel();
+            assert!(actual.test_connection_state().test_prompt_admission_busy.lock().unwrap().replace(busy).is_none());
+            assert!(release.release());
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::select! {
+                    busy = observed => busy.expect("the continuation observes physical exclusion"),
+                    result = reset.as_mut() => panic!("reset completed before exclusion released: {result:?}"),
+                }
+            }).await.expect("the real reset continuation reaches its physical guard");
+            assert_eq!(requests.lock().unwrap().iter().filter(|request| request["method"] == "session/new").count(), 2);
+            drop(registry);
+            let outcome = reset.await.unwrap();
+            assert!(matches!(&outcome, ResetSessionOutcome::Reset { new_acp_session_id }
+                if new_acp_session_id == "reset-original-2"), "{outcome:?}");
+            assert_eq!(actual.selected_native_session(), "reset-original-2");
+            client.send_prompt("new explicit input after reset", &[]).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while let Some(event) = client.next_event().await {
+                    if matches!(event, Event::Stopped { reason, .. } if reason == "prompt_complete") {
+                        return;
+                    }
+                }
+                panic!("original Native ended before its prompt terminal");
+            }).await.unwrap();
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.iter().filter(|request| request["method"] == "session/new").count(), 2);
+            let prompts = requests.iter().filter(|request| request["method"] == "session/prompt").collect::<Vec<_>>();
+            assert_eq!(prompts.len(), 1);
+            assert_eq!(prompts[0]["params"]["sessionId"], "reset-original-2");
+        })).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn reset_write_fence_releases_or_expires_with_an_actual_read_admission() {
+        for expire in [false, true] {
+            with_managed(|scope| Box::pin(async move {
+                let directory = scope.tempdir();
+                let received = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+                let observed = Arc::clone(&received);
+                let mut new_sessions = 0;
+                let (config, native) = scope.native_peer(directory.path().into(), "gemini", "gemini", move |request| {
+                    observed.lock().unwrap().push(request.clone());
+                    let result = match request["method"].as_str().unwrap() {
+                        "initialize" => serde_json::json!({"protocolVersion":1,"agentCapabilities":{}}),
+                        "session/new" => {
+                            let id = if new_sessions == 0 { "s-fence-reset" } else { "s-fence-reset-reset-1" };
+                            new_sessions += 1;
+                            serde_json::json!({"sessionId":id})
+                        }
+                        other => panic!("unexpected Native request while testing the read fence: {other}"),
+                    };
+                    Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
+                });
+                let mut client = scope.spawn(config, "actual-reset-read-admission").await.unwrap();
+                client.ready().await;
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        if matches!(client.next_event().await, Some(Event::AcpSessionAssigned {
+                            acp_session_id, connection_ready: true, native_subject: Some(_),
+                        }) if acp_session_id == "s-fence-reset") { break; }
+                    }
+                }).await.expect("the initial real assignment precedes the measured reset interval");
+                let actual = client.actual();
+                let ingress = Arc::clone(&actual.test_control().ingress);
+                let old = SessionId::new("s-fence-reset");
+                assert_eq!(ingress.current(), Some(old.clone()));
+                let original = ingress.capture_request();
+                drop(ingress.request(&original, &old, RequestPolicy::ParentOnly).await.unwrap());
+                let bound = if expire { Duration::from_millis(100) } else { Duration::from_secs(10) };
+                let deadline = tokio::time::Instant::now() + bound;
+                let proposal = client.prepare_reset(deadline).await;
+                let state = actual.test_connection_state();
+                let mut held = Some(state.test_read_callback_duration().await);
+                assert!(!ingress.has_parked());
+                let (waiting, entered) = oneshot::channel();
+                assert!(state.test_fresh_write_pending.lock().unwrap().replace(waiting).is_none());
+                let reset = actual.reset_session("/clear", proposal, deadline, deadline + Duration::from_secs(5));
+                tokio::pin!(reset);
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::select! {
+                        entered = entered => entered.unwrap(),
+                        result = reset.as_mut() => panic!("reset settled before the write fence: {result:?}"),
+                    }
+                }).await.expect("reset reaches the write fence");
+                assert_eq!(ingress.current(), Some(old.clone()));
+                assert_eq!(received.lock().unwrap().iter().filter(|request| request["method"] == "session/new").count(), 1);
+                let later = state.test_read_callback_duration();
+                tokio::pin!(later);
+                assert!(futures_util::poll!(later.as_mut()).is_pending());
+                if expire {
+                    let outcome = reset.as_mut().await.unwrap();
+                    match outcome {
+                        ResetSessionOutcome::Failed { message } => {
+                            assert_eq!(message, "reset deadline expired while callbacks were in flight");
+                        }
+                        ResetSessionOutcome::Unknown { message } => {
+                            assert_eq!(message, "agent did not settle session/new before the reset deadline");
+                        }
+                        outcome => panic!("reset bypassed the callback fence: {outcome:?}"),
+                    }
+                    assert!(held.is_some());
+                    drop(later.as_mut().await);
+                    native.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
+                        "sessionId":"s-fence-reset","update":{"sessionUpdate":"agent_message_chunk",
+                        "content":{"type":"text","text":"non-parked progress after expiry"}}
+                    }})).await;
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        let mut original_expiry = false;
+                        let mut original_stopped = false;
+                        let mut progress = false;
+                        while !original_stopped || !progress {
+                            match client.next_event().await {
+                                Some(Event::PromptRuntimeError { message, .. }) => {
+                                    assert_eq!(
+                                        message,
+                                        "reset deadline expired while callbacks were in flight"
+                                    );
+                                    original_expiry = true;
+                                }
+                                Some(Event::Stopped { reason, .. })
+                                    if reason == "session_reset_failed" =>
+                                {
+                                    assert!(original_expiry);
+                                    original_stopped = true;
+                                }
+                                Some(Event::AgentMessageChunk { text, .. })
+                                    if text == "non-parked progress after expiry" =>
+                                {
+                                    progress = true;
+                                }
+                                Some(Event::AgentStartupError { .. }
+                                    | Event::AcpConnectionUnavailable { .. }) =>
+                                {
+                                    panic!("callback-fence expiry must preserve its original Native");
+                                }
+                                Some(_) => {}
+                                None => panic!("original ingress ended after fence expiry"),
+                            }
+                        }
+                        assert!(original_expiry);
+                    }).await.expect("expiry releases original SDK progress while its non-parked admission remains held");
+                    assert_eq!(ingress.current(), Some(old.clone()));
+                    assert_eq!(received.lock().unwrap().iter().filter(|request| request["method"] == "session/new").count(), 1);
+                    drop(held.take());
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                    let proposal = client.prepare_reset(deadline).await;
+                    assert!(matches!(actual.reset_session("/clear", proposal, deadline, deadline + Duration::from_secs(5)).await.unwrap(),
+                        ResetSessionOutcome::Reset { new_acp_session_id } if new_acp_session_id == "s-fence-reset-reset-1"));
+                } else {
+                    drop(held.take());
+                    let (outcome, later_guard) = futures_util::join!(reset.as_mut(), later.as_mut());
+                    assert!(matches!(outcome.unwrap(), ResetSessionOutcome::Reset { new_acp_session_id }
+                        if new_acp_session_id == "s-fence-reset-reset-1"));
+                    drop(later_guard);
+                }
+                let fresh = SessionId::new("s-fence-reset-reset-1");
+                assert_eq!(ingress.current(), Some(fresh.clone()));
+                assert!(ingress.request(&original, &old, RequestPolicy::ParentOnly).await.is_err());
+                let current = ingress.capture_request();
+                drop(ingress.request(&current, &fresh, RequestPolicy::ParentOnly).await.unwrap());
+                let mut interval = Vec::new();
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let event = client.next_event().await.expect("the actual reset's event stream remains live");
+                        let complete = matches!(&event, Event::Stopped { reason, .. } if reason == "session_reset");
+                        assert!(!matches!(event, Event::AgentStartupError { .. } | Event::AcpConnectionUnavailable { .. }));
+                        interval.push(event);
+                        if complete { break; }
+                    }
+                }).await.expect("actual Fresh completion reaches its durable session_reset boundary");
+                let transitions: Vec<_> = interval.iter().filter(|event| matches!(event,
+                    Event::SessionCleared | Event::SessionContextReset { .. }
+                    | Event::AcpSessionAssigned { connection_ready: true, native_subject: Some(_), .. }
+                    | Event::Stopped { .. })).collect();
+                assert!(matches!(transitions.as_slice(), [Event::SessionCleared,
+                    Event::SessionContextReset { .. }, Event::AcpSessionAssigned { acp_session_id, connection_ready: true, .. },
+                    Event::Stopped { reason, .. }] if acp_session_id == "s-fence-reset-reset-1" && reason == "session_reset"), "{interval:?}");
+                let received = received.lock().unwrap();
+                let new: Vec<_> = received.iter().filter(|request| request["method"] == "session/new").collect();
+                assert_eq!(new.len(), 2);
+                assert_ne!(new[0]["id"], new[1]["id"]);
+                assert!(received.iter().all(|request| matches!(request["method"].as_str(), Some("initialize" | "session/new"))));
+            })).await;
+        }
+    }
+
     use crate::acp::acp_client::ResetSessionOutcome;
 
     use crate::acp::acp_client::commands::ClientCmd;
@@ -3019,6 +3250,7 @@ done
                         prompt_id: None,
                         no_revive: false,
                         queued_prompt_id: None,
+                        recovery_expected: None,
                     })),
                 )
                 .await

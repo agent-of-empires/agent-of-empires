@@ -134,6 +134,7 @@ fn prompt_req(text: &str) -> Result<Json<PromptRequest>, axum::extract::rejectio
         prompt_id: None,
         no_revive: false,
         queued_prompt_id: None,
+        recovery_expected: None,
     }))
 }
 
@@ -147,6 +148,7 @@ fn send_now_req(
         prompt_id: None,
         no_revive: false,
         queued_prompt_id: Some(queued_prompt_id.to_string()),
+        recovery_expected: None,
     }))
 }
 
@@ -159,6 +161,7 @@ fn no_revive_prompt_req(
         prompt_id: None,
         no_revive: true,
         queued_prompt_id: None,
+        recovery_expected: None,
     }))
 }
 
@@ -2492,6 +2495,34 @@ async fn queued_explicit_work_follows_a_failed_prompt_but_not_a_failed_runtime()
     }
 }
 
+#[tokio::test]
+async fn recovery_retry_refusal_exposes_its_code_without_publishing() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-recovery-retry-refused";
+    let state = structured_state(id, true).await;
+    let before = state.acp_event_store.highest_seq(id).unwrap();
+    let Json(mut request) = send_now_req("do not send", "queued-prompt").unwrap();
+    request.recovery_expected = Some("old-recovery".into());
+
+    let response = acp_prompt(
+        State(state.clone()),
+        Path(id.to_owned()),
+        dashboard_headers(),
+        Ok(Json(request)),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "recovery_retry_refused"
+    );
+    let body = json_body(response).await;
+    assert_eq!(body["error"], "recovery_retry_refused");
+    assert_eq!(state.acp_event_store.highest_seq(id).unwrap(), before);
+}
+
 /// #3649: a review that loses the guard to a turn-starting submission is
 /// refused, with nothing sent or published.
 #[tokio::test]
@@ -3006,6 +3037,7 @@ async fn send_now_delivers_the_rows_stored_attachments_not_the_requests() {
                     prompt_id: None,
                     no_revive: false,
                     queued_prompt_id: Some("q1".into()),
+                    recovery_expected: None,
                 })),
             )
             .await
@@ -3116,6 +3148,7 @@ async fn a_refused_send_now_keeps_the_queued_row() {
             prompt_id: None,
             no_revive: true,
             queued_prompt_id: Some("q1".into()),
+            recovery_expected: None,
         })),
     )
     .await
@@ -4207,6 +4240,7 @@ async fn stop_newer_than_the_observed_one_refuses_the_prompt_start() {
             },
             Some(observed),
             None,
+            None,
         )
         .await;
 
@@ -5043,6 +5077,7 @@ async fn an_accepted_id_survives_pruning_and_reopening_the_session_store() {
                 prompt_id: Some("stable-id".into()),
                 no_revive: false,
                 queued_prompt_id: None,
+                recovery_expected: None,
             })),
         )
         .await

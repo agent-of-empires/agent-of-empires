@@ -265,8 +265,12 @@ impl NativeSessionStore {
         &self,
         instance: &Instance,
         observation: crate::session::PaneObservation,
+        physical: Option<&crate::session::LegacyToolObservation>,
     ) -> Result<()> {
-        self.update_runtime_fields(instance, |row| row.agent_pane = observation)
+        self.update_runtime_fields(instance, |row| {
+            row.agent_pane = observation;
+            row.agent_pane_physical = physical.cloned().map(Arc::new);
+        })
     }
 
     pub(crate) fn refresh_pane_observations(&self, instance: &Instance) -> Result<()> {
