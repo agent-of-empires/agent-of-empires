@@ -68,7 +68,7 @@ export function PromptBlockedNote({
   };
   const actions = code === FOLDER && !disabled;
   return (
-    <div ref={root} className="text-meta text-status-warning">
+    <div ref={root} className="text-meta text-status-warning-text">
       <p role={live} className="break-words">
         {label}: {(code && PLAIN[code]) || message}
       </p>

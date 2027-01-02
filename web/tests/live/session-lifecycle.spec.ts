@@ -1,10 +1,11 @@
 // Session and server lifecycle against a real server: restart on attach, reconnects, peer edits, mode switch.
 
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, expect } from "../helpers/liveTest";
 import { listSessions, resolveAoeBinary, seedSessionViaAoeAdd, waitForView } from "../helpers/aoeServe";
+import { startAcpSession } from "../helpers/acp";
 
 // Raw tmux calls must use the harness socket; debug builds ignore TMUX_TMPDIR (#2608).
 const tmux = (socket: string, ...args: string[]) => spawnSync("tmux", ["-S", socket, ...args]);
@@ -116,10 +117,35 @@ test("peer rename surfaces within the watcher budget", async ({ page, spawnServe
 test("enabling structured view reaps owned panes and preserves an unverified tool", async ({ spawnServe }) => {
   // #1869: owned panes must not leave unreachable shells after the view switch.
   const title = "modeswitch";
-  const serve = await spawnServe({ acp: true, seedFn: seedSessionViaAoeAdd({ title, tool: "fake-agent" }) });
-  const [session] = await listSessions(serve.baseUrl);
-  const sessionId = session!.id;
-  expect(session!.view === "structured").toBeFalsy();
+  const { serve, sessionId } = await startAcpSession(spawnServe, { title, tool: "claude" });
+  let session!: Record<string, unknown>;
+  // Native readiness can precede publication of the session-list snapshot.
+  await expect
+    .poll(
+      async () => {
+        session = (await listSessions(serve.baseUrl)).find((s) => s.id === sessionId)!;
+        return session?.acp_session_id;
+      },
+      { timeout: 10_000 },
+    )
+    .toEqual(expect.stringMatching(/.+/));
+  const acpSessionId = session.acp_session_id as string;
+  const cwd = realpathSync(session.project_path as string);
+  const transcriptDir = join(serve.home, ".claude", "projects", cwd.replace(/[^a-zA-Z0-9-]/g, "-"));
+  mkdirSync(transcriptDir, { recursive: true });
+  // The actual Native identity needs its transcript in the captured store for terminal handoff.
+  writeFileSync(
+    join(transcriptDir, `${acpSessionId}.jsonl`),
+    `${JSON.stringify({
+      type: "user",
+      cwd,
+      message: { role: "user", content: [{ type: "text", text: "owned-pane handoff" }] },
+    })}\n`,
+  );
+  const disableRes = await fetch(`${serve.baseUrl}/api/sessions/${sessionId}/acp/disable`, { method: "POST" });
+  const disableBody = await disableRes.text();
+  expect(disableRes.ok, `POST /acp/disable returned ${disableRes.status}: ${disableBody}`).toBe(true);
+  await waitForView(serve.baseUrl, sessionId, "terminal");
 
   const id8 = sessionId.slice(0, 8);
   const names = [
@@ -130,6 +156,8 @@ test("enabling structured view reaps owned panes and preserves an unverified too
   const unverifiedTool = `${serve.tmuxPrefix}tool_unverified_${title}_${id8}`;
   const allNames = [...names, unverifiedTool];
   try {
+    const removed = tmux(serve.tmuxSocket, "kill-session", "-t", names[0]!);
+    expect(removed.status, removed.stderr.toString()).toBe(0);
     for (const [index, name] of allNames.entries()) {
       // Production stamps kind at creation; tool cleanup also requires the full owner identity.
       const args = [
@@ -165,7 +193,7 @@ test("enabling structured view reaps owned panes and preserves an unverified too
     }
 
     const enableRes = await fetch(`${serve.baseUrl}/api/sessions/${sessionId}/acp/enable`, { method: "POST" });
-    expect(enableRes.ok).toBeTruthy();
+    expect(enableRes.ok, await enableRes.clone().text()).toBeTruthy();
     const enableBody = (await enableRes.json()) as { session_id: string; view?: string };
     expect(enableBody.session_id).toBe(sessionId);
     expect(enableBody.view === "structured").toBe(true);

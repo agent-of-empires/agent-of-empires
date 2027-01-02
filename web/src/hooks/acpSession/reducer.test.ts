@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { currentControlSnapshot } from "../../../tests/helpers/acpControlSnapshot";
 
 import {
   applyEvent,
@@ -8,6 +9,7 @@ import {
   type ActivityRow,
   type Approval,
   type Elicitation,
+  type FormElicitation,
   type StartupCause,
 } from "../../lib/acpTypes";
 import type { ServerQueuedPrompt } from "../../lib/api";
@@ -87,6 +89,25 @@ describe("locally resolved cards", () => {
     expect(row?.id).toBe("elicitation-e-1");
     expect(row?.elicitationAnswers).toEqual([{ question: "Proceed?", answer: "Yes" }]);
     expect(next.activity).toHaveLength(0);
+  });
+
+  it.each<[Record<string, string>, string]>([
+    [{ question_0: "yes_internal", question_0__other: " later " }, "Yes; Other: later"],
+    [{ question_0__other: "later" }, "later"],
+  ])("the optimistic row for %j reads %s", (answers, answer) => {
+    const card = elicitation("e-1", true) as FormElicitation;
+    card.questions.push({
+      field_key: "question_0__other",
+      required: false,
+      kind: "free_text",
+      options: [],
+      other_for: "question_0",
+    });
+    const next = reducer(
+      { ...empty(), pendingElicitations: [card] },
+      { kind: "elicitation_resolved_locally", nonce: "e-1", resolution: { action: "accept", answers } },
+    );
+    expect(next.optimisticRows[0]?.elicitationAnswers).toEqual([{ question: "Proceed?", answer }]);
   });
 
   it("keeps canonical typed and legacy failures through local and remote card resolution, including a failed HTTP retry", () => {
@@ -180,10 +201,99 @@ describe("locally resolved cards", () => {
       }
     }
   });
+
+  it("keeps canonical typed and legacy failures through local and remote card resolution, including a failed HTTP retry", () => {
+    const typed = {
+      source: "local_prompt_result",
+      operation: "prompt",
+      runtime: "unknown",
+      reported_code: -32603,
+      observed_at_ms: 100,
+    } as const;
+    for (const evidence of [undefined, null, typed]) {
+      for (const kind of ["approval", "elicitation"] as const) {
+        for (const delivery of ["local", "remote"] as const) {
+          const nonce = kind === "approval" ? "n-1" : "e-1";
+          let failed = applyEvent(
+            {
+              ...empty(),
+              pendingApprovals: [approval("n-1")],
+              pendingElicitations: [elicitation("e-1")],
+            },
+            {
+              session_id: "s",
+              seq: 1,
+              event: { PromptRuntimeError: { message: "canonical operation failed", evidence } },
+            },
+          );
+          failed = applyEvent(failed, { session_id: "s", seq: 2, event: { Stopped: { reason: "prompt_failed" } } });
+          const resolve = (state: AcpState, target: string): AcpState =>
+            delivery === "local"
+              ? reducer(
+                  state,
+                  kind === "approval"
+                    ? { kind: "approval_resolved_locally", nonce: target }
+                    : { kind: "elicitation_resolved_locally", nonce: target, resolution: { action: "decline" } },
+                )
+              : applyEvent(state, {
+                  session_id: "s",
+                  seq: 3,
+                  event:
+                    kind === "approval"
+                      ? { ApprovalResolved: { nonce: target, decision: "Allow" } }
+                      : { ElicitationResolved: { nonce: target, outcome: "Declined" } },
+                });
+          const direct = resolve(failed, nonce);
+          expect(direct.lastError).toBe("canonical operation failed");
+          expect(direct.lastErrorEvidence).toEqual(evidence ?? null);
+          const retryFailed = reducer(failed, {
+            kind: "error",
+            message: "resolution HTTP request failed",
+            target: { kind, nonce },
+          });
+          expect(retryFailed.lastError).toBe("canonical operation failed");
+          expect(retryFailed.lastErrorEvidence).toEqual(evidence ?? null);
+          expect(resolve(retryFailed, "other-nonce").interactionError?.message).toBe("resolution HTTP request failed");
+          const resolved = resolve(retryFailed, nonce);
+          expect(resolved.interactionError).toBeNull();
+          expect(resolved.lastError).toBe("canonical operation failed");
+          expect(resolved.lastErrorEvidence).toEqual(evidence ?? null);
+          const dismissedInteraction = reducer(retryFailed, { kind: "clear_error" });
+          expect(dismissedInteraction.lastError).toBe("canonical operation failed");
+          expect(dismissedInteraction.interactionError).toBeNull();
+          expect(reducer(dismissedInteraction, { kind: "clear_error" }).lastError).toBeNull();
+          const unscoped = reducer(failed, { kind: "error", message: "unrelated client request failed" });
+          expect(resolve(unscoped, nonce).interactionError?.message).toBe("unrelated client request failed");
+          const next = applyEvent(resolved, {
+            session_id: "s",
+            seq: 4,
+            event: { UserPromptSent: { text: "next explicit request", prompt_id: "p2" } },
+          });
+          expect(next.lastError).toBeNull();
+          expect(next.lastErrorEvidence).toBeNull();
+          expect(next.interactionError).toBeNull();
+          const boundaries: AcpFrame["event"][] = [
+            "SessionCleared",
+            { AgentSwitched: { from: "old", to: "new", reason: "explicit switch" } },
+          ];
+          for (const event of boundaries) {
+            const cleared = applyEvent(retryFailed, { session_id: "s", seq: 4, event });
+            expect(cleared.lastError).toBeNull();
+            expect(cleared.lastErrorEvidence).toBeNull();
+            expect(cleared.interactionError).toBeNull();
+          }
+        }
+      }
+    }
+  });
 });
 
 describe("in-flight prompt settlement", () => {
-  const sent = (id: string) => reducer(empty(), { kind: "user_prompt", id, text: "hi" });
+  const sent = (id: string) => {
+    const receipt = currentControlSnapshot(empty(), { ready: true });
+    const live = reducer(empty(), { kind: "reduced_state", state: receipt.state, seq: receipt.seq, unchanged: [] });
+    return reducer(live, { kind: "user_prompt", id, text: "hi" });
+  };
 
   it.each([
     ["prompt_send_rejected", true],
@@ -496,14 +606,20 @@ describe("prompt queue", () => {
       { kind: "user_prompt", id: "lost-response", text: "queued during compact" },
       { kind: "user_prompt", id: "direct", text: "dispatched, echo not here yet" },
     );
-    const next = reducer(local, { kind: "hydrate_server_queue", rows: [serverRow("lost-response", 0, "queued")] });
+    const next = reducer(local, {
+      kind: "hydrate_server_queue",
+      rows: [serverRow("lost-response", 0, "queued")],
+      queueAtRead: local.queuedPrompts,
+    });
     expect(next.inflightPromptIds).toEqual(["direct"]);
     expect(next.optimisticRows.map((r) => r.id)).toEqual(["direct"]);
     expect(next.turnActive).toBe(true);
 
-    const idle = reducer(run(empty(), { kind: "user_prompt", id: "lost-response", text: "x" }), {
+    const pending = run(empty(), { kind: "user_prompt", id: "lost-response", text: "x" });
+    const idle = reducer(pending, {
       kind: "hydrate_server_queue",
       rows: [serverRow("lost-response", 0, "x")],
+      queueAtRead: pending.queuedPrompts,
     });
     expect(idle.optimisticRows).toEqual([]);
     expect(idle.turnActive).toBe(false);
@@ -511,15 +627,29 @@ describe("prompt queue", () => {
 
   it("a late queued response restores local attachment bytes on a hydrated row", () => {
     const ref = { id: "att1", kind: "image" as const, mime_type: "image/png", name: "a.png", size: 9 };
-    const hydrated = reducer(empty(), { kind: "hydrate_server_queue", rows: [serverRow("q1", 0, "srv", [ref])] });
+    const initial = empty();
+    const hydrated = reducer(initial, {
+      kind: "hydrate_server_queue",
+      rows: [serverRow("q1", 0, "srv", [ref])],
+      queueAtRead: initial.queuedPrompts,
+    });
     expect(hydrated.queuedPrompts[0]?.attachments?.[0]?.dataB64).toBe("");
 
-    const late = reducer(hydrated, { kind: "enqueue_prompt", id: "q1", text: "local", attachments: [image] });
+    const late = reducer(hydrated, {
+      kind: "enqueue_prompt",
+      id: "q1",
+      text: "local",
+      attachments: [image],
+    });
     expect(late.queuedPrompts).toHaveLength(1);
     expect(late.queuedPrompts[0]).toMatchObject({ id: "q1", text: "srv" });
     expect(late.queuedPrompts[0]?.attachments?.[0]?.dataB64).toBe("REALBYTES");
 
-    const again = reducer(late, { kind: "hydrate_server_queue", rows: [serverRow("q1", 0, "srv", [ref])] });
+    const again = reducer(late, {
+      kind: "hydrate_server_queue",
+      rows: [serverRow("q1", 0, "srv", [ref])],
+      queueAtRead: late.queuedPrompts,
+    });
     expect(again.queuedPrompts).toHaveLength(1);
     expect(again.queuedPrompts[0]?.attachments?.[0]?.dataB64).toBe("REALBYTES");
   });
@@ -538,9 +668,6 @@ describe("recent-first paging", () => {
     const filled = reducer(empty(), { kind: "handshake", frames: [caps] });
     expect(filled.promptCapabilities).toEqual({ image: true, audio: false, embeddedContext: true, steering: false });
     expect(filled.activity).toHaveLength(0);
-    expect(filled.sessionAssigned).toBe(false);
-    const assigned: AcpFrame = { session_id: "s", seq: 2, event: { AcpSessionAssigned: { acp_session_id: "acp-1" } } };
-    expect(reducer(empty(), { kind: "handshake", frames: [caps, assigned] }).sessionAssigned).toBe(true);
   });
 });
 
@@ -590,8 +717,8 @@ describe("a diagnosed startup cause", () => {
       [null, null, null, false],
     ],
     [
-      "the Agent starting clears it",
-      [gone(1), frame(2, { AcpSessionAssigned: { acp_session_id: "a" } })],
+      "a current ready projection clears it",
+      [gone(1), currentControlSnapshot(empty(), { ready: true }, 2)],
       [null, null, null, false],
     ],
     [
@@ -632,19 +759,19 @@ describe("a restart of a start in progress", () => {
   const stop = (seq: number, reason = "user_stopped") => frame(seq, { Stopped: { reason } });
   // Acknowledges a restart requested before any of these frames.
   const restarted: Action = { kind: "restart_started", epoch: 0 };
-  const assigned = (seq: number) => frame(seq, { AcpSessionAssigned: { acp_session_id: "acp-2" } });
+  const ready = (seq: number): Action => currentControlSnapshot(empty(), { ready: true }, seq);
   it.each<[string, Action[], boolean, boolean]>([
     ["its stop applied first doesn't read as a stopped Worker", [stop(1), restarted], false, true],
     ["its stop applied after doesn't either", [restarted, stop(1)], false, true],
     [
-      "a real Stop after the replacement is assigned latches again",
-      [stop(1), restarted, assigned(2), stop(3)],
+      "a real Stop after the replacement's current receipt latches again",
+      [stop(1), restarted, ready(2), stop(3)],
       true,
       false,
     ],
     [
-      "an acknowledgement landing after the assignment doesn't re-arm it",
-      [stop(1), assigned(2), restarted, stop(3)],
+      "an acknowledgement landing after the current receipt doesn't re-arm it",
+      [stop(1), ready(2), restarted, stop(3)],
       true,
       false,
     ],
@@ -672,13 +799,76 @@ describe("a restart of a start in progress", () => {
     expect([state.workerStopped, state.restartInFlight]).toEqual([workerStopped, restartInFlight]);
   });
 
+  it("respects a pending Native constructor until the current receipt retires it", () => {
+    const retry = run(empty(), { kind: "restart_started", epoch: 0, retriedError: "boom" });
+    const pending = currentControlSnapshot(retry, { ready: false, wakeEligible: true }, 2);
+    pending.state.establishment_revision = Array<number>(32).fill(1);
+    const stopRetry: Action = { kind: "retry_stopped", epoch: 0 };
+    const live = reducer(retry, pending);
+    expect(reducer(live, stopRetry)).toBe(live);
+    expect(reducer(reducer(retry, stopRetry), pending).workerStopped).toBe(false);
+    const retired = currentControlSnapshot(live, { ready: false, wakeEligible: false }, 3);
+    retired.state.establishment_revision = null;
+    const stopped = reducer(reducer(live, retired), stopRetry);
+    expect([stopped.workerStopped, stopped.restartInFlight]).toEqual([true, false]);
+  });
+
+  it("restores Retry from a current pending receipt while keeping stale acknowledgement epochs fenced", () => {
+    const retry = run(empty(), { kind: "restart_started", epoch: 0, retriedError: "boom" });
+    const stopped = reducer(retry, { kind: "retry_stopped", epoch: 0 });
+    const restore: Action = { kind: "retry_pending_restore", epoch: 1, retriedError: "boom" };
+    expect(reducer(stopped, restore)).toBe(stopped);
+    const pending = currentControlSnapshot(stopped, { ready: false, wakeEligible: true }, 2);
+    pending.state.establishment_revision = Array<number>(32).fill(1);
+    const live = reducer(stopped, pending);
+    const restored = reducer(live, restore);
+    expect([restored.restartInFlight, restored.retriedError, restored.restartEpoch, restored.workerStopped]).toEqual([
+      true,
+      "boom",
+      1,
+      false,
+    ]);
+    expect(reducer(restored, restarted)).toBe(restored);
+    expect(reducer(restored, { kind: "restart_failed", epoch: 0, message: "late" })).toBe(restored);
+    expect(reducer(restored, { kind: "retry_stopped", epoch: 1 })).toBe(restored);
+    const available = reducer(restored, ready(3));
+    expect(reducer(available, restore)).toBe(available);
+  });
+
+  it("retires a durable startup Retry and ignores stale acknowledgements", () => {
+    const retry = run(empty(), { kind: "restart_started", epoch: 0, retriedError: "boom" }, stop(1));
+    expect(reducer(retry, { kind: "retry_stopped", epoch: 1 })).toBe(retry);
+    const stopped = reducer(retry, { kind: "retry_stopped", epoch: 0 });
+    expect([stopped.workerStopped, stopped.restartInFlight, stopped.retriedError, stopped.restartEpoch]).toEqual([
+      true,
+      false,
+      null,
+      1,
+    ]);
+    // The durable row retires local Retry, never creates a native write or wake receipt.
+    expect(stopped.nativeSnapshotSeq).toBe(retry.nativeSnapshotSeq);
+    expect(stopped.promptWakeEligible).toBe(retry.promptWakeEligible);
+    expect(stopped.establishmentRevision).toBe(retry.establishmentRevision);
+    expect(reducer(stopped, restarted)).toBe(stopped);
+    expect(reducer(stopped, { kind: "restart_failed", epoch: 0, message: "late" })).toBe(stopped);
+    const laterError = reducer(stopped, frame(2, { AgentStartupError: { message: "new failure" } }));
+    expect(reducer(laterError, { kind: "restart_failed", epoch: 0, message: "late" })).toBe(laterError);
+    const next = reducer(stopped, { kind: "restart_started", epoch: 1, retriedError: "new failure" });
+    expect(reducer(next, { kind: "retry_stopped", epoch: 0 })).toBe(next);
+    expect(reducer(next, { kind: "restart_failed", epoch: 0, message: "late" })).toBe(next);
+    const live = reducer(next, ready(2));
+    expect(reducer(live, { kind: "retry_stopped", epoch: 1 })).toBe(live);
+    expect([live.workerStopped, live.restartInFlight]).toEqual([false, false]);
+    const ordinary = reducer(empty(), restarted);
+    expect(reducer(ordinary, { kind: "retry_stopped", epoch: 0 })).toBe(ordinary);
+  });
+
   const failed: Action = { kind: "restart_failed", epoch: 0, message: "Server returned 500." };
   it.each<[string, Action[], string | null, boolean]>([
     ["a failure after its stop keeps the stop and names the reason", [stop(1), failed], "Server returned 500.", true],
-    ["a failure after the restart already ended is ignored", [stop(1), assigned(2), failed], null, false],
-    ["the replacement's assignment clears it", [stop(1), failed, assigned(2)], null, false],
+    ["a failure after the restart already ended is ignored", [stop(1), ready(2), failed], null, false],
+    ["the replacement's current receipt clears it", [stop(1), failed, ready(2)], null, false],
     ["the next restart clears it", [stop(1), failed, restarted], null, false],
-    ["sending again clears it", [stop(1), failed, { kind: "user_prompt", text: "hi" }], null, true],
   ])("%s", (_label, actions, restartFailure, workerStopped) => {
     const state = run(empty(), ...actions);
     expect([state.restartFailure, state.workerStopped]).toEqual([restartFailure, workerStopped]);
@@ -693,7 +883,12 @@ describe("integration lost", () => {
   const lost = (seq: number) => frame(seq, { IntegrationLost: { reason: { kind: "proxy_exited" } } });
   it.each<[string, Action[], boolean]>([
     ["the event sets it without a startup error", [lost(1)], true],
-    ["the Agent starting clears it", [lost(1), frame(2, { AcpSessionAssigned: { acp_session_id: "a" } })], false],
+    ["historical assignment keeps it", [lost(1), frame(2, { AcpSessionAssigned: { acp_session_id: "a" } })], true],
+    [
+      "Agent switch clears it",
+      [lost(1), frame(2, { AgentSwitched: { from: "claude", to: "codex", reason: "manual" } })],
+      false,
+    ],
     [
       "a new turn keeps it, as the daemon does",
       [lost(1), frame(2, { UserPromptSent: { text: "hi", prompt_id: "p" } })],
@@ -703,6 +898,17 @@ describe("integration lost", () => {
     const state = run(empty(), ...actions);
     expect(state.integrationLost).toEqual(set ? { kind: "proxy_exited" } : null);
     expect(state.startupError).toBeNull();
+  });
+
+  it("a current diagnostic snapshot clears loss and fences covered loss and switch frames", () => {
+    const prior = run(empty(), lost(1));
+    const recovered = currentControlSnapshot({ ...prior, integrationLost: null }, { ready: true }, 3);
+    expect(run(prior, recovered, lost(2)).integrationLost).toBeNull();
+
+    const latestLoss = currentControlSnapshot(prior, { ready: false }, 3);
+    const switched = frame(2, { AgentSwitched: { from: "claude", to: "codex", reason: "manual" } });
+    expect(run(prior, latestLoss, switched).integrationLost).toEqual({ kind: "proxy_exited" });
+    expect(run(prior, recovered, lost(4)).integrationLost).toEqual({ kind: "proxy_exited" });
   });
 
   it("later notices do not evict the degraded-proxy banner, and a turn keeps it", () => {
@@ -719,6 +925,24 @@ describe("integration lost", () => {
     expect(state.sessionNotices.map((n) => n.title)).toEqual(["Fake features unavailable", "c", "d"]);
     const next = run(state, frame(6, { UserPromptSent: { text: "hi", prompt_id: "p" } }));
     expect(next.sessionNotices.map((n) => n.title)).toEqual(["Fake features unavailable"]);
+  });
+
+  it("only current projection retires the degraded-proxy banner after assignment", () => {
+    const degraded = (seq: number) =>
+      frame(seq, {
+        SessionNotice: {
+          severity: "warning",
+          title: "Fake features unavailable",
+          description: null,
+          key: "proxy-degraded",
+        },
+      });
+    const assigned = frame(2, { AcpSessionAssigned: { acp_session_id: "a" } });
+    const state = run(empty(), degraded(1), assigned);
+    expect(state.sessionNotices.map((n) => n.title)).toEqual(["Fake features unavailable"]);
+    const ready = currentControlSnapshot({ ...state, sessionNotices: [] }, { ready: true }, 3);
+    expect(run(state, ready).sessionNotices).toEqual([]);
+    expect(run(state, ready, degraded(4)).sessionNotices.map((n) => n.title)).toEqual(["Fake features unavailable"]);
   });
 });
 

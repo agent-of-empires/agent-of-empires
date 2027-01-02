@@ -35,15 +35,17 @@ mod suggestions;
 pub(crate) mod suggestions_tests;
 pub(crate) mod system;
 mod telemetry;
+mod voice;
 
 pub(crate) use acp::PaneApprovals;
 pub use acp::{
     acp_attachment, acp_cancel, acp_cancel_subagent, acp_cancel_turn, acp_context_primer,
     acp_disable, acp_enable, acp_files, acp_force_end_turn, acp_prompt, acp_prompt_diff_comments,
     acp_replay, acp_set_config_option, acp_set_mode, acp_task_output, acp_terminal_check,
-    acp_worker_log, agent_install_info, apply_quickstart, get_option_catalog, install_agent,
-    list_acp_agents, list_importable_sessions, resolve_approval, resolve_elicitation, restart_acp,
-    shutdown_acp, spawn_acp, stop_acp_worker, switch_acp_agent, switch_acp_provider,
+    acp_worker_log, agent_install_info, apply_acp_prune, apply_quickstart, get_option_catalog,
+    install_agent, list_acp_agents, list_acp_launches, list_importable_sessions, plan_acp_prune,
+    resolve_approval, resolve_elicitation, restart_acp, shutdown_acp, spawn_acp, stop_acp_worker,
+    switch_acp_agent, switch_acp_provider,
 };
 pub(crate) use acp::{
     admit_startup_error, publish_startup_error_if_current,
@@ -104,16 +106,16 @@ pub use sessions::{
     attach_session_project, cancel_creation, create_session, create_session_entry,
     create_session_progress, creation_outcome, delete_session, delete_session_entry,
     delete_workspace, empty_trash, ensure_container_terminal, ensure_session, ensure_terminal,
-    ensure_tool, force_smart_rename, get_recent_projects, kill_terminal, launch_session_import,
-    list_session_dir, list_sessions, move_session_entry, paste_image, plan_session_import,
-    plan_worktree_cleanup, preview_volume_ignores_globs, read_output, reclaim_session_ownership,
-    recreate_container, remove_session_link, rename_session, resolve_access_request,
-    resolve_plugin_prompt, restart_all_sessions, restart_session, restore_session,
-    review_creation_trust, save_session_file, search_sessions, select_session_diff_base,
-    send_message, serve_session_artifact, session_account_targets, session_diff_file,
-    session_diff_file_raw, session_diff_files, session_file, session_file_raw, session_surfaces,
-    set_resume_target, set_session_diff_base, set_worktree_name, start_session, stop_auxiliary,
-    stop_session, stop_terminal_session, summarize_session, terminal_attach_target,
+    ensure_tool, force_smart_rename, get_recent_projects, get_sessions_summary, kill_terminal,
+    launch_session_import, list_session_dir, list_sessions, move_session_entry, paste_image,
+    plan_session_import, plan_worktree_cleanup, preview_volume_ignores_globs, read_output,
+    reclaim_session_ownership, recreate_container, remove_session_link, rename_session,
+    resolve_access_request, resolve_plugin_prompt, restart_all_sessions, restart_session,
+    restore_session, review_creation_trust, save_session_file, search_sessions,
+    select_session_diff_base, send_message, serve_session_artifact, session_account_targets,
+    session_diff_file, session_diff_file_raw, session_diff_files, session_file, session_file_raw,
+    session_surfaces, set_resume_target, set_session_diff_base, set_worktree_name, start_session,
+    stop_auxiliary, stop_session, stop_terminal_session, summarize_session, terminal_attach_target,
     touch_session_access, trash_session, update_session_archive, update_session_diff_base,
     update_session_group, update_session_hidden, update_session_ignored, update_session_mcp_access,
     update_session_notifications, update_session_pin, update_session_snooze, update_session_unread,
@@ -159,6 +161,10 @@ pub use telemetry::{
     get_telemetry_status, post_telemetry_feature_use, post_telemetry_seen,
     post_telemetry_structured_interaction, reset_telemetry_id, set_telemetry_consent,
     TelemetryMutation,
+};
+pub use voice::{
+    delete_voice, get_voice, get_voice_session, post_voice_end, post_voice_sdp, post_voice_session,
+    put_voice, voice_call_ws,
 };
 
 /// A clone of the live instance with this id.
@@ -299,9 +305,10 @@ pub(crate) fn sandbox_policy_response(error: &anyhow::Error) -> Response {
 pub(crate) fn sandbox_required_response(
     required: &crate::session::config::SandboxRequired,
 ) -> Response {
+    tracing::debug!(target: "http.api", %required, "sandbox policy refused a launch");
     api_error_with_code_header(
         crate::daemon::ApiErrorCode::SandboxRequired,
-        required.to_string(),
+        "This server only runs agents in a sandbox. Create a session with the sandbox enabled.",
     )
 }
 
@@ -374,6 +381,23 @@ pub(crate) fn text_error_with_code_header(
     let mut response = (code.status(), message.into()).into_response();
     insert_code_header(&mut response, code);
     response
+}
+
+pub(crate) fn set_managed_resume_cause(
+    response: &mut axum::response::Response,
+    cause: crate::daemon::ManagedResumeCause,
+) {
+    use axum::http::HeaderValue;
+    response.headers_mut().insert(
+        crate::daemon::MANAGED_RESUME_CAUSE_HEADER,
+        HeaderValue::from_static(cause.as_str()),
+    );
+    if let crate::daemon::ManagedResumeCause::UnsupportedManagedArguments(Some(selector)) = cause {
+        response.headers_mut().insert(
+            crate::daemon::MANAGED_RESUME_ARGUMENT_HEADER,
+            HeaderValue::from_static(selector),
+        );
+    }
 }
 
 fn insert_code_header(response: &mut axum::response::Response, code: crate::daemon::ApiErrorCode) {
@@ -917,6 +941,17 @@ mod tests {
             ],
         ),
         (
+            "voice.rs",
+            include_str!("voice.rs"),
+            &[
+                "delete_voice",
+                "post_voice_end",
+                "post_voice_sdp",
+                "post_voice_session",
+                "put_voice",
+            ],
+        ),
+        (
             "groups.rs",
             include_str!("groups.rs"),
             &[
@@ -948,6 +983,11 @@ mod tests {
             "acp/install.rs",
             include_str!("acp/install.rs"),
             &["install_agent"],
+        ),
+        (
+            "acp/prune.rs",
+            include_str!("acp/prune.rs"),
+            &["apply_acp_prune"],
         ),
     ];
 
@@ -984,6 +1024,12 @@ mod tests {
             "/api/sessions/worktree-cleanup/plan",
             "api::plan_worktree_cleanup",
             "Preview reads Session rows and checkouts; read-only Daemons cannot issue an applicable plan.",
+        ),
+        (
+            "POST",
+            "/api/acp/prune/plan",
+            "api::plan_acp_prune",
+            "Preview counts events and reads file sizes; the cleanup it tries is rolled back.",
         ),
         (
             "POST",
@@ -2067,6 +2113,7 @@ mod tests {
             ("PATCH", "/api/sessions/missing/queue/p1"),
             ("POST", "/api/sessions/missing/acp/approvals/n1"),
             ("POST", "/api/sessions/missing/acp/elicitations/n1"),
+            ("POST", "/api/acp/prune/apply"),
         ];
         // Body-less writes sharing those routes, which already refuse in the handler.
         const BODYLESS: &[(&str, &str)] = &[
@@ -2173,6 +2220,7 @@ mod tests {
         // Read-only Ensure answers the existing agent target, and prepare mutates nothing.
         for (path, body) in [
             ("/api/sessions/missing/ensure", "{}"),
+            ("/api/acp/prune/plan", r#"{"before_ms":0}"#),
             (
                 "/api/suggestions/prepare",
                 r#"{"provider_id":"p","id":"i"}"#,
@@ -2622,10 +2670,10 @@ mod tests {
                 // The stops close once the work has returned or its unreached pause is cleared.
                 while tasks.stops.recv().await.is_some() {}
                 if let Some(op) = tasks.op.as_mut() {
-                    let _ = op.await;
+                    _ = op.await;
                 }
                 if let Some(rename) = tasks.rename.as_mut() {
-                    let _ = rename.await;
+                    _ = rename.await;
                 }
             };
             tokio::time::timeout_at(deadline(), settled).await.is_ok()

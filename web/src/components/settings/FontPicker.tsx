@@ -67,7 +67,7 @@ export function FontPicker({ value, onChange }: FontPickerProps) {
         )}
       </select>
       {missing && (
-        <p className="text-[13px] md:text-body text-status-warning mt-1" data-testid="font-missing">
+        <p className="text-[13px] md:text-body text-status-warning-text mt-1" data-testid="font-missing">
           {missing} isn't installed on this device, so this device uses {DEFAULT_TERMINAL_FONT_NAME}.
         </p>
       )}

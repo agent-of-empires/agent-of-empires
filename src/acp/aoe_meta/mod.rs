@@ -59,7 +59,7 @@ pub struct ProxyHello {
     pub plugin_id: String,
     #[schemars(range(min = 2, max = 2))]
     pub protocol_version: u32,
-    #[schemars(range(min = 3, max = 4))]
+    #[schemars(range(min = 3, max = 5))]
     pub primitive_schema_version: u32,
     /// The primitives the proxy owns for this connection: core skips its own
     /// agent-specific parsing for each. Empty hands every one to core.
@@ -481,7 +481,7 @@ pub struct OptionPreview {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Envelope {
-    #[schemars(range(min = 3, max = 4))]
+    #[schemars(range(min = 3, max = 5))]
     pub v: u32,
     #[schemars(length(min = 1))]
     pub key: String,
@@ -517,6 +517,10 @@ pub struct Envelope {
     pub rate_limit: Option<RateLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_error: Option<TurnError>,
+    /// Read on the frame that completes a tool call: its output was withheld from the
+    /// client, so the content is a placeholder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_redacted: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -589,6 +593,7 @@ impl Envelope {
             monitor,
             rate_limit,
             turn_error,
+            output_redacted: _,
         } = self;
         [
             (parent_tool_call.is_some(), Primitive::ParentToolCall),
@@ -638,6 +643,9 @@ impl Envelope {
             return Err(EnvelopeError::Malformed(
                 "rate_limit and turn_error need v 4".into(),
             ));
+        }
+        if self.v < 5 && self.output_redacted.is_some() {
+            return Err(EnvelopeError::Malformed("output_redacted needs v 5".into()));
         }
         if let Some(task) = &self.background_task {
             validate_run("background_task", &task.id, task.state, task.ttl_ms)?;
@@ -779,15 +787,15 @@ pub struct Contract {
 pub fn schema_json() -> String {
     let mut schema =
         serde_json::to_value(schemars::schema_for!(Contract)).expect("schema serializes");
-    split_v3(&mut schema);
+    split_versions(&mut schema);
     let mut out = serde_json::to_string_pretty(&schema).expect("schema serializes");
     out.push('\n');
     out
 }
 
 /// Matches `Envelope::validate`: a v3 `tool_presentation` has no `role` and no limits,
-/// and a v3 frame has no `rate_limit` or `turn_error`.
-fn split_v3(schema: &mut serde_json::Value) {
+/// a v3 frame has no `rate_limit` or `turn_error`, and only v5 has `output_redacted`.
+fn split_versions(schema: &mut serde_json::Value) {
     let defs = &mut schema["$defs"];
     let mut v3 = defs["ToolPresentation"].clone();
     let props = v3["properties"]
@@ -813,6 +821,10 @@ fn split_v3(schema: &mut serde_json::Value) {
         "tool_presentation": v3, "rate_limit": absent.clone(), "turn_error": absent
     }});
     envelope["else"] = serde_json::json!({"properties": {"tool_presentation": v4}});
+    envelope["allOf"] = serde_json::json!([{
+        "if": {"properties": {"v": {"maximum": 4}}},
+        "then": {"properties": {"output_redacted": {"type": "null"}}}
+    }]);
 }
 
 #[cfg(test)]
@@ -1110,7 +1122,7 @@ mod tests {
     fn published_schema_is_current() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../assets/aoe-meta-v4.schema.json"
+            "/../assets/aoe-meta-v5.schema.json"
         );
         let on_disk = std::fs::read_to_string(path).expect("schema file present");
         assert_eq!(on_disk, schema_json(), "run `cargo xtask gen-meta-schema`");

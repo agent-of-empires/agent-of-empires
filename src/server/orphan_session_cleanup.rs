@@ -641,7 +641,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let root = tempfile::tempdir().unwrap();
         let mut row = orphan("working", &root.path().join("missing"));
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         let id = row.id.clone();
         let state =
             super::super::test_support::build_native_test_app_state(vec![row.clone()]).await;
@@ -683,7 +683,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let root = tempfile::tempdir().unwrap();
         let mut row = orphan("current title", &root.path().join("missing"));
-        row.view = crate::session::View::Terminal;
+        row.runtime = crate::session::View::Terminal;
         let state =
             super::super::test_support::build_native_test_app_state(vec![row.clone()]).await;
         let empty = crate::tmux::LiveSessionSnapshot::from_parts(Some(Vec::new()), None);
@@ -754,7 +754,12 @@ mod tests {
         }
         state
             .acp_event_store
-            .record(&row.id, 1, &crate::acp::Event::SessionCleared)
+            .record(
+                &row.id,
+                1,
+                &crate::acp::Event::SessionCleared,
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
             .unwrap();
         assert!(matches!(
             retained_resources(&state, &empty, &row),

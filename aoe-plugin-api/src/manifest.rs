@@ -1587,12 +1587,22 @@ fn validate_agent_profile(
         );
         if lines_ok && gate_ok {
             if let Err(field) = banner.matcher() {
+                let invalid = banner
+                    .gate
+                    .iter()
+                    .chain(&banner.lines)
+                    .find_map(|pattern| Some((pattern, regex::Regex::new(pattern).err()?)));
+                let problem = match invalid {
+                    Some((pattern, error)) => {
+                        let error = error.to_string();
+                        let reason = error.lines().last().unwrap_or_default();
+                        format!("has an invalid pattern `{pattern}`: {reason}")
+                    }
+                    None => "must compile within 1 MiB".to_string(),
+                };
                 check(
                     false,
-                    format!(
-                        "agent_integrations[{i}].profile.startup_banner.{field} must compile \
-                         within 1 MiB"
-                    ),
+                    format!("agent_integrations[{i}].profile.startup_banner.{field} {problem}"),
                 );
             }
         }
@@ -2295,6 +2305,7 @@ fn validate_agent_sandbox_mounts(
 fn validate_agent_declaration(
     i: usize,
     integration: &crate::agent_integration::AgentIntegrationContribution,
+    api_version: u32,
     status_integration: bool,
     worker_runtime: bool,
     check: &mut impl FnMut(bool, String),
@@ -2374,8 +2385,19 @@ fn validate_agent_declaration(
         for (j, alias) in launch.aliases.iter().enumerate() {
             check(!alias.is_empty() && alias.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_') && alias != &integration.tool && !launch.aliases[..j].contains(alias), format!("agent_integrations[{i}].launch.aliases[{j}] must be a unique lowercase agent id"));
         }
+        if let Some(flag) = &launch.oneshot_flag {
+            let ends_with_dash = flag.starts_with('-');
+            // Some CLIs spell one-shot mode as a subcommand, such as `opencode run`.
+            let bare_subcommand = declaration_word_ok(flag) && !ends_with_dash;
+            check(
+                declaration_flag_ok(flag)
+                    || (bare_subcommand && api_version >= 76),
+                format!(
+                    "agent_integrations[{i}].launch.oneshot_flag must be one shell-safe flag, or from api_version 76 a bare subcommand"
+                ),
+            );
+        }
         for (field, flag) in [
-            ("oneshot_flag", &launch.oneshot_flag),
             ("model_flag", &launch.model_flag),
             ("session_name_flag", &launch.session_name_flag),
         ] {
@@ -2400,17 +2422,38 @@ fn validate_agent_declaration(
                     .all(declaration_word_ok);
             check(valid, format!("agent_integrations[{i}].launch.instruction_flag must contain one whole shell-safe placeholder"));
         }
-        if let Some(yolo) = &launch.yolo {
-            let valid = match yolo {
+        fn yolo_valid(yolo: &AgentYoloDeclaration, nested: bool) -> bool {
+            match yolo {
                 AgentYoloDeclaration::Flag { flag } => declaration_flag_ok(flag),
                 AgentYoloDeclaration::Always => true,
                 AgentYoloDeclaration::Env { key, value } => {
                     declaration_env_name_ok(key) && declaration_value_ok(value)
                 }
-            };
+                AgentYoloDeclaration::EitherGeneration {
+                    legacy_help_flag,
+                    legacy,
+                    current,
+                } => {
+                    !nested
+                        && !matches!(**legacy, AgentYoloDeclaration::EitherGeneration { .. })
+                        && !matches!(**current, AgentYoloDeclaration::EitherGeneration { .. })
+                        && legacy_help_flag.as_deref().is_none_or(declaration_flag_ok)
+                        && yolo_valid(legacy, true)
+                        && yolo_valid(current, true)
+                }
+            }
+        }
+        if let Some(yolo) = &launch.yolo {
             check(
-                valid,
+                yolo_valid(yolo, false),
                 format!("agent_integrations[{i}].launch.yolo is invalid"),
+            );
+            check(
+                api_version >= 76
+                    || !matches!(yolo, AgentYoloDeclaration::EitherGeneration { .. }),
+                format!(
+                    "agent_integrations[{i}].launch.yolo either_generation requires api_version >= 76"
+                ),
             );
         }
         for (key, value) in &launch.container_env {
@@ -2673,7 +2716,7 @@ impl PluginManifest {
         let mut out = String::with_capacity(7 + digest.len() * 2);
         out.push_str("sha256:");
         for byte in digest {
-            let _ = write!(out, "{byte:02x}");
+            write!(out, "{byte:02x}").expect("writing hex to a String cannot fail");
         }
         out
     }
@@ -3069,6 +3112,7 @@ impl PluginManifest {
             validate_agent_declaration(
                 i,
                 integration,
+                self.api_version,
                 status_integration,
                 worker_runtime,
                 &mut check,
@@ -3491,6 +3535,41 @@ impl PluginManifest {
                             }),
                         format!(
                             "agent_integrations[{i}].launch.managed_argv lists a selector, resume or fork flag as a switch or value option"
+                        ),
+                    );
+                }
+                if let Some(turns) = &launch.startup_turns {
+                    check(
+                        self.api_version >= 75,
+                        format!(
+                            "agent_integrations[{i}].launch.startup_turns requires api_version >= 75"
+                        ),
+                    );
+                    for (field, list) in [
+                        ("value_options", &turns.value_options),
+                        ("optional_value_options", &turns.optional_value_options),
+                        ("switches", &turns.switches),
+                    ] {
+                        check(
+                            managed_list_ok(list.iter(), managed_option_ok),
+                            format!(
+                                "agent_integrations[{i}].launch.startup_turns.{field} must hold at most 64 distinct entries of at most 64 bytes, each [A-Za-z0-9][-A-Za-z0-9_]* (options start with - or --)"
+                            ),
+                        );
+                    }
+                    let lists = [
+                        &turns.value_options,
+                        &turns.optional_value_options,
+                        &turns.switches,
+                    ];
+                    check(
+                        (0..lists.len()).all(|left| {
+                            (left + 1..lists.len()).all(|right| {
+                                !lists[left].iter().any(|flag| lists[right].contains(flag))
+                            })
+                        }),
+                        format!(
+                            "agent_integrations[{i}].launch.startup_turns declares an option in more than one list"
                         ),
                     );
                 }

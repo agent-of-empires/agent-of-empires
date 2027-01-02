@@ -148,7 +148,7 @@ export function PluginDetailModal({ source, title, fallback, installCommand, onC
         <p className="mb-3 text-meta text-text-secondary">Manifest api_version: {manifest.api_version}</p>
       )}
       {detail?.manifest_error && (
-        <p className="mb-3 text-[11px] md:text-meta text-status-warning">Manifest: {detail.manifest_error}</p>
+        <p className="mb-3 text-[11px] md:text-meta text-status-warning-text">Manifest: {detail.manifest_error}</p>
       )}
 
       {isGithub && (

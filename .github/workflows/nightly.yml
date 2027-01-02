@@ -229,6 +229,9 @@ jobs:
         timeout-minutes: 8
         with:
           node-version: '22'
+      - name: Install ACP shim deps
+        working-directory: acp-worker/test-shim
+        run: npm ci
       - name: Install runtime test prerequisites
         run: sudo apt-get update && sudo apt-get install -y tmux bubblewrap iproute2 apparmor
       - name: Enable isolated namespace tests

@@ -1,13 +1,16 @@
 import { createServer } from "node:http";
-import { readFileSync } from "node:fs";
+import { readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
-import { seedSessionViaAoeAdd } from "../helpers/aoeServe";
-import { test, expect, type ServeHandle } from "../helpers/liveTest";
+import { DatabaseSync } from "node:sqlite";
+import { appDirFor, resolveAoeBinary, seedSessionViaAoeAdd } from "../helpers/aoeServe";
+import { test, recordedTest, expect, type ServeHandle } from "../helpers/liveTest";
 import {
   HOLD,
   chunk,
-  enableStructuredViewAndWait,
+  spawnAcpAgentAndWait,
   endTurn,
+  openSession,
+  openStructuredView,
   postAcp,
   releaseTurn,
   replayFrames,
@@ -100,6 +103,51 @@ async function waitForIdle(serve: ServeHandle, sessionId: string, promptId: stri
     .toBe(true);
 }
 
+test("restoring a missing project lets Start retry the same conversation choice", async ({ spawnServe }) => {
+  const { serve, sessionId } = await startAcpSession(spawnServe, {
+    title: "Retry after missing project",
+    fakeAcpScript: script(endTurn(chunk("project restored"))),
+  });
+  const establishmentCalls = () =>
+    Array.from(
+      readFileSync(join(serve.home, "fake-acp.log"), "utf8").matchAll(
+        /\bhandleRequest method=(session\/(?:new|load))\b/g,
+      ),
+      (match) => match[1],
+    );
+  const stopped = await fetch(`${serve.baseUrl}/api/sessions/${sessionId}/acp`, { method: "DELETE" });
+  expect(stopped.status, await stopped.text()).toBe(204);
+  expect(establishmentCalls()).toEqual(["session/new"]);
+  const project = join(serve.home, "project");
+  const parked = `${project}-parked`;
+  renameSync(project, parked);
+  try {
+    const failed = await postAcp(serve.baseUrl, sessionId, "/spawn", {});
+    const reason = await failed.text();
+    expect(failed.status, reason).toBe(500);
+    expect(reason).toContain(project);
+    expect(establishmentCalls()).toEqual(["session/new"]);
+  } finally {
+    renameSync(parked, project);
+  }
+
+  await waitForReplayContains(serve.baseUrl, sessionId, "project path no longer exists");
+  const failedFrontier = (await replayFrames(serve.baseUrl, sessionId)).reduce<number>((cursor, frame) => {
+    const seq = (frame as { seq?: number } | null)?.seq;
+    return typeof seq === "number" ? Math.max(cursor, seq) : cursor;
+  }, 0);
+  const retried = await postAcp(serve.baseUrl, sessionId, "/spawn", {});
+  expect(retried.status, await retried.text()).toBe(200);
+  await waitForAcpReady(serve.baseUrl, sessionId, 30_000, serve.home, failedFrontier);
+  const api = driver(serve, sessionId);
+  expect((await api.prompt({ prompt_id: "after-restore", text: "start after restoring the project" })).status).toBe(
+    202,
+  );
+  await waitForReplayContains(serve.baseUrl, sessionId, "project restored");
+  expect(establishmentCalls()).toEqual(["session/new", "session/load"]);
+  expect(agentPrompts(serve)).toEqual(["start after restoring the project"]);
+});
+
 test("a lost prompt reply leaves one busy queue row and the drained ID cannot come back", async ({ spawnServe }) => {
   const { serve, sessionId } = await startAcpSession(spawnServe, {
     title: "idempotent-busy",
@@ -129,14 +177,75 @@ test("a lost prompt reply leaves one busy queue row and the drained ID cannot co
   expect(agentPrompts(serve)).toEqual(["start busy turn", "edited before replay", witness.text]);
 });
 
+recordedTest(
+  "an expired queue attachment explains the rejection and lets the next prompt run",
+  async ({ page, spawnServe }, testInfo) => {
+    const { serve, sessionId } = await startAcpSession(spawnServe, {
+      title: "Expired attachment",
+      fakeAcpScript: {
+        ...script(endTurn(chunk("First task is running."), HOLD), endTurn(chunk("The next task completed."))),
+        promptCapabilities: { image: true },
+      },
+    });
+    const first = "Start the first task";
+    const expired = "Summarize the attached image";
+    const next = "Continue with the next task";
+    await openStructuredView(page, serve, sessionId, first);
+    await expect(page.getByText("First task is running.", { exact: true })).toBeVisible();
+
+    const result = await postAcp(serve.baseUrl, sessionId, "/prompt", {
+      prompt_id: "expires",
+      text: expired,
+      attachments: [
+        {
+          kind: "image",
+          mime_type: "image/png",
+          name: "reference.png",
+          data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        },
+      ],
+    });
+    expect(result.status).toBe(202);
+    const queued = (await result.json()) as { disposition: string; queued_id: string };
+    expect(queued).toMatchObject({ disposition: "queued", queued_id: expect.any(String) });
+    const api = driver(serve, sessionId);
+    expect((await api.enqueue("next", next)).status).toBe(200);
+    expect(await api.queue()).toMatchObject([{ text: expired }, { text: next }]);
+    await expect(page.getByText(next, { exact: true })).toBeVisible();
+
+    // Simulate retention expiry of just this blob, without waiting for its TTL.
+    const appDir = appDirFor(serve.home, serve.env.XDG_CONFIG_HOME!, resolveAoeBinary());
+    const db = new DatabaseSync(join(appDir, "acp_events.db"));
+    try {
+      db.exec("PRAGMA busy_timeout = 3000");
+      const removed = db.prepare("DELETE FROM acp_pending_attachments WHERE session_id = ? AND ref_id = ?");
+      expect(removed.run(sessionId, queued.queued_id).changes).toBe(1);
+    } finally {
+      db.close();
+    }
+
+    releaseTurn(serve);
+    const reason = page.getByText("Attachments expired. Attach the files again to resend this prompt.");
+    await expect(reason).toBeVisible();
+    await expect(page.getByRole("button", { name: "Retry rejected prompt" })).toHaveCount(0);
+    await expect(page.getByText("The next task completed.", { exact: true })).toBeVisible();
+    await expect.poll(api.queue).toEqual([]);
+    expect(agentPrompts(serve)).toEqual([first, next]);
+    await page.reload();
+    await expect(reason).toBeVisible();
+
+    const capture = testInfo.outputPath("expired-queue-attachment.png");
+    await page.screenshot({ path: capture, animations: "disabled" });
+    await testInfo.attach("expired-queue-attachment", { path: capture, contentType: "image/png" });
+    await page.getByRole("button", { name: "Dismiss rejected prompt" }).click();
+    await expect(reason).toHaveCount(0);
+  },
+);
+
 test("a lost direct reply and a Daemon restart still produce one Agent turn per ID", async ({ spawnServe }) => {
   const { serve, sessionId } = await startAcpSession(spawnServe, {
     title: "idempotent-direct",
     fakeAcpScript: script(endTurn(chunk("first completed"))),
-    seedFn: async (env) => {
-      await seedSessionViaAoeAdd({ title: "idempotent-direct" })(env);
-      await seedSessionViaAoeAdd({ title: "idempotent-other-session" })(env);
-    },
   });
   const api = driver(serve, sessionId);
   const body = { prompt_id: "direct", text: "send once directly" };
@@ -162,8 +271,9 @@ test("a lost direct reply and a Daemon restart still produce one Agent turn per 
   expect(await (await api.prompt(fresh)).json()).toMatchObject({ disposition: "sent" });
   await waitForIdle(serve, sessionId, fresh.prompt_id);
   expect(agentPrompts(serve)).toEqual([body.text, witness.text, body.text]);
+  seedSessionViaAoeAdd({ title: "idempotent-other-session", structuredView: true, subdir: "other" })(serve);
   const otherId = await sessionIdByTitle(serve.baseUrl, "idempotent-other-session");
-  await enableStructuredViewAndWait(serve.baseUrl, otherId, 20_000, serve.home);
+  await spawnAcpAgentAndWait(serve.baseUrl, otherId, 20_000, serve.home);
   const other = { ...body, text: "same ID in another session" };
   expect((await driver(serve, otherId).prompt(other)).status).toBe(202);
   await waitForIdle(serve, otherId, other.prompt_id);
@@ -233,60 +343,128 @@ test("a steered ID runs once and Send now can still consume an edited row", asyn
 });
 
 for (const fault of ["malformed", "conflicting", "exit"]) {
-  test(`an uncertain reset keeps follow-ups queued after restart (${fault})`, async ({ spawnServe }) => {
-    const { serve, sessionId } = await startAcpSession(spawnServe, {
-      title: "unconfirmed-reset-with-follow-up",
-      tool: "claude",
-      fakeAcpScript: script(endTurn(chunk("held before reset"), HOLD)),
-      extraEnv: { FAKE_ACP_RESET_REPLY: fault },
-    });
-    const api = driver(serve, sessionId);
-    expect((await api.prompt({ prompt_id: "start", text: "start" })).status).toBe(202);
-    await waitForReplayContains(serve.baseUrl, sessionId, "held before reset");
-    const reset = { prompt_id: "reset", text: "/clear" };
-    expect((await api.enqueue(reset.prompt_id, reset.text)).status).toBe(200);
-    expect((await api.enqueue("after", "after the reset")).status).toBe(200);
-    releaseTurn(serve);
-    await expect
-      .poll(async () => (await (await api.prompt(reset)).json()).outcome, { timeout: 8_000 })
-      .toBe("delivery_unknown");
-    const sendNow = { prompt_id: "after", queued_prompt_id: "after", text: "after the reset" };
-    const blocked = await api.prompt(sendNow);
-    expect(blocked.status).toBe(409);
-    expect(await blocked.text()).toMatch(/remove/i);
-    const edit = await api.edit("reset", "replacement text");
-    expect(edit.status).toBe(409);
-    expect(await edit.text()).toMatch(/remove/i);
-    expect(await api.queue()).toMatchObject([
-      { id: "reset", text: "/clear" },
-      { id: "after", text: "after the reset" },
-    ]);
+  const scenario = fault === "exit" ? recordedTest : test;
+  scenario(
+    `an uncertain reset keeps follow-ups queued after restart (${fault})`,
+    async ({ page, spawnServe }, info) => {
+      const { serve, sessionId } = await startAcpSession(spawnServe, {
+        title: "unconfirmed-reset-with-follow-up",
+        tool: "claude",
+        fakeAcpScript: script(endTurn(chunk("held before reset"), HOLD)),
+        extraEnv: { FAKE_ACP_RESET_REPLY: fault },
+      });
+      const api = driver(serve, sessionId);
+      if (fault === "exit") await openStructuredView(page, serve, sessionId);
+      expect((await api.prompt({ prompt_id: "start", text: "start" })).status).toBe(202);
+      await waitForReplayContains(serve.baseUrl, sessionId, "held before reset");
+      const reset = { prompt_id: "reset", text: "/clear" };
+      expect((await api.enqueue(reset.prompt_id, reset.text)).status).toBe(200);
+      expect((await api.enqueue("after", "after the reset")).status).toBe(200);
+      releaseTurn(serve);
+      await expect
+        .poll(async () => (await (await api.prompt(reset)).json()).outcome, { timeout: 8_000 })
+        .toBe("delivery_unknown");
+      const sendNow = { prompt_id: "after", queued_prompt_id: "after", text: "after the reset" };
+      const blocked = await api.prompt(sendNow);
+      expect(blocked.status).toBe(409);
+      expect(await blocked.text()).toMatch(/remove/i);
+      const edit = await api.edit("reset", "replacement text");
+      expect(edit.status).toBe(409);
+      expect(await edit.text()).toMatch(/remove/i);
+      expect(await api.queue()).toMatchObject([
+        { id: "reset", text: "/clear" },
+        { id: "after", text: "after the reset" },
+      ]);
 
-    const expectedPrompts = ["start"];
-    if (fault === "malformed") {
-      // A new, explicit prompt can still use the live worker while the queue is held.
-      const fresh = { prompt_id: "fresh", text: "explicit prompt in the current context" };
-      expect(await (await api.prompt(fresh)).json()).toMatchObject({ disposition: "sent" });
-      await waitForIdle(serve, sessionId, fresh.prompt_id);
-      expectedPrompts.push(fresh.text);
-    }
+      if (fault === "malformed") {
+        // A surviving worker does not prove which conversation the adapter selected.
+        const fresh = await api.prompt({ prompt_id: "fresh", text: "explicit prompt in the current context" });
+        expect(fresh.status).toBe(409);
+        expect(await fresh.text()).toContain("We could not confirm which conversation can receive messages.");
+      }
 
-    await serve.restart();
-    expect(await (await api.prompt(reset)).json()).toMatchObject({
-      disposition: "replayed",
-      outcome: "delivery_unknown",
-    });
-    const reopened = await api.queue();
-    expect(reopened).toMatchObject([{ id: "reset", text: "/clear", held: true }, { id: "after" }]);
-    expect(reopened[1]).not.toHaveProperty("held");
-    expect(agentPrompts(serve)).toEqual(expectedPrompts);
+      await serve.restart();
+      expect(await (await api.prompt(reset)).json()).toMatchObject({
+        disposition: "replayed",
+        outcome: "delivery_unknown",
+      });
+      const reopened = await api.queue();
+      expect(reopened).toMatchObject([{ id: "reset", text: "/clear", held: true }, { id: "after" }]);
+      expect(reopened[1]).not.toHaveProperty("held");
+      expect(agentPrompts(serve)).toEqual(["start"]);
 
-    expect((await api.remove("reset")).status).toBe(204);
-    await waitForIdle(serve, sessionId, sendNow.prompt_id);
-    expect(agentPrompts(serve)).toEqual([...expectedPrompts, sendNow.text]);
-    const log = readFileSync(join(serve.home, "fake-acp.log"), "utf8");
-    // If the runner exited, resuming it may mint a session. The held reset itself is never retried.
-    if (fault !== "exit") expect(log.match(/handleRequest method=session\/new id=/g)).toHaveLength(2);
-    expect(await (await api.enqueue("reset", "/clear")).json()).toEqual({ id: "reset", delivery_unknown: true });
-  });
+      expect((await api.remove("reset")).status).toBe(204);
+      const sentPrompts = async () =>
+        (await replayFrames(serve.baseUrl, sessionId)).flatMap((frame) => {
+          if (!frame || typeof frame !== "object" || !("event" in frame)) return [];
+          const event = frame.event;
+          if (!event || typeof event !== "object" || !("UserPromptSent" in event)) return [];
+          const prompt = event.UserPromptSent;
+          if (!prompt || typeof prompt !== "object" || !("prompt_id" in prompt)) return [undefined];
+          return [prompt.prompt_id];
+        });
+      const sentBefore = await sentPrompts();
+      expect(sentBefore).toContain("start");
+      expect(sentBefore).not.toContain("after");
+
+      // Removing the held prompt retires its ID, not the uncertain native request.
+      const stillBlocked = await api.prompt(sendNow);
+      expect(stillBlocked.status).toBe(409);
+      const remaining = await api.queue();
+      expect(remaining).toMatchObject([{ id: "after", text: "after the reset" }]);
+      expect(remaining[0]).not.toHaveProperty("held");
+      expect(await sentPrompts()).toEqual(sentBefore);
+      expect(await (await api.enqueue("reset", "/clear")).json()).toEqual({ id: "reset", delivery_unknown: true });
+      expect(agentPrompts(serve)).toEqual(["start"]);
+      const log = readFileSync(join(serve.home, "fake-acp.log"), "utf8");
+      expect(log.match(/handleRequest method=session\/new id=/g)).toHaveLength(2);
+      expect(log).not.toMatch(/handleRequest method=session\/load id=/);
+
+      if (fault === "exit") {
+        expect(await stillBlocked.json()).toMatchObject({
+          disposition: "unavailable",
+          unavailability: { source: "native", cause: "stdout_eof" },
+        });
+        await openSession(page, serve, sessionId);
+        const banner = page.getByTestId("native-channel-unavailable");
+        await expect(banner).toContainText("Cannot send messages to the agent");
+        await expect(banner).toContainText(
+          "The connection to the agent was lost. Your saved messages are still available.",
+        );
+        const recovery = page.getByTestId("conversation-recovery-line");
+        await expect(recovery.getByRole("button", { name: "Start fresh" })).toBeEnabled();
+        await recovery.getByRole("button", { name: "Start fresh" }).click();
+        await expect(page.getByRole("dialog")).toContainText("Your saved messages stay visible");
+        await page.getByRole("dialog").getByRole("button", { name: "Cancel" }).click();
+        expect(await api.queue()).toEqual(remaining);
+        expect(agentPrompts(serve)).toEqual(["start"]);
+        await expect(page.getByText("held before reset", { exact: true })).toBeVisible();
+        await expect(page.getByTestId("user-message-send-failure")).toHaveText(
+          "The agent may have started a new conversation. Your saved messages are still available.",
+        );
+        await info.attach("connection-lost-saved-messages", {
+          body: await page.screenshot({ fullPage: true, animations: "disabled" }),
+          contentType: "image/png",
+        });
+        await recovery.getByRole("button", { name: "Start fresh" }).click();
+        const restarted = page.waitForResponse(
+          (response) => response.url().endsWith("/acp/restart") && response.request().method() === "POST",
+        );
+        await page.getByTestId("startup-fresh-confirm").click();
+        const response = await restarted;
+        expect(response.status(), await response.text()).toBe(200);
+        await expect.poll(() => agentPrompts(serve)).toEqual(["start", "after the reset"]);
+      } else if (stillBlocked.headers.get("content-type")?.includes("application/json")) {
+        // The restarted Daemon checks retained runner authority before durable conversation selection.
+        expect(await stillBlocked.json()).toEqual({
+          error: "acp_connection_unavailable",
+          message: "The connection to the agent is unavailable. Your message is still queued.",
+          disposition: "unavailable",
+          unavailability: { source: "runner_record", cause: "ownership_unconfirmed", phase: "establishing" },
+        });
+      } else {
+        expect(await stillBlocked.text()).toContain("We could not confirm which conversation can receive messages.");
+      }
+    },
+  );
 }

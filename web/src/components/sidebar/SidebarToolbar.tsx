@@ -19,6 +19,7 @@ export function SidebarToolbar({
   onNewGroup,
   newGroupDisabled,
   newGroupLocked,
+  onAddProject,
   filterOpen,
   onToggleFilter,
   phoneMenu,
@@ -37,6 +38,7 @@ export function SidebarToolbar({
   onNewGroup: () => void;
   newGroupDisabled: boolean;
   newGroupLocked: boolean;
+  onAddProject?: () => void;
   filterOpen: boolean;
   onToggleFilter: () => void;
   /** The app's ⋯, which a phone's title row carries. */
@@ -86,6 +88,7 @@ export function SidebarToolbar({
             onNewGroup={onNewGroup}
             newGroupDisabled={newGroupDisabled}
             newGroupLocked={newGroupLocked}
+            onAddProject={onAddProject}
             filterOpen={filterOpen}
             onToggleFilter={onToggleFilter}
           />

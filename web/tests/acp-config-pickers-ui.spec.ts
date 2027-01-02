@@ -5,6 +5,13 @@
 import { test, expect } from "./helpers/mockedTest";
 import { mockAcpSession, openStructuredSession, configOptionsUpdated } from "./helpers/acpMock";
 
+test.beforeEach(async ({ page }) => {
+  await page.route(
+    (url) => url.pathname === "/api/sessions/sess-1/acp-default-model",
+    (route) => route.fulfill({ json: { profile: "default", agent_key: "claude", model: null, pinned: false } }),
+  );
+});
+
 function modelOption(current: string) {
   return {
     id: "model",

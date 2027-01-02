@@ -1,9 +1,12 @@
 [package]
 name = "aoe-featured-pins"
-version = "1.31.0"
+version = "1.32.0"
 edition = "2021"
 publish = false
 description = "Pins new featured plugin releases in plugins/featured.toml"
+
+[lints]
+workspace = true
 
 # The release workflow builds this on a small runner, so it must not depend on
 # the agent-of-empires crate.

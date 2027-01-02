@@ -20,7 +20,7 @@ export function MissingAgentNotice({
       data-testid="wizard-agent-missing"
       className="px-4 md:px-3 pt-2 pb-3 text-[13px] md:text-meta text-text-secondary"
     >
-      <p className="text-status-warning">
+      <p className="text-status-warning-text">
         {noneInstalled
           ? `No Agent is installed where aoe runs. Install one first, such as ${agent.display_name}:`
           : `${agent.display_name} isn't installed where aoe runs. Install it first, or pick another Agent.`}

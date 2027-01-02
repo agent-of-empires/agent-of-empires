@@ -374,7 +374,7 @@ export function McpLoginDialog({
           Logged in. Structured sessions restart once idle.
         </p>
         {!phase.verified && (
-          <p className="text-status-warning">
+          <p className="text-status-warning-text">
             The server could not be reached to confirm the login; it was saved anyway.
           </p>
         )}

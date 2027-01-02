@@ -22,6 +22,7 @@ import { DiffCommentsUserCard } from "../diff/comments/DiffCommentsUserCard";
 import { isDiffCommentsCardPayload, parseDiffCommentsSentinel } from "../diff/comments/buildPrompt";
 import {
   type GroupReasoning,
+  MESSAGE_MEDIA_NAME,
   OUTCOME_UNKNOWN,
   SUBAGENT_TASK_NAME,
   TODO_GROUP_NAME,
@@ -37,6 +38,8 @@ import { MessageTime } from "./MessageTime";
 import { AsyncSubagentCard, SubagentCard, ToolGroupCard } from "./GroupToolCards";
 import { TodoGroupCard } from "./TodoCards";
 import { ToolCard } from "./ToolCards";
+import { WithheldReply } from "./ToolCardChrome";
+import { ToolOutputBlockView } from "./ToolOutputMedia";
 
 // True while the parts render inside one shared bubble, so text drops its own.
 const SharedBubbleContext = createContext(false);
@@ -382,11 +385,26 @@ export function AssistantMessage() {
       <MessageTime />
       <div className="text-sm text-text-primary leading-relaxed">
         <MessagePrimitive.Parts
-          components={{ Text: AssistantText, Reasoning: AssistantReasoning, tools: { Override: AssistantToolCall } }}
+          components={{
+            Text: AssistantText,
+            Reasoning: AssistantReasoning,
+            tools: { Override: AssistantToolCall },
+            data: { by_name: { [MESSAGE_MEDIA_NAME]: AssistantMedia } },
+          }}
         />
       </div>
       <MessageCopyMenu />
     </MessagePrimitive.Root>
+  );
+}
+
+function AssistantMedia({ data }: { data: ToolOutputBlock[] }) {
+  return (
+    <div className="my-2 space-y-2">
+      {data.map((block, i) => (
+        <ToolOutputBlockView key={i} block={block} />
+      ))}
+    </div>
   );
 }
 
@@ -495,7 +513,7 @@ function safeStringify(v: unknown): string {
 function toToolItem(part: ToolPart): { tool: ToolCall; result?: ActivityRow; kind: string } {
   const fallbackAt = toolCallTimestamp(part.toolCallId);
   const res = part.result as
-    | { content?: unknown; endedAt?: unknown; stopped?: unknown; output?: ToolOutputBlock[] }
+    | { content?: unknown; endedAt?: unknown; stopped?: unknown; output?: ToolOutputBlock[]; outputRedacted?: boolean }
     | null
     | undefined;
   const tool: ToolCall = {
@@ -522,6 +540,7 @@ function toToolItem(part: ToolPart): { tool: ToolCall; result?: ActivityRow; kin
           toolCallId: part.toolCallId,
           at: typeof res?.endedAt === "string" ? res.endedAt : fallbackAt,
           output: res?.output,
+          outputRedacted: res?.outputRedacted,
         }
       : undefined;
   return { tool, result, kind: part.toolName };
@@ -531,7 +550,13 @@ interface GroupChild {
   toolCallId: string;
   toolName: string;
   argsText: string;
-  result?: { content: string; endedAt?: string; stopped?: boolean; output?: ToolOutputBlock[] };
+  result?: {
+    content: string;
+    endedAt?: string;
+    stopped?: boolean;
+    output?: ToolOutputBlock[];
+    outputRedacted?: boolean;
+  };
   isError?: boolean;
 }
 
@@ -577,7 +602,14 @@ function AssistantSubagent({ argsText }: ToolPart) {
   const { payload, children, parent } = useGroupPayload(argsText);
   if (!parent || !children) return null;
   // An async launch has no inline children; it links to the Background agents panel.
-  if (payload?.async) return <AsyncSubagentCard tool={parent.tool} />;
+  if (payload?.async) {
+    return (
+      <>
+        <AsyncSubagentCard tool={parent.tool} />
+        <WithheldReply result={parent.result} />
+      </>
+    );
+  }
   return <SubagentCard tool={parent.tool} result={parent.result} children={children} />;
 }
 

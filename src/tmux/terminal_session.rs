@@ -309,6 +309,7 @@ impl PairedTerminal {
         );
         let target = format!("={}:", self.name);
         append_session_setup_args(&mut args, &target, &config, default_shell.as_deref());
+        super::theme_background::append_launch_args(&mut args, &target);
         crate::tmux::append_session_kind_args(&mut args, &self.name, self.kind.session_kind());
 
         let output = crate::tmux::run_new_session(crate::tmux::tmux_command().args(&args))?;
@@ -328,7 +329,7 @@ impl PairedTerminal {
             // The pane unlinking the file acknowledges it; tmux `-d` can return first.
             if !file.wait_until_consumed(std::time::Duration::from_secs(5)) {
                 refresh_session_cache();
-                let _ = self.kill();
+                _ = self.kill();
                 bail!(
                     "{} did not consume its protected launch script",
                     self.kind.label()

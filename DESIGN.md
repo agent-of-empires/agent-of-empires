@@ -167,8 +167,9 @@ content. It is denser and quieter than the marketing site.
 - The sidebar reads like Claude Code desktop's: **New session** and **Search**
   rows first, one List options button by the Sessions label, quiet sentence-case
   section labels, inset rounded rows, and the open session as a soft filled
-  pill with brighter text. The header names the open session as
-  `project / title`.
+  pill with brighter text. Space separates its sections, not lines. The header
+  names the open session as `project / title`, and has a search field only on a
+  page without the sidebar.
 - Errors are never toasts. `reportError` puts one red line in the banners' slot
   under the header for 10 visible seconds, over a dialog if one is open; then
   only a red number is left in the header, which opens the list. The slot holds

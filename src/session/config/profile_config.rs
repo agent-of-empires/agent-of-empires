@@ -158,7 +158,7 @@ pub(crate) fn overrides_ignored_keys(overrides: &serde_json::Value) -> Vec<Strin
         return Vec::new();
     };
     let mut ignored = Vec::new();
-    let _ = serde_ignored::deserialize::<_, _, Config>(base, |path| {
+    _ = serde_ignored::deserialize::<_, _, Config>(base, |path| {
         ignored.push(path.to_string());
     });
     ignored
@@ -208,18 +208,30 @@ pub fn profile_has_overrides(config: &ProfileConfig) -> bool {
     config.description.is_some() || !config.overrides.is_empty()
 }
 
-/// Force the config values CityHall client mode depends on when
-/// `AOE_CITYHALL_MODE` is set. These are hidden from the CityHall settings UI,
-/// so pinning them at config-resolution time is the single place they are set:
-/// a high worker ceiling and worktree sessions enabled by default. Idempotent;
-/// a no-op when the flag is unset. See #7. (Worktree path templates are left at
-/// their defaults; sensible CityHall paths are TBD with the container work.)
+/// Enforce the worker ceiling and worktree setting CityHall requires.
 pub fn apply_cityhall_overrides(config: &mut Config) {
+    apply_cityhall_overrides_with(config, |_, _| {});
+}
+
+/// Observe the same assignments for settings provenance, including already-equal values.
+pub(crate) fn apply_cityhall_overrides_with(
+    config: &mut Config,
+    mut applied: impl FnMut(&'static str, serde_json::Value),
+) {
     if std::env::var_os("AOE_CITYHALL_MODE").is_none() {
         return;
     }
-    config.acp.max_concurrent_workers = 50;
-    config.worktree.enabled = true;
+    macro_rules! force {
+        ($section:ident.$field:ident, $value:expr) => {
+            config.$section.$field = $value;
+            applied(
+                concat!(stringify!($section), ".", stringify!($field)),
+                config.$section.$field.into(),
+            );
+        };
+    }
+    force!(acp.max_concurrent_workers, 50);
+    force!(worktree.enabled, true);
 }
 
 #[cfg(test)]
@@ -255,7 +267,7 @@ fn count_call() {
             .is_ok()
     {
         tracing::debug!(
-            target: "session.config",
+            target: "session.config.resolves",
             calls,
             parses = PARSES.load(Ordering::Relaxed),
             "config resolves"

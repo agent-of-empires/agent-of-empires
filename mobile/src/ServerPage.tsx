@@ -106,6 +106,9 @@ export function ServerPage(props: {
   /** What the server's own theme looks like. */
   onLook: (origin: string, look: Look) => void;
   onOpenServers: () => void;
+  onOpenSettings: () => void;
+  /** The page has a row for the settings of the app. */
+  onSettings: (origin: string, has: boolean) => void;
   onSwitch: (origin: string) => void;
   onSpeech: (origin: string, request: SpeechRequest) => Promise<SpeechReply>;
   onSpeechAnswer: (origin: string, id: unknown, answer: unknown) => void;
@@ -291,6 +294,10 @@ export function ServerPage(props: {
             if (!failed.current) onState(origin, { kind: "ready", waiting: message.waiting });
           } else if (message.kind === "open-servers") {
             if (inFront) props.onOpenServers();
+          } else if (message.kind === "open-settings") {
+            if (inFront) props.onOpenSettings();
+          } else if (message.kind === "settings") {
+            props.onSettings(origin, message.has);
           } else if (message.kind === "switcher" || message.kind === "other") props.onShell(origin, message.kind);
           else if (message.kind === "size") {
             if (inFront) sizes?.change(message.by, "page");

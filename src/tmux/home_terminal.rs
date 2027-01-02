@@ -20,7 +20,7 @@ fn lock() -> MutexGuard<'static, ()> {
 }
 
 /// Names the app dir, because Daemons of two app dirs can share one tmux server.
-fn name_prefix() -> Result<String> {
+pub(super) fn name_prefix() -> Result<String> {
     let app_dir = crate::session::get_app_dir()?;
     Ok(format!(
         "{HOME_TERMINAL_PREFIX}{}_",
@@ -64,7 +64,7 @@ pub fn open(index: u32, size: Option<(u16, u16)>, only_if_running: bool) -> Resu
         if !pane_ended(shell.name()) {
             if created {
                 // No Client could name this shell to end it.
-                let _ = shell.kill();
+                _ = shell.kill();
             }
             bail!("tmux did not answer");
         }

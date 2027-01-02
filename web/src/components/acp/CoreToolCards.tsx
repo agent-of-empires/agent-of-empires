@@ -91,7 +91,7 @@ export function ExecuteToolCard({ tool, result }: ToolCardProps) {
               maxLines={20}
               unwrapFence={false}
             />
-          ) : status !== "err" ? (
+          ) : status !== "err" && !result?.outputRedacted ? (
             <PlaceholderLine>{status === "running" ? "Running…" : "(no output)"}</PlaceholderLine>
           ) : null}
         </ToolErrorBody>
@@ -124,7 +124,9 @@ export function ReadToolCard({ tool, result }: ToolCardProps) {
   const { fileRefSession } = useAcpFileRef();
   // An adapter that sends a Read no text leaves the card empty; the session still has the file.
   const fetchFrom =
-    status === "ok" && !content && !result?.output?.length && argPath?.startsWith("/") ? fileRefSession?.id : undefined;
+    status === "ok" && !content && !result?.outputRedacted && !result?.output?.length && argPath?.startsWith("/")
+      ? fileRefSession?.id
+      : undefined;
   const [open, setOpen] = useToolCardExpansion(status);
 
   return (

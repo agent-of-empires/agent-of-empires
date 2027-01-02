@@ -2,8 +2,13 @@ use super::*;
 use std::sync::mpsc;
 
 fn remove_app_file(name: &str) {
-    if let Ok(app) = crate::session::get_app_dir() {
-        let _ = std::fs::remove_file(app.join(name));
+    let app = crate::session::get_app_dir().expect("fixture app dir");
+    if let Err(error) = std::fs::remove_file(app.join(name)) {
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::NotFound,
+            "clear fixture file {name}: {error}"
+        );
     }
 }
 
@@ -805,9 +810,9 @@ impl TestDaemon {
 impl Drop for TestDaemon {
     fn drop(&mut self) {
         if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.child.kill();
+            _ = self.child.kill();
         }
-        let _ = self.child.wait();
+        _ = self.child.wait();
     }
 }
 
@@ -1738,4 +1743,62 @@ fn a_funnel_reset_confirms_only_with_enter() {
         );
         assert!(view.pending.is_none(), "refused={refused}");
     }
+}
+
+#[test]
+fn c_or_a_click_copies_the_link_only_while_its_row_shows() {
+    use crate::tui::dialogs::test_render::{draw, find, text};
+    let link = "https://host.tailnet.ts.net/login#code=BCDF-GHJK";
+    let mut jobs = ServeJobs::default();
+    let (to_clipboard, clipboard) = mpsc::channel();
+    let submitter = jobs.with_handler(move |job, _, _| match job {
+        Job::Copy(label, value) => {
+            to_clipboard.send(value).expect("test reads copied link");
+            JobResult::Copied(label)
+        }
+        _ => JobResult::Failed("only a copy was expected".to_owned()),
+    });
+    let mut view = ServeView::with_state(active_state(ServeMode::Tunnel), submitter);
+    let screen = |view: &ServeView, width, height| {
+        draw(width, height, |frame, theme| {
+            view.render(frame, frame.area(), theme)
+        })
+    };
+    view.device = DeviceStep::Code {
+        code: "BCDF-GHJK".to_owned(),
+        link: link.to_owned(),
+        address: "https://host.tailnet.ts.net".to_owned(),
+    };
+    for width in [110, 40] {
+        let (col, row) = find(&screen(&view, width, 40), "Link: press C to copy");
+        for pressed in [Some('c'), Some('C'), None] {
+            match pressed {
+                Some(c) => assert!(matches!(view.handle_key(key(c)), ServeAction::Continue)),
+                None => assert!(view.handle_click(col + 8, row).is_none()),
+            }
+            wait_for_at(&mut view, Instant::now(), |view| view.copied.is_some());
+            assert_eq!(view.copied.take().map(|(label, _)| label), Some("Link"));
+            assert_eq!(clipboard.try_recv().as_deref(), Ok(link), "{pressed:?}");
+        }
+    }
+
+    view.show_help = true;
+    for (width, height) in [(80, 24), (62, 28), (61, 24)] {
+        let help = text(&screen(&view, width, height));
+        for line in ["Copy the link, while a code", "Press any key to close"] {
+            assert!(help.contains(line), "{help}");
+        }
+    }
+    view.handle_key(key('c'));
+    assert!(!view.show_help && view.pending.is_none());
+
+    view.device = DeviceStep::Asking {
+        id: "one".to_owned(),
+        number: 47,
+        device: "Safari · iOS".to_owned(),
+        ip: "203.0.113.7".to_owned(),
+    };
+    assert!(!text(&screen(&view, 110, 40)).contains("Link: "));
+    view.handle_key(key('c'));
+    assert!(view.pending.is_none());
 }

@@ -82,7 +82,7 @@ impl Drop for SocketLease {
         if std::fs::symlink_metadata(&self.path)
             .is_ok_and(|meta| meta.dev() == self.dev && meta.ino() == self.ino)
         {
-            let _ = std::fs::remove_file(&self.path);
+            _ = std::fs::remove_file(&self.path);
         }
     }
 }

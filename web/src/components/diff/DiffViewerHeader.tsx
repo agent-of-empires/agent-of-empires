@@ -14,12 +14,12 @@ import {
 
 const STATUS: Record<string, [label: string, color: string]> = {
   added: ["Added", "text-status-running"],
-  modified: ["Modified", "text-status-warning"],
+  modified: ["Modified", "text-status-warning-text"],
   deleted: ["Deleted", "text-status-error"],
   renamed: ["Renamed", "text-accent-600"],
   copied: ["Copied", "text-accent-600"],
   untracked: ["Untracked", "text-text-muted"],
-  conflicted: ["Conflicted", "text-status-warning"],
+  conflicted: ["Conflicted", "text-status-warning-text"],
   unchanged: ["Unchanged", "text-text-muted"],
 };
 

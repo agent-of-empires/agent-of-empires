@@ -102,9 +102,18 @@ fn probe_version(
 ) -> std::io::Result<std::process::Output> {
     let mut cmd = Command::new(path);
     cmd.arg("--version").stdin(Stdio::null());
-    crate::process::run_until_cancelled_process_group(&mut cmd, timeout, cancel)?.ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::TimedOut, "node --version timed out")
-    })
+    crate::process::run_until_cancelled_process_group(&mut cmd, timeout, cancel)
+        .and_then(|output| {
+            output.ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "node --version timed out")
+            })
+        })
+        .map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("could not run Node at {}: {error}", path.display()),
+            )
+        })
 }
 
 fn verify_path(path: &Path, source: NodeSource) -> Result<ResolvedNode, NodeError> {
@@ -436,6 +445,22 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn a_node_that_cannot_run_is_named_in_the_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing-node");
+
+        let error = verify_path(&missing, NodeSource::Settings).unwrap_err();
+
+        assert!(
+            error.to_string().contains(&missing.display().to_string()),
+            "{error}"
+        );
+        assert!(
+            matches!(&error, NodeError::Io(source) if source.kind() == std::io::ErrorKind::NotFound)
+        );
     }
 
     #[cfg(unix)]

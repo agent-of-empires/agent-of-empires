@@ -6,7 +6,7 @@ use tracing::warn;
 use crate::acp::mcp_config::{mentions_credential_namespace, warn_dropped};
 use crate::acp::mcp_rewrite::McpCredentialVar;
 use crate::session::mcp::daemon_endpoint::{NoRoute, PluginRoute};
-use crate::session::mcp::mcp_auth::{McpAuthKey, McpAuthKeyId, McpProjectScope};
+use crate::session::mcp::mcp_auth::{login_url, McpAuthKey, McpAuthKeyId, McpProjectScope};
 use crate::session::mcp::mcp_auth_store::McpAuthStore;
 use crate::session::mcp::mcp_model::{McpProvenance, ResolvedMcpServer};
 use crate::session::mcp::plugin_socket as socket;
@@ -95,16 +95,7 @@ impl OAuthLogins {
         server: &ResolvedMcpServer,
         provenance: &McpProvenance,
     ) -> Option<McpAuthKeyId> {
-        let url = match &server.def.transport {
-            ProjectMcpTransport::Http { url, headers }
-                if !headers
-                    .keys()
-                    .any(|name| name.eq_ignore_ascii_case("authorization")) =>
-            {
-                url
-            }
-            _ => return None,
-        };
+        let url = login_url(&server.def).ok()?;
         let project = match provenance {
             McpProvenance::ProjectLocal => Some(self.project.as_ref()?),
             McpProvenance::Plugin { .. }

@@ -100,9 +100,6 @@ impl HomeView {
             sort_restore: None,
             sort_changes: 0,
             repository_order: Vec::new(),
-            observed_workspace_ordering: crate::session::load_workspace_ordering()
-                .map(|ordering| ordering.order)
-                .unwrap_or_default(),
             session_feed_reload_retry_at: None,
             session_feed_failed_cursor: None,
             canonical_metadata_lag: None,
@@ -222,7 +219,8 @@ impl HomeView {
             permission_response_dialog: None,
             agent_question_dialog: None,
             pending_permission_response: None,
-            pending_send_session: None,
+            pending_message: None,
+            operation_retry_drafts: Default::default(),
             pending_send_target: live_send::LiveSendTarget::Agent,
             pending_live_send_target: live_send::LiveSendTarget::Agent,
             pending_native_attachment: None,
@@ -312,6 +310,7 @@ impl HomeView {
             runtime_failure_reason: None,
             offline_attention: crate::tui::dialogs::DaemonAttention::Offline,
             restart_in_flight: std::collections::HashSet::new(),
+            fresh_restart_in_flight: HashMap::new(),
             pending_creation: None,
             structured_transcript_painted: false,
             creating_hook_progress: HashMap::new(),

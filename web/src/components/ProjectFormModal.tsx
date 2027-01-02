@@ -1,4 +1,5 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
+import { useFocusTrap } from "../hooks/useFocusTrap";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import type { AgentInfo, McpAccessChoice, ProjectInfo } from "../lib/types";
 import { createProject, fetchAgents, fetchSettings, projectTarget, updateProject } from "../lib/api";
@@ -117,6 +118,9 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
     if (submitting) return;
     onClose();
   };
+  const dialogRef = useRef<HTMLDivElement>(null);
+  // Closing hands focus back to whatever opened the form.
+  useFocusTrap(() => dialogRef.current, { restoreFocus: true });
 
   const handleSubmit = async () => {
     if (isEdit) {
@@ -189,6 +193,7 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
   return (
     <Dialog
       id="project-form-modal"
+      rootRef={dialogRef}
       title={isEdit ? `Edit project '${initial.name}'` : "Add project"}
       describedBy={false}
       panelClassName="md:w-[32rem] md:max-h-[90vh]"

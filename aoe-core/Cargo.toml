@@ -1,11 +1,14 @@
 [package]
 name = "aoe-core"
-version = "1.31.0"
+version = "1.32.0"
 edition = "2021"
 rust-version = "1.95"
 publish = false
 license = "MIT"
 description = "Session, agent and process code of Agent of Empires"
+
+[lints]
+workspace = true
 
 # Splits the largest compile in two; belongs to the Daemon side (docs/adr/0007).
 # Its files stay in the root's `src/`; `src/core.rs` lists its modules.
@@ -141,7 +144,7 @@ tempfile = "3.14"
 which = "8.0"
 
 # SQLite
-rusqlite = "0.43"
+rusqlite = { version = "0.43", features = ["backup"] }
 
 axum = { version = "0.8", features = ["ws"] }
 # Cross-platform browser launcher: `aoe serve` startup, the plugin host's

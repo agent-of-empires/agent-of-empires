@@ -1,12 +1,13 @@
 // Inline card for a pending ACP URL-mode elicitation. "Open link" opens the URL and sends
 // an explicit `open` (consent, not completion); it never opens by itself.
 
-import { useCallback, useMemo, useRef, useState, type MouseEvent } from "react";
+import { useCallback, useId, useMemo, useRef, useState, type MouseEvent } from "react";
 import { flushSync } from "react-dom";
 import { ExternalLink } from "lucide-react";
 import type { ElicitationResolution, UrlElicitation } from "../../lib/acpTypes";
 import { OFFLINE_TITLE, useServerDown } from "../../lib/connectionState";
 import { openWebTab } from "../../lib/openInNewTab";
+import { isNativeApp } from "../../lib/platform";
 import { useRequestState, type RequestPhase } from "./requestState";
 import {
   PROMPT_CARD,
@@ -42,8 +43,11 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
   const [phase, setPhase] = useRequestState<RequestPhase>(elicitation.nonce, "phase", () => "pending");
   const url = useMemo(() => parseWebUrl(elicitation.url), [elicitation.url]);
   const cardRef = useRef<HTMLDivElement>(null);
+  const instructionId = useId();
   const [opened, setOpened] = useRequestState(elicitation.nonce, "opened", () => false);
   const [blocked, setBlocked] = useState(false);
+  const nativeSameOrigin = !!url && isNativeApp() && url.origin === window.location.origin;
+  const manualConfirmation = nativeSameOrigin || blocked;
   const remote = !LOOPBACK_HOSTS.includes(window.location.hostname);
 
   const run = useCallback(
@@ -91,7 +95,7 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
   return (
     <div
       ref={cardRef}
-      className={`${PROMPT_CARD} border-surface-700/50 bg-surface-850`}
+      className={`${PROMPT_CARD} shrink-0 border-surface-700/50 bg-surface-850`}
       role="alertdialog"
       data-nonce={elicitation.nonce}
       aria-label="Link requested by the agent"
@@ -106,11 +110,12 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
           {elicitation.message}
         </p>
         {url && <p className="break-all text-sm font-medium text-text-primary">{url.host}</p>}
-        {blocked && url && !stale ? (
+        {manualConfirmation && url && !stale ? (
           <a
             href={url.href}
             target="_blank"
             rel="noopener noreferrer"
+            aria-describedby={instructionId}
             className="select-text break-all font-mono text-[12px] md:text-meta text-text-secondary underline"
           >
             {url.href}
@@ -121,10 +126,10 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
           </p>
         )}
         {url?.protocol === "http:" && (
-          <p className="text-xs md:text-meta text-status-warning">This link is not encrypted (http).</p>
+          <p className="text-xs md:text-meta text-status-warning-text">This link is not encrypted (http).</p>
         )}
         {remote && (
-          <p className="text-xs md:text-meta text-status-warning">
+          <p className="text-xs md:text-meta text-status-warning-text">
             This opens in your browser here. If the agent runs on another machine, sign-in that returns to localhost may
             not complete.
           </p>
@@ -140,9 +145,11 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
           Waiting for the session state before the link can open.
         </p>
       )}
-      {blocked && !stale && (
-        <p className="px-3 pb-1 text-meta text-text-secondary">
-          Your browser blocked the popup. Open the link above, then confirm.
+      {manualConfirmation && !stale && (
+        <p id={instructionId} className="px-3 pb-1 text-meta text-text-secondary">
+          {nativeSameOrigin
+            ? "This link opens over the dashboard in the phone app. Open it, then return here to confirm."
+            : "Your browser blocked the popup. Open the link above, then confirm."}
         </p>
       )}
       {offline && <p className={`${PROMPT_ERROR} pb-1`}>{OFFLINE_TITLE}</p>}
@@ -152,9 +159,9 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
           type="button"
           className={`${PROMPT_PRIMARY} flex-1 ${phase === "submitting" ? "opacity-70 cursor-wait" : disabled || !url || stale ? "opacity-60" : ""}`}
           disabled={disabled || !url || stale}
-          onClick={blocked ? confirmOpened : open}
+          onClick={manualConfirmation ? confirmOpened : open}
         >
-          {phase === "submitting" ? "Submitting…" : blocked ? "I opened the link" : "Open link"}
+          {phase === "submitting" ? "Submitting…" : manualConfirmation ? "I opened the link" : "Open link"}
         </button>
         <button
           type="button"

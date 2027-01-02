@@ -19,10 +19,14 @@ import {
 } from "react";
 
 import { type PromptSendOutcome, useAcpSession } from "../../hooks/useAcpSession";
+import type { SessionStopAttempt } from "../../hooks/useSessions";
+import type { RuntimeCursor } from "../../lib/api";
 import { useHistoryWindow } from "../../hooks/useHistoryWindow";
+import { useLatestRef } from "../../hooks/useLatestRef";
 import {
   attachmentWritesSettled,
   clearSentAttachments as clearStoredSentAttachments,
+  clearDraft,
   clearSentDraft,
   exclusiveRestore,
   getDraftAttachments,
@@ -35,7 +39,7 @@ import {
 import { nextRevision, type Revision } from "../../lib/attachmentStore";
 import { MAX_ATTACHMENTS } from "./composerInput";
 import { claimComposer, type ComposerField, composerAcceptingRestore } from "./composerField";
-import { isVisiblyBusy } from "../../lib/acpTypes";
+import { isVisiblyBusy, nativeInputAvailable } from "../../lib/acpTypes";
 import type {
   AcpState,
   ApprovalDecision,
@@ -50,6 +54,7 @@ import { reportInfo } from "../../lib/toastBus";
 import { activityToThreadMessages, clearFoldGeneration } from "./activityMessages";
 import { withOptimisticRows, withoutDismissedLabels, withoutPutBack } from "./optimisticRows";
 import { useCancelEscalation } from "./useCancelEscalation";
+import type { ComposerCompositionControl, CompositionSendResult } from "./useComposerHooks";
 
 type Session = ReturnType<typeof useAcpSession>;
 
@@ -57,6 +62,11 @@ interface Props {
   sessionId: string;
   /** Parks the queue drain while the reconciler resumes the worker. */
   acpWorkerState?: "absent" | "resuming" | "running" | "stopping";
+  sessionStopped?: boolean;
+  sessionGeneration?: number;
+  sessionCursor?: RuntimeCursor;
+  sessionRuntimeEpoch?: string | null;
+  sessionStopAttempt?: SessionStopAttempt;
   /** Snoozed sessions auto-wake on send; archived ones refuse it. */
   archivedAt?: string | null;
   snoozedUntil?: string | null;
@@ -83,13 +93,23 @@ export interface AcpContext {
   resolveApproval: (nonce: string, decision: ApprovalDecision, optionId?: string) => Promise<void>;
   resolveElicitation: (nonce: string, resolution: ElicitationResolution) => Promise<void>;
   sendPrompt: (text: string, attachments?: PromptAttachmentInput[]) => Promise<PromptSendOutcome>;
+  submitComposition: (
+    text: string,
+    attachments?: PromptAttachmentInput[],
+  ) => Promise<PromptSendOutcome | CompositionSendResult>;
   /** This Session's composer field, so a send that comes back unsent refills only its own Session's field. */
   composerFieldRef: RefObject<ComposerField | null>;
   queueClearState: Session["queueClearState"];
   resumeAfterClear: () => void;
+  beginOperationRetry: () => boolean;
+  operationRetryActive: boolean;
+  cancelOperationRetry: () => void;
+  compositionControlRef: React.RefObject<ComposerCompositionControl | null>;
+  attachmentReadGenerationRef: React.RefObject<number>;
   retryRejectedPrompt: (prompt: RejectedPrompt) => Promise<void>;
   /** The composer's Stop, escalating a cancel the Agent ignores. */
   stopTurn: () => void;
+  canForceEndTurn: boolean;
   /** Staged for the next send; owned here so assistant-ui's `onNew` can send them. */
   pendingAttachments: PromptAttachmentInput[];
   setPendingAttachments: React.Dispatch<React.SetStateAction<PromptAttachmentInput[]>>;
@@ -102,7 +122,7 @@ export interface AcpContext {
   /** After this dashboard's restart of a start in progress succeeds. */
   markRestartStarted: (epoch: number, retriedError?: string) => void;
   /** After this dashboard's restart fails once it has stopped the Worker. */
-  markRestartFailed: (epoch: number, message: string) => void;
+  markRestartFailed: (epoch: number, message: string, code?: string) => void;
   dismissCompactionReminder: () => void;
   removeQueuedPrompt: (id: string) => void;
   editQueuedPrompt: Session["editQueuedPrompt"];
@@ -149,6 +169,7 @@ function usePendingAttachments(sessionId: string) {
   // The view remounts per session. Writes wait for the async restore so the empty initial
   // state cannot delete the stored draft.
   const hydratedRef = useRef(false);
+  const restoreGeneration = useRef(0);
   const setPendingAttachments = useCallback(
     (action: SetStateAction<PromptAttachmentInput[]>, sentAt?: Revision) => {
       const next = typeof action === "function" ? action(pendingAttachmentsRef.current) : action;
@@ -164,10 +185,17 @@ function usePendingAttachments(sessionId: string) {
     setState([]);
     if (hydratedRef.current) void clearStoredSentAttachments(sessionId);
   }, [sessionId]);
+  const resetPendingAttachments = useCallback(() => {
+    restoreGeneration.current += 1;
+    hydratedRef.current = true;
+    setPendingAttachments([]);
+  }, [setPendingAttachments]);
   useEffect(() => {
     let cancelled = false;
+    const generation = restoreGeneration.current;
     void exclusiveRestore(sessionId, async () => {
       const stored = await getDraftAttachments(sessionId);
+      if (generation !== restoreGeneration.current) return;
       // A failed read leaves the runtime unhydrated, so a staged attachment cannot overwrite
       // the draft that may still be intact in storage.
       if (stored === null) {
@@ -194,29 +222,113 @@ function usePendingAttachments(sessionId: string) {
       cancelled = true;
     };
   }, [sessionId]);
-  return { pendingAttachments, setPendingAttachments, clearSentAttachments, pendingAttachmentsRef, hydratedRef };
+  return {
+    pendingAttachments,
+    setPendingAttachments,
+    pendingAttachmentsRef,
+    clearSentAttachments,
+    hydratedRef,
+    resetPendingAttachments,
+    attachmentReadGenerationRef: restoreGeneration,
+  };
 }
 
 export function AcpRuntime({
   sessionId,
   acpWorkerState = "running",
+  sessionStopped,
+  sessionGeneration,
+  sessionCursor,
+  sessionRuntimeEpoch,
+  sessionStopAttempt,
   archivedAt = null,
   snoozedUntil = null,
   queuedCount,
   showClearedTurns = false,
   children,
 }: Props) {
-  const acp = useAcpSession(sessionId, acpWorkerState, archivedAt, snoozedUntil, queuedCount);
+  const acp = useAcpSession(
+    sessionId,
+    acpWorkerState,
+    archivedAt,
+    snoozedUntil,
+    queuedCount,
+    sessionStopped,
+    sessionRuntimeEpoch,
+    sessionStopAttempt,
+    sessionGeneration,
+    sessionCursor,
+  );
   const agentProfile = useAgentProfile();
-  const { pendingAttachments, setPendingAttachments, clearSentAttachments, pendingAttachmentsRef, hydratedRef } =
-    usePendingAttachments(sessionId);
-  const onCancel = useCancelEscalation(
+  const {
+    pendingAttachments,
+    setPendingAttachments,
+    pendingAttachmentsRef,
+    clearSentAttachments,
+    hydratedRef,
+    resetPendingAttachments,
+    attachmentReadGenerationRef,
+  } = usePendingAttachments(sessionId);
+  const acpRef = useLatestRef(acp);
+  const operationRetry = useRef<{ sessionId: string; observeExpected: string } | null>(null);
+  const [operationRetryActive, setOperationRetryActive] = useState(false);
+  const compositionControlRef = useRef<ComposerCompositionControl | null>(null);
+  const beginOperationRetry = useCallback(() => {
+    const current = acpRef.current;
+    const recovery = current.state.recovery;
+    if (
+      !compositionControlRef.current ||
+      current.status !== "open" ||
+      !nativeInputAvailable(current.state) ||
+      !recovery?.actions.retry_operation ||
+      !recovery.observe_expected
+    ) {
+      return false;
+    }
+    operationRetry.current = { sessionId, observeExpected: recovery.observe_expected };
+    compositionControlRef.current.reset();
+    resetPendingAttachments();
+    clearDraft(sessionId);
+    setOperationRetryActive(true);
+    return true;
+  }, [acpRef, resetPendingAttachments, sessionId]);
+  const cancelOperationRetry = useCallback(() => {
+    if (!operationRetry.current) return;
+    operationRetry.current = null;
+    compositionControlRef.current?.reset();
+    resetPendingAttachments();
+    clearDraft(sessionId);
+    setOperationRetryActive(false);
+  }, [resetPendingAttachments, sessionId]);
+  const sendComposition = useCallback(
+    async (text: string, attachments?: PromptAttachmentInput[]): Promise<CompositionSendResult> => {
+      const retry = operationRetry.current;
+      if (retry) {
+        if (retry.sessionId !== sessionId) return "retained";
+        const accepted = await acpRef.current.retryOperation(text, attachments, retry.observeExpected);
+        if (!accepted || operationRetry.current !== retry) return "retained";
+        operationRetry.current = null;
+        setOperationRetryActive(false);
+        return "consumed";
+      }
+      return "retained";
+    },
+    [acpRef, sessionId],
+  );
+  const { onCancel: cancelNativeTurn, canForceEndTurn: canForceNativeTurn } = useCancelEscalation(
     sessionId,
     acp.state.promptSeq,
     acp.state.cancelling,
     acp.cancelPrompt,
     acp.forceEndTurn,
   );
+  const hostOnly = acp.state.hostPromptIntent != null && !(acp.state.turnActive && nativeInputAvailable(acp.state));
+  const onCancel = hostOnly
+    ? async () => {
+        await acp.cancelPrompt();
+      }
+    : cancelNativeTurn;
+  const canForceEndTurn = !hostOnly && canForceNativeTurn;
   // Only the recent slice renders, so a long session does not block first paint.
   const { windowedActivity, canLoadEarlier, loadEarlier } = useHistoryWindow(
     sessionId,
@@ -278,7 +390,7 @@ export function AcpRuntime({
       // Not before the text is back in the field, so nothing may wait between here and `load`.
       queueMicrotask(() => settle?.(outcome.kind === "accepted" ? (outcome.edited ?? text) : null));
       if (outcome.kind !== "unsent") return outcome;
-      const owner = composerAcceptingRestore(sessionId, outcome.text);
+      const owner = operationRetry.current ? null : composerAcceptingRestore(sessionId, outcome.text);
       if (owner) {
         if (outcome.rowId) restoreUnsentPrompt(outcome.rowId, outcome.message ?? undefined);
         else if (outcome.message) showSendFailure(outcome.message);
@@ -291,6 +403,11 @@ export function AcpRuntime({
       return outcome;
     },
     [send, restoreUnsentPrompt, markPromptNotSent, keepNotSent, showSendFailure, sessionId],
+  );
+  const submitComposition = useCallback(
+    (text: string, attachments?: PromptAttachmentInput[]) =>
+      operationRetry.current ? sendComposition(text, attachments) : sendPrompt(text, attachments),
+    [sendComposition, sendPrompt],
   );
   // One per message: a later press replaces it.
   const freeWatches = useRef(new Map<string, { check: () => void; stop: () => void }>());
@@ -385,15 +502,31 @@ export function AcpRuntime({
     convertMessage: identityMessage,
     // The idle Enter path: text comes from the message, attachments from our staging.
     onNew: async (msg) => {
-      const text = msg.content
-        .map((c) => (c.type === "text" ? c.text : ""))
-        .join("")
-        .trim();
-      const attachments = [...pendingAttachmentsRef.current];
+      const draftText = msg.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+      const text = draftText.trim();
+      const attachmentSnapshot = pendingAttachmentsRef.current;
+      const attachments = [...attachmentSnapshot];
       if (!text && attachments.length === 0) return;
       const scheduled = getScheduleAttempt(sessionId);
       if (scheduled?.text.trim() === text) {
         composerFieldRef.current?.load(scheduled.text);
+        return;
+      }
+      if (operationRetry.current) {
+        const composition = compositionControlRef.current;
+        if (!composition) return;
+        composition.restoreText(draftText);
+        const ownsComposition = composition.captureOwnership();
+        if (
+          (await sendComposition(text, attachments)) === "retained" ||
+          pendingAttachmentsRef.current !== attachmentSnapshot ||
+          !ownsComposition()
+        ) {
+          return;
+        }
+        composition.reset();
+        clearSentDraft(sessionId);
+        clearSentAttachments();
         return;
       }
       // Clear drafts before awaiting: an unmount mid-send must not rehydrate what was sent.
@@ -419,11 +552,18 @@ export function AcpRuntime({
         resolveApproval: acp.resolveApproval,
         resolveElicitation: acp.resolveElicitation,
         sendPrompt,
+        submitComposition,
         composerFieldRef,
         queueClearState: acp.queueClearState,
         resumeAfterClear: acp.resumeAfterClear,
+        beginOperationRetry,
+        operationRetryActive,
+        cancelOperationRetry,
+        compositionControlRef,
+        attachmentReadGenerationRef,
         retryRejectedPrompt: acp.retryRejectedPrompt,
         stopTurn: () => void onCancel(),
+        canForceEndTurn,
         pendingAttachments,
         setPendingAttachments,
         clearSentAttachments,

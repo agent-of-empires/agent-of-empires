@@ -1,8 +1,11 @@
 [package]
 name = "xtask"
-version = "1.31.0"
+version = "1.32.0"
 edition = "2021"
 publish = false
+
+[lints]
+workspace = true
 
 [dependencies]
 # Only `cli::Cli` is used, and that is feature-independent now that the

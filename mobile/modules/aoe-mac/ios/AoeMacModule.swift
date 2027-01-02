@@ -7,6 +7,20 @@ public class AoeMacModule: Module {
 
     Constant("onMac") { ProcessInfo.processInfo.isiOSAppOnMac }
 
+    // An earlier build has no such view (src/MacCamera.tsx).
+    Constant("hasCamera") { true }
+
+    // The first view here is the one that JavaScript gets without a name.
+    View(MacCameraView.self) {
+      Events("onCameras", "onScanned", "onFailed")
+      Prop("camera") { (view: MacCameraView, id: String?) in view.camera = id }
+    }
+
+    // Nor this one (src/MacPanel.tsx).
+    Constant("hasEscape") { true }
+
+    View(EscapeView.self) { Events("onEscape") }
+
     // macOS shows it in the bar of the app's window.
     AsyncFunction("setWindowTitle") { (title: String) in
       for scene in UIApplication.shared.connectedScenes { scene.title = title }

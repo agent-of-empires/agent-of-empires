@@ -25,12 +25,11 @@ fn split_argv(command: &[u8]) -> Vec<&[u8]> {
         .collect()
 }
 
-/// Index of the `serve` subcommand once the top-level globals are skipped.
-fn serve_subcommand_index(args: &[&[u8]]) -> Option<usize> {
+/// Index of the first non-global argument at or after `index`.
+fn skip_top_level_globals(args: &[&[u8]], mut index: usize) -> Option<usize> {
     // The top-level globals declared on `Cli` in `src/cli/definition.rs`, so a
     // value like `--profile work` is not mistaken for the subcommand.
     // `parser_knows_every_top_level_global` fails if that list changes.
-    let mut index = 1;
     while let Some(arg) = args.get(index) {
         match *arg {
             b"-p" | b"--profile" | b"--daemon-url" => {
@@ -47,11 +46,23 @@ fn serve_subcommand_index(args: &[&[u8]]) -> Option<usize> {
             {
                 index += 1;
             }
-            b"serve" => return Some(index),
-            _ => return None,
+            _ => return Some(index),
         }
     }
     None
+}
+
+/// Index of the `serve` or `daemon start` subcommand once top-level globals are skipped.
+fn serve_subcommand_index(args: &[&[u8]]) -> Option<usize> {
+    let index = skip_top_level_globals(args, 1)?;
+    match *args.get(index)? {
+        b"serve" => Some(index),
+        b"daemon" => {
+            let verb = skip_top_level_globals(args, index + 1)?;
+            (args.get(verb) == Some(&&b"start"[..])).then_some(verb)
+        }
+        _ => None,
+    }
 }
 
 pub fn command_is_aoe_serve(command: &[u8]) -> bool {
@@ -69,8 +80,10 @@ pub fn command_is_aoe_serve(command: &[u8]) -> bool {
 /// Whether `args` is `<any executable> [globals] serve --daemon-child`, the argv
 /// `daemon_child_args` always emits.
 pub fn renamed_daemon_child_argv(args: &[&[u8]]) -> bool {
-    serve_subcommand_index(args)
-        .is_some_and(|index| args.get(index + 1) == Some(&&b"--daemon-child"[..]))
+    serve_subcommand_index(args).is_some_and(|index| {
+        args.get(index) == Some(&&b"serve"[..])
+            && args.get(index + 1) == Some(&&b"--daemon-child"[..])
+    })
 }
 
 /// A renamed release binary (`aoe-darwin-arm64`) has no trustworthy name, so it
@@ -200,6 +213,15 @@ pub enum DaemonStatus {
     Absent,
     Verified(u32),
     Unverified,
+}
+
+impl DaemonStatus {
+    /// True when no other daemon is live: either absent, or a stale `serve.pid`
+    /// matching `self_pid` after PID reuse (e.g. PID 1 in a restarted container)
+    /// while the caller already holds startup locks.
+    pub fn is_absent_or_self(self, self_pid: u32) -> bool {
+        matches!(self, Self::Absent) || matches!(self, Self::Verified(pid) if pid == self_pid)
+    }
 }
 
 pub fn daemon_status() -> DaemonStatus {

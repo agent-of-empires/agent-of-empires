@@ -36,6 +36,8 @@ export type LiveTransportReason = "pipe_owned";
 
 export type LiveOwnerKind = "web" | "tui";
 
+export type RecoveryPasteOutcome = "confirmed" | "refused" | "unconfirmed";
+
 export type LiveServerMessage = { "type": "frame", seq: number, content: string, 
 /**
  * Rows of live screen at the end of `content`; the rest is history.
@@ -88,6 +90,6 @@ mouseSgr: boolean, pane0: LivePane0 | null,
  * the next row (a soft wrap), ascending. Absent when none do, or when the
  * transport cannot tell (a composited split window).
  */
-wrapped?: Array<number>, } | { "type": "size_owner", is_owner: boolean, owner?: LiveOwnerKind, } | { "type": "input_unconfirmed" } | { "type": "clipboard", text: string, } | { "type": "transport", grid: boolean, reason?: LiveTransportReason, };
+wrapped?: Array<number>, } | { "type": "size_owner", is_owner: boolean, owner?: LiveOwnerKind, } | { "type": "input_unconfirmed" } | { "type": "recovery_paste_result", request_id: number, outcome: RecoveryPasteOutcome, } | { "type": "clipboard", text: string, agent_launch_at?: string, } | { "type": "transport", grid: boolean, reason?: LiveTransportReason, agent_launch_at?: string, };
 
-export type LiveClientMessage = { "type": "resize", cols: number, rows: number, } | { "type": "window", lines: number, } | { "type": "cadence", fast: boolean, } | { "type": "claim_if_vacant" } | { "type": "claim" } | { "type": "caps", deflate: boolean, patch: boolean, } | { "type": "resync" } | { "type": "paste", text: string, submit: boolean, };
+export type LiveClientMessage = { "type": "resize", cols: number, rows: number, } | { "type": "window", lines: number, } | { "type": "cadence", fast: boolean, } | { "type": "claim_if_vacant" } | { "type": "claim" } | { "type": "caps", deflate: boolean, patch: boolean, } | { "type": "resync" } | { "type": "paste", text: string, submit: boolean, recovery_expected?: string | null, recovery_request_id?: number | null, };

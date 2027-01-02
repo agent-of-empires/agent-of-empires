@@ -16,6 +16,8 @@ const composer = (page: Page) => page.locator("[data-session-composer]");
 test("a stopped Session says Send starts it, and Send does", async ({ page }) => {
   const mock = await mockAcpSession(page, {
     title: "stopped",
+    nativeAvailable: false,
+    promptWakeEligible: true,
     workerState: "absent",
     acpSessionId: "acp-1",
     sessionFields: { acp_agent: "fake-agent" },
@@ -65,6 +67,7 @@ test("a container that is gone blocks Send and shows no delayed-send line, thoug
 }) => {
   const mock = await mockAcpSession(page, {
     title: "gone",
+    nativeAvailable: false,
     workerState: "absent",
     acpSessionId: "acp-1",
     sessionFields: { is_sandboxed: true, acp_agent: "fake-agent" },
@@ -81,6 +84,9 @@ test("a container that is gone blocks Send and shows no delayed-send line, thoug
 test("a rate-limit park shows no line, though its Worker is gone: Send tries again now", async ({ page }) => {
   const mock = await mockAcpSession(page, {
     title: "parked",
+    nativeAvailable: false,
+    promptWakeEligible: true,
+    reducedState: { rate_limit_park: "armed" },
     workerState: "absent",
     acpSessionId: "acp-1",
     sessionFields: { acp_agent: "fake-agent" },
@@ -99,6 +105,8 @@ test("a running Worker never assigned an Agent session names Send by the wait", 
   const mock = await mockAcpSession(page, {
     title: "new",
     unassigned: true,
+    nativeAvailable: false,
+    promptWakeEligible: true,
     sessionFields: { acp_agent: "fake-agent" },
   });
   await openStructuredSession(page, mock);
@@ -112,6 +120,8 @@ test("with the Daemon unreachable, Send says a failed message is marked, and the
 }) => {
   const mock = await mockAcpSession(page, {
     title: "unreachable",
+    nativeAvailable: false,
+    promptWakeEligible: true,
     workerState: "absent",
     acpSessionId: "acp-1",
     sessionFields: { acp_agent: "fake-agent" },

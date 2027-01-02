@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::{SessionScope, View};
 
 /// Current `AgentProfileWire` shape version. Bump when a field is renamed, removed or retyped.
-pub const WIRE_VERSION: u32 = 2;
+pub const WIRE_VERSION: u32 = 3;
 
 /// `SpecialTitles` as sent to clients.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -45,7 +45,7 @@ pub struct StartupErrorHintWire {
 }
 
 /// The client-facing agent profile, sent on each session as `agent_profile`.
-/// The fullscreen probe declaration, lifecycle and one-shot banner patterns are not part of it.
+/// The lifecycle and one-shot banner patterns are not part of it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct AgentProfileWire {
@@ -76,8 +76,6 @@ pub struct AgentProfileWire {
     pub memory_path_bounded: bool,
     pub mobile_monitor_only: bool,
     pub free_text_options: Option<FreeTextOptionsWire>,
-    /// Result of the profile's fullscreen probe, evaluated by the daemon.
-    pub fullscreen: bool,
     /// Without a reset time, the usage-limit banner quotes the agent's own status.
     pub use_agent_wording: bool,
     pub sign_in: Option<SignInWire>,
@@ -110,7 +108,6 @@ impl Default for AgentProfileWire {
             memory_path_bounded: Default::default(),
             mobile_monitor_only: Default::default(),
             free_text_options: Default::default(),
-            fullscreen: Default::default(),
             use_agent_wording: true,
             sign_in: Default::default(),
             startup_error_hints: Default::default(),
@@ -546,6 +543,37 @@ pub struct WorktreeCleanupPlanBody {
     pub profile: Option<String>,
     pub directory: std::path::PathBuf,
     pub prepare_apply: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PruneHistoryBody {
+    pub before_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneHistoryPlan {
+    pub events: u64,
+    pub sessions: u64,
+    pub store_bytes: u64,
+    pub unused_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PruneHistoryResult {
+    Shrunk,
+    NotShrunk,
+    DeleteFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneHistoryOutcome {
+    pub events: u64,
+    pub sessions: u64,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub result: PruneHistoryResult,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1220,6 +1248,19 @@ pub struct McpLoginAttemptStatus {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpLoginUnusedReason {
+    AuthorizationHeader,
+    UnsupportedTransport,
+    InvalidUrl,
+    UrlChanged,
+    ServerRemoved,
+    ProjectConfigUntrusted,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpLoginSummary {
     pub id: String,
@@ -1229,6 +1270,8 @@ pub struct McpLoginSummary {
     pub resource_origin: String,
     pub needs_login: bool,
     pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unused_reason: Option<McpLoginUnusedReason>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1289,7 +1332,6 @@ pub enum TerminalStartOutcome {
     Started,
     AssociationReplaced {
         prior_session_id: String,
-        after_failed_resume: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume_command: Option<String>,
     },
@@ -1299,6 +1341,8 @@ pub enum TerminalStartOutcome {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RestartSessionBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<crate::SessionRecoveryRequest>,
     pub size: Option<TerminalSize>,
     /// Require a Terminal session in this source profile without moving it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1329,12 +1373,6 @@ pub struct RestartOutcome {
     pub lifecycle_generation: u64,
     pub profile: String,
     pub target: Option<TerminalTarget>,
-    /// A guarded Terminal restart started fresh after a prior failed resume.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prior_session_id: Option<String>,
-    /// The declared command that reopens `prior_session_id` in the agent, when one is declared.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume_command: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1372,9 +1410,6 @@ pub struct RestartAllTarget {
 pub enum RestartAllTargetOutcome {
     Restarted {
         generation: u64,
-        prior_session_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        resume_command: Option<String>,
     },
     Skipped,
     Failed {
@@ -2375,6 +2410,9 @@ pub struct AcpWorkerStart {
 /// No other failover pool account is free.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PoolExhausted {
+    /// No eligible alternative account is configured for this session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_other_account: bool,
     /// The one that is free again first. Absent when that is not known: an
     /// account whose deadline is only an estimate, or whose login failed, has no known reset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2436,12 +2474,10 @@ pub struct PendingApproval {
     /// the pre-#3741 projection.
     #[serde(default)]
     pub choice: bool,
-    /// The decision a pane approval already took while the plugin's report still
-    /// names its prompt (`Allow`, `AllowAlways`, or `Deny`); absent otherwise.
+    /// The pane approval's recorded decision while the report still names the prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted_decision: Option<String>,
-    /// True when only `accepted_decision` may be retried; a retry publishes a fresh
-    /// reply and wakes the pane again.
+    /// Only the recorded decision may be retried.
     #[serde(default, skip_serializing_if = "is_false")]
     pub retry: bool,
 }
@@ -2522,6 +2558,8 @@ pub struct SessionResponse {
     pub idle_dormant_since: Option<String>,
     #[serde(default)]
     pub pane_dead_observed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_launch_at: Option<String>,
     #[serde(default)]
     pub agent_pane: crate::PaneObservation,
     #[serde(default)]
@@ -2547,7 +2585,7 @@ pub struct SessionResponse {
     pub initial_prompt_error: Option<String>,
     /// Machine-readable `initial_prompt_error` cause when one applies:
     /// `agent_folder_not_trusted`, `agent_folder_trust_refused`,
-    /// `agent_bypass_not_accepted`, `input_line_busy` or `agent_blocked`.
+    /// `agent_bypass_not_accepted`, `input_line_busy`, `input_line_unreadable` or `agent_blocked`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt_error_code: Option<String>,
     pub branch: Option<String>,
@@ -2734,6 +2772,9 @@ pub struct SessionResponse {
     /// lifecycle transition. This does not report current start eligibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_resume: Option<ContextResumeAvailability>,
+    /// Ephemeral shared diagnostic and current, source-qualified recovery admission.
+    #[serde(default)]
+    pub recovery: Option<crate::SessionRecovery>,
     /// Live structured view worker lifecycle. `absent` for tmux sessions or
     /// structured view sessions whose worker has not been spawned/attached
     /// yet; `resuming` while the reconciler is mid-spawn or mid-attach;
@@ -2751,6 +2792,10 @@ pub struct SessionResponse {
     /// sidebar badge clears when a resume lands with no tab open (#3514).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<crate::RateLimitInfo>,
+    /// Whether the daemon knows this session's durable quota park state.
+    /// `false` means unknown, not unparked. Omitted when not evaluated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_known: Option<bool>,
     /// Whether `[acp] rate_limit_auto_resume` is on for this session's
     /// profile, so the rate-limit banner can say whether the park ends by
     /// itself. Set by the list handler; omitted by single-session responses,
@@ -2826,9 +2871,8 @@ pub struct SessionResponse {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keeps_context: bool,
     /// The server-side profile of the agent that classifies this session's
-    /// prompts and tool calls: reset and compact aliases, capability gates, card
-    /// aliases and the evaluated fullscreen setting. Clients read it instead of
-    /// mirroring the per-agent tables.
+    /// prompts and tool calls: reset and compact aliases, capability gates and card
+    /// aliases. Clients read it instead of mirroring the per-agent tables.
     #[serde(default)]
     pub agent_profile: AgentProfileWire,
     /// Repos in the multi-repo workspace (empty for single-repo sessions).
@@ -2973,6 +3017,42 @@ pub struct SessionsEnvelope {
     pub incomplete: bool,
 }
 
+/// `GET /api/sessions/{id}/surfaces`: what a Session's runtime can serve each Client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSurfaces {
+    pub runtime: SurfaceRuntime,
+    /// Absent on a worker runtime, whose agent is a piped adapter with no terminal.
+    pub terminal: Option<TerminalSurface>,
+    pub structured: StructuredSurface,
+}
+
+/// Which process owns the agent: a tmux pane or a detached ACP worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceRuntime {
+    Pane,
+    Worker,
+}
+
+/// What the terminal surface carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalSurface {
+    pub keys: bool,
+    pub live_send: String,
+    pub attachment: String,
+}
+
+/// What the structured surface carries. Each capability is `worker` or `plugin` where the
+/// Daemon carries it, `control` for a worker's approvals, and `none` where nothing does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredSurface {
+    pub transcript: String,
+    pub prompt: String,
+    pub plan: String,
+    pub approvals: String,
+    pub keys: bool,
+}
+
 /// The companion extension one active plugin offers a tool, as the Daemon answers it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentExtensionOffer {
@@ -3038,6 +3118,8 @@ pub struct AgentExtensionDecision {
 pub struct ListSessionsQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<SessionScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
 }
 
 #[cfg(test)]

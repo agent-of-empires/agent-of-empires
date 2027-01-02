@@ -60,7 +60,7 @@ mod tests {
 
     /// The table as the early build that predates window keys created it.
     fn write_outdated_database(path: &Path) {
-        let store = EventStore::open(path, 100).unwrap();
+        let store = EventStore::open(path, 100, Default::default()).unwrap();
         store
             .record(
                 "s-1",
@@ -69,6 +69,7 @@ mod tests {
                     reason: "end_turn".into(),
                     initiator: None,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
         drop(store);
@@ -94,7 +95,7 @@ mod tests {
         let path = dir.path().join("acp_events.db");
         write_outdated_database(&path);
 
-        let broken = EventStore::open(&path, 100).unwrap();
+        let broken = EventStore::open(&path, 100, Default::default()).unwrap();
         assert!(
             broken.account_state_checked("/a").is_err(),
             "without the migration every read fails"
@@ -107,8 +108,12 @@ mod tests {
         drop(broken);
 
         migrate_database(&path).unwrap();
-        let store = EventStore::open(&path, 100).unwrap();
-        assert_eq!(store.highest_seq("s-1"), 1, "existing events survive");
+        let store = EventStore::open(&path, 100, Default::default()).unwrap();
+        assert_eq!(
+            store.highest_seq("s-1").unwrap(),
+            1,
+            "existing events survive"
+        );
         assert_eq!(store.account_state_checked("/a").unwrap(), None);
         store.record_account_limit("/a", 10, "usage", 5, false);
         let state = store.account_state_checked("/a").unwrap().unwrap();
@@ -122,13 +127,13 @@ mod tests {
     fn a_current_table_keeps_its_rows_and_a_second_run_changes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("acp_events.db");
-        let store = EventStore::open(&path, 100).unwrap();
+        let store = EventStore::open(&path, 100, Default::default()).unwrap();
         store.record_account_limit("/a", 10, "usage", 5, true);
         drop(store);
 
         migrate_database(&path).unwrap();
         migrate_database(&path).unwrap();
-        let store = EventStore::open(&path, 100).unwrap();
+        let store = EventStore::open(&path, 100, Default::default()).unwrap();
         assert!(store.account_state_checked("/a").unwrap().is_some());
     }
 

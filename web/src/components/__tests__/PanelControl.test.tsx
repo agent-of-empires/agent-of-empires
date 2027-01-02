@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 
 import { PanelControl } from "../PanelControl";
+import { closeOtherContextMenus } from "../../lib/menuBus";
 import { BUILTIN_PANES } from "../../lib/panes";
 
 const descriptorFor = (id: string) => {
@@ -49,5 +50,15 @@ describe("PanelControl", () => {
     fireEvent.click(chevron);
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     expect([screen.queryByRole("menu"), document.activeElement]).toEqual([null, chevron]);
+  });
+
+  it("closes for a context menu that opens, and leaves the focus to it", () => {
+    setup(true);
+    const chevron = screen.getByRole("button", { name: "Panes" });
+    fireEvent.click(chevron);
+    expect(screen.queryByRole("menu")).not.toBeNull();
+    act(() => closeOtherContextMenus());
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).not.toBe(chevron);
   });
 });

@@ -11,7 +11,7 @@ pub struct SandboxDisplay {
 }
 
 /// Convert a ratatui Color to a tmux-compatible hex color string (e.g. "#0f172a").
-fn color_to_tmux(color: Color) -> String {
+pub(super) fn color_to_tmux(color: Color) -> String {
     match color {
         Color::Rgb(r, g, b) => format!("#{:02x}{:02x}{:02x}", r, g, b),
         _ => "default".to_string(),

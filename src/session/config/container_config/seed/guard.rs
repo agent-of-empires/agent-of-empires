@@ -131,7 +131,7 @@ impl Drop for PrivateStage {
         if let Err(error) = self.anchor.remove_contents() {
             tracing::warn!(target: "session.profile", %error, path = %self.path.display(), "Cannot remove private config stage");
         }
-        let _ = fs::remove_dir(&self.path);
+        _ = fs::remove_dir(&self.path);
     }
 }
 

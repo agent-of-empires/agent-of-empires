@@ -1907,7 +1907,7 @@ export function SessionWizard({
         {promptUndeliverable && (
           <p
             data-testid="wizard-prompt-undeliverable"
-            className="px-4 md:px-3 pb-2 text-[11px] md:text-meta text-status-warning"
+            className="px-4 md:px-3 pb-2 text-[11px] md:text-meta text-status-warning-text"
           >
             {selectedAgent?.kind === "custom" ? "A custom agent" : "An agent with a command override"} won't receive
             this prompt; type it in the session once it starts.

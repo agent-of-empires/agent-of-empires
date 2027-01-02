@@ -6,9 +6,6 @@ import { SETTINGS_SEARCH_ROWS, type SettingsSearchRow } from "./settingsSearchRo
 interface HitBase {
   /** Unique among hits; a setting's is its `section.field` key. */
   key: string;
-  tab: TabId;
-  /** The plugin whose page the hit opens. */
-  plugin?: string;
   label: string;
   /** The plain line a hit shows after its location. */
   plain: string;
@@ -19,10 +16,27 @@ interface HitBase {
   searchText: string;
 }
 
+interface PageHit extends HitBase {
+  tab: TabId;
+  /** The plugin whose page the hit opens. */
+  plugin?: string;
+}
+
 export type SettingsSearchHit =
-  | (HitBase & { kind: "page" })
-  | (HitBase & { kind: "row"; anchor: string })
-  | (HitBase & { kind: "setting"; section: string; field: string; advanced: boolean });
+  | (PageHit & { kind: "page" })
+  | (PageHit & { kind: "row"; anchor: string })
+  | (PageHit & { kind: "setting"; section: string; field: string; advanced: boolean });
+
+/** The phone app's own settings, which are no page of this dashboard. */
+export const THIS_APP_HIT = {
+  kind: "app",
+  key: "page:app",
+  label: "This app",
+  plain: "Settings kept in this app.",
+  location: "",
+  keywords: ["theme", "colors", "speech", "dictation", "phone", "privacy", "version"],
+  searchText: "This app",
+} as const satisfies HitBase & { kind: "app" };
 
 /** Builds the hits for the pages in `sidebar`: each page, the hand-written rows and schema fields it renders.
  *  Each plugin has a page of its own. Locations come from `sidebar`, so renaming or regrouping a page there moves

@@ -192,7 +192,7 @@ impl Instance {
             return None;
         }
         let args = crate::session::config::quote_model_value_in_args(&self.extra_args);
-        OmpCliCaptureOptions::parse(&args, &self.declared_options()).ok()
+        OmpCliCaptureOptions::parse(&args, &self.startup_turns().unwrap_or_default()).ok()
     }
 
     /// Instrument the already resolved launch without resolving routing again.
@@ -690,11 +690,11 @@ mod tests {
             .map(|(content, accepted)| (content, accepted, None))
             .chain(failed_writes)
         {
-            let _ = std::fs::remove_file(&plan.launch_marker);
-            let _ = std::fs::remove_file(&launched);
-            let _ = std::fs::remove_file(&write_failure);
+            crate::session::test_support::remove_fixture_file_if_present(&plan.launch_marker);
+            crate::session::test_support::remove_fixture_file_if_present(&launched);
+            crate::session::test_support::remove_fixture_file_if_present(&write_failure);
             std::fs::write(&breadcrumb, content).unwrap();
-            let _ = std::fs::remove_file(&write_trace);
+            crate::session::test_support::remove_fixture_file_if_present(&write_trace);
             let wrapped = wrap_omp_launch(&raw, &plan);
             let mut command = std::process::Command::new("sh");
             command

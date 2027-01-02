@@ -153,6 +153,11 @@ struct RawInputBox {
     /// Matched against the trimmed line; matching lines are skipped above the box.
     #[serde(default)]
     chrome: Vec<String>,
+    /// Optional trailing status suffix, matched with ASCII whitespace removed.
+    /// A match can recover the status from up to four contiguous wrapped rows.
+    status_suffix: Option<String>,
+    /// Optional pattern for the complete footer below a bordered prompt, never above it.
+    status_footer: Option<String>,
 }
 
 /// A compiled matcher: regexes compiled once, substrings pre-lowered.
@@ -664,6 +669,25 @@ impl Manifest {
                         geometry.prompt
                     );
                 }
+                let status_suffix = geometry
+                    .status_suffix
+                    .as_deref()
+                    .map(|p| {
+                        let suffix = compile("status_suffix", &format!("(?:{p})$"))?;
+                        // At end-of-input, zero-width assertions distinguish only
+                        // an empty input or the preceding character's word/newline
+                        // class. Search from the end without discarding that context.
+                        if ["", "a", "é", "!", "\n", "\r"]
+                            .into_iter()
+                            .any(|sample| suffix.find_at(sample, sample.len()).is_some())
+                        {
+                            anyhow::bail!(
+                                "input_box status_suffix {p:?} must not match a zero-width suffix"
+                            );
+                        }
+                        Ok::<_, anyhow::Error>(suffix)
+                    })
+                    .transpose()?;
                 Ok::<_, anyhow::Error>(InputBox {
                     prompt,
                     chrome: geometry
@@ -671,6 +695,12 @@ impl Manifest {
                         .iter()
                         .map(|p| compile("chrome", p))
                         .collect::<anyhow::Result<_>>()?,
+                    status_suffix,
+                    status_footer: geometry
+                        .status_footer
+                        .as_deref()
+                        .map(|p| compile("status_footer", &format!(r"\A(?:{p})\z")))
+                        .transpose()?,
                 })
             })
             .transpose()?;
@@ -879,6 +909,58 @@ not = [{ region = "evidence(secondary)", contains = ["cancel"] }]
         for names in [&[][..], &["primary"][..], &["secondary"][..]] {
             assert!(Manifest::parse(source, names).is_err(), "{names:?}");
         }
+    }
+
+    #[test]
+    fn input_box_status_suffix_is_optional_nonempty_and_anchored() {
+        let source = r#"
+id = "test"
+[input_box]
+prompt = '^>'
+status_suffix = 'PATTERN'
+[[rules]]
+id = "status"
+state = "running"
+region = "last_non_empty_above_prompt_box"
+contains = ["working"]
+"#;
+        for pattern in ["", ".*", "(?:hidden)?", r"\b", r"hidden|\b", r"(?-u:\B)\b"] {
+            let error = Manifest::parse(&source.replace("PATTERN", pattern), &[])
+                .err()
+                .expect("zero-width suffix rejected");
+            assert!(
+                error
+                    .to_string()
+                    .contains("must not match a zero-width suffix"),
+                "{error}"
+            );
+        }
+        let manifest = Manifest::parse(&source.replace("PATTERN", "hidden"), &[]).unwrap();
+        let geometry = manifest.input_box.unwrap();
+        let suffix = geometry.status_suffix.unwrap();
+        assert!(suffix.is_match("workinghidden"));
+        assert!(!suffix.is_match("hiddenworking"));
+        assert!(geometry.status_footer.is_none());
+        let with_footer = source.replace(
+            "status_suffix = 'PATTERN'",
+            "status_suffix = 'hidden'\nstatus_footer = 'mode\\nlist'",
+        );
+        let footer = Manifest::parse(&with_footer, &[])
+            .unwrap()
+            .input_box
+            .unwrap()
+            .status_footer
+            .unwrap();
+        assert!(footer.is_match("mode\nlist"));
+        assert!(!footer.is_match("output\nmode\nlist"));
+        assert!(!footer.is_match("mode\nlist\noutput"));
+        let omitted = source.replace("status_suffix = 'PATTERN'\n", "");
+        assert!(Manifest::parse(&omitted, &[])
+            .unwrap()
+            .input_box
+            .unwrap()
+            .status_suffix
+            .is_none());
     }
 
     #[test]

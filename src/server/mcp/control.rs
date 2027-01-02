@@ -39,6 +39,7 @@ type PromptOutcome = (bool, PromptDelivery, Option<String>, Option<&'static str>
 
 /// The code for a terminal pane whose input box holds a person's draft.
 const INPUT_LINE_BUSY: &str = "input_line_busy";
+const INPUT_LINE_UNREADABLE: &str = "input_line_unreadable";
 
 /// The code for a terminal pane whose agent is showing a dialog of its own.
 const AGENT_BLOCKED: &str = "agent_blocked";
@@ -549,12 +550,13 @@ impl McpServer {
             let page = self
                 .state
                 .acp_event_store
-                .replay_page(&id, since, Some(READ_PAGE));
+                .replay_page(&id, since, Some(READ_PAGE))
+                .map_err(|_| tool_error("internal", "Could not read stored output"))?;
             if params.raw {
                 let events = page
                     .events
                     .iter()
-                    .map(|(seq, event)| json!({"seq": seq, "event": event}))
+                    .map(|stored| json!({"seq": stored.seq, "event": stored.event.as_ref()}))
                     .collect();
                 return Ok(Json(Output {
                     view: View::Structured,
@@ -703,10 +705,12 @@ impl McpServer {
                 refuse_if_ignored: true,
                 origin: crate::daemon::PromptOrigin::Mcp,
             };
-            let submitted = submit_prompt(&self.state, caller, &id, submission)
-                .await
-                .map_err(|e| Box::new(prompt_refusal(&id, e)))?;
-            return Ok(send_outcome(submitted));
+            let submitted = match submit_prompt(&self.state, caller, &id, submission).await {
+                Ok(submitted) => submitted,
+                Err(error) => return Err(Box::new(prompt_refusal(&id, error).await)),
+            };
+            return send_outcome(submitted)
+                .map_err(|unavailability| Box::new(native_unavailable(unavailability)));
         }
         let Some(message) = terminal_text(message) else {
             return Err(Box::new(tool_error(
@@ -735,6 +739,7 @@ impl McpServer {
             SendPane {
                 checked: Some(checked_pane),
                 draft_wait: std::time::Duration::ZERO,
+                recovery_expected: None,
             },
         )
         .await
@@ -807,7 +812,7 @@ impl McpServer {
             .await
             .iter()
             .find(|i| i.id == id)
-            .map(|i| i.view)
+            .map(|i| i.runtime)
     }
 
     /// A create's prompt for the Structured session an omitted view opened: submitted now that
@@ -835,11 +840,17 @@ impl McpServer {
                 PromptDispatch::Sent | PromptDispatch::Steered => {
                     (true, PromptDelivery::Sent, None, None)
                 }
+                PromptDispatch::Unavailable { .. } => (
+                    false,
+                    PromptDelivery::Failed,
+                    Some(NATIVE_UNAVAILABLE_MESSAGE.to_owned()),
+                    Some("native_unavailable"),
+                ),
             },
             Ok(PromptSubmitted::Replayed(_)) => unreachable!("MCP sends have no submission id"),
             // The create stands; the caller can `send` the prompt to the session it made.
             Err(error) => {
-                let refused = prompt_refusal(id, error);
+                let refused = prompt_refusal(id, error).await;
                 let message = refused
                     .structured_content
                     .as_ref()
@@ -898,6 +909,11 @@ impl McpServer {
                 )),
                 None,
             ),
+            PaneReadiness::InputUnreadable => (
+                false, PromptDelivery::NotReady,
+                Some(crate::tmux::InputLine::UNREADABLE_MESSAGE.to_string()),
+                Some(INPUT_LINE_UNREADABLE),
+            ),
             PaneReadiness::Drafted => (
                 false,
                 PromptDelivery::NotReady,
@@ -925,6 +941,7 @@ impl McpServer {
                 SendPane {
                     checked: checked_pane,
                     draft_wait: std::time::Duration::ZERO,
+                    recovery_expected: None,
                 },
             )
             .await
@@ -945,6 +962,7 @@ impl McpServer {
                     other => {
                         let code = match other {
                             SendKeysError::InputLineBusy => Some(INPUT_LINE_BUSY),
+                            SendKeysError::InputLineUnreadable => Some(INPUT_LINE_UNREADABLE),
                             SendKeysError::AgentBlocked => Some(AGENT_BLOCKED),
                             SendKeysError::FirstRunDialog(blocker) => Some(blocker.code().as_str()),
                             _ => None,
@@ -965,8 +983,9 @@ impl McpServer {
     /// Why `send` refuses a terminal session's pane, read once, without waiting: its status rules
     /// detect a dialog or question waiting on a person, its screen matches a blocked marker its
     /// plugin integration declares, or its input box holds a person's draft.
-    /// A check that fails to run counts as waiting, as does, for an agent with a status manifest,
-    /// a pane that can't be captured. `send` is explicit, so an agent without one
+    /// A failed check or an unreadable pane with status rules but no input-line rule counts
+    /// as waiting. A failed input capture with an input-line rule reports `input_line_unreadable`.
+    /// An agent without a status manifest
     /// (`NoPromptRule`) is not refused. A session with no pane to check is refused as not
     /// running, so `send` never types into a pane that appeared after the check. Otherwise
     /// answers the pane it checked, for the send.
@@ -987,10 +1006,15 @@ impl McpServer {
                 terminal_refusal(id, SendKeysError::NotFound).await,
             ));
         };
-        let (readiness, pane) = tokio::task::spawn_blocking(move || pane_readiness(&instance))
+        let (readiness, pane, _) = tokio::task::spawn_blocking(move || pane_readiness(&instance))
             .await
-            .unwrap_or((PaneReadiness::Unreadable, None));
+            .unwrap_or((
+                PaneReadiness::Unreadable,
+                None,
+                crate::tmux::InputLine::Unknown,
+            ));
         match readiness {
+            PaneReadiness::InputUnreadable => Err(Box::new(tool_error(INPUT_LINE_UNREADABLE, crate::tmux::InputLine::UNREADABLE_MESSAGE))),
             PaneReadiness::Drafted => Err(Box::new(tool_error(
                 INPUT_LINE_BUSY,
                 crate::tmux::InputLine::BUSY_MESSAGE,
@@ -1099,6 +1123,8 @@ enum PaneReadiness {
     DeclaredBlock,
     /// The input box holds text a person typed and has not sent.
     Drafted,
+    /// A declared input-line rule could not read the box.
+    InputUnreadable,
     /// Neither yet: still starting, working, idle by a rule that does not see the prompt box, or
     /// the pane could not be captured.
     NotYet,
@@ -1118,6 +1144,7 @@ async fn wait_for_input_prompt(
     id: &str,
 ) -> (PaneReadiness, Option<CheckedSendPane>) {
     let deadline = tokio::time::Instant::now() + PROMPT_READY_TIMEOUT;
+    let mut wait = PromptWait::default();
     loop {
         let instance = state
             .instances
@@ -1129,32 +1156,68 @@ async fn wait_for_input_prompt(
         let Some(instance) = instance else {
             return (PaneReadiness::Gone, None);
         };
-        let checked = tokio::task::spawn_blocking(move || pane_readiness(&instance))
-            .await
-            .unwrap_or((PaneReadiness::NotYet, None));
-        let settled = !matches!(checked.0, PaneReadiness::NotYet | PaneReadiness::Unreadable);
-        if settled || tokio::time::Instant::now() >= deadline {
-            return checked;
+        let (readiness, pane, line) =
+            tokio::task::spawn_blocking(move || pane_readiness(&instance))
+                .await
+                .unwrap_or((PaneReadiness::NotYet, None, crate::tmux::InputLine::Unknown));
+        if let Some(result) = wait.poll(readiness, line, tokio::time::Instant::now() >= deadline) {
+            return (result, pane);
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+/// A prompt rule can match a box whose text cannot be classified. After a failed
+/// capture, only a prompt with an empty input line on that same read is safe.
+#[derive(Default)]
+struct PromptWait {
+    require_empty: bool,
+}
+
+impl PromptWait {
+    fn poll(
+        &mut self,
+        readiness: PaneReadiness,
+        line: crate::tmux::InputLine,
+        expired: bool,
+    ) -> Option<PaneReadiness> {
+        use PaneReadiness::*;
+        match readiness {
+            InputUnreadable => self.require_empty = true,
+            NotYet | Unreadable => {}
+            AtPrompt
+                if self.require_empty && (line != crate::tmux::InputLine::Empty || expired) => {}
+            _ => return Some(readiness),
+        }
+        expired.then_some(if self.require_empty {
+            InputUnreadable
+        } else {
+            readiness
+        })
     }
 }
 
 /// One fresh capture of the agent's pane, decided by its detection manifest, as `aoe session
 /// show` reads it, and the pane it read, so the send types into that one. A stopped session is
 /// `Gone` before any capture, whose failure would read as `Unreadable`.
-fn pane_readiness(instance: &Instance) -> (PaneReadiness, Option<CheckedSendPane>) {
+fn pane_readiness(
+    instance: &Instance,
+) -> (
+    PaneReadiness,
+    Option<CheckedSendPane>,
+    crate::tmux::InputLine,
+) {
     if matches!(
         instance.status,
         Status::Error | Status::Stopped | Status::Deleting
     ) {
-        return (PaneReadiness::Gone, None);
+        return (PaneReadiness::Gone, None, crate::tmux::InputLine::Unknown);
     }
     let Ok(session) = instance.tmux_session() else {
-        return (PaneReadiness::Gone, None);
+        return (PaneReadiness::Gone, None, crate::tmux::InputLine::Unknown);
     };
     if !session.exists() || session.is_pane_dead() {
-        return (PaneReadiness::Gone, None);
+        return (PaneReadiness::Gone, None, crate::tmux::InputLine::Unknown);
     }
     let pane = session
         .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())
@@ -1168,12 +1231,24 @@ fn readiness_in(
     instance: &Instance,
     session: &crate::tmux::Session,
     pane: Option<String>,
-) -> (PaneReadiness, Option<CheckedSendPane>) {
+) -> (
+    PaneReadiness,
+    Option<CheckedSendPane>,
+    crate::tmux::InputLine,
+) {
     let Some(pane) = pane else {
-        return (PaneReadiness::Unreadable, None);
+        return (
+            PaneReadiness::Unreadable,
+            None,
+            crate::tmux::InputLine::Unknown,
+        );
     };
     let Ok(receipt) = CheckedSendPane::capture(instance, session, &pane) else {
-        return (PaneReadiness::Unreadable, None);
+        return (
+            PaneReadiness::Unreadable,
+            None,
+            crate::tmux::InputLine::Unknown,
+        );
     };
     let (detected, input_line, screen) =
         instance.detect_pane_and_input_line_now(&instance.source_profile, session, &pane);
@@ -1181,12 +1256,12 @@ fn readiness_in(
         TerminalPromptBlocker::declared(&instance.blocked_markers(), screen).is_some()
     });
     let readiness = match detected {
-        Some(detected) => readiness_of(Some(detected), input_line, declared),
+        Some(detected) => readiness_of(Some(detected), input_line, declared, screen.is_some()),
         None => readiness_without_detector(instance, screen.as_deref(), input_line, declared),
     };
     #[cfg(test)]
     crate::tmux::test_helpers::after_input_check(&pane);
-    (readiness, Some(receipt))
+    (readiness, Some(receipt), input_line)
 }
 
 /// Readiness when no detection plan existed for the session, using configured
@@ -1208,13 +1283,18 @@ fn readiness_without_detector(
         );
         crate::tmux::status_rules::matched_rule(&instance.source_profile, &rules_tool, screen)
     }) == Some(crate::session::Status::Waiting);
+    if matched_waiting_rule {
+        return PaneReadiness::Waiting;
+    }
+    if input_line == crate::tmux::InputLine::Unreadable {
+        return PaneReadiness::InputUnreadable;
+    }
     match crate::tmux::no_detector_verdict(
         &instance.source_profile,
         &instance.tool,
         &instance.detect_as,
         screen,
     ) {
-        crate::tmux::NoDetectorVerdict::Waiting if matched_waiting_rule => PaneReadiness::Waiting,
         crate::tmux::NoDetectorVerdict::Waiting => PaneReadiness::OmpUnreadable,
         crate::tmux::NoDetectorVerdict::Allowed if input_line == crate::tmux::InputLine::Draft => {
             PaneReadiness::Drafted
@@ -1238,6 +1318,7 @@ fn refuses_send(readiness: PaneReadiness) -> bool {
             | PaneReadiness::DeclaredBlock
             | PaneReadiness::Drafted
             | PaneReadiness::Unreadable
+            | PaneReadiness::InputUnreadable
     )
 }
 
@@ -1249,9 +1330,16 @@ fn readiness_of(
     detected: Option<(Option<Status>, &str)>,
     input_line: crate::tmux::InputLine,
     declared_block: bool,
+    screen_read: bool,
 ) -> PaneReadiness {
     if declared_block {
         return PaneReadiness::DeclaredBlock;
+    }
+    // A readable retry can prove a dialog even if it cannot prove an empty box.
+    if input_line == crate::tmux::InputLine::Unreadable
+        && !(screen_read && matches!(detected, Some((Some(Status::Waiting), _))))
+    {
+        return PaneReadiness::InputUnreadable;
     }
     match detected {
         None => PaneReadiness::NoPromptRule,
@@ -1274,13 +1362,11 @@ pub(super) fn transcript_page(
     state: &crate::server::AppState,
     id: &str,
     since: u64,
-) -> (String, u64, bool) {
-    rendered_page(
-        state
-            .acp_event_store
-            .replay_page(id, since, Some(READ_PAGE)),
-        since,
-    )
+) -> anyhow::Result<(String, u64, bool)> {
+    let page = state
+        .acp_event_store
+        .replay_page(id, since, Some(READ_PAGE))?;
+    Ok(rendered_page(page, since))
 }
 
 fn rendered_page(page: crate::acp::event_store::ReplayPage, since: u64) -> (String, u64, bool) {
@@ -1303,9 +1389,17 @@ struct TextPage {
     cut: bool,
 }
 
-fn text_page(events: &[(u64, crate::acp::state::Event)], since: u64) -> TextPage {
+fn text_page(events: &[crate::acp::event_store::StoredEvent], since: u64) -> TextPage {
     use crate::session::conversation_summary::render_transcript_delta;
-    let render = |n: usize| render_transcript_delta(&events[..n], since).0;
+    let render = |n: usize| {
+        render_transcript_delta(
+            events[..n]
+                .iter()
+                .map(|stored| (stored.seq, stored.event.as_ref())),
+            since,
+        )
+        .0
+    };
     let whole = render(events.len());
     if whole.len() <= TEXT_PAGE_BYTES {
         return TextPage {
@@ -1328,7 +1422,7 @@ fn text_page(events: &[(u64, crate::acp::state::Event)], since: u64) -> TextPage
     let n = fits.max(1);
     TextPage {
         text: render(n),
-        last_seq: Some(events[n - 1].0),
+        last_seq: Some(events[n - 1].seq),
         cut: n < events.len(),
     }
 }
@@ -1384,7 +1478,9 @@ fn refusal(status: StatusCode, body: &[u8]) -> CallToolResult {
     }
 }
 
-fn send_outcome(submitted: PromptSubmitted) -> SendOutcome {
+fn send_outcome(
+    submitted: PromptSubmitted,
+) -> Result<SendOutcome, crate::acp::state::AcpConnectionUnavailability> {
     let PromptSubmitted::Accepted {
         dispatch,
         queued_id,
@@ -1396,6 +1492,9 @@ fn send_outcome(submitted: PromptSubmitted) -> SendOutcome {
     let (disposition, reason) = match dispatch {
         PromptDispatch::Sent => (Disposition::Sent, None),
         PromptDispatch::Steered => (Disposition::Steered, None),
+        PromptDispatch::Unavailable { unavailability } => {
+            return Err(unavailability);
+        }
         PromptDispatch::Queued { reason } => (
             Disposition::Queued,
             serde_json::to_value(reason)
@@ -1403,22 +1502,44 @@ fn send_outcome(submitted: PromptSubmitted) -> SendOutcome {
                 .and_then(|v| v.as_str().map(str::to_string)),
         ),
     };
-    SendOutcome {
+    Ok(SendOutcome {
         disposition,
         reason,
         queued_id,
         seq,
         parent_session_id: None,
-    }
+    })
 }
 
-fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
+const NATIVE_UNAVAILABLE_MESSAGE: &str =
+    "Native input is unavailable; read_output before resending";
+
+fn native_unavailable(
+    unavailability: crate::acp::state::AcpConnectionUnavailability,
+) -> CallToolResult {
+    CallToolResult::structured_error(json!({
+        "code": "native_unavailable",
+        "message": NATIVE_UNAVAILABLE_MESSAGE,
+        "unavailability": unavailability,
+    }))
+}
+
+async fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
     match error {
+        PromptSubmitError::AdmissionRefused(response) => {
+            let status = response.status();
+            match axum::body::to_bytes(response.into_body(), usize::MAX).await {
+                Ok(bytes) => refusal(status, &bytes),
+                Err(error) => tool_error("internal", error.to_string()),
+            }
+        }
         PromptSubmitError::SessionNotFound
         | PromptSubmitError::Turn(SendTurnError::SessionNotFound) => not_found(id),
         PromptSubmitError::WorkerNotReady
         | PromptSubmitError::Turn(SendTurnError::WorkerNotReady)
-        | PromptSubmitError::Turn(SendTurnError::AgentChanged) => tool_error(
+        | PromptSubmitError::Turn(
+            SendTurnError::AgentChanged | SendTurnError::RecoveryRetryRefused,
+        ) => tool_error(
             "busy",
             "The session's agent is not ready yet; try again shortly",
         ),
@@ -1426,6 +1547,14 @@ fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
             "send_failed",
             "The agent stopped after the prompt was recorded; read_output before resending it",
         ),
+        PromptSubmitError::Turn(SendTurnError::ControlStateUnavailable) => tool_error(
+            "control_state_unavailable",
+            "Session control state could not be read",
+        ),
+        PromptSubmitError::Turn(SendTurnError::Unavailable(unavailability))
+        | PromptSubmitError::Turn(SendTurnError::UnavailableAfterPublish(unavailability)) => {
+            native_unavailable(unavailability)
+        }
         PromptSubmitError::Turn(SendTurnError::ResumeFailed(e)) => tool_error(
             "busy",
             format!("The session's agent could not be resumed: {e}"),
@@ -1522,6 +1651,10 @@ async fn terminal_refusal(id: &str, error: SendKeysError) -> CallToolResult {
         SendKeysError::InputLineBusy => {
             tool_error(INPUT_LINE_BUSY, crate::tmux::InputLine::BUSY_MESSAGE)
         }
+        SendKeysError::InputLineUnreadable => tool_error(
+            INPUT_LINE_UNREADABLE,
+            crate::tmux::InputLine::UNREADABLE_MESSAGE,
+        ),
         SendKeysError::AgentBlocked => tool_error(
             AGENT_BLOCKED,
             "The agent is showing a dialog of its own; answer it in the terminal and send again.",
@@ -1569,7 +1702,7 @@ mod tests {
         ] {
             let mut instance = Instance::new(case, "/tmp/aoe-mcp-draft-code");
             instance.source_profile = "default".into();
-            instance.view = View::Terminal;
+            instance.runtime = View::Terminal;
             instance.status = Status::Idle;
             crate::server::test_support::seed_instances_on_disk_for_test(
                 &instance.source_profile,
@@ -1674,7 +1807,7 @@ blocked_markers = ["reached the concurrent session limit"]
             }]);
         let mut instance = Instance::new("mcp-blocked", "/tmp/aoe-mcp-blocked");
         instance.source_profile = "default".into();
-        instance.view = View::Terminal;
+        instance.runtime = View::Terminal;
         instance.status = Status::Idle;
         instance.tool = "blocked-helper".into();
         instance.command = "blocked-helper".into();
@@ -1704,7 +1837,7 @@ blocked_markers = ["reached the concurrent session limit"]
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
 
-        let (readiness, checked) = readiness_in(&instance, &session, Some(pane.clone()));
+        let (readiness, checked, _) = readiness_in(&instance, &session, Some(pane.clone()));
         assert_eq!(readiness, PaneReadiness::DeclaredBlock);
         assert_eq!(
             checked.as_ref().map(CheckedSendPane::pane_id),
@@ -1788,7 +1921,7 @@ blocked_markers = ["reached the concurrent session limit"]
             ("looked-up", Some(pane.clone()), PaneReadiness::AtPrompt),
             ("lookup-failed", None, PaneReadiness::Unreadable),
         ] {
-            let (readiness, checked) = readiness_in(&instance, &session, looked_up.clone());
+            let (readiness, checked, _) = readiness_in(&instance, &session, looked_up.clone());
             assert_eq!(readiness, want, "{case}");
             assert_eq!(
                 checked.as_ref().map(CheckedSendPane::pane_id),
@@ -1831,7 +1964,14 @@ blocked_markers = ["reached the concurrent session limit"]
                 "claude",
                 2,
                 false,
-                PaneReadiness::Unreadable,
+                PaneReadiness::InputUnreadable,
+            ),
+            (
+                "no-rules-first-fails",
+                "no-manifest-agent",
+                1,
+                false,
+                PaneReadiness::NoPromptRule,
             ),
             (
                 "no-rules-both-fail",
@@ -1916,13 +2056,184 @@ blocked_markers = ["reached the concurrent session limit"]
                     }
                 });
             }
-            let (readiness, checked) = readiness_in(&instance, &session, Some(pane.clone()));
+            let (readiness, checked, _) = readiness_in(&instance, &session, Some(pane.clone()));
             assert_eq!(readiness, want, "{case}");
             assert_eq!(
                 checked.as_ref().map(CheckedSendPane::pane_id),
                 Some(pane.as_str()),
                 "{case}"
             );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn create_wait_does_not_accept_an_unknown_prompt_after_a_failed_read() {
+        check_create_wait_after_failed_read(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn create_wait_needs_an_empty_prompt_after_one_failed_capture() {
+        check_create_wait_after_failed_read(true).await;
+    }
+
+    async fn check_create_wait_after_failed_read(recover_to_empty: bool) {
+        use crate::tmux::test_helpers::{
+            fail_screen_captures, on_screen_captured, only_pane_id, TmuxTestSession,
+            INPUT_BOX_SCRIPT,
+        };
+        if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let mut instance = Instance::new("mcp-create-unreadable", "/tmp/aoe-mcp-create-unreadable");
+        instance.source_profile = "default".into();
+        instance.tool = "claude".into();
+        instance.runtime = View::Terminal;
+        instance.status = Status::Idle;
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            &instance.source_profile,
+            vec![instance.clone()],
+        );
+        let session = instance.tmux_session().unwrap();
+        let mut args: Vec<String> = ["new-session", "-d", "-s", session.name(), "sh", "-c"]
+            .map(str::to_string)
+            .to_vec();
+        // An explicitly coloured cell is neither faint suggestion text nor a confirmed draft.
+        args.push(INPUT_BOX_SCRIPT.replace("❯ ", "❯ \\033[38;5;244mgrey text\\033[0m"));
+        crate::tmux::utils::append_pane_base_index_args(&mut args, session.name());
+        assert!(crate::tmux::tmux_command()
+            .args(&args)
+            .status()
+            .unwrap()
+            .success());
+        let _cleanup = TmuxTestSession::from_name(session.name());
+        let pane = only_pane_id(session.name());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let capture = loop {
+            let capture = session.try_capture_pane_in(&pane, 0).unwrap();
+            if capture.contains("grey text") {
+                break capture;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the coloured box shows"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        assert_eq!(
+            instance.input_line_of(&capture),
+            crate::tmux::InputLine::Unknown
+        );
+        assert_eq!(pane_readiness(&instance).0, PaneReadiness::AtPrompt);
+
+        if recover_to_empty {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let read_empty = std::sync::Arc::new(AtomicBool::new(false));
+            let observed = read_empty.clone();
+            let target = pane.clone();
+            let name = session.name().to_owned();
+            let ready_instance = instance.clone();
+            // Only the first capture fails. Its immediate retry reads the ambiguous box.
+            // Replace that screen with an empty box after the retry has captured it.
+            fail_screen_captures(&pane, 1);
+            on_screen_captured(&pane, move || {
+                assert!(crate::tmux::tmux_command()
+                    .args(["respawn-pane", "-k", "-t", &target, INPUT_BOX_SCRIPT])
+                    .status()
+                    .unwrap()
+                    .success());
+                let session = crate::tmux::Session::from_name(&name);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let empty = || {
+                    session.try_capture_pane_in(&target, 0).is_ok_and(|screen| {
+                        ready_instance.input_line_of(&screen) == crate::tmux::InputLine::Empty
+                    })
+                };
+                while !empty() {
+                    assert!(std::time::Instant::now() < deadline, "the empty box shows");
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                on_screen_captured(&target, move || observed.store(true, Ordering::SeqCst));
+            });
+            let (ready, checked) = wait_for_input_prompt(&state, &instance.id).await;
+            assert_eq!(ready, PaneReadiness::AtPrompt);
+            assert!(
+                read_empty.load(Ordering::SeqCst),
+                "accepted the ambiguous retry"
+            );
+            assert_eq!(
+                checked.as_ref().map(CheckedSendPane::pane_id),
+                Some(pane.as_str())
+            );
+            return;
+        }
+
+        // Both attempts in the first poll fail. The next poll captures the ambiguous box.
+        // Type only after that capture: the following poll must see the person's draft.
+        fail_screen_captures(&pane, 2);
+        let target = pane.clone();
+        on_screen_captured(&pane, move || {
+            assert!(crate::tmux::tmux_command()
+                .args(["send-keys", "-t", &target, "-l", "draft"])
+                .status()
+                .unwrap()
+                .success());
+        });
+        let (ready, checked) = wait_for_input_prompt(&state, &instance.id).await;
+        assert_eq!(ready, PaneReadiness::Drafted);
+        assert_eq!(
+            checked.as_ref().map(CheckedSendPane::pane_id),
+            Some(pane.as_str())
+        );
+        let (sent, _, _, code) = McpServer::new(state)
+            .deliver_terminal_prompt(&instance.id, "typed-by-create".into(), ready, checked)
+            .await;
+        assert!(!sent);
+        assert_eq!(code, Some(INPUT_LINE_BUSY));
+        let screen = session.try_capture_pane_in(&pane, 0).unwrap();
+        assert!(screen.contains("draft") && !screen.contains("typed-by-create"));
+    }
+
+    #[test]
+    fn a_failed_input_read_needs_an_empty_prompt_on_a_later_poll() {
+        use crate::tmux::InputLine;
+        use PaneReadiness::*;
+        let unknown = readiness_of(
+            Some((Some(Status::Idle), "live_prompt_box")),
+            InputLine::Unknown,
+            false,
+            true,
+        );
+        assert_eq!(unknown, AtPrompt);
+        let mut wait = PromptWait::default();
+        assert_eq!(
+            wait.poll(unknown, InputLine::Unknown, false),
+            Some(AtPrompt)
+        );
+        for (next, line, expired, expected) in [
+            (unknown, InputLine::Unknown, true, InputUnreadable),
+            (NotYet, InputLine::Unknown, true, InputUnreadable),
+            (Unreadable, InputLine::Unknown, true, InputUnreadable),
+            (AtPrompt, InputLine::Empty, true, InputUnreadable),
+            (AtPrompt, InputLine::Empty, false, AtPrompt),
+            (Drafted, InputLine::Draft, false, Drafted),
+            (Waiting, InputLine::Draft, false, Waiting),
+            (DeclaredBlock, InputLine::Unknown, false, DeclaredBlock),
+            (Gone, InputLine::Unknown, false, Gone),
+        ] {
+            let mut wait = PromptWait::default();
+            assert_eq!(
+                wait.poll(InputUnreadable, InputLine::Unreadable, false),
+                None
+            );
+            assert_eq!(wait.poll(NotYet, InputLine::Empty, false), None);
+            assert_eq!(wait.poll(unknown, InputLine::Unknown, false), None);
+            assert_eq!(wait.poll(next, line, expired), Some(expected), "{next:?}");
         }
     }
 
@@ -2000,10 +2311,30 @@ blocked_markers = ["reached the concurrent session limit"]
                 true,
             ),
             (Some((None, CAPTURE_FAILED_RULE)), Draft, Unreadable, true),
+            (
+                Some((None, CAPTURE_FAILED_RULE)),
+                crate::tmux::InputLine::Unreadable,
+                PaneReadiness::InputUnreadable,
+                true,
+            ),
+            (
+                None,
+                crate::tmux::InputLine::Unreadable,
+                PaneReadiness::InputUnreadable,
+                true,
+            ),
         ];
+        let dialog = Some((Some(Status::Waiting), "trust_dialog"));
+        let unreadable = crate::tmux::InputLine::Unreadable;
+        assert_eq!(readiness_of(dialog, unreadable, false, true), Waiting);
+        assert_eq!(
+            readiness_of(dialog, unreadable, false, false),
+            InputUnreadable
+        );
+        assert_eq!(readiness_of(dialog, unreadable, true, true), DeclaredBlock);
         for (detected, input_line, want, refused) in cases {
             assert_eq!(
-                readiness_of(detected, input_line, false),
+                readiness_of(detected, input_line, false, true),
                 want,
                 "{detected:?} {input_line:?}"
             );
@@ -2044,6 +2375,24 @@ blocked_markers = ["reached the concurrent session limit"]
             ("working", PaneReadiness::NotYet),
             ("plain output", PaneReadiness::NoPromptRule),
         ];
+        assert_eq!(
+            readiness_without_detector(
+                &instance,
+                Some("confirm?"),
+                crate::tmux::InputLine::Unreadable,
+                false
+            ),
+            PaneReadiness::Waiting
+        );
+        assert_eq!(
+            readiness_without_detector(
+                &instance,
+                Some("composer ready"),
+                crate::tmux::InputLine::Unreadable,
+                false
+            ),
+            PaneReadiness::InputUnreadable
+        );
         for (screen, want) in cases {
             assert_eq!(
                 readiness_without_detector(&instance, Some(screen), Empty, false),
@@ -2195,6 +2544,7 @@ blocked_markers = ["reached the concurrent session limit"]
             (SendKeysError::NotRunning, "not_running"),
             (SendKeysError::Ignored, "ignored"),
             (SendKeysError::InputLineBusy, "input_line_busy"),
+            (SendKeysError::InputLineUnreadable, "input_line_unreadable"),
             (SendKeysError::AgentBlocked, "agent_blocked"),
             (SendKeysError::Gone, "not_found"),
         ];
@@ -2202,21 +2552,65 @@ blocked_markers = ["reached the concurrent session limit"]
             let result = terminal_refusal("s", error).await;
             assert_eq!(result.structured_content.unwrap()["code"], code);
         }
+        let unavailable = crate::acp::state::AcpConnectionUnavailability {
+            source: crate::acp::state::AcpConnectionSource::Sdk,
+            cause: crate::acp::state::AcpConnectionCause::IncomingEnded,
+            phase: crate::acp::state::AcpConnectionPhase::Established,
+        };
         let prompt_cases = [
             (
                 PromptSubmitError::Enqueue(StatusCode::TOO_MANY_REQUESTS, "queue is full".into()),
                 "busy",
             ),
             (PromptSubmitError::WorkerNotReady, "busy"),
+            (
+                PromptSubmitError::Turn(SendTurnError::ControlStateUnavailable),
+                "control_state_unavailable",
+            ),
             // Already in the transcript, so a retry would record it twice.
             (
                 PromptSubmitError::Turn(SendTurnError::WorkerLostAfterPublish),
                 "send_failed",
             ),
+            (
+                PromptSubmitError::Turn(SendTurnError::Unavailable(unavailable)),
+                "native_unavailable",
+            ),
+            (
+                PromptSubmitError::Turn(SendTurnError::UnavailableAfterPublish(unavailable)),
+                "native_unavailable",
+            ),
         ];
         for (error, code) in prompt_cases {
-            let result = prompt_refusal("s", error);
-            assert_eq!(result.structured_content.unwrap()["code"], code);
+            let result = prompt_refusal("s", error).await;
+            let content = result.structured_content.unwrap();
+            assert_eq!(content["code"], code);
+            if code == "native_unavailable" {
+                assert_eq!(content["unavailability"], json!(unavailable));
+                assert!(content["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("read_output before resending"));
+            }
         }
+        let result = prompt_refusal(
+            "s",
+            PromptSubmitError::AdmissionRefused(
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(json!({
+                        "error": "worker_capacity",
+                        "message": "No worker capacity",
+                    })),
+                )
+                    .into_response(),
+            ),
+        )
+        .await;
+        let content = result.structured_content.unwrap();
+        assert_eq!(content["code"], "busy");
+        assert_eq!(content["http_error"], "worker_capacity");
+        assert_eq!(content["http_status"], 503);
+        assert_eq!(content["message"], "No worker capacity");
     }
 }

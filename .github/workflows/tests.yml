@@ -69,15 +69,14 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')) && (needs.changes.result != 'success' || needs.changes.outputs.legs != '[]') }}
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-cargo-{1}-{2}/runner=8cpu-linux-x64/family=m8a+c8i+m8i/image=ubuntu26-full-x64/volume=80gb:250mbs/extras=s3-cache', github.run_id, matrix.leg, github.run_attempt) }}
-    timeout-minutes: 40
+    timeout-minutes: ${{ github.event.pull_request.head.repo.fork && 60 || 40 }}
     permissions:
       contents: read
       id-token: write
     env:
       # A missing required tool (tmux, node, jq, python3, curl, perl, ACP shim)
       # fails its test instead of skipping it. Every leg installs or provides
-      # the first four below; the ACP shim deps are only probed by the
-      # integration tests that core-rest runs.
+      # the first four below; lib and integration tests also need the ACP shim.
       AOE_REQUIRE_TOOLS: '1'
     strategy:
       fail-fast: false
@@ -146,15 +145,10 @@ jobs:
             userns,
           }
           PROFILE
-      # tests/integration/acp_smoke.rs spawns the Node ACP shim under
-      # acp-worker/test-shim/. The shim depends on @agentclientprotocol/sdk,
-      # so its deps must be installed before the integration crate runs. Only
-      # the core-rest leg runs the integration binary; the web-e2e leg uses
-      # the fake ACP agent under web/tests/helpers/ instead, and bare-core does
-      # not exercise the shim. Node here is a test-runtime dependency, not a
-      # build one: core-rest's `cargo build` never invokes npm.
+      # The core-rest suite and the web-featured lib suite on merge queues
+      # launch the Node ACP shim. The web e2e tests use a separate fake agent.
       - name: Install ACP shim deps
-        if: matrix.leg == 'core-rest'
+        if: matrix.leg == 'core-rest' || (matrix.leg == 'web-e2e' && github.event_name == 'merge_group')
         working-directory: acp-worker/test-shim
         run: npm ci
       # GitHub-hosted runners have 16 GB of memory and 3 GB of swap. rustc takes
@@ -600,6 +594,9 @@ jobs:
         timeout-minutes: 8
         with:
           node-version: '22'
+      - name: Install ACP shim deps
+        working-directory: acp-worker/test-shim
+        run: npm ci
       - name: Machine (GitHub-hosted)
         if: runner.environment == 'github-hosted'
         run: sysctl machdep.cpu.brand_string hw.ncpu hw.memsize

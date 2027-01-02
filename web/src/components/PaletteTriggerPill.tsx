@@ -13,6 +13,7 @@ export function PaletteTriggerPill({ onClick }: Props) {
     <>
       {/* Desktop pill */}
       <button
+        data-palette-trigger=""
         onClick={onClick}
         className="hidden sm:flex items-center gap-2 h-8 w-full max-w-[420px] px-3 bg-surface-900 border border-surface-700/60 rounded-md cursor-pointer hover:border-surface-700 hover:bg-surface-850 transition-colors text-text-muted"
         aria-label="Open command palette"

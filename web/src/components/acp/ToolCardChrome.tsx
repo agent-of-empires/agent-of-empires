@@ -16,7 +16,7 @@ import { ArrowUpRight, ChevronDown } from "lucide-react";
 import { useShikiTheme } from "../../hooks/useShikiTheme";
 import { parseJsonObject } from "../../lib/acpArgs";
 import { useAcpPrefs } from "../../lib/acpPrefs";
-import type { ActivityRow, ToolCall } from "../../lib/acpTypes";
+import type { ActivityRow, ToolCall, ToolOutputBlock } from "../../lib/acpTypes";
 import { hasAnsi, parseAnsi, type AnsiSegment, type AnsiStyle } from "../../lib/ansi";
 import { highlightSnippet, peekHighlight } from "../../lib/snippetHighlighter";
 import { useAcpFileRef } from "./AcpFileRefContext";
@@ -24,6 +24,12 @@ import { useToolExpansionStore, useToolId, type ExpansionOverride } from "./Tool
 import { useToolDisplayMode } from "./ToolDisplayMode";
 import { CopyMarkdownButton } from "./CopyMarkdownButton";
 import { WrapBar, WrapLines, WrapToggle, useWrapState } from "./WrapToggle";
+
+/** The daemon's sentence for a reply the agent did not share. */
+export function WithheldReply({ result }: { result?: ActivityRow }) {
+  if (!result?.outputRedacted) return null;
+  return <p className="px-3 pb-1 text-meta italic text-text-secondary">{result.text}</p>;
+}
 
 export interface ToolCardProps {
   tool: ToolCall;
@@ -39,6 +45,13 @@ export function statusFor(result?: ActivityRow): Status {
   return "ok";
 }
 
+/** Keep partial native output readable without creating a terminal tool result. */
+export function toolOutput(tool: ToolCall, result?: ActivityRow): ToolOutputBlock[] | undefined {
+  if (result) return result.output;
+  const output = parseJsonObject(tool.args_preview)?._aoe_partial_output;
+  return Array.isArray(output) ? (output as ToolOutputBlock[]) : undefined;
+}
+
 /** Keys AcpRuntime smuggles through `args_preview`; never shown as user input. */
 export function isAcpBookkeepingKey(key: string): boolean {
   return (
@@ -48,7 +61,8 @@ export function isAcpBookkeepingKey(key: string): boolean {
     key === "_aoe_raw_tool_name" ||
     key === "_aoe_diffs" ||
     key === "_aoe_tool_presentation" ||
-    key === "_aoe_question"
+    key === "_aoe_question" ||
+    key === "_aoe_partial_output"
   );
 }
 

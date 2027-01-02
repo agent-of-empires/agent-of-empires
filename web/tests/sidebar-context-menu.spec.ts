@@ -3,9 +3,16 @@
 
 import type { Locator, Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
+import {
+  diffFileResponse,
+  diffFilesResponse,
+  openDiffFile,
+  openDiffSession,
+  setupDiffSession,
+} from "./helpers/diffMocks";
 import { iPhone13 } from "./helpers/viewports";
 import { installSidebarMocks, threeSessionsInOneRepo, type MockSessionInput } from "./helpers/sidebarMocks";
-import { openMobileSidebar } from "./helpers/sidebar";
+import { dragStatus, openMobileSidebar } from "./helpers/sidebar";
 
 const ROW = "[data-testid='sidebar-session-row']";
 const MENU = "[data-testid='sidebar-context-menu']";
@@ -444,4 +451,343 @@ test.describe("Long-press menu (mobile)", () => {
     // Dismissed by the document listener, not by navigating.
     expect(page.url()).toBe(urlBefore);
   });
+});
+
+test("Escape closes the command palette in front of a group menu first", async ({ page }) => {
+  await openSidebar(page, THREE);
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+  await page.locator("[data-testid='sidebar-group-header']").first().click({ button: "right" });
+  const groupMenu = page.locator(GROUP_MENU);
+  await expect(groupMenu).toBeVisible();
+
+  await page.keyboard.press("ControlOrMeta+k");
+  const palette = page.getByRole("dialog", { name: "Command palette" });
+  await expect(palette.getByRole("combobox")).toBeFocused();
+
+  await page.keyboard.press("Escape");
+  await expect(palette).toBeHidden();
+  await expect(groupMenu).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(groupMenu).toBeHidden();
+});
+
+test("Escape closes Help in front of a group menu first", async ({ page }) => {
+  await openSidebar(page, THREE);
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+  await page.locator("[data-testid='sidebar-group-header']").first().click({ button: "right" });
+  const groupMenu = page.locator(GROUP_MENU);
+  await expect(groupMenu).toBeVisible();
+
+  await page.keyboard.press("?");
+  const help = page.getByRole("dialog", { name: "Help" });
+  await expect(help).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(help).toBeHidden();
+  await expect(groupMenu).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(groupMenu).toBeHidden();
+});
+
+test("a held Escape closes the command palette and leaves the group menu", async ({ page }) => {
+  await openSidebar(page, THREE);
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+  await page.locator("[data-testid='sidebar-group-header']").first().click({ button: "right" });
+  const groupMenu = page.locator(GROUP_MENU);
+  await page.keyboard.press("ControlOrMeta+k");
+  const palette = page.getByRole("dialog", { name: "Command palette" });
+  await expect(palette.getByRole("combobox")).toBeFocused();
+
+  await page.keyboard.down("Escape");
+  await expect(palette).toBeHidden();
+  // A second keydown without a keyup is a repeat.
+  await page.keyboard.down("Escape");
+  await page.keyboard.up("Escape");
+  await expect(groupMenu).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(groupMenu).toBeHidden();
+});
+
+test("Escape closes a group menu before clearing the focused sidebar filter", async ({ page }) => {
+  await openSidebar(page, THREE);
+  await page.getByTestId("sidebar-view-toggle").click();
+  await page.getByTestId("sidebar-filter-toggle").click();
+  const filter = page.getByTestId("sidebar-filter-input");
+  await filter.fill("repo");
+  await page.locator("[data-testid='sidebar-group-header']").first().click({ button: "right" });
+  const groupMenu = page.locator(GROUP_MENU);
+  await expect(groupMenu).toBeVisible();
+  await filter.focus();
+
+  await page.keyboard.press("Escape");
+  await expect(groupMenu).toBeHidden();
+  await expect(filter).toHaveValue("repo");
+});
+
+test("Escape closes a group menu without scrolling the sidebar back to its header", async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 420 });
+  const many = Array.from({ length: 12 }, (_, i) => ({
+    id: `s-${i + 1}`,
+    title: `Session ${i + 1}`,
+    project_path: `/tmp/repo-${i + 1}`,
+    branch: null,
+  }));
+  await openSidebar(page, many);
+  const header = page.locator("[data-testid='sidebar-group-header']").first();
+  const scrollTop = () =>
+    header.evaluate((el) => {
+      let list = el.parentElement;
+      while (list && getComputedStyle(list).overflowY !== "auto") list = list.parentElement;
+      return list!.scrollTop;
+    });
+  const groupMenu = page.locator(GROUP_MENU);
+  const row = rows(page).last();
+
+  for (const focusRow of [true, false]) {
+    await header.scrollIntoViewIfNeeded();
+    await header.click({ button: "right" });
+    await expect(groupMenu).toBeVisible();
+    // Focus on the row scrolls the header out of view; without it, focus is on the page body.
+    await row.focus();
+    if (!focusRow) await row.evaluate((el: HTMLElement) => el.blur());
+    await expect(header).not.toBeInViewport();
+    await expect(groupMenu).toBeVisible();
+    const before = await scrollTop();
+
+    await page.keyboard.press("Escape");
+    await expect(groupMenu).toBeHidden();
+    expect(await scrollTop()).toBe(before);
+    if (focusRow) await expect(row).toBeFocused();
+  }
+});
+
+test("a held Escape keeps the row menu when the palette returns focus to the row", async ({ page }) => {
+  await openSidebar(page, THREE);
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+  const row = rows(page).first();
+  await row.click({ button: "right" });
+  await expect(menu(page)).toBeVisible();
+  await row.focus();
+  await page.keyboard.press("ControlOrMeta+k");
+  const palette = page.getByRole("dialog", { name: "Command palette" });
+  await expect(palette.getByRole("combobox")).toBeFocused();
+
+  await page.keyboard.down("Escape");
+  await expect(palette).toBeHidden();
+  await expect(row).toBeFocused();
+  // A second keydown without a keyup is a repeat.
+  await page.keyboard.down("Escape");
+  await page.keyboard.up("Escape");
+  await expect(menu(page)).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(menu(page)).toBeHidden();
+});
+
+test("Escape closes Help first when a group menu item had focus", async ({ page }) => {
+  await openSidebar(page, THREE);
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+  await page.locator("[data-testid='sidebar-group-header']").first().click({ button: "right" });
+  const groupMenu = page.locator(GROUP_MENU);
+  const item = groupMenu.getByRole("button").first();
+  await item.focus();
+  await page.keyboard.press("?");
+  const help = page.getByRole("dialog", { name: "Help" });
+  // The loaded overlay, not its loading state, which has the same name.
+  await expect(help.getByTestId("help-symbols")).toBeVisible();
+  await expect(help.locator(":focus")).toHaveCount(1);
+
+  await page.keyboard.press("Escape");
+  await expect(help).toBeHidden();
+  await expect(groupMenu).toBeVisible();
+  await expect(item).toBeFocused();
+
+  await page.keyboard.press("Escape");
+  await expect(groupMenu).toBeHidden();
+});
+
+test("Escape cancels a header drag started while a group menu is open", async ({ page }) => {
+  const reorders: string[] = [];
+  page.on("request", (r) => {
+    if (r.method() !== "GET" && /workspace-ordering|reorder/.test(r.url())) reorders.push(r.url());
+  });
+  await openSidebar(page, THREE);
+  const headers = page.locator("[data-testid='sidebar-group-header']");
+  await headers.first().click({ button: "right", position: { x: 40, y: 8 } });
+  const groupMenu = page.locator(GROUP_MENU);
+  await expect(groupMenu).toBeVisible();
+  // Outside the menu, which covers the headers below the first one's pointer.
+  const from = (await headers.last().boundingBox())!;
+  const to = (await headers.first().boundingBox())!;
+  await page.mouse.move(from.x + 12, from.y + from.height / 2);
+  await page.mouse.down();
+  await expect(groupMenu).toBeVisible();
+  await page.mouse.move(from.x + 12, from.y - 12, { steps: 4 });
+  await page.mouse.move(to.x + 12, to.y + 4, { steps: 10 });
+  await expect(groupMenu).toBeHidden();
+  await expect(dragStatus(page, "draggable item")).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(dragStatus(page, "Dragging was cancelled")).toHaveCount(1);
+  await page.mouse.up();
+  expect(reorders).toEqual([]);
+});
+
+test("Escape cancels a header drag when a menu was opened over it", async ({ page }) => {
+  const reorders: string[] = [];
+  page.on("request", (r) => {
+    if (r.method() !== "GET" && /workspace-ordering|reorder/.test(r.url())) reorders.push(r.url());
+  });
+  await openSidebar(page, THREE);
+  const headers = page.locator("[data-testid='sidebar-group-header']");
+  const from = (await headers.last().boundingBox())!;
+  const to = (await headers.first().boundingBox())!;
+  // On the header's name, so the press focuses the button that Shift+F10 reads.
+  await page.mouse.move(from.x + 60, from.y + from.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(from.x + 60, from.y - 12, { steps: 4 });
+  await page.mouse.move(to.x + 60, to.y + 4, { steps: 10 });
+  await expect(dragStatus(page, "draggable item")).toHaveCount(1);
+  const groupMenu = page.locator(GROUP_MENU);
+  await page.keyboard.press("Shift+F10");
+  await expect(groupMenu).toBeVisible();
+  // The drag is cancelled first; the menu waits for its own press.
+  await page.keyboard.press("Escape");
+  await expect(dragStatus(page, "Dragging was cancelled")).toHaveCount(1);
+  await expect(groupMenu).toBeVisible();
+  await page.mouse.up();
+  expect(reorders).toEqual([]);
+  await page.keyboard.press("Escape");
+  await expect(groupMenu).toBeHidden();
+});
+
+test("Escape cancels a drag before the menu over it and the file behind, while a Session link holds focus", async ({
+  page,
+}) => {
+  await setupDiffSession(page, {
+    files: diffFilesResponse([{ path: "src/example.ts" }]),
+    contents: diffFileResponse({ path: "src/example.ts" }, "const before = 1;\n", "const after = 2;\n"),
+  });
+  await openDiffSession(page);
+  await openDiffFile(page, "example.ts");
+  const file = page.getByText("const after = 2;").first();
+  await expect(file).toBeVisible({ timeout: 15000 });
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+
+  const link = rows(page).first();
+  const box = (await link.boundingBox())!;
+  await page.mouse.move(box.x + 60, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 60, box.y + box.height / 2 + 24, { steps: 6 });
+  await expect(dragStatus(page, "draggable item")).toHaveCount(1);
+  await link.focus();
+  await page.keyboard.press("Shift+F10");
+  await expect(menu(page)).toBeVisible();
+  await link.focus();
+
+  await page.keyboard.press("Escape");
+  await expect(dragStatus(page, "Dragging was cancelled")).toHaveCount(1);
+  await expect(menu(page)).toBeVisible();
+  await expect(file).toBeVisible();
+  await page.mouse.up();
+
+  await page.keyboard.press("Escape");
+  await expect(menu(page)).toBeHidden();
+  await expect(file).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(file).toBeHidden();
+});
+
+test("Escape closes the menu of a file row before the open file", async ({ page }) => {
+  await setupDiffSession(page, {
+    files: diffFilesResponse([{ path: "src/example.ts" }, { path: "src/other.ts" }]),
+    contents: diffFileResponse({ path: "src/example.ts" }, "const before = 1;\n", "const after = 2;\n"),
+  });
+  await openDiffSession(page);
+  await openDiffFile(page, "example.ts");
+  const file = page.getByText("const after = 2;").first();
+  await expect(file).toBeVisible({ timeout: 15000 });
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+
+  await page.getByText("other.ts").first().click({ button: "right" });
+  const copy = page.getByRole("menuitem", { name: "Copy relative path" });
+  await expect(copy).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(copy).toBeHidden();
+  await expect(file).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(file).toBeHidden();
+});
+
+test("A file menu and a sidebar menu replace each other, so one Escape closes what is open", async ({ page }) => {
+  await setupDiffSession(page, {
+    files: diffFilesResponse([{ path: "src/example.ts" }, { path: "src/other.ts" }]),
+    contents: diffFileResponse({ path: "src/example.ts" }, "const before = 1;\n", "const after = 2;\n"),
+  });
+  await openDiffSession(page);
+  await openDiffFile(page, "example.ts");
+  const file = page.getByText("const after = 2;").first();
+  await expect(file).toBeVisible({ timeout: 15000 });
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+
+  const other = page.getByText("other.ts").first();
+  const fileMenu = page.getByRole("menuitem", { name: "Copy relative path" });
+  const headerButton = page.locator("[data-testid='sidebar-group-header'] button").first();
+  for (const [opener, sidebarMenu] of [
+    [rows(page).first(), menu(page)],
+    [headerButton, page.locator(GROUP_MENU)],
+  ] as const) {
+    await other.click({ button: "right" });
+    await expect(fileMenu).toBeVisible();
+    // The key is handled on keydown, so no contextmenu event reaches the file menu.
+    await opener.focus();
+    await page.keyboard.press("Shift+F10");
+    await expect(sidebarMenu).toBeVisible();
+    await expect(fileMenu).toBeHidden();
+
+    await other.click({ button: "right" });
+    await expect(fileMenu).toBeVisible();
+    await expect(sidebarMenu).toBeHidden();
+    await page.keyboard.press("Escape");
+    await expect(fileMenu).toBeHidden();
+    await expect(file).toBeVisible();
+  }
+});
+
+test("A sidebar menu opened from the keyboard replaces the Panes menu, so one Escape closes it and the next the file", async ({
+  page,
+}) => {
+  await setupDiffSession(page, {
+    files: diffFilesResponse([{ path: "src/example.ts" }]),
+    contents: diffFileResponse({ path: "src/example.ts" }, "const before = 1;\n", "const after = 2;\n"),
+  });
+  await openDiffSession(page);
+  await openDiffFile(page, "example.ts");
+  const file = page.getByText("const after = 2;").first();
+  await expect(file).toBeVisible({ timeout: 15000 });
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+
+  const panes = page.getByTestId("pane-menu");
+  for (const [opener, sidebarMenu] of [
+    [rows(page).first(), menu(page)],
+    [page.locator("[data-testid='sidebar-group-header'] button").first(), page.locator(GROUP_MENU)],
+  ] as const) {
+    await page.getByTestId("pane-menu-toggle").click();
+    await expect(panes).toBeVisible();
+    await opener.focus();
+    await page.keyboard.press("Shift+F10");
+    await expect(sidebarMenu).toBeVisible();
+    await expect(panes).toBeHidden();
+    // The menu can hold focus itself, as when Tab moved into it.
+    await sidebarMenu.locator("button").first().focus();
+    await page.keyboard.press("Escape");
+    await expect(sidebarMenu).toBeHidden();
+    await expect(file).toBeVisible();
+  }
+  await page.keyboard.press("Escape");
+  await expect(file).toBeHidden();
 });

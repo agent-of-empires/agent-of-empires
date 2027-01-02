@@ -327,6 +327,20 @@ describe("presentation icon", () => {
   });
 });
 
+describe("withheld reply", () => {
+  const note = "The agent did not share this reply.";
+  it.each<[string, Partial<ToolCall>, string]>([
+    ["presented", { kind: "other", tool_presentation: { label: "Consult" } }, "Consult"],
+    ["search", { kind: "search", args_preview: args({ pattern: "TODO" }) }, "TODO"],
+    ["think", { kind: "think", name: "Reasoning" }, "Reasoning"],
+  ])("a collapsed %s card says so once and never counts it as output", (_name, fields, header) => {
+    const { text } = renderCard(makeToolCall(fields), makeCompletion({ text: note, outputRedacted: true }));
+    expect(text()).toContain(header);
+    expect(text().split(note)).toHaveLength(2);
+    expect(text()).not.toContain("1 match");
+  });
+});
+
 describe("ToolCard expanded bodies", () => {
   it.each<[string, ToolCall, ActivityRow | undefined, RenderOpts, string[], string[]]>([
     ["bash output", fixtures.bash, makeCompletion({ text: "hello world\n" }), {}, ["hello world"], []],
@@ -557,6 +571,24 @@ describe("structured output media", () => {
     if (attr) expect(el!.getAttribute(selector === "a" || selector.startsWith("a[") ? "href" : "src")).toBe(attr);
     expect(text()).toContain(visible);
   });
+
+  it.each(["/icons/a.png", "https://raw.githubusercontent.com/o/r/main/a.png"])(
+    "previews and enlarges the image at %s, and links it once the browser refuses it",
+    (uri) => {
+      const view = withOutput([{ kind: "image", mime_type: "image/png", uri }]);
+      const name = "image (image/png)";
+      const preview = view.getByRole("img", { name });
+      expect(preview.getAttribute("src")).toBe(uri);
+      expect(view.queryByRole("link", { name })).toBeNull();
+      fireEvent.click(preview);
+      expect(view.getByTestId("image-lightbox").querySelector("img")!.getAttribute("src")).toBe(uri);
+      fireEvent.click(view.getByRole("button", { name: "Close image" }));
+
+      fireEvent.error(view.getByRole("img", { name }));
+      expect(view.container.querySelector("img")).toBeNull();
+      expect(view.getByRole("link", { name }).getAttribute("href")).toBe(uri);
+    },
+  );
 
   // Agent-controlled uris never reach a sink; unusable blocks degrade to a placeholder.
   it.each<[string, ToolOutputBlock, string, string]>([

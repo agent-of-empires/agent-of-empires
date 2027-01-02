@@ -8,9 +8,9 @@ use super::serve::{DaemonStatus, ServeLaunch, ServeUrl};
 use crate::acp::client::{CodedError, HttpError};
 use crate::daemon::{
     ApiErrorCode, McpLoginAttemptState, McpLoginAttemptStatus, McpLoginComplete, McpLoginCompleted,
-    McpLoginList, McpLoginStart, McpLoginStarted, McpLoginSummary, McpLogoutResult,
-    McpPluginListStatus, McpPluginListing, McpRedirectMode, McpRedirectRequest, McpToggleLayer,
-    McpToggleList, McpToggleRow, McpToggleTarget, McpToggleWrite, ProjectResponse,
+    McpLoginList, McpLoginStart, McpLoginStarted, McpLoginSummary, McpLoginUnusedReason,
+    McpLogoutResult, McpPluginListStatus, McpPluginListing, McpRedirectMode, McpRedirectRequest,
+    McpToggleLayer, McpToggleList, McpToggleRow, McpToggleTarget, McpToggleWrite, ProjectResponse,
 };
 use crate::server::exposure_auth::AuthMode;
 use crate::server::ip_discovery::IpKind;
@@ -325,7 +325,106 @@ enum Step {
     List,
 }
 
+fn unsupported_source(provenance: &str) -> Option<(String, bool)> {
+    match provenance {
+        "global" => Some(("the global mcp.json".into(), true)),
+        "project-local" => Some(("the project's .mcp.json".into(), false)),
+        _ => provenance.strip_prefix("profile:").map(|profile| {
+            let source = if profile.is_empty() {
+                "the profile's mcp.json".into()
+            } else {
+                format!("profile {}'s mcp.json", printable(profile))
+            };
+            (source, false)
+        }),
+    }
+}
+
+fn is_remote_daemon() -> bool {
+    let configured = crate::acp::client::discovery::discover_env().map(|e| e.base_url);
+    remote_daemon(configured.as_deref()).is_some()
+}
+
+fn unsupported_login_message(name: &str, text: &str, remote: bool) -> String {
+    let fallback = || {
+        format!(
+            "MCP server \"{name}\" has no login: only an http server without an Authorization header can log in"
+        )
+    };
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(text) else {
+        return fallback();
+    };
+    let Some((source, is_global)) = body["provenance"].as_str().and_then(unsupported_source) else {
+        return fallback();
+    };
+    match body["reason"].as_str() {
+        Some("authorization_header") => {
+            let mut headers: Vec<&str> = body["headers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+                .filter(|h| h.eq_ignore_ascii_case("authorization"))
+                .collect();
+            if headers.is_empty() {
+                headers.push("Authorization");
+            }
+            headers.sort_unstable();
+            headers.dedup();
+            let can_edit = is_global && !remote && aoe_plugin_api::is_valid_mcp_server_name(name);
+            let where_host = if remote { " on the Daemon's host" } else { "" };
+            let (noun, target, fix_prefix) = if headers.len() == 1 {
+                (
+                    format!("a static {} header", headers[0]),
+                    "that header",
+                    "remove it",
+                )
+            } else {
+                (
+                    format!("static {} headers", headers.join(", ")),
+                    "those headers",
+                    "remove them",
+                )
+            };
+            if can_edit {
+                let flags = headers
+                    .iter()
+                    .map(|h| format!("--unset-header {h}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!(
+                    "MCP server \"{name}\" in {source} has {noun}, so aoe cannot log in to it; {fix_prefix} with `aoe mcp edit {name} {flags}`"
+                )
+            } else {
+                format!(
+                    "MCP server \"{name}\" in {source} has {noun}, so aoe cannot log in to it; remove {target} from {source}{where_host}"
+                )
+            }
+        }
+        Some("unsupported_transport") => match body["transport"].as_str() {
+            Some(transport @ ("stdio" | "sse")) => format!(
+                "MCP server \"{name}\" in {source} uses {transport} transport; only http servers can log in"
+            ),
+            _ => fallback(),
+        },
+        Some("unsupported_url_scheme") => format!(
+            "MCP server \"{name}\" in {source} has a URL that does not use http or https; only http and https URLs can log in"
+        ),
+        Some("url_has_credentials") => format!(
+            "MCP server \"{name}\" in {source} has credentials in its URL; remove them from the URL to log in"
+        ),
+        Some("invalid_url") => {
+            format!("MCP server \"{name}\" in {source} does not have a valid URL")
+        }
+        _ => fallback(),
+    }
+}
+
 fn login_failure(error: CodedError, step: Step, name: &str) -> anyhow::Error {
+    login_failure_for(error, step, name, is_remote_daemon())
+}
+
+fn login_failure_for(error: CodedError, step: Step, name: &str, remote: bool) -> anyhow::Error {
     let CodedError::Api {
         status,
         code,
@@ -342,9 +441,9 @@ fn login_failure(error: CodedError, step: Step, name: &str) -> anyhow::Error {
         Some(ApiErrorCode::McpServerNotFound) => anyhow!(
             "no MCP server named \"{name}\" can log in here; check `aoe mcp list`"
         ),
-        Some(ApiErrorCode::McpServerUnsupported) => anyhow!(
-            "MCP server \"{name}\" has no login: only an http server without an Authorization header can log in"
-        ),
+        Some(ApiErrorCode::McpServerUnsupported) => {
+            anyhow!(unsupported_login_message(name, text, remote))
+        }
         Some(ApiErrorCode::McpServerNotOwned) => {
             let agent = serde_json::from_str::<serde_json::Value>(text)
                 .ok()
@@ -607,14 +706,23 @@ async fn list_logins(
     client: &crate::acp::client::HttpClient,
     profile: Option<&str>,
     project: Option<&str>,
+    check_usage: bool,
 ) -> Result<McpLoginList> {
-    let mut path = "/api/mcp/auth".to_string();
+    let mut query = Vec::new();
     if let Some(project) = project {
-        path.push_str(&format!("?project={}", percent(project)));
+        query.push(format!("project={}", percent(project)));
         if let Some(profile) = profile {
-            path.push_str(&format!("&profile={}", percent(profile)));
+            query.push(format!("profile={}", percent(profile)));
         }
     }
+    if check_usage {
+        query.push("check_usage=true".to_string());
+    }
+    let path = if query.is_empty() {
+        "/api/mcp/auth".to_string()
+    } else {
+        format!("/api/mcp/auth?{}", query.join("&"))
+    };
     api(client, Method::GET, &path, None)
         .await
         .map_err(|e| login_failure(e, Step::List, ""))
@@ -679,7 +787,7 @@ async fn logout(profile: &str, profile_explicit: bool, args: McpLogoutArgs) -> R
     }
     let client = super::daemon_client().await?;
     let project = named_project(&client, lookup_profile, args.project.as_deref()).await?;
-    let logins = list_logins(&client, lookup_profile, project.as_deref()).await?;
+    let logins = list_logins(&client, lookup_profile, project.as_deref(), false).await?;
     let scope = match (&project, args.global, &args.id, profile) {
         (Some(_), _, _, _) => LoginScope::Project,
         (None, _, Some(id), _) => LoginScope::Id(id),
@@ -721,6 +829,24 @@ fn expiry_text(expires_at: Option<u64>, now: u64) -> String {
     }
 }
 
+fn login_status_text(login: &McpLoginSummary) -> &'static str {
+    if let Some(reason) = login.unused_reason {
+        match reason {
+            McpLoginUnusedReason::AuthorizationHeader => "unused (Authorization header)",
+            McpLoginUnusedReason::UnsupportedTransport => "unused (not http)",
+            McpLoginUnusedReason::InvalidUrl => "unused (invalid URL)",
+            McpLoginUnusedReason::UrlChanged => "unused (URL changed)",
+            McpLoginUnusedReason::ServerRemoved => "unused (server removed)",
+            McpLoginUnusedReason::ProjectConfigUntrusted => "unused (.mcp.json untrusted)",
+            McpLoginUnusedReason::Unknown => "unused",
+        }
+    } else if login.needs_login {
+        "needs login"
+    } else {
+        "ok"
+    }
+}
+
 fn auth_table(logins: &McpLoginList, now: u64) -> String {
     use std::fmt::Write;
     if logins.logins.is_empty() {
@@ -744,12 +870,7 @@ fn auth_table(logins: &McpLoginList, now: u64) -> String {
                 .as_deref()
                 .map_or_else(|| "-".to_string(), printable),
             printable(&login.resource_origin),
-            if login.needs_login {
-                "needs login"
-            } else {
-                "ok"
-            }
-            .to_string(),
+            login_status_text(login).to_string(),
             expiry_text(login.expires_at, now),
         ]
     }));
@@ -764,14 +885,14 @@ fn auth_table(logins: &McpLoginList, now: u64) -> String {
             .zip(&widths)
             .map(|(cell, width)| format!("{cell:<width$}"))
             .collect();
-        let _ = writeln!(out, "{}", line.join("  ").trim_end());
+        _ = writeln!(out, "{}", line.join("  ").trim_end());
     }
     out
 }
 
 async fn auth(args: McpAuthArgs) -> Result<()> {
     let client = super::daemon_client().await?;
-    let logins = list_logins(&client, None, None).await?;
+    let logins = list_logins(&client, None, None, true).await?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&logins)?);
     } else {
@@ -1113,7 +1234,7 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
     };
     let mut out = format!("MCP servers for agent `{agent}`:\n\n");
     if let Err(error) = toggles {
-        let _ = writeln!(out, "  (toggle state unavailable: {error})\n");
+        _ = writeln!(out, "  (toggle state unavailable: {error})\n");
     }
     if toggles.is_ok_and(|list| list.layers_unreadable) {
         out.push_str(
@@ -1135,7 +1256,7 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
     }
     for s in &view.effective {
         let r = s.redacted();
-        let _ = write!(
+        _ = write!(
             out,
             "  {}  [{}]  {}",
             r.name,
@@ -1143,7 +1264,7 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
             transport_detail(&r)
         );
         if !r.shadowed.is_empty() {
-            let _ = write!(out, "  (shadows {})", r.shadowed.join(", "));
+            _ = write!(out, "  (shadows {})", r.shadowed.join(", "));
         }
         let state = match row_for(&r.name) {
             _ if toggles.is_err() => None,
@@ -1165,7 +1286,7 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
         };
         match state {
             Some(state) => {
-                let _ = writeln!(out, "  {state}");
+                _ = writeln!(out, "  {state}");
             }
             None => out.push('\n'),
         }
@@ -1177,19 +1298,19 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
         );
         for s in &view.kept_on_removal {
             let r = s.redacted();
-            let _ = writeln!(out, "  {}  {}", r.name, transport_detail(&r));
+            _ = writeln!(out, "  {}  {}", r.name, transport_detail(&r));
         }
     }
 
     if !disabled.is_empty() || !builtin_off.is_empty() {
         out.push_str("\nSwitched off by an MCP toggle (not forwarded):\n");
         for row in builtin_off {
-            let _ = writeln!(out, "  {}  [built-in]  {}", row.key, row_state(row));
+            _ = writeln!(out, "  {}  [built-in]  {}", row.key, row_state(row));
         }
         for s in disabled {
             let r = s.redacted();
             let state = row_for(&r.name).map_or_else(|| "off".to_string(), row_state);
-            let _ = writeln!(
+            _ = writeln!(
                 out,
                 "  {}  [{}]  {}  {state}",
                 r.name,
@@ -1203,7 +1324,7 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
     if !builtin_rows.is_empty() {
         out.push_str("\nBuilt-in servers:\n");
         for row in builtin_rows {
-            let _ = writeln!(out, "  {}  [built-in]  {}", row.key, row_state(row));
+            _ = writeln!(out, "  {}  [built-in]  {}", row.key, row_state(row));
         }
     }
 
@@ -1214,7 +1335,7 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
     if !plugin_rows.is_empty() {
         out.push_str("\nPlugin-served servers:\n");
         for row in plugin_rows {
-            let _ = writeln!(out, "  {}  {}", row.key, row_state(row));
+            _ = writeln!(out, "  {}  {}", row.key, row_state(row));
         }
     }
 
@@ -1230,7 +1351,7 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
     if !silent.is_empty() {
         out.push_str("\nPlugins that listed no servers:\n");
         for (plugin_id, note) in silent {
-            let _ = writeln!(out, "  {plugin_id}  {note}");
+            _ = writeln!(out, "  {plugin_id}  {note}");
         }
     }
 
@@ -1238,21 +1359,21 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
     if !unknown.is_empty() {
         out.push_str("\nToggles matching no current server (kept until reset):\n");
         for row in unknown {
-            let _ = writeln!(out, "  {}  {}", row.key, row_state(row));
+            _ = writeln!(out, "  {}  {}", row.key, row_state(row));
         }
     }
 
     if !view.conflicts.is_empty() {
         out.push_str("\nConflicts (native config changed since AoE last saw it):\n");
         for c in &view.conflicts {
-            let _ = writeln!(out, "  {}", c.current.name);
-            let _ = writeln!(out, "    AoE:    {}", c.previous.redacted_summary());
-            let _ = writeln!(out, "    native: {}", c.current.redacted_summary());
+            _ = writeln!(out, "  {}", c.current.name);
+            _ = writeln!(out, "    AoE:    {}", c.previous.redacted_summary());
+            _ = writeln!(out, "    native: {}", c.current.redacted_summary());
         }
     }
 
     if view.drift_paused {
-        let _ = writeln!(
+        _ = writeln!(
             out,
             "\nNote: drift detection is paused for `{agent}` because its native MCP \
              config has a malformed entry."
@@ -2412,7 +2533,9 @@ mod tests {
         };
         let result = probe_mcp(&entry).await;
         server.abort();
-        let _ = server.await;
+        if let Err(error) = server.await {
+            assert!(error.is_cancelled(), "{error}");
+        }
         assert_eq!(received.load(Ordering::SeqCst), 1);
         assert_eq!(result, RouteProbe::Unverified);
         assert_eq!(redirected.load(Ordering::SeqCst), 0);
@@ -2493,17 +2616,19 @@ mod tests {
         ];
         for (code, want) in cases {
             let message =
-                login_failure(refusal(code, secret.clone()), Step::Login, "docs").to_string();
+                login_failure_for(refusal(code, secret.clone()), Step::Login, "docs", false)
+                    .to_string();
             assert!(message.contains(want), "{code:?}: {message}");
             assert!(!message.contains("secret"), "{code:?}: {message}");
         }
-        let not_owned = login_failure(
+        let not_owned = login_failure_for(
             refusal(
                 ApiErrorCode::McpServerNotOwned,
                 serde_json::json!({ "agent": "claude\u{202e}", "message": "secret" }),
             ),
             Step::Login,
             "docs",
+            false,
         )
         .to_string();
         assert!(
@@ -2511,6 +2636,54 @@ mod tests {
             "{not_owned}"
         );
         assert!(!not_owned.contains('\u{202e}'), "{not_owned}");
+    }
+
+    #[test]
+    fn authorization_header_refusal_tailors_remediation_by_source_and_host() {
+        let msg = |name, remote, prov, hdrs: &[&str]| {
+            let body = serde_json::json!({
+                "provenance": prov,
+                "reason": "authorization_header",
+                "headers": hdrs,
+                "message": "secret"
+            });
+            let out = unsupported_login_message(name, &body.to_string(), remote);
+            assert!(
+                !out.contains("secret") && !out.contains('\u{202e}'),
+                "{out}"
+            );
+            out
+        };
+        let both = msg("docs", false, "global", &["Authorization", "authorization"]);
+        assert!(
+            both.contains(
+                "aoe mcp edit docs --unset-header Authorization --unset-header authorization"
+            ),
+            "{both}"
+        );
+        for (name, remote, prov, want) in [
+            (
+                "docs",
+                true,
+                "global",
+                "global mcp.json on the Daemon's host",
+            ),
+            (
+                "My Docs",
+                false,
+                "global",
+                "remove that header from the global mcp.json",
+            ),
+            (
+                "docs",
+                false,
+                "profile:work\u{202e}",
+                "profile work?'s mcp.json",
+            ),
+        ] {
+            let out = msg(name, remote, prov, &["Authorization"]);
+            assert!(out.contains(want) && !out.contains("aoe mcp edit"), "{out}");
+        }
     }
 
     #[test]
@@ -2551,6 +2724,7 @@ mod tests {
                     resource_origin: escape.into(),
                     needs_login: false,
                     expires_at: None,
+                    unused_reason: None,
                 }],
             },
             0,
@@ -2569,6 +2743,7 @@ mod tests {
             resource_origin: "https://mcp.example.test".into(),
             needs_login: false,
             expires_at: None,
+            unused_reason: None,
         };
         let local = "project-local";
         let logins = vec![

@@ -50,18 +50,15 @@
 //!     non-owner at fast cadence auto-reclaims the lock (claim, never
 //!     steal) once the holder releases it, so ownership returns without
 //!     another `claim`.
-//!   `{"type":"transport","grid":bool,"reason"?:"pipe_owned"}`: which transport
-//!     is producing frames, sent on the first frame and whenever it flips.
-//!     `false` means the capture fallback, which cannot suppress a half-drawn
-//!     repaint; `reason` is present when another process owns the pane's
-//!     `pipe-pane`. Once such a socket becomes the size owner (`claim`,
-//!     `claim_if_vacant`, `resize`, or auto-reclaim), the daemon keeps trying
-//!     to arm the grid on it for a few seconds (the other process frees the
-//!     pipe when it loses the lock), then sends `grid: true`; the client does
-//!     not reconnect. Losing the lock releases a grid armed this way.
-//!   `{"type":"clipboard","text":"..."}`: an OSC 52 clipboard write emitted
-//!     by the pane. The browser resolves it against the user gesture that
-//!     triggered the agent's copy action.
+//!   `{"type":"transport","grid":bool,"reason"?:"pipe_owned","agent_launch_at"?:string}`
+//!     accompanies the first frame and each transport change. `agent_launch_at`
+//!     matches the session list's launch time at pane binding, when known.
+//!     `grid: false` means capture fallback. `pipe_owned` means another process
+//!     owns `pipe-pane`. On taking the size lock the daemon retries the grid
+//!     for a few seconds and announces success on this socket. Losing the lock
+//!     releases a grid armed this way.
+//!   `{"type":"clipboard","text":"...","agent_launch_at"?:string}` carries
+//!     the bound launch because OSC 52 can precede `transport`.
 //!
 //! Client -> server:
 //!   Binary frames: raw bytes for the pane (keystrokes, escape
@@ -119,7 +116,7 @@ use super::pane::{
 use super::AppState;
 use crate::daemon::live::{
     LiveClientMessage, LiveCursor, LiveOwnerKind, LivePane0, LivePaneMeta, LiveServerMessage,
-    LiveTransportReason,
+    LiveTransportReason, RecoveryPasteOutcome,
 };
 use crate::tmux::{SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL};
 
@@ -331,7 +328,9 @@ impl InputWake {
     /// input the pane accepted is not lost when the tab closes.
     async fn stop(self) {
         drop(self.requests);
-        let _ = self.worker.await;
+        if let Err(error) = self.worker.await {
+            tracing::error!(target: "task.panic", %error, "live input wake task failed");
+        }
     }
 }
 
@@ -682,7 +681,7 @@ async fn send_size_owner(
     };
     *sent = Some(holder_kind(is_owner, holder.as_deref(), own_id));
     let json = size_owner_json(is_owner, holder.as_deref(), own_id);
-    let _ = tx.send(Message::Text(json.into())).await;
+    _ = tx.send(Message::Text(json.into())).await;
 }
 
 /// Tells a non-owner when the kind of window holding the lock changes, such as the TUI
@@ -699,20 +698,31 @@ async fn refresh_size_holder(
     }
     let holder = read_size_holder(tmux_name).await;
     if let Some(json) = holder_update(&mut sent, holder.as_deref(), own_id) {
-        let _ = tx.send(Message::Text(json.into())).await;
+        _ = tx.send(Message::Text(json.into())).await;
     }
 }
 
-fn clipboard_json(text: &str) -> String {
-    live_json(&LiveServerMessage::Clipboard { text: text.into() })
+fn clipboard_json(text: String, launch_at: Option<crate::time::Timestamp>) -> String {
+    live_json(&LiveServerMessage::Clipboard {
+        text,
+        agent_launch_at: launch_at.map(|time| time.to_rfc3339()),
+    })
 }
 
 /// Which transport is producing frames. The grid can be unavailable for
 /// reasons no user can see (an old tmux, a pane that would not seed, a split
 /// window), and the fallback tears where the grid does not, so a viewer
 /// debugging "it still tears" needs to know which one it has.
-fn transport_json(grid: bool, reason: Option<LiveTransportReason>) -> String {
-    live_json(&LiveServerMessage::Transport { grid, reason })
+fn transport_json(
+    grid: bool,
+    reason: Option<LiveTransportReason>,
+    launch_at: Option<crate::time::Timestamp>,
+) -> String {
+    live_json(&LiveServerMessage::Transport {
+        grid,
+        reason,
+        agent_launch_at: launch_at.map(|time| time.to_rfc3339()),
+    })
 }
 
 /// Names pipe contention only when it is why the grid is not in use, not a split
@@ -811,10 +821,117 @@ enum CaptureOutcome {
 
 static LIVE_CLIENT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Default, serde::Deserialize)]
+pub struct LiveTerminalQuery {
+    #[serde(default)]
+    observe: bool,
+    expected: Option<String>,
+    observe_expected: Option<String>,
+}
+
+struct TerminalObservation {
+    name: String,
+    fence: Arc<crate::session::NativeInputFence>,
+    physical: Arc<crate::session::LegacyToolObservation>,
+    expected: String,
+    observe_expected: String,
+}
+
+impl TerminalObservation {
+    fn sample(
+        &self,
+        lines: usize,
+    ) -> anyhow::Result<(String, Option<crate::tmux::PaneCursor>, Vec<u32>)> {
+        let (guard, ()) = self
+            .fence
+            .lock_pane_observation_project(|row, storage| {
+                let expected = crate::session::projection::recovery_selection(row, storage)?;
+                anyhow::ensure!(expected == self.expected, "observation selection changed");
+                anyhow::ensure!(
+                    crate::session::projection::recovery_observation_selection(
+                        &expected,
+                        &self.physical,
+                    )? == self.observe_expected,
+                    "observation pane changed"
+                );
+                Ok(())
+            })?
+            .ok_or_else(|| anyhow::anyhow!("observation unavailable"))?;
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+        let result = crate::tmux::Session::from_name(&self.name)
+            .capture_observed_window_with_deadline(lines, &self.physical, &deadline)?;
+        drop(guard);
+        Ok(result)
+    }
+}
+
+async fn handle_terminal_observation(
+    mut socket: WebSocket,
+    observation: Arc<TerminalObservation>,
+    SocketStop(shutdown): SocketStop,
+) {
+    let mut lines = DEFAULT_WINDOW_LINES;
+    let mut floor = DEFAULT_WINDOW_LINES;
+    let mut seq = 0;
+    let mut last = None;
+    let mut interval = tokio::time::interval(Duration::from_millis(CAPTURE_INTERVAL_IDLE_MS));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => {
+                close_early(&mut socket, CLOSE_CODE_GOING_AWAY, "connection closed").await;
+                return;
+            }
+            message = socket.next() => match message {
+                Some(Ok(Message::Text(text))) => {
+                    match serde_json::from_str::<LiveClientMessage>(&text) {
+                        Ok(LiveClientMessage::Resize { rows, .. }) if rows > 0 => {
+                            floor = usize::from(rows).clamp(DEFAULT_WINDOW_LINES, MAX_WINDOW_LINES);
+                            lines = lines.max(floor);
+                            interval.reset_immediately();
+                        }
+                        Ok(LiveClientMessage::Window { lines: requested }) => {
+                            lines = requested.clamp(floor, MAX_WINDOW_LINES);
+                            interval.reset_immediately();
+                        }
+                        Ok(LiveClientMessage::Resync) => {
+                            last = None;
+                            interval.reset_immediately();
+                        }
+                        _ => {}
+                    }
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                Some(Ok(_)) => {}
+            },
+            _ = interval.tick() => {
+                let observation = Arc::clone(&observation);
+                let sample = tokio::task::spawn_blocking(move || observation.sample(lines)).await;
+                let Ok(Ok((content, cursor, wrapped))) = sample else {
+                    close_early(&mut socket, CLOSE_CODE_TRY_AGAIN_LATER, "observation_unavailable").await;
+                    return;
+                };
+                let cursor = cursor.filter(|cursor| cursor.position_reliable);
+                let frame = (content, cursor, wrapped);
+                if last.as_ref() == Some(&frame) {
+                    continue;
+                }
+                seq += 1;
+                let payload = frame_json(&frame.0, frame.1.as_ref(), seq, &frame.2);
+                if !matches!(shutdown.run_until_cancelled(socket.send(Message::Text(payload.into()))).await, Some(Ok(()))) {
+                    return;
+                }
+                last = Some(frame);
+            }
+        }
+    }
+}
+
 pub async fn live_terminal_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(query): Query<LiveTerminalQuery>,
     stop: SocketStop,
 ) -> impl IntoResponse {
     debug!(target: "terminal.ws", session = %id, kind = "live", "ws route entered");
@@ -829,28 +946,85 @@ pub async fn live_terminal_ws(
         )
     });
     drop(instances);
-    // The pace is read from configuration for a plugin-declared tool, so it
-    // resolves after the guard is dropped: resolving it under the read guard
-    // blocks a worker, and every writer of `instances` behind it, on disk I/O.
+    let daemon_read_only = state.read_only;
+    let work = state.runtime.work.clone();
+
+    if query.observe {
+        let Some((_, inst)) = target else {
+            return axum::http::StatusCode::NOT_FOUND.into_response();
+        };
+        let (Some(expected), Some(observe_expected)) = (query.expected, query.observe_expected)
+        else {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                "observation witnesses required",
+            )
+                .into_response();
+        };
+        if expected.is_empty() || observe_expected.is_empty() {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                "observation witnesses required",
+            )
+                .into_response();
+        }
+        let (Some(name), Some(physical)) = (
+            inst.agent_pane.tmux_session.clone(),
+            inst.agent_pane_physical.clone(),
+        ) else {
+            return (axum::http::StatusCode::CONFLICT, "observation_unavailable").into_response();
+        };
+        let observation = tokio::task::spawn_blocking(move || {
+            let fence = crate::session::NativeInputFence::capture_route(
+                &inst.source_profile,
+                &inst.id,
+                inst.created_at,
+                inst.lifecycle_generation,
+                true,
+                None,
+            )?;
+            let observation = Arc::new(TerminalObservation {
+                name,
+                fence,
+                physical,
+                expected,
+                observe_expected,
+            });
+            observation.sample(1)?;
+            Ok::<_, anyhow::Error>(observation)
+        })
+        .await;
+        let Ok(Ok(observation)) = observation else {
+            return (axum::http::StatusCode::CONFLICT, "observation_unavailable").into_response();
+        };
+        return ws
+            .protocols(["aoe-auth"])
+            .on_upgrade(move |socket| async move {
+                _ = work
+                    .run(
+                        "server.observe_terminal",
+                        handle_terminal_observation(socket, observation, stop),
+                    )
+                    .await;
+            })
+            .into_response();
+    }
+
+    // Resolve the plugin's paste delay outside the instances lock; observation never uses it.
     let target = target.map(|(tmux_name, instance)| {
         let delay = instance.send_keys_enter_delay();
         (tmux_name, instance, delay)
     });
-
-    let daemon_read_only = state.read_only;
-    let work = state.runtime.work.clone();
-
     match target {
         Some((tmux_name, instance, enter_delay_ms)) => ws
             .protocols(["aoe-auth"])
             .on_upgrade(move |socket| async move {
                 let read_only =
                     daemon_read_only || (instance.is_archived() && !instance.is_trashed());
-                let wake = (!read_only).then_some((state, id));
                 let kind = LiveKind::Agent {
                     stopped: instance.status == crate::session::Status::Stopped,
                 };
-                let _ = work
+                _ = work
                     .run(
                         "server.live_terminal",
                         handle_live_ws(
@@ -858,7 +1032,7 @@ pub async fn live_terminal_ws(
                             tmux_name,
                             LiveInput {
                                 read_only,
-                                wake,
+                                session: Some((state, id)),
                                 selected: (!read_only).then_some(InputSelection::Agent(instance)),
                                 kind,
                             },
@@ -1019,7 +1193,7 @@ async fn live_shell_ws(
     };
     let input = LiveInput {
         read_only: state.read_only,
-        wake: Some((state.clone(), id)),
+        session: Some((state.clone(), id)),
         selected,
         kind: LiveKind::Shell,
     };
@@ -1069,7 +1243,7 @@ pub async fn live_home_terminal_ws(
     };
     let input = LiveInput {
         read_only: false,
-        wake: None,
+        session: None,
         selected: Some(InputSelection::Home(pane)),
         kind: LiveKind::Shell,
     };
@@ -1086,7 +1260,7 @@ fn stream_shell(
     let work = state.runtime.work.clone();
     ws.protocols(["aoe-auth"])
         .on_upgrade(move |socket| async move {
-            let _ = work
+            _ = work
                 .run(
                     "server.live_shell",
                     handle_live_ws(socket, tmux_name, input, stop, LiveTransport::Snapshot, 0),
@@ -1100,9 +1274,48 @@ fn stream_shell(
 /// so accepted input clears that row's Ignore marker.
 struct LiveInput {
     read_only: bool,
-    wake: Option<(Arc<AppState>, String)>,
+    session: Option<(Arc<AppState>, String)>,
     selected: Option<InputSelection>,
     kind: LiveKind,
+}
+
+impl LiveInput {
+    async fn agent_launch_at(&self) -> anyhow::Result<Option<crate::time::Timestamp>> {
+        let (LiveKind::Agent { .. }, Some((state, id))) = (self.kind, &self.session) else {
+            return Ok(None);
+        };
+        let rows = state.instances.read().await;
+        let row = rows
+            .iter()
+            .find(|row| row.id == *id)
+            .ok_or(crate::session::SessionGone)?;
+        anyhow::ensure!(
+            row.status != crate::session::Status::Starting
+                || !row.lifecycle_reservation_is_owned(
+                    crate::session::LifecycleOperation::Launch,
+                    row.lifecycle_generation
+                ),
+            crate::session::LifecycleReservationError::Superseded
+        );
+        Ok(row.capture_started_at.map(crate::time::Timestamp::from))
+    }
+
+    async fn bind(
+        &mut self,
+        name: &str,
+    ) -> anyhow::Result<(Option<Arc<LiveInputRoute>>, Option<crate::time::Timestamp>)> {
+        let launch_at = self.agent_launch_at().await?;
+        let Some(selected) = self.selected.take() else {
+            return Ok((None, launch_at));
+        };
+        let name = name.to_owned();
+        let route = tokio::task::spawn_blocking(move || selected.bind(&name)).await??;
+        anyhow::ensure!(
+            self.agent_launch_at().await? == launch_at,
+            crate::tmux::InputTargetChanged
+        );
+        Ok((Some(Arc::new(route)), launch_at))
+    }
 }
 
 /// What a socket's pane belongs to, which decides how losing it is told to the browser.
@@ -1248,7 +1461,7 @@ async fn close_unbound_input(
     out: &tokio::sync::mpsc::Sender<Message>,
     stopped: &tokio_util::sync::CancellationToken,
 ) {
-    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+    _ = tokio::time::timeout(Duration::from_secs(1), async {
         let frame = axum::extract::ws::CloseFrame {
             code: CLOSE_CODE_TRY_AGAIN_LATER,
             reason: "input_unavailable".into(),
@@ -1269,7 +1482,10 @@ async fn handle_live_ws(
     transport: LiveTransport,
     enter_delay_ms: u64,
 ) {
-    let session = input.wake.as_ref();
+    let session = match input.kind {
+        LiveKind::Agent { .. } if input.read_only => None,
+        _ => input.session.as_ref(),
+    };
     let _view = session.map(|(state, id)| super::unused::open_view(state, id));
     handle_live_ws_inner(
         socket,
@@ -1315,19 +1531,15 @@ impl Drop for CaptureCycleWitness {
 async fn handle_live_ws_inner(
     mut socket: WebSocket,
     tmux_name: String,
-    input: LiveInput,
+    mut input: LiveInput,
     shutdown: tokio_util::sync::CancellationToken,
     transport: LiveTransport,
     enter_delay_ms: u64,
     #[cfg(test)] test_hooks: TestHooks,
 ) {
-    let LiveInput {
-        read_only,
-        wake,
-        selected,
-        kind,
-    } = input;
-    if matches!(kind, LiveKind::Agent { stopped: true, .. }) {
+    let kind = input.kind;
+    let read_only = input.read_only;
+    if matches!(kind, LiveKind::Agent { stopped: true }) {
         let name = tmux_name.clone();
         let absent =
             tokio::task::spawn_blocking(move || crate::tmux::session_confirmed_absent_live(&name))
@@ -1358,20 +1570,19 @@ async fn handle_live_ws_inner(
         }
     }
 
-    let route = if let Some(selected) = selected {
-        let name = tmux_name.clone();
-        match tokio::task::spawn_blocking(move || selected.bind(&name)).await {
-            Ok(Ok(route)) => Some(Arc::new(route)),
-            _ => {
-                close_early(&mut socket, CLOSE_CODE_TRY_AGAIN_LATER, "input_unavailable").await;
-                return;
-            }
-        }
-    } else {
-        None
+    let Ok((route, launch_at)) = input.bind(&tmux_name).await else {
+        close_early(&mut socket, CLOSE_CODE_TRY_AGAIN_LATER, "input_unavailable").await;
+        return;
     };
 
-    let wake = wake.map(|wake| InputWake::spawn(wake, route.clone(), tmux_name.clone()));
+    let recovery_session = match kind {
+        LiveKind::Agent { .. } if !read_only => input.session.clone(),
+        _ => None,
+    };
+    let wake = input
+        .session
+        .filter(|_| !read_only)
+        .map(|session| InputWake::spawn(session, route.clone(), tmux_name.clone()));
     let settings = Arc::new(LiveSettings::new());
     // Identifies this connection in the cross-process size-owner lock (shared
     // with the web PTY attach and the native TUI via tmux user options).
@@ -1482,7 +1693,7 @@ async fn handle_live_ws_inner(
                     code: CLOSE_CODE_PTY_DEAD,
                     reason: "pty_dead".into(),
                 };
-                let _ = capture_tx.send(Message::Close(Some(frame))).await;
+                _ = capture_tx.send(Message::Close(Some(frame))).await;
                 return;
             }
             close_unbound_input(&capture_tx, &capture_cancelled).await;
@@ -1654,11 +1865,14 @@ async fn handle_live_ws_inner(
                 let who = capture_owner.clone();
                 let is_owner = capture_settings.is_owner.load(Ordering::Relaxed);
                 let ch = live_grid.clone();
-                let _ = tokio::task::spawn_blocking(move || {
+                if let Err(error) = tokio::task::spawn_blocking(move || {
                     let deadline = crate::tmux::TmuxCommandDeadline::new();
                     retry_pending_resync(&name, &who, is_owner, ch.as_deref(), &deadline);
                 })
-                .await;
+                .await
+                {
+                    tracing::error!(target: "task.panic", %error, "live grid resync task failed");
+                }
                 // Throttle from the end of the attempt.
                 last_grid_resync = Instant::now();
             }
@@ -1668,10 +1882,13 @@ async fn handle_live_ws_inner(
             if capture_osc52.as_ref().is_some_and(|ch| !ch.is_alive()) {
                 output_rx = None;
                 if let Some(dead) = capture_osc52.take() {
-                    let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(error) = tokio::task::spawn_blocking(move || {
                         dead.shutdown_with_deadline(&crate::tmux::TmuxCommandDeadline::new());
                     })
-                    .await;
+                    .await
+                    {
+                        tracing::error!(target: "task.panic", %error, "clipboard observer shutdown task failed");
+                    }
                 }
             }
             // A leftover pipe refuses the guarded arm until the pane next writes.
@@ -2181,7 +2398,7 @@ async fn handle_live_ws_inner(
                         if clipboard_forward && capture_settings.is_owner.load(Ordering::Relaxed) {
                             if let Some(text) = clipboard {
                                 if capture_tx
-                                    .send(Message::Text(clipboard_json(&text).into()))
+                                    .send(Message::Text(clipboard_json(text, launch_at).into()))
                                     .await
                                     .is_err()
                                 {
@@ -2290,7 +2507,9 @@ async fn handle_live_ws_inner(
                         // sources, and carry their own scrollback depth with it.
                         last_sent = None;
                         if capture_tx
-                            .send(Message::Text(transport_json(announce.0, announce.1).into()))
+                            .send(Message::Text(
+                                transport_json(announce.0, announce.1, launch_at).into(),
+                            ))
                             .await
                             .is_err()
                         {
@@ -2359,7 +2578,7 @@ async fn handle_live_ws_inner(
                         if capture_cancelled.is_cancelled() {
                             break;
                         }
-                        let _ = capture_tx
+                        _ = capture_tx
                             .send(Message::Close(Some(axum::extract::ws::CloseFrame {
                                 code: CLOSE_CODE_PTY_DEAD,
                                 reason: "pty_dead".into(),
@@ -2410,7 +2629,7 @@ async fn handle_live_ws_inner(
             let _receipt = capture_fence.lock().await;
             if !capture_cancelled.is_cancelled() {
                 warn!(target: "terminal.ws", tmux = %capture_tmux, code, reason, "live capture lost; closing");
-                let _ = capture_tx
+                _ = capture_tx
                     .send(Message::Close(Some(axum::extract::ws::CloseFrame {
                         code,
                         reason: reason.into(),
@@ -2473,7 +2692,7 @@ async fn handle_live_ws_inner(
                 },
                 reason: "connection closed".into(),
             };
-            let _ = tokio::time::timeout(
+            _ = tokio::time::timeout(
                 Duration::from_millis(200),
                 ws_sender.send(Message::Close(Some(frame))),
             )
@@ -2489,7 +2708,7 @@ async fn handle_live_ws_inner(
             _ = capture_stop.cancelled() => {
                 if close_sent.load(Ordering::Acquire) {
                     // Drain racing input until the peer acknowledges the close.
-                    let _ = tokio::time::timeout(Duration::from_millis(200), async {
+                    _ = tokio::time::timeout(Duration::from_millis(200), async {
                         while let Some(Ok(message)) = ws_receiver.next().await {
                             if matches!(message, Message::Close(_)) {
                                 break;
@@ -2510,7 +2729,9 @@ async fn handle_live_ws_inner(
                         }
                         if !input_allowed(read_only, settings.is_owner.load(Ordering::Relaxed)) {
                             let json = live_json(&LiveServerMessage::InputUnconfirmed);
-                            let _ = out_tx.send(Message::Text(json.into())).await;
+                            if out_tx.send(Message::Text(json.into())).await.is_err() {
+                                break;
+                            }
                             continue;
                         }
                         let name = tmux_name.clone();
@@ -2522,7 +2743,7 @@ async fn handle_live_ws_inner(
                         let sent = tokio::task::spawn_blocking(move || {
                             route.send_bytes(&name, &data, || {
                                 if let Some(requests) = wake_on_input {
-                                    let _ = requests.try_send(());
+                                    _ = requests.try_send(());
                                 }
                             })
                         })
@@ -2530,7 +2751,9 @@ async fn handle_live_ws_inner(
                         if !matches!(sent, Ok(Ok(()))) {
                             warn!(target: "terminal.ws", tmux = %tmux_name, "bound input not confirmed");
                             let json = live_json(&LiveServerMessage::InputUnconfirmed);
-                            let _ = out_tx.send(Message::Text(json.into())).await;
+                            if out_tx.send(Message::Text(json.into())).await.is_err() {
+                                break;
+                            }
                         }
                         // A write refusal alone does not establish that the pane disappeared.
                         nudge.notify_one();
@@ -2684,21 +2907,30 @@ async fn handle_live_ws_inner(
                                     settings.patch.store(true, Ordering::Relaxed);
                                 }
                             }
-                            LiveClientMessage::Paste { text, submit } => {
-                                let report_unconfirmed = async || {
-                                    let json = live_json(&LiveServerMessage::InputUnconfirmed);
-                                    let _ = out_tx.send(Message::Text(json.into())).await;
+                            LiveClientMessage::Paste { text, submit, recovery_expected, recovery_request_id } => {
+                                use RecoveryPasteOutcome::{Confirmed, Refused, Unconfirmed};
+                                let report = async |outcome| {
+                                    let message = match recovery_request_id {
+                                        Some(request_id) => LiveServerMessage::RecoveryPasteResult { request_id, outcome },
+                                        None if outcome != Confirmed => LiveServerMessage::InputUnconfirmed,
+                                        None => return,
+                                    };
+                                    let json = live_json(&message);
+                                    _ = out_tx.send(Message::Text(json.into())).await;
                                 };
                                 let text = paste_payload(text, submit);
-                                if text.is_empty() {
+                                if text.is_empty() || (recovery_request_id.is_some() && recovery_expected.is_none()) {
+                                    if recovery_request_id.is_some() {
+                                        report(Refused).await;
+                                    }
                                     continue;
                                 }
                                 if !input_allowed(read_only, settings.is_owner.load(Ordering::Relaxed)) {
-                                    report_unconfirmed().await;
+                                    report(Refused).await;
                                     continue;
                                 }
                                 let Some(route) = route.clone() else {
-                                    report_unconfirmed().await;
+                                    report(Refused).await;
                                     close_unbound_input(&out_tx, &capture_stop).await;
                                     break;
                                 };
@@ -2706,26 +2938,81 @@ async fn handle_live_ws_inner(
                                 if capture_stop.is_cancelled() {
                                     break;
                                 }
+                                let recovery_scope = if let Some(expected) = recovery_expected {
+                                    let Some((state, id)) = recovery_session.as_ref().filter(|_| submit) else {
+                                        report(Refused).await;
+                                        continue;
+                                    };
+                                    let namespace = state.profile_namespace.clone().read_owned().await;
+                                    if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
+                                        report(Refused).await;
+                                        continue;
+                                    }
+                                    let Some(submission) = state.session_service.prompt_submission_for_session(id).await else {
+                                        report(Refused).await;
+                                        continue;
+                                    };
+                                    let lock = state.session_service.instance_lock(id).await.lock_owned().await;
+                                    let row = state.instances.read().await.iter().find(|row| row.id == *id).cloned();
+                                    let Some(row) = row.filter(|row| route.matches(row)) else {
+                                        report(Refused).await;
+                                        continue;
+                                    };
+                                    Some((state.clone(), row, expected, namespace, submission, lock,
+                                        tmux_name.clone(), owner_id.clone()))
+                                } else {
+                                    None
+                                };
                                 let wake_on_body = wake.as_ref().map(|wake| wake.requests.clone());
                                 #[cfg(test)]
                                 let pasted_body = pasted_body.clone();
                                 let stop = shutdown.clone();
                                 let sent = tokio::task::spawn_blocking(move || {
-                                    route.paste(&text, submit, enter_delay_ms, &stop, || {
+                                    use crate::session::SessionStore;
+                                    let _authority = if let Some((state, mut row, expected, namespace, submission, lock, name, owner)) = recovery_scope {
+                                        let native = crate::server::session_store::NativeSessionStore::open(
+                                            state, &row.source_profile, None,
+                                        )?;
+                                        let ownership = row.acquire_auxiliary_locks_in(&native)?;
+                                        let session = crate::tmux::Session::from_name(&name);
+                                        anyhow::ensure!(
+                                            route.matches(&row)
+                                                && row.agent_pane_physical.as_deref() == Some(&route.pane)
+                                                && crate::session::projection::terminal_retry_allowed(
+                                                    &row, native.storage(), &expected,
+                                                )?
+                                                && crate::server::session_service::terminal_retry_has_clear_input(
+                                                    &row, &session, &route.pane.identity.pane_id,
+                                                )?
+                                                && !stop.is_cancelled()
+                                                && session.refresh_size_owner(&owner),
+                                            "Current recovery no longer allows Retry"
+                                        );
+                                        Some((namespace, submission, lock, ownership))
+                                    } else {
+                                        None
+                                    };
+                                    // Once paste starts, any error can mean body or Enter reached the pane.
+                                    Ok::<_, anyhow::Error>(route.paste(&text, submit, enter_delay_ms, &stop, || {
                                         if let Some(requests) = wake_on_body {
-                                            let _ = requests.try_send(());
+                                            _ = requests.try_send(());
                                         }
                                         #[cfg(test)]
                                         if let Some(hook) = pasted_body {
                                             hook();
                                         }
-                                    })
+                                    }))
                                 })
                                 .await;
-                                if !matches!(sent, Ok(Ok(()))) {
+                                let outcome = match sent {
+                                    Ok(Ok(Ok(()))) => Confirmed,
+                                    Ok(Err(_)) => Refused,
+                                    Ok(Ok(Err(_))) | Err(_) => Unconfirmed,
+                                };
+                                if outcome != Confirmed {
                                     warn!(target: "terminal.ws", tmux = %tmux_name, "bound paste not confirmed");
-                                    report_unconfirmed().await;
                                 }
+                                report(outcome).await;
                                 nudge.notify_one();
                             }
                             LiveClientMessage::Resync => {
@@ -2746,9 +3033,13 @@ async fn handle_live_ws_inner(
     }
 
     capture_stop.cancel();
-    let _ = capture_task.await;
+    if let Err(error) = capture_task.await {
+        tracing::error!(target: "task.panic", %error, tmux = %tmux_name, "live capture task failed");
+    }
     drop(out_tx);
-    let _ = send_task.await;
+    if let Err(error) = send_task.await {
+        tracing::error!(target: "task.panic", %error, tmux = %tmux_name, "live send task failed");
+    }
     if let Some(wake) = wake {
         wake.stop().await;
     }
@@ -2758,10 +3049,13 @@ async fn handle_live_ws_inner(
     {
         let name = tmux_name.clone();
         let who = owner_id.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        if let Err(error) = tokio::task::spawn_blocking(move || {
             sizing.release(&crate::tmux::Session::from_name(&name), &who);
         })
-        .await;
+        .await
+        {
+            tracing::error!(target: "task.panic", %error, "live size lease release task failed");
+        }
     }
     debug!(target: "terminal.ws", tmux = %tmux_name, kind = "live", "live ws closed");
 }
@@ -3073,6 +3367,189 @@ fn frame_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn terminal_observer_reads_error_without_writes_and_revokes_generation(
+    ) -> anyhow::Result<()> {
+        use tokio_tungstenite::tungstenite::Message as ClientMessage;
+        let home = crate::session::test_support::isolate_app_dir();
+        let _socket = crate::session::test_support::EnvGuard::set(&[(
+            "AOE_TMUX_SOCKET",
+            home.path().join("tmux.sock"),
+        )]);
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let storage = crate::session::Storage::new_unwatched("observe-error")?;
+        let mut instance = crate::session::Instance::new("live observation", "/tmp");
+        instance.source_profile = "observe-error".into();
+        instance.status = crate::session::Status::Error;
+        instance.archived_at = Some(crate::time::Timestamp::now());
+        instance.last_error.set("RETAINED_DIAGNOSTIC");
+        storage.update(|rows, _| {
+            rows.push(instance.clone());
+            Ok(())
+        })?;
+        let original_row = serde_json::to_value(storage.load_instances_complete()?)?;
+        let directory = tempfile::tempdir()?;
+        let record = directory.path().join("input");
+        let name = crate::tmux::Session::resolve_name(&instance.id, &instance.title);
+        let pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
+        crate::tmux::Session::from_name(pane.name()).create(
+            "/tmp",
+            Some(&format!(
+                "printf 'EXACT_OBSERVER_OUTPUT'; stty raw -echo; exec cat > {}",
+                crate::session::environment::shell_escape_script_word(&record.to_string_lossy()),
+            )),
+            "observe-error",
+        )?;
+        let target = crate::tmux::test_helpers::only_pane_id(pane.name());
+        crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
+        let panes = crate::tmux::batch_pane_metadata()?;
+        crate::server::pane::sample_panes(&mut instance, &[], Some(&panes), None, None);
+        let physical = instance
+            .agent_pane_physical
+            .clone()
+            .expect("private pane observed");
+        let projected = crate::session::projection::current_recovery(
+            &instance,
+            &storage,
+            None,
+            Default::default(),
+            true,
+        )?
+        .expect("error recovery projected");
+        let observation = Arc::new(TerminalObservation {
+            name,
+            fence: crate::session::NativeInputFence::capture_route(
+                &instance.source_profile,
+                &instance.id,
+                instance.created_at,
+                instance.lifecycle_generation,
+                true,
+                None,
+            )?,
+            observe_expected: projected.observe_expected.expect("observer witness"),
+            physical,
+            expected: projected.expected,
+        });
+        assert!(instance.native_input_fence(true).is_err());
+        let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
+        let shutdown = state.shutdown.clone();
+        let router = axum::Router::new()
+            .route(
+                "/sessions/{id}/live-ws",
+                axum::routing::get(live_terminal_ws),
+            )
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server_shutdown = shutdown.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(server_shutdown.cancelled_owned())
+                .await
+        });
+        let base = format!("ws://{address}/sessions/{}/live-ws", instance.id);
+        for (query, status) in [
+            ("?observe=true".to_owned(), 400),
+            (
+                format!(
+                    "?observe=true&expected={}&observe_expected=stale",
+                    observation.expected
+                ),
+                409,
+            ),
+        ] {
+            let error = tokio_tungstenite::connect_async(format!("{base}{query}"))
+                .await
+                .expect_err("unqualified observer must fail before upgrade");
+            let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+                anyhow::bail!("unexpected observation refusal: {error}");
+            };
+            assert_eq!(response.status().as_u16(), status);
+        }
+        let (mut client, _) = tokio_tungstenite::connect_async(format!(
+            "{base}?observe=true&expected={}&observe_expected={}",
+            observation.expected, observation.observe_expected,
+        ))
+        .await?;
+        let bound = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+        tokio::time::timeout(bound, async {
+            while let Some(message) = client.next().await {
+                if let ClientMessage::Text(text) = message? {
+                    if text.contains("EXACT_OBSERVER_OUTPUT") {
+                        return anyhow::Ok(());
+                    }
+                }
+            }
+            anyhow::bail!("observer closed before actual output")
+        })
+        .await??;
+        client
+            .send(ClientMessage::Binary(b"NO_INPUT".to_vec().into()))
+            .await?;
+        for control in [
+            serde_json::json!({"type":"paste","text":"NO_PASTE","submit":true}),
+            serde_json::json!({"type":"resize","cols":21,"rows":5}),
+            serde_json::json!({"type":"claim"}),
+            serde_json::json!({"type":"claim_if_vacant"}),
+            serde_json::json!({"type":"resync"}),
+        ] {
+            client
+                .send(ClientMessage::Text(control.to_string().into()))
+                .await?;
+        }
+        client
+            .send(ClientMessage::Ping(
+                b"observer-write-barrier".to_vec().into(),
+            ))
+            .await?;
+        tokio::time::timeout(bound, async {
+            while let Some(message) = client.next().await {
+                if let ClientMessage::Pong(bytes) = message? {
+                    if bytes.as_ref() == b"observer-write-barrier" {
+                        return anyhow::Ok(());
+                    }
+                }
+            }
+            anyhow::bail!("observer closed before capture barrier")
+        })
+        .await??;
+        assert!(std::fs::read(&record)?.is_empty());
+        let retained = storage.load_instances_complete()?;
+        assert_eq!(retained[0].status, crate::session::Status::Error);
+        assert_eq!(serde_json::to_value(&retained)?, original_row);
+        storage.update(|rows, _| {
+            rows[0].lifecycle_generation += 1;
+            Ok(())
+        })?;
+        client
+            .send(ClientMessage::Text(
+                serde_json::json!({"type":"resync"}).to_string().into(),
+            ))
+            .await?;
+        tokio::time::timeout(bound, async {
+            while let Some(message) = client.next().await {
+                if let ClientMessage::Close(close) = message? {
+                    assert_eq!(
+                        close.expect("explicit close").reason,
+                        "observation_unavailable"
+                    );
+                    return anyhow::Ok(());
+                }
+            }
+            anyhow::bail!("observer ended without explicit revocation")
+        })
+        .await??;
+        assert!(observation.sample(10).is_err());
+        shutdown.cancel();
+        server.await??;
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]
@@ -3398,7 +3875,7 @@ mod tests {
             ),
         ];
         for (json, want_text, want_submit, want_payload) in cases {
-            let Ok(LiveClientMessage::Paste { text, submit }) =
+            let Ok(LiveClientMessage::Paste { text, submit, .. }) =
                 serde_json::from_str::<LiveClientMessage>(json)
             else {
                 panic!("{json} did not parse as paste");
@@ -3925,7 +4402,7 @@ mod tests {
                                 name,
                                 LiveInput {
                                     read_only: true,
-                                    wake: None,
+                                    session: None,
                                     selected: None,
                                     kind: LiveKind::Shell,
                                 },
@@ -3938,7 +4415,7 @@ mod tests {
                                 },
                             )
                             .await;
-                            let _ = closed_tx.send(());
+                            _ = closed_tx.send(());
                         })
                     }
                 }),
@@ -4124,7 +4601,7 @@ mod tests {
                             name,
                             LiveInput {
                                 read_only,
-                                wake: None,
+                                session: None,
                                 selected,
                                 kind,
                             },
@@ -4138,7 +4615,7 @@ mod tests {
                             },
                         )
                         .await;
-                        let _ = closed_tx.send(());
+                        _ = closed_tx.send(());
                     })
                 }
             }),
@@ -4328,11 +4805,11 @@ mod tests {
         let checked = std::panic::AssertUnwindSafe(body(&mut first, &mut second))
             .catch_unwind()
             .await;
-        let _ = tokio::time::timeout(timeout, first.close(None)).await;
-        let _ = tokio::time::timeout(timeout, second.close(None)).await;
+        _ = tokio::time::timeout(timeout, first.close(None)).await;
+        _ = tokio::time::timeout(timeout, second.close(None)).await;
         for mut server in servers {
             server.shutdown.cancel();
-            let _ = tokio::time::timeout(timeout, server.closed_rx.recv()).await;
+            _ = tokio::time::timeout(timeout, server.closed_rx.recv()).await;
             server.server.await.expect("HTTP server exits");
         }
         if let Err(panic) = checked {
@@ -4515,6 +4992,49 @@ mod tests {
         }
         state.shutdown.cancel();
         server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn agent_transport_identifies_the_launch_that_became_ready() -> anyhow::Result<()> {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = crate::session::Instance::new("restart", "/tmp");
+        row.source_profile = "default".into();
+        row.status = crate::session::Status::Running;
+        row.capture_started_at = Some(std::time::UNIX_EPOCH);
+        let id = row.id.clone();
+        let name = crate::tmux::Session::generate_name(&id, &row.title);
+        let guard = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
+        let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+        let router = axum::Router::new()
+            .route("/{id}", axum::routing::get(live_terminal_ws))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let (mut client, _) =
+            tokio_tungstenite::connect_async(format!("ws://{address}/{id}")).await?;
+        let launched = std::time::SystemTime::now();
+        state.instances.write().await[0].capture_started_at = Some(launched);
+        let session = crate::tmux::Session::from_name(guard.name());
+        session.create("/tmp", Some("exec cat"), "default")?;
+        let limit = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+        let transport = until(&mut client, limit, "transport", |value| {
+            value["type"] == "transport"
+        })
+        .await;
+        assert_eq!(
+            transport["agent_launch_at"],
+            crate::time::Timestamp::from(launched).to_rfc3339()
+        );
+        state.shutdown.cancel();
+        server.abort();
+        Ok(())
     }
 
     #[cfg(unix)]

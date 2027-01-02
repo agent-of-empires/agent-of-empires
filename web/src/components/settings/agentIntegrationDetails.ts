@@ -1,4 +1,4 @@
-import type { PluginAgentIntegration, PluginAgentProfile } from "../../lib/api";
+import type { PluginAgentIntegration, PluginAgentProfile, PluginAgentYolo } from "../../lib/api";
 
 const DANGEROUS = /[\p{Cc}\p{Cf}]/u;
 
@@ -103,10 +103,27 @@ function profileDetails(profile: PluginAgentProfile): string[] {
   return details;
 }
 
+function formatYolo(yolo: PluginAgentYolo): string {
+  switch (yolo.kind) {
+    case "flag":
+      return yolo.flag;
+    case "env":
+      return `${yolo.key}=${yolo.value}`;
+    case "always":
+      return "always";
+    case "either_generation":
+      return `${formatYolo(yolo.legacy)} (old) / ${formatYolo(yolo.current)} (new)`;
+  }
+}
+
 /** Disclosure lines for one declaration. `sandboxReportDir` is the container
  *  path the daemon reads a sandboxed provider's reports from, so the text here
  *  cannot drift from where the host actually looks. */
-export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxReportDir: string): string[] {
+export function agentIntegrationDetails(
+  agent: PluginAgentIntegration,
+  sandboxReportDir = "",
+  reportEligibility?: boolean,
+): string[] {
   const details: string[] = [];
   const launch = agent.launch;
   if (launch) {
@@ -118,15 +135,7 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
     if (launch.oneshot_cheap_model) flags.push(`cheap model ${launch.oneshot_cheap_model}`);
     if (launch.resume_command) flags.push(`resume command ${launch.resume_command}`);
     if (launch.oneshot_flag_takes_prompt) flags.push("oneshot flag takes the prompt");
-    if (launch.yolo) {
-      flags.push(
-        launch.yolo.kind === "flag"
-          ? `yolo ${launch.yolo.flag}`
-          : launch.yolo.kind === "env"
-            ? `yolo ${launch.yolo.key}=${launch.yolo.value}`
-            : "yolo always",
-      );
-    }
+    if (launch.yolo) flags.push(`yolo ${formatYolo(launch.yolo)}`);
     if (flags.length > 0) details.push(`launch flags: ${flags.join("; ")}`);
     if (launch.send_keys_enter_delay_ms !== undefined) {
       details.push(`enter delay: ${launch.send_keys_enter_delay_ms} ms`);
@@ -165,9 +174,24 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
             : `flags ${launch.resume.existing} / ${launch.resume.new_session}`;
       details.push(`resume: ${resume}`);
     }
-    if (launch.capture) {
+    if (launch.startup_turns) {
+      const turns = launch.startup_turns;
+      const tables: string[] = [];
+      for (const [label, list] of [
+        ["value options", turns.value_options],
+        ["optional value options", turns.optional_value_options],
+        ["switches", turns.switches],
+      ] as const) {
+        if (list?.length) tables.push(`${label}: ${list.map(displayAgentText).join(", ")}`);
+      }
       details.push(
-        `capture: ${launch.capture.backend} (host ${launch.capture.host}, sandbox ${launch.capture.sandbox})`,
+        tables.length > 0 ? `startup turns: ${tables.join("; ")}` : "startup turns: positional words are turns",
+      );
+    }
+    if (launch.capture) {
+      const deprecated = launch.capture.backend === "omp" ? " (deprecated)" : "";
+      details.push(
+        `capture: ${launch.capture.backend}${deprecated} (host ${launch.capture.host}, sandbox ${launch.capture.sandbox})`,
       );
     }
     if (launch.host_only) details.push("host only");
@@ -183,7 +207,11 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
     details.push(`pane rule: ${rule.status} when it matches ${matcher}`);
   }
   // A host-only declaration has no sandbox to report from.
-  if (sandboxReportDir && !launch?.host_only) details.push(`sandbox reports: ${sandboxReportDir}/<session id>`);
+  if (sandboxReportDir && reportEligibility === true) {
+    details.push(`sandbox reports: ${sandboxReportDir}/<session id>`);
+  } else if (sandboxReportDir && reportEligibility === undefined && !launch?.host_only) {
+    details.push("sandbox report mount eligibility unavailable");
+  }
   if (agent.provider_versions?.length) details.push(`provider versions: ${agent.provider_versions.join(", ")}`);
   if (agent.profile) details.push(...profileDetails(agent.profile));
   details.push(`native replies: ${agent.replies ? "yes" : "no"}`);

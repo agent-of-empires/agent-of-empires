@@ -6,6 +6,11 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::acp::establishment::{
+    AttemptId, AuthorityKey, EstablishmentAttempt, EstablishmentTarget, NativeEstablishmentReceipt,
+};
+use crate::acp::runner_lifecycle::RunnerIdentity;
+use crate::acp::state::NativeEventContext;
 use crate::session::mcp::mcp_auth::McpAuthKeyId;
 use crate::session::mcp::project_mcp::ProjectMcpServer;
 
@@ -44,6 +49,36 @@ pub struct Fingerprint {
     pub sse: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ReloadHold {
+    pub source: RunnerIdentity,
+    pub context: NativeEventContext,
+    pub applied: AuthorityKey,
+    pub native_sid: String,
+}
+
+impl ReloadHold {
+    pub(crate) fn accepts(&self, attempt: &EstablishmentAttempt) -> bool {
+        attempt.source_context == self.context
+            && attempt.preimage.authority == Some(self.applied)
+            && matches!(&attempt.target, EstablishmentTarget::Load { session_id, import: false }
+                if session_id == &self.native_sid)
+    }
+}
+
+pub(crate) enum ReloadMark {
+    Unbound,
+    Bound(ReloadHold),
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReloadCandidate<T> {
+    source: ReloadHold,
+    attempt: AttemptId,
+    producer: uuid::Uuid,
+    stamp: T,
+}
+
 impl McpStamp {
     pub fn load(session_id: &str) -> Option<Self> {
         let path = crate::process::worker_registry::mcp_stamp_path(session_id).ok()?;
@@ -61,21 +96,11 @@ impl McpStamp {
 
     pub fn forget(session_id: &str) -> Result<()> {
         let path = crate::process::worker_registry::mcp_stamp_path(session_id)?;
-        for kind in [STARTED_EMPTY, NOTICED, NEXT, TRANSPORTS] {
+        for kind in [NOTICED, NEXT, TRANSPORTS] {
             remove(path.with_extension(kind))?;
         }
         remove(Self::reload_path(session_id)?)?;
         remove(path)
-    }
-
-    /// The conversation AoE created with `session/new`. One without this mark may hold history
-    /// no prompt in the session's log shows.
-    pub fn note_started_empty(session_id: &str, acp_session_id: &str) {
-        Self::mark(session_id, STARTED_EMPTY, acp_session_id);
-    }
-
-    pub fn started_empty(session_id: &str, acp_session_id: &str) -> bool {
-        Self::marked(session_id, STARTED_EMPTY, acp_session_id)
     }
 
     /// The remote transports the worker's agent accepts, known once it has answered `initialize`.
@@ -120,56 +145,90 @@ impl McpStamp {
             .is_some_and(|stored| stored == value)
     }
 
-    /// Until a conversation is assigned again, a launch must load the stored one rather
-    /// than start over. Persisted, so a daemon restart does not lift it.
-    pub fn hold_reload(session_id: &str, keep_conversation: bool) -> Result<()> {
-        let value = if keep_conversation {
-            KEEP_CONVERSATION
-        } else {
-            ""
-        };
-        crate::session::atomic_write(&Self::reload_path(session_id)?, value.as_bytes())
+    /// A hold identifies which stopped worker and saved conversation a reload may replace.
+    pub(crate) fn hold_reload(session_id: &str, hold: &ReloadHold) -> Result<()> {
+        crate::session::atomic_write(&Self::reload_path(session_id)?, &serde_json::to_vec(hold)?)
             .context("marking the MCP reload")
+    }
+
+    pub(crate) fn read_reload(session_id: &str) -> Result<Option<ReloadMark>> {
+        match std::fs::read(Self::reload_path(session_id)?) {
+            Ok(raw) => Ok(Some(match serde_json::from_slice(&raw) {
+                Ok(hold) => ReloadMark::Bound(hold),
+                Err(_) => ReloadMark::Unbound,
+            })),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).context("reading the MCP reload mark"),
+        }
+    }
+
+    pub(crate) fn held_reload(session_id: &str) -> Option<ReloadHold> {
+        match Self::read_reload(session_id).ok().flatten()? {
+            ReloadMark::Unbound => None,
+            ReloadMark::Bound(hold) => Some(hold),
+        }
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn hold_for_test(session_id: &str) -> Result<()> {
+        crate::session::atomic_write(&Self::reload_path(session_id)?, b"")
     }
 
     pub fn reload_held(session_id: &str) -> bool {
         Self::reload_path(session_id).is_ok_and(|path| path.exists())
     }
 
-    pub fn conversation_held(session_id: &str) -> bool {
-        Self::reload_path(session_id)
-            .ok()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .is_some_and(|value| value == KEEP_CONVERSATION)
-    }
-
-    /// The replacement has its conversation, so what it launched with is the new baseline.
-    pub fn establish_reload(session_id: &str) {
-        let promoted =
-            crate::process::worker_registry::mcp_stamp_path(session_id).and_then(|path| {
-                match std::fs::rename(path.with_extension(NEXT), &path) {
-                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                        Err(error).context("keeping the MCP stamp of the replacement")
-                    }
-                    _ => Ok(()),
-                }
-            });
-        if let Err(error) = promoted {
-            tracing::warn!(target: "acp.mcp", session = %session_id, %error, "keeping the earlier MCP stamp");
+    pub(crate) fn establish_reload(session_id: &str, receipt: &NativeEstablishmentReceipt) {
+        let Some(hold) = Self::held_reload(session_id) else {
+            return;
+        };
+        if receipt.owner == hold.source
+            || receipt.session_id() != Some(hold.native_sid.as_str())
+            || !hold.accepts(&receipt.attempt)
+        {
+            return;
         }
-        Self::release_reload(session_id);
+        let promote = || -> Result<bool> {
+            let path = crate::process::worker_registry::mcp_stamp_path(session_id)?;
+            let staged = match std::fs::read(path.with_extension(NEXT)) {
+                Ok(staged) => staged,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error.into()),
+            };
+            let candidate: ReloadCandidate<McpStamp> = serde_json::from_slice(&staged)?;
+            if candidate.source != hold
+                || candidate.attempt != receipt.attempt.id
+                || Some(candidate.producer) != receipt.attempt.producer
+            {
+                return Ok(false);
+            }
+            candidate.stamp.write(&path)?;
+            Ok(true)
+        };
+        match promote() {
+            Ok(true) => Self::release_reload(session_id),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(target: "acp.mcp", session = %session_id, %error, "keeping the earlier MCP stamp");
+            }
+        }
     }
 
     /// Ends the hold without adopting what an unestablished replacement launched with.
     pub fn release_reload(session_id: &str) {
-        if let Err(error) = crate::process::worker_registry::mcp_stamp_path(session_id)
-            .and_then(|path| remove(path.with_extension(NEXT)))
-        {
-            tracing::warn!(target: "acp.mcp", session = %session_id, %error, "keeping an outdated MCP stamp");
+        let released = Self::reload_path(session_id).and_then(|path| {
+            remove(path.clone())?;
+            remove(path.with_extension(NEXT))
+        });
+        if let Err(error) = released {
+            tracing::warn!(target: "acp.mcp", session = %session_id, %error, "cleaning up the MCP reload mark");
         }
-        if let Err(error) = Self::reload_path(session_id).and_then(remove) {
-            tracing::warn!(target: "acp.mcp", session = %session_id, %error, "keeping an MCP reload mark");
-        }
+    }
+
+    pub(crate) fn discard_reload(session_id: &str) -> Result<()> {
+        let path = crate::process::worker_registry::mcp_stamp_path(session_id)?;
+        remove(path.with_extension(NEXT))?;
+        remove(path.with_extension("reload"))
     }
 
     fn reload_path(session_id: &str) -> Result<PathBuf> {
@@ -177,16 +236,31 @@ impl McpStamp {
         Ok(path.with_extension("reload"))
     }
 
-    /// Records what the worker being started launched with. A reload replacement's waits beside
-    /// the approved stamp until it is established.
+    pub(crate) fn stage_reload(
+        &self,
+        session_id: &str,
+        hold: ReloadHold,
+        attempt: &EstablishmentAttempt,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            hold.accepts(attempt),
+            "The agent could not restart with the changed MCP servers. The saved conversation was not replaced. Restart the session to try again."
+        );
+        let candidate = ReloadCandidate {
+            source: hold,
+            attempt: attempt.id,
+            producer: attempt
+                .producer
+                .context("MCP reload has no bound producer")?,
+            stamp: self,
+        };
+        let path = crate::process::worker_registry::mcp_stamp_path(session_id)?;
+        crate::session::atomic_write(&path.with_extension(NEXT), &serde_json::to_vec(&candidate)?)
+            .context("staging the MCP baseline for the replacement")
+    }
+
     pub fn commit(&self, session_id: &str) {
-        if Self::reload_held(session_id) {
-            let written = crate::process::worker_registry::mcp_stamp_path(session_id)
-                .and_then(|path| self.write(&path.with_extension(NEXT)));
-            if let Err(error) = written {
-                tracing::warn!(target: "acp.mcp", session = %session_id, %error, "keeping the earlier MCP stamp");
-            }
-        } else if let Err(error) = self.save(session_id) {
+        if let Err(error) = self.save(session_id) {
             tracing::warn!(target: "acp.mcp", session = %session_id, %error, "MCP changes will not restart this session");
             Self::discard(session_id);
         }
@@ -204,8 +278,37 @@ impl McpStamp {
     }
 }
 
-const STARTED_EMPTY: &str = "started_empty";
-const KEEP_CONVERSATION: &str = "keep";
+#[cfg(test)]
+pub(crate) fn test_reload(
+    id: &str,
+) -> (ReloadHold, EstablishmentAttempt, crate::session::Instance) {
+    use crate::acp::establishment::{AcpEstablishment, AuthorityPhase};
+    let storage = crate::session::Storage::new_unwatched("default").unwrap();
+    let mut row = crate::session::Instance::new("stamp", "/tmp");
+    row.id = id.to_owned();
+    row.runtime = crate::session::View::Structured;
+    row.status = crate::session::Status::Starting;
+    row.acp_session_id = Some("native".into());
+    let applied = AuthorityKey {
+        id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+        phase: AuthorityPhase::Applied,
+    };
+    row.acp_establishment = Some(AcpEstablishment::Applied {
+        attempt_id: applied.id,
+    });
+    let initial = row.arm_acp_establishment(&storage, None).unwrap();
+    let attempt = row
+        .bind_acp_producer(&storage, &initial, uuid::Uuid::new_v4())
+        .unwrap();
+    let hold = ReloadHold {
+        source: RunnerIdentity::unattested(11, 1),
+        context: attempt.source_context,
+        applied,
+        native_sid: "native".into(),
+    };
+    (hold, attempt, row)
+}
+
 const NOTICED: &str = "noticed";
 const NEXT: &str = "next";
 const TRANSPORTS: &str = "transports";
@@ -251,18 +354,47 @@ mod tests {
             ..Default::default()
         };
         let stored = || McpStamp::load("s").unwrap().fingerprint.stdio;
+        use crate::acp::establishment::{NativeEstablishmentOutcome, NativeReplayClosure};
+        let (hold, attempt, _) = test_reload("s");
         stamp("approved").save("s").unwrap();
-        for (establishes, expected) in [(false, "approved"), (true, "replacement")] {
-            McpStamp::hold_reload("s", false).unwrap();
-            stamp("replacement").commit("s");
-            assert_eq!(stored(), "approved");
-            if establishes {
-                McpStamp::establish_reload("s");
-            } else {
-                McpStamp::release_reload("s");
-            }
-            assert_eq!(stored(), expected);
-        }
+        McpStamp::hold_reload("s", &hold).unwrap();
+        let mut foreign = attempt.clone();
+        foreign.target = EstablishmentTarget::Load {
+            session_id: "other".into(),
+            import: false,
+        };
+        assert!(stamp("other")
+            .stage_reload("s", hold.clone(), &foreign)
+            .is_err());
+        stamp("replacement")
+            .stage_reload("s", hold.clone(), &attempt)
+            .unwrap();
+        let mut receipt = NativeEstablishmentReceipt {
+            attempt: std::sync::Arc::new(attempt),
+            owner: hold.source,
+            store: None,
+            transcript_shared_with_cli: None,
+            outcome: NativeEstablishmentOutcome::Succeeded {
+                session_id: hold.native_sid,
+            },
+            replay: NativeReplayClosure {
+                notifications: 0,
+                closed: true,
+                lost: false,
+            },
+        };
+        McpStamp::establish_reload("s", &receipt);
+        assert!(McpStamp::reload_held("s"));
+        assert_eq!(stored(), "approved");
+        receipt.owner = RunnerIdentity::unattested(12, 2);
+        let mut wrong_producer = receipt.clone();
+        std::sync::Arc::make_mut(&mut wrong_producer.attempt).producer = Some(uuid::Uuid::new_v4());
+        McpStamp::establish_reload("s", &wrong_producer);
+        assert!(McpStamp::reload_held("s"));
+        assert_eq!(stored(), "approved");
+        McpStamp::establish_reload("s", &receipt);
+        assert!(!McpStamp::reload_held("s"));
+        assert_eq!(stored(), "replacement");
     }
 
     #[tokio::test]

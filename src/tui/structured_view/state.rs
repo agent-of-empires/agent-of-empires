@@ -62,9 +62,6 @@ pub struct StructuredViewState {
     /// The queue refresh running off the UI loop. A newer queue change replaces it, so
     /// its older answer is never applied.
     pub queue_refresh: JoinSet<Result<Vec<QueuedPromptView>, HttpError>>,
-    /// True once a reduced state has arrived since the socket last dropped or
-    /// lagged. Gates actions with side effects the Daemon may have outdated.
-    pub snapshot_fresh: bool,
     /// Toast banner that appears briefly above the composer, e.g.
     /// "prompt sent" or an HTTP error.
     pub toast: Option<ToastBanner>,
@@ -327,6 +324,7 @@ impl ChoicePicker {
 /// The input layer maps mouse clicks to focus regions against it.
 #[derive(Debug, Clone, Copy)]
 pub struct ViewLayout {
+    pub recovery: Rect,
     pub transcript: Rect,
     pub status: Rect,
     pub approval: Rect,
@@ -510,7 +508,6 @@ impl StructuredViewState {
             opened_offline: false,
             reconnect: JoinSet::new(),
             queue_refresh: JoinSet::new(),
-            snapshot_fresh: false,
             toast: None,
             dismissed_notices: HashSet::new(),
             notice_policy: NoticePolicy::default(),
@@ -561,14 +558,6 @@ impl StructuredViewState {
         }
     }
 
-    /// Forget the socket. Turn edges are unobservable without one, so the
-    /// submit lock goes too.
-    pub fn drop_socket(&mut self) {
-        self.ws = None;
-        self.snapshot_fresh = false;
-        self.in_flight = false;
-    }
-
     /// Drop the plugin pane overlay if up, returning focus to the transcript
     /// (#2467). It is modal and keyed off focus alone, so anything taking the
     /// keyboard away has to close it or it paints on, undismissable.
@@ -615,6 +604,84 @@ impl StructuredViewState {
     /// (#4001).
     pub fn is_busy(&self) -> bool {
         self.transcript.turn_active || self.in_flight || self.ws.is_none()
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_native_ready_for_test(&mut self) {
+        self.ws = Some(WsHandle::for_test());
+        self.transcript.native_snapshot_seq = Some(1);
+        self.transcript.connection_ready = true;
+    }
+
+    pub fn native_input_available(&self) -> bool {
+        self.ws.is_some()
+            && self.transcript.native_snapshot_seq.is_some()
+            && self.transcript.connection_ready
+            && self.transcript.connection_unavailable.is_none()
+    }
+
+    pub fn host_prompt_intent(&self) -> Option<uuid::Uuid> {
+        if self.ws.is_some()
+            && self.transcript.native_snapshot_seq.is_some()
+            && self.transcript.connection_unavailable.is_none()
+        {
+            self.transcript.host_prompt_intent
+        } else {
+            None
+        }
+    }
+
+    /// Reply authority is request-specific while Original establishment is pending.
+    /// Transport and a fresh canonical snapshot remain mandatory for both sources.
+    pub fn can_decide(&self, nonce: &str) -> bool {
+        self.ws.is_some()
+            && self.transcript.native_snapshot_seq.is_some()
+            && (self.native_input_available()
+                || self
+                    .transcript
+                    .original_decision_nonces
+                    .iter()
+                    .any(|original| original.0 == nonce))
+    }
+
+    pub fn can_submit_prompt_intent(&self) -> bool {
+        self.ws.is_some()
+            && self.transcript.native_snapshot_seq.is_some()
+            && self.transcript.connection_unavailable.is_none()
+            && (self.transcript.connection_ready || self.transcript.prompt_wake_eligible)
+    }
+
+    pub fn can_accept_choice(&self) -> bool {
+        self.choice
+            .as_ref()
+            .is_none_or(|choice| match &choice.purpose {
+                ChoicePurpose::OpenLink => true,
+                ChoicePurpose::Mode | ChoicePurpose::Toggle => self.native_input_available(),
+                ChoicePurpose::Approval { nonce } => {
+                    self.can_decide(nonce)
+                        && self
+                            .transcript
+                            .pending_approvals
+                            .iter()
+                            .any(|pending| pending.nonce == *nonce)
+                }
+                ChoicePurpose::Elicitation { nonce, .. }
+                | ChoicePurpose::ElicitationUrl { nonce, .. } => {
+                    self.can_decide(nonce)
+                        && self
+                            .transcript
+                            .pending_elicitations
+                            .iter()
+                            .any(|pending| pending.nonce == *nonce)
+                }
+            })
+    }
+
+    /// Drop the socket, its native input authority, and the submit lock.
+    pub fn disconnect_management(&mut self) {
+        self.ws = None;
+        self.in_flight = false;
+        self.transcript.revoke_native_authority();
     }
 
     /// Whether the status line shows the working banner: a turn in progress, or

@@ -233,8 +233,27 @@ describe("UsageLimitSection", () => {
     expect(reportError).toHaveBeenCalledWith("Nothing changed.");
   });
 
-  it("says in the banner and the dialog that no other failover account is free, and which one is next", async () => {
-    vi.mocked(fetchAccountTargets).mockResolvedValue(["claude-b"]);
+  const nextFreeAt = new Date(IN_2H).toLocaleString([], {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+  it.each([
+    {
+      poolExhausted: { next_free: { account: "claude-b", free_at: IN_2H } },
+      targets: ["claude-b"],
+      copy: `No other failover account is free right now. Next known to free up: claude-b, ${nextFreeAt}.`,
+      warning: " Switching to one of them will most likely hit a limit again.",
+    },
+    {
+      poolExhausted: { no_other_account: true as const },
+      targets: [],
+      copy: "No other account is configured for failover.",
+      warning: "",
+    },
+  ])("explains failover availability: $copy", async ({ poolExhausted, targets, copy, warning }) => {
+    vi.mocked(fetchAccountTargets).mockResolvedValue(targets);
     render(
       <MemoryRouter>
         <UsageLimitSection
@@ -244,23 +263,16 @@ describe("UsageLimitSection", () => {
           agent="claude"
           rateLimit={LIMITED}
           autoResume
-          poolExhausted={{ next_free: { account: "claude-b", free_at: IN_2H } }}
+          poolExhausted={poolExhausted}
           retriesExhausted={false}
           settingsHref={null}
           onPrefill={vi.fn()}
         />
       </MemoryRouter>,
     );
-    const time = new Date(IN_2H).toLocaleString([], {
-      month: "short",
-      day: "numeric",
-      hour: "numeric",
-      minute: "2-digit",
-    });
-    const copy = `No other failover account is free right now. Next known to free up: claude-b, ${time}.`;
     expect(screen.getByTestId("usage-limit-none-free").textContent).toBe(copy);
-    fireEvent.click(await screen.findByTestId("usage-limit-switch-account"));
-    expect(screen.getByTestId("switch-account-none-free").textContent).toContain(copy);
+    act(() => requestSwitchAccount("s-1"));
+    expect((await screen.findByTestId("switch-account-none-free")).textContent).toBe(copy + warning);
   });
 
   it("keeps the switch status across an unmount, and blocks a second switch, until the restart settles", async () => {
