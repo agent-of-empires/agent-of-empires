@@ -501,6 +501,9 @@ public final class DaemonController: @unchecked Sendable {
             if let expectedPid, current.pid != expectedPid {
                 throw DaemonControllerError.daemonChanged
             }
+            if let expectedIdentity, current.identity != expectedIdentity {
+                throw DaemonControllerError.daemonChanged
+            }
             if expectedPid != nil, !supportsLifecycleControl() {
                 throw DaemonControllerError.cliTooOld
             }
