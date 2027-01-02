@@ -40,7 +40,12 @@ describe("StopSessionDialog", () => {
     const { unmount } = setup();
     const behind = vi.fn();
     document.addEventListener("keydown", behind);
+    fireEvent.keyUp(window, { key: "Enter" });
+    const added = vi.spyOn(window, "addEventListener");
     unmount();
+    setup().unmount();
+    expect(added.mock.calls.filter(([type]) => type === "keydown" || type === "keyup")).toHaveLength(2);
+    added.mockRestore();
     expect(fireEvent.keyDown(document.body, { key: "Enter", repeat: true })).toBe(false);
     expect(behind).not.toHaveBeenCalled();
     fireEvent.keyUp(document.body, { key: "Enter" });
