@@ -120,15 +120,14 @@ fn structured_session_env() -> (TestEnv, String) {
 fn switch_view_target_gates_by_view_and_state() {
     use crate::session::config::update_config;
     let (mut env, id) = structured_session_env();
-    env.view.prompt_switch_view_for_selected();
+    let action = env.view.prompt_switch_view_for_selected();
     assert!(
-        env.view.confirm_dialog.is_some(),
-        "switch must confirm first (history is destroyed)"
+        matches!(action, Some(Action::OpenStructuredView(ref sid)) if *sid == id),
+        "a switch to terminal runs the Daemon preflight first, got {action:?}"
     );
-    let action = env.view.dispatch_confirm_submit("switch_view");
     assert!(
-        matches!(action, Some(Action::SwitchSessionView(ref sid, false, None)) if *sid == id),
-        "expected SwitchSessionView({id}, false), got {action:?}"
+        env.view.confirm_dialog.is_none(),
+        "the Daemon's plan decides the dialog"
     );
     update_config(|config| {
         config.acp.structured_view = crate::session::config::StructuredView::Terminal;
@@ -140,7 +139,12 @@ fn switch_view_target_gates_by_view_and_state() {
         inst.runtime = crate::session::View::Terminal;
     });
     assert_eq!(env.view.session_switch_view_target(&id), Some(false));
-    env.view.prompt_switch_view_for_selected();
+    let action = env.view.prompt_switch_view_for_selected();
+    assert!(
+        action.is_none(),
+        "the structured switch confirms first, got {action:?}"
+    );
+    assert!(env.view.confirm_dialog.is_some());
     let action = env.view.dispatch_confirm_submit("switch_view");
     assert!(
         matches!(action, Some(Action::SwitchSessionView(ref sid, true, None)) if *sid == id),
@@ -182,10 +186,23 @@ fn worker_open_uses_the_destination_agent_while_a_rebind_is_pending() {
 #[test]
 #[serial]
 fn switch_view_confirmation_is_rejected_after_the_view_changes() {
+    use crate::session::config::update_config;
     let (mut env, id) = structured_session_env();
-    env.view.prompt_switch_view_for_selected();
+    update_config(|config| {
+        config.acp.structured_view = crate::session::config::StructuredView::Terminal;
+    })
+    .unwrap();
     env.view.mutate_instance(&id, |inst| {
         inst.runtime = crate::session::View::Terminal;
+    });
+    let action = env.view.prompt_switch_view_for_selected();
+    assert!(
+        action.is_none(),
+        "the structured switch confirms first, got {action:?}"
+    );
+    assert!(env.view.confirm_dialog.is_some());
+    env.view.mutate_instance(&id, |inst| {
+        inst.runtime = crate::session::View::Structured;
     });
     let action = env.view.dispatch_confirm_submit("switch_view");
     assert!(

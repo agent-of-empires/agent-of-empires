@@ -2546,9 +2546,13 @@ impl App {
                                         mouse.row,
                                     );
                                 }
-                                if self.home.handle_context_menu_click(mouse.column, mouse.row)
-                                    || self.handle_home_overlay_click(mouse.column, mouse.row)
-                                {
+                                if self.home.handle_context_menu_click(mouse.column, mouse.row) {
+                                    if let Some(action) =
+                                        self.home.pending_dialog_click_action.take()
+                                    {
+                                        self.execute_and_redraw(action, terminal).await?;
+                                    }
+                                } else if self.handle_home_overlay_click(mouse.column, mouse.row) {
                                 } else if self.home.handle_tips_badge_click(mouse.column, mouse.row)
                                     || self.home.handle_web_link_click(mouse.column, mouse.row)
                                 {
@@ -4701,6 +4705,65 @@ mod tests {
 
     /// A blocked plan (unbound conversation or stopped sandbox) never offers the
     /// switch confirmation: the TUI explains why and sends nothing.
+    /// Choosing Switch to terminal from a worker row's context menu runs the same
+    /// Daemon preflight as Enter. A `starts_fresh` plan submits `fresh`, the shown
+    /// plan, and keeps the native history.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn context_menu_switch_to_terminal_posts_the_daemon_plan() {
+        use crate::tui::dialogs::ContextMenuAction;
+        let (mut app, _guard, _id) = app_on_a_structured_row();
+        let (url, posts, server) = mock_terminal_daemon(serde_json::json!({
+            "context": "starts_fresh",
+            "reason": "resume_unverifiable",
+            "agent": "claude",
+            "container": null
+        }))
+        .await;
+        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_DAEMON_URL", url.as_str())])
+            .and_unset(&["AOE_DAEMON_TOKEN", "AOE_DAEMON_PASSPHRASE"]);
+        let backend =
+            crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
+        let options = ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 40)),
+        };
+        let mut terminal = Terminal::with_options(backend, options).unwrap();
+
+        app.home
+            .dispatch_context_menu_action(ContextMenuAction::SwitchView);
+        let action = app
+            .home
+            .pending_dialog_click_action
+            .take()
+            .expect("the context menu asks the Daemon for the switch plan first");
+        assert!(
+            app.home.confirm_dialog.is_none(),
+            "the dialog waits for the Daemon's plan"
+        );
+        app.execute_action(action, &mut terminal).unwrap();
+        app.drain_pending_view_actions(&mut terminal).await.unwrap();
+        assert_eq!(
+            app.home.confirm_dialog.as_ref().map(|d| d.action()),
+            Some("switch_view")
+        );
+        assert!(
+            posts.lock().unwrap().is_empty(),
+            "the preflight posts nothing"
+        );
+
+        let yes = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        app.handle_key(yes, &mut terminal).await.unwrap();
+        assert_eq!(
+            posts.lock().unwrap().as_slice(),
+            &[serde_json::json!({
+                "conversation": "fresh",
+                "expected": { "context": "starts_fresh", "reason": "resume_unverifiable" },
+                "preserve_native_history": true
+            })]
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn opening_a_worker_row_with_a_blocked_plan_explains_the_refusal() {

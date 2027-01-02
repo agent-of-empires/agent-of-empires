@@ -2975,7 +2975,7 @@ impl HomeView {
                     self.dispatch_context_menu_action(action);
                 }
             }
-            return None;
+            return self.pending_dialog_click_action.take();
         }
 
         // Handle no-agents dialog (highest priority, blocks all interaction)
@@ -4469,11 +4469,11 @@ impl HomeView {
         .then_some(false)
     }
 
-    /// Confirm before flipping the selected session's view.
-    pub(super) fn prompt_switch_view_for_selected(&mut self) {
-        if let Some(id) = self.selected_session.clone() {
-            self.prompt_switch_view_for_session(&id);
-        }
+    /// Confirm before flipping the selected session's view. A switch to terminal
+    /// returns the action that runs the Daemon preflight Enter also runs.
+    pub(super) fn prompt_switch_view_for_selected(&mut self) -> Option<Action> {
+        let id = self.selected_session.clone()?;
+        self.prompt_switch_view_for_session(&id)
     }
 
     /// How opening worker Session `id` in the TUI behaves. The TUI has no
@@ -4553,62 +4553,44 @@ impl HomeView {
     /// pairing is CLI-resumable, where the conversation continues via `--resume`
     /// and the copy says so (#2252). The id is stashed because `ConfirmDialog`
     /// carries only an action string. Returns false when the row cannot switch.
-    fn prompt_switch_view_for_session(&mut self, id: &str) -> bool {
-        let Some(to_structured) = self.session_switch_view_target(id).map(|s| !s) else {
-            return false;
-        };
+    fn prompt_switch_view_for_session(&mut self, id: &str) -> Option<Action> {
+        let is_structured = self.session_switch_view_target(id)?;
+        if is_structured {
+            // The Daemon's plan decides the conversation choice and whether the
+            // switch is blocked; a local dialog would submit an empty request the
+            // Daemon refuses for an unbound or unverifiable history.
+            return Some(Action::OpenStructuredView(id.to_string()));
+        }
         // Mirrors the backend gate (agents::acp_transcript_cli_resumable). See #2252.
         let keeps_context = self.get_instance(id).is_some_and(|inst| {
             let registry = crate::acp::AgentRegistry::with_defaults();
-            let agent = inst.effective_acp_agent();
-            if to_structured {
-                inst.acp_transcript_cli_resumable(&registry, &agent)
-            } else {
-                inst.terminal_resumes_acp_transcript(&registry, &agent)
-            }
+            inst.acp_transcript_cli_resumable(&registry, &inst.effective_acp_agent())
         });
-        let (title, body) = if to_structured && keeps_context {
-            (
-                "Switch to structured view",
-                "Switch this session to the structured view? The tmux pane and its \
-                 scrollback are cleared, but the conversation continues in structured \
-                 view when it has a saved transcript, otherwise it starts fresh; the \
-                 agent restarts under the aoe serve daemon (a local one is started if \
-                 none is running)."
-                    .to_string(),
-            )
-        } else if to_structured {
-            (
-                "Switch to structured view",
-                "Switch this session to the structured view? The tmux pane and its \
-                 scrollback are destroyed; the agent restarts under the aoe serve \
-                 daemon (a local one is started if none is running) with a fresh \
-                 conversation."
-                    .to_string(),
-            )
-        } else if keeps_context {
-            (
-                "Switch to terminal",
-                "Switch this session back to a tmux terminal? The conversation \
-                 continues in the terminal when it can be resumed with `--resume`, \
-                 otherwise the agent starts fresh; the structured view is closed."
-                    .to_string(),
-            )
+        let body = if keeps_context {
+            "Switch this session to the structured view? The tmux pane and its \
+             scrollback are cleared, but the conversation continues in structured \
+             view when it has a saved transcript, otherwise it starts fresh; the \
+             agent restarts under the aoe serve daemon (a local one is started if \
+             none is running)."
+                .to_string()
         } else {
-            (
-                "Switch to terminal",
-                "Switch this session back to a tmux terminal? The structured \
-                 conversation is closed; the agent restarts in a fresh terminal pane."
-                    .to_string(),
-            )
+            "Switch this session to the structured view? The tmux pane and its \
+             scrollback are destroyed; the agent restarts under the aoe serve \
+             daemon (a local one is started if none is running) with a fresh \
+             conversation."
+                .to_string()
         };
         self.pending_switch_view_session = Some(super::PendingViewSwitch {
             session_id: id.to_string(),
-            to_structured,
+            to_structured: true,
             terminal_request: None,
         });
-        self.confirm_dialog = Some(ConfirmDialog::new(title, &body, "switch_view"));
-        true
+        self.confirm_dialog = Some(ConfirmDialog::new(
+            "Switch to structured view",
+            &body,
+            "switch_view",
+        ));
+        None
     }
 
     /// The selected session's id when it is a previewable structured row: not mid
@@ -6860,7 +6842,7 @@ impl HomeView {
     /// path (click on a menu row) execute the exact same helpers. Any
     /// new menu action needs to be wired here once, not at each call
     /// site.
-    pub(super) fn dispatch_context_menu_action(&mut self, action: ContextMenuAction) {
+    pub(in crate::tui) fn dispatch_context_menu_action(&mut self, action: ContextMenuAction) {
         let menu = self.context_menu.take();
         let reach_target = menu
             .as_ref()
@@ -7020,7 +7002,9 @@ impl HomeView {
                     }
                 }
             }
-            ContextMenuAction::SwitchView => self.prompt_switch_view_for_selected(),
+            ContextMenuAction::SwitchView => {
+                self.pending_dialog_click_action = self.prompt_switch_view_for_selected();
+            }
             ContextMenuAction::OpenSortPicker => self.show_sort_picker(),
             ContextMenuAction::AddProject => self.open_add_project_for_selected(),
             ContextMenuAction::OpenGroupPicker => self.show_group_picker(),
