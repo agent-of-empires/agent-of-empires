@@ -66,8 +66,9 @@ test("a limited Session switches account in the background and reports a refusal
   expect(restarts).toEqual([{ tool: "claude-b", require_account_carry: true }]);
 });
 
-for (const fault of ["quiet timeout", "HTTP 504"] as const) {
-  test(`Switch Agent refreshes before reporting an uncertain outcome (${fault})`, async ({ page }, testInfo) => {
+for (const fault of ["quiet timeout", 502, 503, 504] as const) {
+  const label = typeof fault === "number" ? `HTTP ${fault}` : fault;
+  test(`Switch Agent refreshes before reporting an uncertain outcome (${label})`, async ({ page }, testInfo) => {
     const mock = await mockAcpSession(page, { agent: "claude", title: "unknown-agent-switch" });
     const quiet = fault === "quiet timeout";
     await page.addInitScript((quiet) => {
@@ -98,7 +99,7 @@ for (const fault of ["quiet timeout", "HTTP 504"] as const) {
       key = r.request().headers()["aoe-preparation-key"];
       bodies.push(r.request().postDataJSON());
       if (!quiet) {
-        return r.fulfill({ status: 504, contentType: "text/html", body: "<h1>Gateway Timeout</h1>" });
+        return r.fulfill({ status: fault, contentType: "text/html", body: `<h1>${label}</h1>` });
       }
       await releasePost.promise;
       await r.abort().catch(() => {});

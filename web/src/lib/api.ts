@@ -2380,6 +2380,23 @@ export async function fetchAcpOptionCatalog(): Promise<AcpOptionCatalog> {
   return (await fetchJson<AcpOptionCatalog>("/api/acp/option-catalog")) ?? { version: 1, agents: {} };
 }
 
+function sessionLaunchOutcomeUnknown(status: number, code: string | null | undefined): boolean {
+  const daemonFailure =
+    (status === 500 && code === "start_failed") || (status === 502 && code === "before_start_hook_failed");
+  return !daemonFailure && (status === 408 || status >= 500);
+}
+
+// Old Daemons may send the hook refusal in JSON without a code header. Skip HTML or text gateway bodies.
+function readLegacyHookRefusal(response: Response, code: string | null): Promise<Payload | null> | null {
+  return code === null &&
+    response.status === 502 &&
+    response.headers.get("Content-Type")?.split(";", 1)[0]?.trim().toLowerCase() === "application/json"
+    ? readPayload(response)
+    : null;
+}
+
+const isGatewayStatus = (status: number) => status === 502 || status === 503 || status === 504;
+
 // --- Acp switch agent ---
 
 export interface SwitchAgentResponse {
@@ -2413,7 +2430,11 @@ export async function switchAcpAgent(
   let response: Response | undefined;
   try {
     response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/switch-agent`, jsonInit("POST", body));
-    if (response.status === 504) return { ok: false, outcomeUnknown: true };
+    if (isGatewayStatus(response.status)) {
+      const header = response.headers.get("AoE-Error-Code");
+      const code = header ?? stringField(await readLegacyHookRefusal(response, header), "error");
+      if (sessionLaunchOutcomeUnknown(response.status, code)) return { ok: false, outcomeUnknown: true };
+    }
     if (!response.ok) return { ok: false };
     return { ok: true, data: (await response.json()) as SwitchAgentResponse };
   } catch {
@@ -2537,10 +2558,15 @@ export async function acpDisable(
         }),
       }),
     });
-    if (response.status === 504) return { ok: false, outcomeUnknown: true };
     if (response.ok) return { ok: true, data: (await response.json()) as ViewSwitchResponse };
-    const message = (await response.text()).trim();
-    const code = response.headers.get("AoE-Error-Code");
+    const header = response.headers.get("AoE-Error-Code");
+    const legacy = await readLegacyHookRefusal(response, header);
+    const code = header ?? stringField(legacy, "error");
+    const terminalRefusal = response.status === 503 && (code === "handoff_pending" || code === "context_unconfirmed");
+    if (isGatewayStatus(response.status) && !terminalRefusal && sessionLaunchOutcomeUnknown(response.status, code)) {
+      return { ok: false, outcomeUnknown: true };
+    }
+    const message = legacy ? stringField(legacy, "message") : (await response.text()).trim();
     const managedResumeCause = response.headers.get("AoE-Managed-Resume-Cause");
     return {
       ok: false,
@@ -3712,12 +3738,7 @@ export async function recreateSessionContainer(id: string): Promise<{ ok: boolea
     const payload = await readPayload(reply);
     const code = reply.headers.get("AoE-Error-Code") ?? stringField(payload, "error");
     const message = stringField(payload, "message");
-    // These exact launch failures are definite, including their legacy body-only replies.
-    // Other 5xx codes (including outcome_unconfirmed) do not establish the mutation's outcome.
-    const daemonFailure =
-      (reply.status === 500 && code === "start_failed") ||
-      (reply.status === 502 && code === "before_start_hook_failed");
-    if (!daemonFailure && (reply.status === 408 || reply.status >= 500)) {
+    if (sessionLaunchOutcomeUnknown(reply.status, code)) {
       return { ok: false, message: message ? `${unknownOutcome} ${message}` : unknownOutcome };
     }
     return { ok: false, message };

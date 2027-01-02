@@ -164,7 +164,7 @@ For host Terminal launches, the Daemon resolves allowed environment passthrough 
 
 In the dashboard, a sandboxed **Continue** switch to Terminal stays open while the sandbox image builds and shows that progress in the dialog. If a failed resume probe blocks Continue, explicitly choose **Fresh** to start a new conversation without deleting the original. If the switch plan changes, review the updated plan before confirming again.
 
-If the dashboard loses the reply to **Switch Agent** or **Switch to Terminal**, including on a gateway timeout, it refreshes the Session. Check which Agent or view is active before trying another switch: the earlier request may still finish. If the refresh fails, refresh the dashboard before checking.
+If the dashboard loses the reply to **Switch Agent** or **Switch to Terminal**, including on a gateway error that does not confirm a refusal, it refreshes the Session. Check which Agent or view is active before trying another switch: the earlier request may still finish. If the refresh fails, refresh the dashboard before checking.
 
 If AoE cannot prove that a switch to Terminal launched its own pane, it leaves the switch pending and preserves the existing pane and conversation.
 

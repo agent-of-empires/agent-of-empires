@@ -131,14 +131,45 @@ it.each<[number, string, boolean]>([
   await expect(api.recreateSessionContainer("s1")).resolves.toEqual({ ok: false, message: "launch refused" });
 });
 
-it("leaves the Switch Agent outcome unknown without reading an HTTP 504 proxy body", async () => {
-  const reply = new Response("<h1>Gateway Timeout</h1>", {
-    status: 504,
-    headers: { "Content-Type": "text/html" },
+describe.each([
+  ["Switch Agent", () => api.switchAcpAgent("s-1", "codex"), { ok: false }],
+  [
+    "Switch to Terminal",
+    () => api.acpDisable("s-1"),
+    { ok: false, code: "before_start_hook_failed", message: "launch refused" },
+  ],
+] as const)("%s launch failures", (_name, send, refused) => {
+  it.each([502, 503, 504])("does not wait for an untyped gateway body (HTTP %s)", async (status) => {
+    const reply = new Response("<h1>Gateway error</h1>", { status, headers: { "Content-Type": "text/html" } });
+    fetchSpy.mockResolvedValueOnce(reply);
+    expect(await send()).toEqual({ ok: false, outcomeUnknown: true });
+    expect(reply.bodyUsed).toBe(false);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
-  fetchSpy.mockResolvedValueOnce(reply);
-  expect(await api.switchAcpAgent("s-1", "codex")).toEqual({ ok: false, outcomeUnknown: true });
-  expect(reply.bodyUsed).toBe(false);
+
+  it.each([undefined, "before_start_hook_failed"])("keeps a known HTTP 502 refusal (header %s)", async (code) => {
+    fetchSpy.mockResolvedValueOnce(
+      code
+        ? new Response("launch refused", { status: 502, headers: { "AoE-Error-Code": code } })
+        : json({ error: "before_start_hook_failed", message: "launch refused" }, 502),
+    );
+    expect(await send()).toEqual(refused);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not treat an unrecognized code as proof of a refusal", async () => {
+    fetchSpy.mockResolvedValueOnce(
+      new Response("", { status: 503, headers: { "AoE-Error-Code": "outcome_unconfirmed" } }),
+    );
+    expect(await send()).toEqual({ ok: false, outcomeUnknown: true });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+it.each(["handoff_pending", "context_unconfirmed"])("keeps a typed Terminal refusal (%s)", async (code) => {
+  fetchSpy.mockResolvedValueOnce(new Response("retry shortly", { status: 503, headers: { "AoE-Error-Code": code } }));
+  expect(await api.acpDisable("s-1")).toEqual({ ok: false, code, message: "retry shortly" });
+  expect(fetchSpy).toHaveBeenCalledTimes(1);
 });
 
 const requestCases: RequestCase[] = [
