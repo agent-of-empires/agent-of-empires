@@ -73,7 +73,7 @@ final class AppModelTests: XCTestCase {
 
 
     func testReplacingAnAcceptedPairingConfirmsSignedIn() async throws {
-        let binary = URL(fileURLWithPath: "/Applications/AoE.app/Contents/Resources/bin/aoe")
+        let binary = URL(fileURLWithPath: "/Applications/AoE.app/Contents/MacOS/aoe")
         let runner = FakeRunner()
         runner.handler = { invocation in
             switch invocation.arguments {
