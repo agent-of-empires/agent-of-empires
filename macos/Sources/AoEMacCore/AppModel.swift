@@ -316,7 +316,7 @@ public final class AppModel: ObservableObject {
         pairTask = nil
         pairGeneration += 1
         let generation = pairGeneration
-        let client = PairingClient(binary: controller.binary)
+        let client = controller.makePairingClient()
         let previous = activePairCode
         pairing = .loading
         pairTask = Task { @MainActor [weak self] in
@@ -454,7 +454,7 @@ public final class AppModel: ObservableObject {
         // Deny cannot both be dispatched for one claim.
         pairing = .deciding(code)
         let generation = pairGeneration
-        let client = PairingClient(binary: controller.binary)
+        let client = controller.makePairingClient()
         Task { @MainActor [weak self] in
             let result = await Task.detached(priority: .userInitiated) { () -> Error? in
                 do {
@@ -484,7 +484,7 @@ public final class AppModel: ObservableObject {
     public func recheckPairing() {
         guard let controller else { return }
         let generation = pairGeneration
-        let client = PairingClient(binary: controller.binary)
+        let client = controller.makePairingClient()
         switch pairing {
         case .unconfirmed(let code, _) where activePairCode?.id == code.id:
             pairing = .deciding(code)
@@ -636,7 +636,7 @@ public final class AppModel: ObservableObject {
         pairTask?.cancel()
         pairTask = nil
         pairing = .closing(code, message: pending)
-        let client = PairingClient(binary: controller.binary)
+        let client = controller.makePairingClient()
         Task { @MainActor [weak self] in
             let result = await Self.closeOutcome(client: client, id: code.id)
             guard let self, generation == self.pairGeneration else { return }
