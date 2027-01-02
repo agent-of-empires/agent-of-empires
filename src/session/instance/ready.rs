@@ -669,7 +669,9 @@ mod tests {
     #[test]
     fn pending_sandbox_idle_hold_requires_available_idle_detector() {
         let mut instance = Instance::new("missing-idle-detector", "/tmp/missing-idle-detector");
-        instance.tool = "missing-idle-detector".into();
+        instance.tool = "claude".into();
+        instance.command = "claude".into();
+        instance.detect_as = "missing-idle-detector".into();
         instance.status = Status::Starting;
         instance.sandbox_info = Some(crate::session::SandboxInfo {
             provider: None,
