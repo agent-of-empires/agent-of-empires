@@ -430,15 +430,18 @@ impl EventStore {
              WHERE session_id = ?1 AND discriminant = 'ToolCallStarted'
                AND seq > {reset_seq}
              ORDER BY seq DESC LIMIT 1"
-        ))?;
-        // An update can only win if it follows the latest start.
+        ));
+        // An update can only win if it follows the latest start. When retention pruned the
+        // start but kept a later update, that update is the best remaining title; it still
+        // has to be after the last clear or switch.
+        let after = started.as_ref().map_or(reset_seq, |(seq, _)| *seq as i64);
         let updated = conn
             .query_row(
                 &format!(
                     "SELECT seq, json_extract(event_json, '$.ToolCallUpdated.title')
                      FROM {table}
                      WHERE session_id = ?1 AND discriminant = 'ToolCallUpdated'
-                       AND seq > ?2
+                       AND seq > {reset_seq} AND seq > ?2
                        AND json_extract(event_json, '$.ToolCallUpdated.title') IS NOT NULL
                        AND json_extract(event_json, '$.ToolCallUpdated.tool_call_id') =
                            COALESCE((
@@ -449,7 +452,7 @@ impl EventStore {
                            ), json_extract(event_json, '$.ToolCallUpdated.tool_call_id'))
                      ORDER BY seq DESC LIMIT 1"
                 ),
-                params![session_id, started.0 as i64],
+                params![session_id, after],
                 |row| {
                     Ok((
                         row.get::<_, i64>(0)? as u64,
@@ -461,9 +464,11 @@ impl EventStore {
             .ok()
             .flatten()
             .and_then(|(seq, title)| title.map(|title| (seq, title)));
-        let (_, title) = match updated {
-            Some(updated) if updated.0 > started.0 => updated,
-            _ => started,
+        let (_, title) = match (started, updated) {
+            (Some(started), Some(updated)) if updated.0 > started.0 => updated,
+            (Some(started), _) => started,
+            (None, Some(updated)) => updated,
+            (None, None) => return None,
         };
         let title = title.trim();
         (!title.is_empty()).then(|| title.to_string())
@@ -2803,6 +2808,71 @@ mod tests {
         assert_eq!(store.latest_activity("s").as_deref(), Some("cargo test"));
         record_from(&store, "s", 7, [Event::SessionCleared]);
         assert!(store.latest_activity("s").is_none());
+    }
+
+    #[test]
+    fn latest_activity_keeps_a_surviving_update_after_its_start_is_pruned() {
+        use crate::acp::state::ToolCall;
+        let start = |id: &str| Event::ToolCallStarted {
+            tool_call: ToolCall {
+                id: id.into(),
+                name: "Read".into(),
+                kind: "read".into(),
+                args_preview: String::new(),
+                prompt: None,
+                started_at: Timestamp::now(),
+                parent_tool_call_id: None,
+                memory_recall: None,
+                tool_presentation: None,
+                diffs: Vec::new(),
+            },
+        };
+        let update = |id: &str, title: &str| Event::ToolCallUpdated {
+            tool_call_id: id.into(),
+            title: Some(title.into()),
+            args_preview: None,
+            prompt: None,
+            started_at: None,
+            diffs: None,
+            parent_tool_call_id: None,
+            tool_presentation: None,
+        };
+        let (_tmp, store) = open_store(0);
+        for (session, reset) in [
+            ("s-cleared", Event::SessionCleared),
+            (
+                "s-switched",
+                Event::AgentSwitched {
+                    from: "claude".into(),
+                    to: "codex".into(),
+                    reason: "user".into(),
+                },
+            ),
+        ] {
+            record_from(&store, session, 1, [start("t1")]);
+            record_from(&store, session, 2, [update("t1", "Reading package.json")]);
+            // Filler keeps the update above a cap of two; the start falls below the cutoff.
+            record_from(
+                &store,
+                session,
+                3,
+                [Event::AgentMessageChunk {
+                    text: "more".into(),
+                    message_id: None,
+                }],
+            );
+            store.test_prune(session, 2);
+            assert_eq!(
+                store.latest_activity(session).as_deref(),
+                Some("Reading package.json"),
+                "{session}: retained update after a pruned start"
+            );
+            record_from(&store, session, 4, [reset]);
+            assert!(
+                store.latest_activity(session).is_none(),
+                "{session}: update dropped by the reset"
+            );
+        }
     }
 
     #[test]

@@ -29,7 +29,7 @@ describe("deriveRowModel plugin attention (#4446)", () => {
 });
 
 describe("deriveRowModel grouped activity", () => {
-  it("takes activity from the Error session that gives a grouped row its status", () => {
+  it("takes status and activity from the same grouped session, not the first one", () => {
     const model = derive(
       [
         makeSession({ id: "idle", status: "Idle", activity: "Idle session activity" }),

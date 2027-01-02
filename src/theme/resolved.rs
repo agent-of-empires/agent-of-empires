@@ -313,12 +313,19 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
         "--color-text-on-status-error".into(),
         hex(readable_on(theme.error)),
     );
+    let starting = mix(theme.waiting, BLACK, 0.1);
+    let stopped = mix(theme.dimmed, BLACK, 0.1);
+    css.insert("--color-status-starting".into(), hex(starting));
+    css.insert("--color-status-stopped".into(), hex(stopped));
     let backdrops = group_header_backdrops(deeper, elevated_2);
     for (role, hue, row_fills, count_tint) in [
         ("error", theme.error, 0, Some(10)),
         ("warning", theme.waiting, 0, None),
         ("unread", theme.unread, 1, Some(10)),
         ("waiting", waiting, 2, Some(15)),
+        ("running", theme.running, 0, None),
+        ("starting", starting, 0, None),
+        ("stopped", stopped, 0, None),
     ] {
         let mut surfaces = status_text_surfaces(hue, bg, elevated_1, deeper).to_vec();
         surfaces.extend(
@@ -357,14 +364,6 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
             }
         }
     }
-    css.insert(
-        "--color-status-starting".into(),
-        hex(mix(theme.waiting, BLACK, 0.1)),
-    );
-    css.insert(
-        "--color-status-stopped".into(),
-        hex(mix(theme.dimmed, BLACK, 0.1)),
-    );
     // Dormant (idle-reaped, resumable structured worker): a dim amber derived
     // from the theme's fresh-idle + dimmed, distinct from the neutral Stopped
     // grey and the brighter fresh-idle attention color. See #2250.
@@ -881,7 +880,9 @@ mod tests {
             // and the sidebar (notices and other tinted labels); unread and waiting titles also on a row's
             // hovered waiting tint, and waiting titles on the open row's fill. Group header counts have their own pair.
             let (page, sidebar) = (var("--color-surface-900"), var("--color-surface-950"));
-            for role in ["error", "warning", "unread", "waiting"] {
+            for role in [
+                "error", "warning", "unread", "waiting", "running", "starting", "stopped",
+            ] {
                 let (hue, text) = (
                     var(&format!("--color-status-{role}")),
                     var(&format!("--color-status-{role}-text")),

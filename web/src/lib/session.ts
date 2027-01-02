@@ -40,12 +40,21 @@ export const STATUS_WORD: Record<SessionStatus, string> = {
   Creating: "Creating",
 };
 
-/** Running and Waiting take their own colours, Idle stays plain, and the rest use their status colour. */
+/** Status word text colours, raised to body-text contrast; Idle and Unknown stay secondary. */
+const STATUS_WORD_CLASS: Record<SessionStatus, string> = {
+  Running: "text-status-running-text",
+  Waiting: "text-status-waiting-text",
+  Idle: "text-text-secondary",
+  Error: "text-status-error-text",
+  Starting: "text-status-starting-text",
+  Stopped: "text-status-stopped-text",
+  Unknown: "text-text-secondary",
+  Deleting: "text-status-error-text",
+  Creating: "text-status-starting-text",
+};
+
 export function statusWordClass(status: SessionStatus): string {
-  if (status === "Idle" || status === "Unknown") return "text-text-secondary";
-  if (status === "Waiting") return "text-status-waiting-text";
-  if (status === "Error" || status === "Deleting") return "text-status-error-text";
-  return STATUS_TEXT_CLASS[status] ?? "text-text-secondary";
+  return STATUS_WORD_CLASS[status] ?? "text-text-secondary";
 }
 
 /** Null unless Idle with a non-future `idle_entered_at`. */
