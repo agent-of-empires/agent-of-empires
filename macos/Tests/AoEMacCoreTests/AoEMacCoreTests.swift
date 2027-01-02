@@ -433,6 +433,52 @@ final class SystemCommandRunnerTests: XCTestCase {
         XCTAssertEqual(result.exitCode, 0)
     }
 
+    func testContinuousOutputOnBothPipesCannotStarveTheDeadline() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aoe-runner-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pidFile = directory.appendingPathComponent("pid").path
+        let script = """
+        open(my $fh, '>', $ARGV[0]) or die $!;
+        print $fh $$;
+        close $fh;
+        $| = 1;
+        while (1) {
+            print STDOUT ("O" x 65536);
+            print STDERR ("E" x 65536);
+        }
+        """
+        let start = Date()
+        var thrown: Error?
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            defer { done.signal() }
+            do {
+                _ = try SystemCommandRunner().run(
+                    executable: URL(fileURLWithPath: "/usr/bin/perl"),
+                    arguments: ["-e", script, pidFile],
+                    stdin: nil,
+                    environment: ["PATH": "/usr/bin:/bin"],
+                    deadline: 0.2
+                )
+            } catch {
+                thrown = error
+            }
+        }
+        if done.wait(timeout: .now() + 10) == .timedOut {
+            if let text = try? String(contentsOfFile: pidFile),
+               let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines))
+            {
+                kill(pid, SIGKILL)
+            }
+            XCTFail("SystemCommandRunner did not stop at its deadline under continuous output")
+            return
+        }
+        XCTAssertEqual(thrown as? CommandTimeoutError, CommandTimeoutError(seconds: 0.2))
+        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
+    }
+
     func testPassesStdinToTheChild() throws {
         let runner = SystemCommandRunner()
         let result = try runner.run(
