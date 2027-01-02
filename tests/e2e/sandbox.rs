@@ -1,8 +1,8 @@
-use std::io::Write;
+use std::io::Write as _;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use serial_test::parallel;
+use serial_test::{parallel, serial};
 
 use crate::harness::{agent_session_id_of, require_tmux, TuiTestHarness};
 
@@ -567,4 +567,310 @@ async fn native_purge_never_starts_the_managed_container() {
         remaining.stdout.is_empty(),
         "purge retained its managed container"
     );
+}
+
+/// Removes a built image on every exit path. Create it before building.
+struct ImageCleanup {
+    binary: &'static str,
+    image: String,
+}
+
+impl Drop for ImageCleanup {
+    fn drop(&mut self) {
+        _ = Command::new(self.binary)
+            .args(["rmi", "-f", &self.image])
+            .output();
+    }
+}
+
+/// Owns one image fixture's stopped container, including when a commit or copy fails.
+struct ImageFixtureContainer {
+    binary: &'static str,
+    id: String,
+}
+
+impl Drop for ImageFixtureContainer {
+    fn drop(&mut self) {
+        _ = Command::new(self.binary)
+            .args(["rm", "-f", &self.id])
+            .output();
+    }
+}
+
+/// Sets a variable of this process and restores it on drop. Callers must be `#[serial]`.
+struct EnvOverride {
+    key: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl EnvOverride {
+    fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let previous = std::env::var_os(key);
+        // SAFETY: the caller is `#[serial]`, so no other test reads the environment.
+        unsafe { std::env::set_var(key, value) };
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvOverride {
+    fn drop(&mut self) {
+        // SAFETY: as in `set`.
+        unsafe {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
+/// Builds a declared layer for real on each runtime this host has. Linux CI must have both.
+#[test]
+#[serial]
+fn declared_image_layers_build_on_each_runtime() {
+    use agent_of_empires::containers::{derived_image::LayeredImageStatus, ContainerRuntime};
+    use agent_of_empires::session::ContainerRuntimeName;
+    use aoe_plugin_api::agent_integration::AgentSandboxLayer;
+
+    const BASE: &str = "ghcr.io/containerd/busybox:1.36";
+    // A failed build's output only reaches the log. Global, because the build has its own thread.
+    _ = tracing_subscriber::fmt()
+        .with_env_filter("containers.image=info")
+        .with_ansi(false)
+        .with_test_writer()
+        .try_init();
+    // The user's selected builder may not see this host's images, so the build must not use it.
+    let _docker = EnvOverride::set("BUILDX_BUILDER", "aoe-no-such-builder");
+    let cancel = tokio_util::sync::CancellationToken::new();
+    for name in [ContainerRuntimeName::Docker, ContainerRuntimeName::Podman] {
+        let runtime = ContainerRuntime::from(name);
+        let binary = name.binary();
+        if !runtime.is_available() || !runtime.is_daemon_running() {
+            let reason = format!("{binary} unavailable");
+            if cfg!(target_os = "linux") {
+                agent_of_empires::test_require::skip_or_fail(&reason);
+            } else {
+                eprintln!("Skipping {reason}");
+            }
+            continue;
+        }
+        let source = runtime.ensure_image(BASE, false, &cancel).unwrap();
+        let run = |args: &[&str]| {
+            let output = Command::new(binary).args(args).output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{binary} {args:?}: {stderr}");
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        // Never pin or clean up the shared pulled source. Even an untagged commit can
+        // otherwise reuse its ID, letting `rmi -f` remove a user's durable base pin.
+        let unique = uuid::Uuid::new_v4();
+        let base = ImageCleanup {
+            binary,
+            image: format!("localhost/aoe-e2e-base:{unique}"),
+        };
+        let container = ImageFixtureContainer {
+            binary,
+            id: run(&["create", &source, "true"]),
+        };
+        let unique_env = format!("ENV AOE_E2E_BASE={unique}");
+        run(&[
+            "commit",
+            "--change",
+            &unique_env,
+            &container.id,
+            &base.image,
+        ]);
+        drop(container);
+        let base_id = run(&["image", "inspect", "--format", "{{.Id}}", &base.image]);
+        // A pin already present before preparation belongs to its existing owner. Keep its
+        // guard outside the per-preparation cleanup, and prove that cleanup preserves it.
+        let preexisting_pin = ImageCleanup {
+            binary,
+            image: format!(
+                "localhost/aoe-sandbox-base:{}",
+                base_id.trim_start_matches("sha256:")
+            ),
+        };
+        run(&["tag", &base_id, &preexisting_pin.image]);
+        // An image that only its ID names, also distinct from every preexisting image.
+        let container = ImageFixtureContainer {
+            binary,
+            id: run(&["create", &base.image, "true"]),
+        };
+        let unique_env = format!("ENV AOE_E2E_UNTAGGED={unique}");
+        let mut untagged_cleanup = ImageCleanup {
+            binary,
+            image: format!(
+                "sha256:{}",
+                run(&["commit", "--change", &unique_env, &container.id])
+                    .trim_start_matches("sha256:")
+            ),
+        };
+        untagged_cleanup.image = run(&[
+            "image",
+            "inspect",
+            "--format",
+            "{{.Id}}",
+            &untagged_cleanup.image,
+        ]);
+        drop(container);
+        let untagged = untagged_cleanup.image.clone();
+        // One with an ONBUILD step, and one built from it, where that step already ran.
+        let [onbuild, inherited] = ["onbuild", "inherited"].map(|kind| ImageCleanup {
+            binary,
+            image: format!("localhost/aoe-e2e-{kind}:{unique}"),
+        });
+        // Only Docker's format keeps the step, and only Podman has another.
+        let format: &[&str] = match name {
+            ContainerRuntimeName::Podman => &["--format", "docker"],
+            _ => &[],
+        };
+        let container = ImageFixtureContainer {
+            binary,
+            id: run(&["create", &base.image, "true"]),
+        };
+        let step = [
+            "--change",
+            "ONBUILD ENV STEP=ran",
+            &container.id,
+            &onbuild.image,
+        ];
+        run(&[&["commit"], format, &step].concat());
+        drop(container);
+        let context = tempfile::tempdir().unwrap();
+        let from = format!("FROM {}\n", onbuild.image);
+        std::fs::write(context.path().join("Dockerfile"), from).unwrap();
+        {
+            let _builder = (binary == "docker")
+                .then(|| EnvOverride::set("BUILDX_BUILDER", run(&["context", "show"])));
+            let context = context.path().to_str().unwrap();
+            run(&["build", "-t", &inherited.image, context]);
+        }
+        let layers = [AgentSandboxLayer {
+            run: vec![vec!["true".into()]],
+            env: Default::default(),
+        }];
+        let refused = runtime
+            .ensure_layered_image(&onbuild.image, &layers, &cancel, &|_| {})
+            .unwrap();
+        assert_eq!(
+            refused.image,
+            run(&["image", "inspect", "--format", "{{.Id}}", &onbuild.image]),
+            "{binary}"
+        );
+        assert_eq!(
+            refused.error,
+            Some(aoe_daemon_client::SandboxImageError::BaseImageOnbuild),
+            "{binary}"
+        );
+        for base in [base.image.clone(), untagged, inherited.image.clone()] {
+            let base_id = run(&["image", "inspect", "--format", "{{.Id}}", &base]);
+            let hex = base_id.trim_start_matches("sha256:");
+            let pin = format!("localhost/aoe-sandbox-base:{hex}");
+            let tags = run(&["image", "inspect", "--format", "{{json .RepoTags}}", &base]);
+            let tags: Vec<String> = serde_json::from_str::<Option<Vec<String>>>(&tags)
+                .unwrap()
+                .unwrap_or_default();
+            let pin_cleanup = (!tags.contains(&pin)).then(|| ImageCleanup {
+                binary,
+                image: pin.clone(),
+            });
+            // Unique, so the first call has to build.
+            let id = uuid::Uuid::new_v4().to_string();
+            let layers = [AgentSandboxLayer {
+                run: vec![["sh", "-c", "echo \"built $LAYER\" > /layer"]
+                    .map(String::from)
+                    .to_vec()],
+                env: [("LAYER".to_string(), id.clone())].into(),
+            }];
+            let status = runtime
+                .layered_image_status(&base, &layers, &cancel)
+                .unwrap();
+            let LayeredImageStatus::Missing(tag) = status else {
+                panic!("{binary}: {status:?}");
+            };
+            let cleanup = ImageCleanup { binary, image: tag };
+            let built = runtime
+                .ensure_layered_image(&base, &layers, &cancel, &|_| {})
+                .unwrap();
+            assert_eq!(
+                built.error, None,
+                "{binary}: see the build output in the log"
+            );
+            assert_eq!(built.image, cleanup.image, "{binary}");
+            assert_eq!(
+                runtime
+                    .layered_image_status(&base, &layers, &cancel)
+                    .unwrap(),
+                LayeredImageStatus::Built(built.image.clone()),
+                "{binary}"
+            );
+            let base_tags = run(&["image", "inspect", "--format", "{{.RepoTags}}", &base]);
+            assert!(base_tags.contains(&pin), "{binary}: {base_tags}");
+            // Copied out, not run: starting a container needs cgroups, which CI's rootless
+            // Podman can't set up without a session bus.
+            let container = ImageFixtureContainer {
+                binary,
+                id: run(&["create", &built.image, "true"]),
+            };
+            let copy = context.path().join("layer");
+            run(&[
+                "cp",
+                &format!("{}:/layer", container.id),
+                copy.to_str().unwrap(),
+            ]);
+            drop(container);
+            assert_eq!(
+                std::fs::read_to_string(&copy).unwrap().trim(),
+                format!("built {id}"),
+                "{binary}"
+            );
+            let built_tag = cleanup.image.clone();
+            drop(cleanup);
+            let inspect = |image: &str| {
+                Command::new(binary)
+                    .args(["image", "inspect", image])
+                    .output()
+                    .unwrap()
+            };
+            assert!(
+                !inspect(&built_tag).status.success(),
+                "{binary}: test-owned layered image survived cleanup"
+            );
+            let owned_pin = pin_cleanup.is_some();
+            drop(pin_cleanup);
+            assert_eq!(
+                inspect(&pin).status.success(),
+                !owned_pin,
+                "{binary}: cleanup must remove only test-owned pins"
+            );
+        }
+        let untagged_id = untagged_cleanup.image.clone();
+        drop(untagged_cleanup);
+        let remaining = Command::new(binary)
+            .args(["image", "inspect", &untagged_id])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&remaining.stderr).to_ascii_lowercase();
+        assert!(
+            !remaining.status.success()
+                && ["no such image", "image not known"]
+                    .iter()
+                    .any(|marker| stderr.contains(marker)),
+            "{binary}: test-owned untagged image survived cleanup or could not be inspected: {stderr}"
+        );
+        assert_eq!(
+            run(&[
+                "image",
+                "inspect",
+                "--format",
+                "{{.Id}}",
+                &preexisting_pin.image
+            ]),
+            base_id,
+            "{binary}: preparation cleanup removed a preexisting pin"
+        );
+        // The shared source is still available, regardless of test-owned image cleanup.
+        run(&["image", "inspect", &source]);
+    }
 }

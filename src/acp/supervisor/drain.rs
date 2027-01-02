@@ -205,6 +205,7 @@ impl<S> Drain<S> {
             lease,
             expected_lifecycle_generation: None,
             manual_rate_limit_resume: None,
+            image_build: None,
             establishment: None,
             attach_record: None,
             preserve_owner: false,

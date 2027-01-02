@@ -33,7 +33,7 @@ pub async fn apply_quickstart(
         Err(rejection) => return rejection.into_response(),
     };
     let plan = Plan::requested(&req.agent);
-    let write = tokio::task::spawn_blocking(move || -> anyhow::Result<Write> {
+    let write = crate::server::preparation::spawn_blocking(move || -> anyhow::Result<Write> {
         crate::session::config::update_config(|config| {
             if !quickstart::agent_allowed(&config.acp, &plan.agent) {
                 return Write::NotAllowed(plan.agent.clone());

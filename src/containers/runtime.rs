@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::container_interface::{
-    ContainerConfig, InspectedContainer, InspectedMount, VolumeMount,
+    docker_env_args, ContainerConfig, EnvEntry, InspectedContainer, InspectedMount, VolumeMount,
 };
 use super::error::{DockerError, Result};
 use super::image_pull;
@@ -76,6 +76,29 @@ impl Default for ContainerRuntime {
 }
 
 impl ContainerRuntime {
+    /// This runtime as a create with `environment` reaches it: inherited values can name
+    /// another engine, and image steps and their shared flights must then use that one.
+    pub(crate) fn for_create(mut self, environment: &[EnvEntry]) -> Self {
+        self.base.routing = docker_env_args(environment)
+            .inherit
+            .into_iter()
+            .filter(|(key, value)| {
+                super::execution::RUNTIME_ROUTING_KEYS.contains(&key.as_str())
+                    && std::env::var_os(key).is_none_or(|ambient| ambient != value.as_str())
+            })
+            .collect();
+        // Environment order does not select an engine. Deduplication above still keeps
+        // the first entry's value before canonicalizing the endpoint's identity.
+        self.base
+            .routing
+            .sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        self
+    }
+
+    pub(crate) fn routing(&self) -> &[(String, String)] {
+        &self.base.routing
+    }
+
     /// "Docker", "Podman" or "Apple Container".
     pub fn display_name(&self) -> &'static str {
         self.base.name
@@ -171,7 +194,7 @@ impl ContainerRuntime {
         mut now: impl FnMut() -> Instant + Send + 'static,
     ) -> image_pull::Waiter {
         let runtime = ContainerRuntime {
-            base: self.base,
+            base: self.base.clone(),
             kind: self.kind,
         };
         let pulled = image.to_string();
@@ -221,10 +244,19 @@ impl ContainerRuntime {
         image_pull::cancel(&self.pull_key(image), expected, backstop)
     }
 
-    fn pull_key(&self, image: &str) -> image_pull::PullKey {
+    pub fn pull_key(&self, image: &str) -> image_pull::PullKey {
         image_pull::PullKey {
+            operation: image_pull::Operation::Pull,
             runtime: self.display_name(),
             image: image.to_string(),
+            routing: self.base.routing.clone(),
+        }
+    }
+
+    pub(super) fn build_key(&self, image: &str) -> image_pull::PullKey {
+        image_pull::PullKey {
+            operation: image_pull::Operation::Build,
+            ..self.pull_key(image)
         }
     }
 
@@ -1111,7 +1143,7 @@ struct RuntimeImages<'a> {
 
 impl super::sandbox_image::ImageSource for RuntimeImages<'_> {
     fn exists_locally(&self, image: &str) -> bool {
-        let base = self.runtime.base;
+        let base = &self.runtime.base;
         let exists = base.image_exists_locally(image);
         if exists {
             tracing::info!(target: "containers.runtime", "Using local {} image '{}'", base.name, image);
@@ -1144,6 +1176,146 @@ mod tests {
             kind: RuntimeKind::Docker,
         };
         (dir, runtime)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn equivalent_routing_environments_share_one_pull_but_changed_values_do_not() {
+        use std::io::Write;
+
+        let _env = crate::session::test_support::EnvGuard::unset(&[
+            "DOCKER_HOST",
+            "DOCKER_TLS_VERIFY",
+            "DOCKER_CERT_PATH",
+        ]);
+        let (dir, runtime) = digest_runtime(
+            "case \"$1\" in\npull) route=\"$DOCKER_HOST-$DOCKER_TLS_VERIFY-$DOCKER_CERT_PATH\"; echo \"$route\" >> \"${0%/*}/calls\"; read _ < \"${0%/*}/$route\";;\nimage) echo example/routing@sha256:abc;;\n*) exit 1;;\nesac",
+        );
+        let inherit = |key: &str, value: &str| EnvEntry::Inherit {
+            key: key.into(),
+            value: value.into(),
+        };
+        let entries = [
+            inherit("DOCKER_HOST", "engine-a"),
+            inherit("DOCKER_TLS_VERIFY", "verify-a"),
+            inherit("DOCKER_CERT_PATH", "cert-a"),
+        ];
+        let routed = |environment: &[EnvEntry]| {
+            ContainerRuntime {
+                base: runtime.base.clone(),
+                kind: runtime.kind,
+            }
+            .for_create(environment)
+        };
+        let image = format!(
+            "example/routing:{}",
+            dir.path().file_name().unwrap().to_string_lossy()
+        );
+        let routes = [
+            "engine-a-verify-a-cert-a",
+            "engine-b-verify-a-cert-a",
+            "engine-a-verify-b-cert-a",
+            "engine-a-verify-a-cert-b",
+        ];
+        for route in routes {
+            nix::unistd::mkfifo(&dir.path().join(route), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        }
+        let first = routed(&entries).join_pull(&image);
+        let mut reversed = entries.to_vec();
+        reversed.reverse();
+        let second = routed(&reversed).join_pull(&image);
+        let mut duplicates = entries.to_vec();
+        duplicates.push(inherit("DOCKER_HOST", "ignored-engine"));
+        duplicates.push(EnvEntry::Literal {
+            key: "DOCKER_TLS_VERIFY".into(),
+            value: "ignored-verify".into(),
+        });
+        let duplicate = routed(&duplicates).join_pull(&image);
+        assert_eq!(first.flight_id(), second.flight_id());
+        assert_eq!(first.flight_id(), duplicate.flight_id());
+
+        let mut waiters = vec![first, second, duplicate];
+        for (index, value) in ["engine-b", "verify-b", "cert-b"].into_iter().enumerate() {
+            let mut changed = entries.to_vec();
+            changed[index] = inherit(entries[index].key(), value);
+            let waiter = routed(&changed).join_pull(&image);
+            assert!(waiters
+                .iter()
+                .all(|other| other.flight_id() != waiter.flight_id()));
+            waiters.push(waiter);
+        }
+        for route in routes {
+            let mut writer = crate::process::test_support::open_fifo_writer(
+                &dir.path().join(route),
+                Instant::now() + Duration::from_secs(10),
+            );
+            writeln!(writer, "go").unwrap();
+        }
+        for waiter in waiters {
+            waiter
+                .wait(&tokio_util::sync::CancellationToken::new())
+                .unwrap();
+        }
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+        for route in routes {
+            assert_eq!(
+                calls.lines().filter(|line| *line == route).count(),
+                1,
+                "{calls}"
+            );
+        }
+        assert_eq!(calls.lines().count(), routes.len(), "{calls}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn routing_filters_keep_first_entry_kinds_and_ambient_os_values() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let ambient = std::ffi::OsString::from_vec(b"certificate-\xff".to_vec());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("DOCKER_HOST", std::ffi::OsString::from("engine-a")),
+            ("DOCKER_CERT_PATH", ambient.clone()),
+        ])
+        .and_unset(&["DOCKER_TLS_VERIFY"]);
+        let runtime = ContainerRuntime::docker().for_create(&[
+            EnvEntry::Inherit {
+                key: "DOCKER_HOST".into(),
+                value: "engine-a".into(),
+            },
+            EnvEntry::Inherit {
+                key: "DOCKER_HOST".into(),
+                value: "ignored-engine".into(),
+            },
+            EnvEntry::Literal {
+                key: "DOCKER_TLS_VERIFY".into(),
+                value: "container-only".into(),
+            },
+            EnvEntry::Inherit {
+                key: "DOCKER_TLS_VERIFY".into(),
+                value: "ignored-verify".into(),
+            },
+            EnvEntry::Inherit {
+                key: "DOCKER_CERT_PATH".into(),
+                value: "certificate-\u{fffd}".into(),
+            },
+            EnvEntry::Inherit {
+                key: "GH_TOKEN".into(),
+                value: "container-token".into(),
+            },
+        ]);
+        let command = runtime.base.command();
+        let overrides: Vec<_> = command.get_envs().collect();
+        assert_eq!(
+            overrides,
+            [(
+                std::ffi::OsStr::new("DOCKER_CERT_PATH"),
+                Some(std::ffi::OsStr::new("certificate-\u{fffd}"))
+            )]
+        );
+        assert_eq!(std::env::var_os("DOCKER_CERT_PATH"), Some(ambient));
     }
 
     #[cfg(unix)]

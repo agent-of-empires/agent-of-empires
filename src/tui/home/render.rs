@@ -2810,7 +2810,7 @@ impl HomeView {
                 Some(None) => Some(format!("Exit live mode, then press {key}")),
                 None => Some(format!("Press {key}")),
             };
-            let text = match how {
+            let text = match how.filter(|_| !self.container_terminal_blocked(&id)) {
                 Some(how) => format!("No terminal running. {how} to start one."),
                 None => "No terminal running.".to_string(),
             };
@@ -2831,9 +2831,9 @@ impl HomeView {
         };
         let Some(info_height) = self.get_instance(&id).map(|inst| {
             if terminal_focused {
-                preview::agent_info_height(inst)
+                preview::agent_info_height(inst, rect.width)
             } else {
-                preview::terminal_info_height(inst)
+                preview::terminal_info_height(inst, rect.width)
             }
         }) else {
             return;
@@ -2889,7 +2889,7 @@ impl HomeView {
                 theme,
                 compact,
                 false,
-                &super::bindings::label(ActionId::Activate, self.strict_hotkeys),
+                &self.terminal_start_key(&id),
             );
         }
         self.split_passive_view = crate::tui::home::PreviewTextView {
@@ -3292,7 +3292,7 @@ impl HomeView {
                 inner,
                 compact,
                 show_info,
-                preview::agent_info_height(inst),
+                preview::agent_info_height(inst, inner.width),
             )
             .with_recovery(
                 self.session_feed
@@ -3647,14 +3647,10 @@ impl HomeView {
         let Some(id) = self.hover_preview_session() else {
             return false;
         };
-        let Some((title, body, info_height)) = self.get_instance(&id).map(|inst| {
+        let Some((title, body)) = self.get_instance(&id).map(|inst| {
             (
                 self.preview_title(inst, theme.title, theme),
                 self.hover_preview_body(inst),
-                match self.view_mode {
-                    ViewMode::Structured => preview::agent_info_height(inst),
-                    ViewMode::Terminal | ViewMode::Tool(_) => preview::terminal_info_height(inst),
-                },
             )
         }) else {
             return false;
@@ -3694,6 +3690,13 @@ impl HomeView {
         };
         let show_info = self.show_preview_info;
         let agent_preview = matches!(self.view_mode, ViewMode::Structured);
+        let info_height = self.get_instance(&id).map_or(0, |inst| {
+            if agent_preview {
+                preview::agent_info_height(inst, inner.width)
+            } else {
+                preview::terminal_info_height(inst, inner.width)
+            }
+        });
         let output = preview::PreviewLayout::compute(inner, compact, show_info, info_height)
             .with_recovery(
                 agent_preview
@@ -3740,7 +3743,7 @@ impl HomeView {
                 theme,
                 compact,
                 show_info,
-                &super::bindings::label(ActionId::Activate, self.strict_hotkeys),
+                &self.terminal_start_key(&id),
             );
         }
         true
@@ -4021,7 +4024,7 @@ impl HomeView {
                     inner,
                     compact,
                     show_info,
-                    inst.map(preview::agent_info_height).unwrap_or(0),
+                    inst.map_or(0, |inst| preview::agent_info_height(inst, inner.width)),
                 );
                 if let (Some(info_area), Some(inst)) = (layout.info, inst) {
                     preview::Preview::render_info(
@@ -4101,7 +4104,7 @@ impl HomeView {
                                 inner,
                                 compact,
                                 show_info,
-                                preview::agent_info_height(inst),
+                                preview::agent_info_height(inst, inner.width),
                             )
                             .with_recovery(
                                 self.session_feed
@@ -4177,7 +4180,7 @@ impl HomeView {
                                 inner,
                                 compact,
                                 show_info,
-                                preview::terminal_info_height(inst),
+                                preview::terminal_info_height(inst, inner.width),
                             )
                             .output
                         })
@@ -4251,7 +4254,7 @@ impl HomeView {
                             theme,
                             compact,
                             show_info,
-                            &super::bindings::label(ActionId::Activate, self.strict_hotkeys),
+                            &self.terminal_start_key(&id),
                         );
                     }
                 } else {
@@ -4275,7 +4278,7 @@ impl HomeView {
                                 inner,
                                 compact,
                                 show_info,
-                                preview::terminal_info_height(inst),
+                                preview::terminal_info_height(inst, inner.width),
                             )
                             .output
                         })
@@ -4800,6 +4803,23 @@ impl HomeView {
         super::bindings::label(id, self.strict_hotkeys)
     }
 
+    /// A container shell can't start while the sandbox image builds; a host shell can.
+    fn container_terminal_blocked(&self, id: &str) -> bool {
+        self.effective_terminal_mode(id) == TerminalMode::Container
+            && self
+                .get_instance(id)
+                .is_some_and(|inst| inst.sandbox_image_building)
+    }
+
+    /// The key a terminal preview offers to start or restart its shell, empty while blocked.
+    fn terminal_start_key(&self, id: &str) -> String {
+        if self.container_terminal_blocked(id) {
+            String::new()
+        } else {
+            self.key_label(ActionId::Activate)
+        }
+    }
+
     /// "Press <activate key> {tail}", or nothing when activation is unbound.
     fn activate_hint(&self, theme: &Theme, tail: &'static str) -> Option<Line<'static>> {
         let key = self.key_label(ActionId::Activate);
@@ -4809,15 +4829,27 @@ impl HomeView {
     /// Calm placeholder for a pane that is simply gone (the generic gone-error), in
     /// place of the red crash error; the row's status icon still signals the state.
     fn render_stopped_preview(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        // A start building the sandbox image offers no second one.
+        let building = self
+            .selected_session
+            .as_ref()
+            .and_then(|id| self.get_instance(id))
+            .is_some_and(|inst| inst.sandbox_image_building);
         render_placeholder(
             frame,
             area,
             theme,
             Placeholder {
-                heading: "Stopped",
-                body: "This session isn't running.".into(),
+                heading: if building { "Starting" } else { "Stopped" },
+                body: if building {
+                    "Building the sandbox image".into()
+                } else {
+                    "This session isn't running.".into()
+                },
                 inst: None,
-                hint: self.activate_hint(theme, " to start it."),
+                hint: self
+                    .activate_hint(theme, " to start it.")
+                    .filter(|_| !building),
                 wrap: false,
             },
         );

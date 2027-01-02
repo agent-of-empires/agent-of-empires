@@ -37,6 +37,10 @@ mod container;
 #[cfg(any(test, debug_assertions))]
 pub use container::before_start_slot_waiters;
 pub use container::{
+    begin_sandbox_image_build, hold_sandbox_image_build, sessions_building_sandbox_image,
+    SandboxImageBuildHold,
+};
+pub use container::{
     forget_before_start_resolution, BeforeStartHook, BeforeStartHookError,
     DestinationContainerDeferred, Releasing,
 };
@@ -97,7 +101,9 @@ pub use flags::{
     SessionBucket, StartBlocked,
 };
 pub use lifecycle::lifecycle_in_progress_reason;
-pub use lifecycle::{LifecycleOperation, LifecycleReservation, LifecycleReservationError};
+pub use lifecycle::{
+    LifecycleOperation, LifecycleReservation, LifecycleReservationError, SandboxLaunchRenewal,
+};
 
 #[cfg(test)]
 pub(crate) use identity_sidecar::FAIL_PI_PATH_WRITES;
@@ -1036,6 +1042,13 @@ pub struct Instance {
     // Docker sandbox integration
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_info: Option<SandboxInfo>,
+    /// Why the container was created on the base image instead of the one with the agent
+    /// plugin's layers. Written by each container create.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_image_error: Option<aoe_daemon_client::SandboxImageError>,
+    /// The Daemon row's `sandbox_image_building`, held by Clients only.
+    #[serde(skip)]
+    pub sandbox_image_building: bool,
     /// Target of the last container this row built or adopted; absent on older rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_pin: Option<SandboxPin>,
@@ -1355,10 +1368,10 @@ pub struct Instance {
     /// secret; never persisted, never printed.
     #[serde(skip)]
     launch_admission: Option<container::LaunchAdmission>,
-    /// The come-up's `before_start` environment was already resolved, ahead of the
-    /// destructive steps of this launch: the come-up itself does not mint again.
+    /// When the `before_start` environment of the launch in progress was resolved: the
+    /// come-up does not mint again while it is fresh.
     #[serde(skip)]
-    before_start_minted_for_launch: bool,
+    before_start_minted_for_launch: Option<std::time::Instant>,
     /// The row is the Terminal destination a switch is preparing ahead of retirement: a reload
     /// from the store re-applies the pending agent rebind, so the container is the
     /// destination tool's. A running container built for another tool is the live runner's:

@@ -71,7 +71,7 @@ pub async fn restart_all_sessions(
         if !valid_pane {
             return invalid_caller();
         }
-        match tokio::task::spawn_blocking(move || {
+        match crate::server::preparation::spawn_blocking(move || {
             crate::tmux::session_for_pane_context(&caller.context, &caller.pane, Some(&socket))
         })
         .await
@@ -121,10 +121,11 @@ pub async fn restart_all_sessions(
 
     // mutation_scope owns the batch even if the Client stops waiting for its receipt.
     let size = body.size;
+    let mut preparations = crate::server::preparation::batch(targets.len());
     let targets = stream::iter(targets)
         .map(|(id, title, generation)| {
             let (state, profile) = (&state, &profile);
-            async move {
+            preparations.branch(async move {
                 let outcome = if state.runtime.work.shutdown.is_cancelled() {
                     RestartAllTargetOutcome::NotAttempted
                 } else {
@@ -143,7 +144,7 @@ pub async fn restart_all_sessions(
                     target_outcome(response).await
                 };
                 RestartAllTarget { id, title, outcome }
-            }
+            })
         })
         .buffer_unordered(body.parallel.clamp(1, MAX_PARALLEL))
         .collect()

@@ -1132,6 +1132,7 @@
           "transaction": "string"
         }
       ],
+      "sandbox_image_error": "string",
       "sandbox_info": {
         "before_start_hook_env": [
           "string"

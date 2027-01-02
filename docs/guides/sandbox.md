@@ -192,6 +192,16 @@ A session keeps the container it was created with, so pulling a newer image only
 
 Restarting a sandboxed session stops the old Agent in the container and every process its launch started there, backgrounded ones (dev servers, watchers) included, before the new Agent starts. A process that clears its environment (`env -i`, some daemonizers) isn't found and keeps running, as does anything an earlier launch left behind. If the stop fails, the restart goes ahead and the daemon log names the container; stop what is left with `<runtime> stop <container>`.
 
+### Images with plugin layers
+
+An agent plugin can declare [build steps for the sandbox image](../plugin-api.md#sandbox-image-layers-api-76). The first sandbox of that agent then takes longer to start, because AoE builds an image on top of yours. If the build fails, the sandbox starts on your image without the plugin's additions, and the Session says so. The same happens, without a build, when your image declares `ONBUILD` steps, or when AoE can't tell. Podman only shows these steps in an exported image, so there AoE first exports your image and reads it as it streams. That takes 1 to 2 minutes for the 11 GB default image on a cloud server, and Podman buffers one layer at a time in `$TMPDIR` (default `/var/tmp`), up to 3.3 GB for that image. It happens before a build, not when the built image is reused, and `aoe sandbox doctor` does it too for an image that is not built yet. The layer build always has network access, even with `sandbox.network = "none"`. A Session keeps its container, so after a failed build use **Recreate container** to retry; for an image with `ONBUILD` steps, that helps only once the image has changed. `aoe sandbox doctor` lists the build steps and whether each image is built, will be built, or is refused. AoE does not delete old `aoe-sandbox:<base>-<layers>` images. It also tags each base image it builds on as `localhost/aoe-sandbox-base:<image ID>` and leaves that tag, so a pull during a build can't cost you the image; the tag keeps an old base image on disk. Remove them with your container runtime.
+
+During a Structured Restart or Recreate, an accepted unconditional Stop requests
+cancellation of that Session's pending image work before waiting for container
+locks. Another Session waiting for the same image can continue. A failed Stop can
+therefore leave preparation canceled; check the Session before retrying. Agent
+and provider switches report preparation progress but do not cancel image builds.
+
 ## Custom Docker Images
 
 Extend either image for project dependencies:

@@ -38,17 +38,24 @@ async function setupTerminal(checkResponse: Response | Promise<Response> = json(
   fetchSpy.mockResolvedValueOnce(checkResponse);
   const onCancel = vi.fn();
   const onSwitched = vi.fn();
-  const utils = render(
+  const onConfirm = vi.fn();
+  const refreshSession = vi.fn<(id: string) => Promise<boolean>>().mockResolvedValue(true);
+  const dialog = (building = false) => (
     <SwitchViewDialog
       sessionTitle="my-session"
       toStructured={false}
       sessionId="s-1"
+      isSandboxed
+      building={building}
+      refreshSession={refreshSession}
+      onConfirm={onConfirm}
       onSwitched={onSwitched}
       onCancel={onCancel}
-    />,
+    />
   );
+  const { rerender } = render(dialog());
   const confirm = screen.getByTestId("switch-view-confirm") as HTMLButtonElement;
-  return { ...utils, onCancel, onSwitched, confirm };
+  return { onCancel, onConfirm, onSwitched, refreshSession, confirm, showBuild: () => rerender(dialog(true)) };
 }
 
 const disableCall = () => fetchSpy.mock.calls.find(([url]) => String(url).endsWith("/acp/disable"));
@@ -108,7 +115,7 @@ describe("SwitchViewDialog to terminal", () => {
   });
 
   it("asks again with the new plan when the daemon refuses the confirmed one as changed", async () => {
-    const { confirm, onSwitched } = await setupTerminal(
+    const { confirm, onSwitched, refreshSession } = await setupTerminal(
       json(check({ context: "starts_fresh", reason: "no_conversation_yet" })),
     );
     await waitFor(() => expect(confirm.disabled).toBe(false));
@@ -126,6 +133,7 @@ describe("SwitchViewDialog to terminal", () => {
       expected: { context: "starts_fresh", reason: "no_conversation_yet" },
     });
     expect(screen.getByRole("alert").textContent).toBe("What this switch does changed");
+    expect(refreshSession).not.toHaveBeenCalled();
     expect(onSwitched).not.toHaveBeenCalled();
     expect(confirm.disabled).toBe(false);
 
@@ -187,6 +195,56 @@ describe("SwitchViewDialog to terminal", () => {
       ]);
     },
   );
+
+  it("still dismisses a switch that starts fresh when its sandbox image begins building", async () => {
+    const { confirm, onCancel, showBuild } = await setupTerminal(
+      json(check({ context: "starts_fresh", reason: "no_conversation_yet" })),
+    );
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    fetchSpy.mockReturnValueOnce(new Promise<Response>(() => {}));
+    fireEvent.click(confirm);
+    await waitFor(() => expect(disableCall()).toBeDefined());
+    expect(onCancel).not.toHaveBeenCalled();
+    showBuild();
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["lost reply", "HTTP 504"])("refreshes before showing an unknown outcome after %s", async (fault) => {
+    const { confirm, onConfirm, onSwitched, onCancel, refreshSession } = await setupTerminal();
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    const readback = Promise.withResolvers<boolean>();
+    refreshSession.mockReturnValueOnce(readback.promise);
+    const proxyReply =
+      fault === "HTTP 504"
+        ? new Response("<h1>Gateway Timeout</h1>", { status: 504, headers: { "Content-Type": "text/html" } })
+        : null;
+    if (proxyReply) fetchSpy.mockResolvedValueOnce(proxyReply);
+    else fetchSpy.mockRejectedValueOnce(new TypeError("connection closed"));
+
+    fireEvent.click(confirm);
+    await waitFor(() => expect(screen.getByRole("status").textContent?.trim()).toBe("Refreshing Session..."));
+    expect(refreshSession).toHaveBeenCalledExactlyOnceWith("s-1");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(confirm.disabled).toBe(true);
+    fireEvent.click(confirm);
+    fireEvent.keyDown(document, { key: "Enter" });
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+
+    readback.resolve(true);
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("The switch outcome is unknown");
+    expect(alert.textContent).toContain("Check the refreshed Session.");
+    expect(confirm.disabled).toBe(true);
+    fireEvent.click(confirm);
+    fireEvent.keyDown(document, { key: "Enter" });
+    const posts = fetchSpy.mock.calls.filter(([, init]) => init?.method === "POST");
+    expect(posts.map(([url]) => url)).toEqual(["/api/sessions/s-1/acp/disable"]);
+    expect(refreshSession).toHaveBeenCalledTimes(1);
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+    expect(onSwitched).not.toHaveBeenCalled();
+    expect(onCancel).not.toHaveBeenCalled();
+    if (proxyReply) expect(proxyReply.bodyUsed).toBe(false);
+  });
 
   it("stays open and shows the server message when the switch fails, then allows a retry", async () => {
     const { confirm, onSwitched, onCancel } = await setupTerminal();

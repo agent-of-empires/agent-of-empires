@@ -35,6 +35,10 @@ pub enum DockerError {
         reason: super::image_pull::PullFailureReason,
     },
 
+    /// Layers that could not be built on the sandbox image; the base image stands in.
+    #[error("{}", .0.user_text())]
+    LayerBuildFailed(aoe_daemon_client::SandboxImageError),
+
     #[error("Failed to create container: {0}")]
     CreateFailed(String),
 

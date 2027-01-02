@@ -64,6 +64,7 @@ pub use delete_options::{DeleteDialogConfig, DeleteOptions, UnifiedDeleteDialog}
 pub use extension_install::ExtensionInstallDialog;
 pub use group_delete_options::{GroupDeleteAction, GroupDeleteOptions, GroupDeleteOptionsDialog};
 pub use hooks_install::HooksInstallDialog;
+pub(crate) use info::wrap_to_width;
 pub use info::{InfoDialog, ScrollMode};
 pub(crate) use mcp_login::{McpLoginDialog, McpLoginRequest};
 pub use new_group::{NewGroupData, NewGroupDialog};

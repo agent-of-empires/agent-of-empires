@@ -368,6 +368,13 @@ fn disclose(
         {
             println!("{line}");
         }
+        for line in integration
+            .sandbox_layers
+            .iter()
+            .flat_map(crate::plugin::agent_integration::sandbox_layer_lines)
+        {
+            println!("{line}");
+        }
         if let Some(line) = sandbox_report_consent_line(
             &integration.tool,
             integration

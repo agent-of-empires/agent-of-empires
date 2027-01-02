@@ -33,6 +33,7 @@ pub(crate) struct NativeRuntime {
     namespace: String,
     tmux_socket: Option<String>,
     pub(crate) restart_batch: Mutex<()>,
+    pub(super) launch_cancellations: super::launch_cancellation::LaunchCancellations,
     pub(super) orphan_session_plans:
         super::orphan_session_cleanup::Plans<super::orphan_session_cleanup::Plan>,
     pub(super) session_import_plans: super::orphan_session_cleanup::Plans<super::api::ImportPlan>,
@@ -77,6 +78,7 @@ struct ProjectionInputs {
     /// Plugin report prompt identity for pane sessions, so a new approval
     /// republishes without waiting for the safety net.
     pane_prompts: HashMap<String, Option<String>>,
+    building_images: std::collections::BTreeSet<String>,
 }
 
 /// Whether a timer tick must project. Wake-driven ticks use their requested fence instead.
@@ -173,6 +175,7 @@ impl NativeRuntime {
             namespace,
             tmux_socket,
             restart_batch: Mutex::new(()),
+            launch_cancellations: Default::default(),
             orphan_session_plans: Default::default(),
             session_import_plans: Default::default(),
             worktree_cleanup_plans: Default::default(),
@@ -318,6 +321,7 @@ impl NativeRuntime {
             &inputs.workers,
             &queue_controls,
             &recovery,
+            &inputs.building_images,
         )
         .await?;
         let project_ms = project_started.elapsed().as_secs_f64() * 1000.0;
@@ -530,12 +534,15 @@ impl NativeRuntime {
                 HashMap::new()
             })
         };
+        // Read before the workers: a launch unlists itself only once its Worker is in place.
+        let building_images = crate::session::sessions_building_sandbox_image();
         ProjectionInputs {
             generation: self.projection_generation.load(Ordering::SeqCst),
             mutation_epoch: state.mutation_epoch.load(Ordering::SeqCst),
             events: state.acp_event_store.revision(),
             workers: state.acp_supervisor.worker_states_snapshot().await,
             pane_prompts,
+            building_images,
         }
     }
 
@@ -1692,6 +1699,7 @@ mod tests {
                 title: tag.into(),
                 profile: "test".into(),
                 phase: crate::daemon::CreationPhase::CreateHooks,
+                building_image: false,
                 command: None,
                 output: vec!["HOOK_SECRET".into()],
                 cancelled: false,
@@ -1826,6 +1834,7 @@ mod tests {
                 },
             )]),
             pane_prompts: HashMap::new(),
+            building_images: Default::default(),
         };
         let last = Some((inputs.clone(), base));
         let at = |secs| base + Duration::from_secs(secs);

@@ -1076,6 +1076,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                         lease,
                         expected_lifecycle_generation: None,
                         manual_rate_limit_resume: None,
+                        image_build: None,
                         establishment: None,
                         attach_record,
                         preserve_owner: false,
@@ -1205,6 +1206,9 @@ impl<S: BroadcastSink> Supervisor<S> {
         self.sink
             .launch_started(&req.session_id, req.account.as_deref());
         let lease = reservation.lease().clone();
+        // The reservation reads as a starting Worker from here, and the Agent handshake has no
+        // bound: its Restart and Retry must stay reachable.
+        reservation.image_build = None;
         if req.launch_admission.is_none() {
             match await_resume_to_completion(
                 reservation.cancellation(),
@@ -2377,6 +2381,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let mut reservation = ResumeReservation {
             expected_lifecycle_generation: lease.admission().map(|admission| admission.generation),
             manual_rate_limit_resume: None,
+            image_build: None,
             establishment: lease
                 .admission()
                 .and_then(|admission| admission.establishment),

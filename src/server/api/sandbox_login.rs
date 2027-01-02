@@ -204,7 +204,7 @@ pub async fn get_sandbox_login(
         Ok(profile) => profile,
         Err(refused) => return refused,
     };
-    let read = tokio::task::spawn_blocking(move || {
+    let read = crate::server::preparation::spawn_blocking(move || {
         login_target_of(&profile, tool, command.as_deref()).map(|(tool, credential)| {
             (
                 sandbox_login_status(&profile, &tool, command.as_deref()),
@@ -288,7 +288,7 @@ pub async fn start_sandbox_login(
         Err(refused) => return refused,
     };
     let (owned, requested) = (profile.clone(), command.clone());
-    let target = tokio::task::spawn_blocking(move || {
+    let target = crate::server::preparation::spawn_blocking(move || {
         login_target_of(&owned, tool, requested.as_deref()).map(|(tool, _)| {
             let refusal = start_refusal(&owned, &tool, requested.as_deref(), force);
             (tool, refusal)

@@ -388,21 +388,22 @@ impl Instance {
         skip_on_launch: bool,
         store: &dyn SessionStore,
         progress: Option<&dyn Fn(crate::session::config::repo_config::HookProgress)>,
-        launch_generation: Option<u64>,
+        launch_generation: u64,
     ) -> Result<()> {
-        if let Some(generation) = launch_generation {
-            self.set_launch_owner(store, generation, None)?;
-        }
+        self.set_launch_owner(store, launch_generation, None)?;
         if self.is_sandboxed() {
             self.ensure_sandbox_launchable(store)?;
         }
-        self.run_pre_launch_hooks(
-            skip_on_launch,
-            store,
-            progress,
-            launch_generation,
-            &tokio_util::sync::CancellationToken::new(),
-        )
+        let id = self.id.clone();
+        store.with_launch_cancellation(&id, launch_generation, &mut |cancel| {
+            self.run_pre_launch_hooks(
+                skip_on_launch,
+                store,
+                progress,
+                Some(launch_generation),
+                cancel,
+            )
+        })
     }
 
     fn run_launch_hooks(
@@ -439,11 +440,12 @@ impl Instance {
         };
 
         if self.is_sandboxed() {
-            self.ensure_container_with_hook_in(
+            self.ensure_container_reporting(
                 store,
                 cancel,
                 launch_generation,
                 Self::mint_before_start_env,
+                progress,
             )?;
             if let Some(generation) = launch_generation {
                 self.set_launch_owner(store, generation, None)?;

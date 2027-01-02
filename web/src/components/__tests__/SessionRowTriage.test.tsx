@@ -99,6 +99,33 @@ describe("SessionRow chips", () => {
     );
     expect(screen.getByTitle(/Rate-limited/)).not.toBeNull();
   });
+
+  it("says a sandbox image is being built", () => {
+    renderRow(ws({ sandbox_image_building: true, sandbox_image_error: "build_failed" }));
+    expect(screen.getByText("Building the sandbox image")).not.toBeNull();
+    expect(screen.queryByTitle(/Couldn't add the plugin's tools/)).toBeNull();
+  });
+
+  it("says why a sandbox runs its base image", () => {
+    renderRow(ws({ sandbox_image_error: "build_failed" }));
+    expect(screen.getByTitle(/Couldn't add the plugin's tools/)).not.toBeNull();
+    expect(testId("sidebar-image-error-line")!.textContent).toMatch(/Couldn't add the plugin's tools/);
+
+    const row = screen.getByTestId("sidebar-session-row");
+    // jsdom has no input modality, so say this focus came from the keyboard.
+    const matches = vi.spyOn(row, "matches").mockReturnValue(true);
+    act(() => row.focus());
+    expect(matches).toHaveBeenCalledWith(":focus-visible");
+    matches.mockRestore();
+    expect(screen.getByRole("tooltip").textContent).toMatch(/Couldn't add the plugin's tools/);
+
+    for (const dismissed of ["archived_at", "trashed_at"]) {
+      cleanup();
+      renderRow(ws({ sandbox_image_error: "build_failed", [dismissed]: "2026-01-01T00:00:00Z" }));
+      expect(screen.queryByTitle(/Couldn't add the plugin's tools/)).toBeNull();
+      expect(testId("sidebar-image-error-line")).toBeNull();
+    }
+  });
 });
 
 describe("SessionRow source link", () => {

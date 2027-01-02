@@ -345,6 +345,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
         return ResumeOutcome::NeedsConversationChoice;
     }
     let id = target.id.clone();
+    let image_build = crate::session::hold_sandbox_image_build(&id);
     let in_flight_turn = target.in_flight_turn;
     if target.native_scope.is_none() {
         match target.try_freeze_native_scope(None).await {
@@ -641,7 +642,11 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
         Err(PrepFailure::Raced) => return ResumeOutcome::Retry,
     };
     let agent = req.agent.clone();
-    match state.acp_supervisor.spawn_inner(req, reservation).await {
+    match state
+        .acp_supervisor
+        .spawn_inner(req, reservation.holding(image_build))
+        .await
+    {
         Err(error) if error.is_registry_busy() => return ResumeOutcome::RegistryBusy,
         Err(SupervisorError::Acp(
             crate::acp::acp_client::AcpError::RetainedRuntimeUnavailable(refusal),
@@ -824,13 +829,17 @@ async fn build_spawn_request(
     .await
     .map_err(|_| PrepFailure::Raced)?;
     let account = super::launch_account(&instance);
-    let (sandbox_info, _exclusion) = match crate::server::acp_sandbox::ensure_container_for_session(
+    let ensured = crate::server::acp_sandbox::ensure_container_holding_exclusion(
         native.clone(),
         instance,
         exclusion,
+        None,
+        Vec::new(),
+        cancelled.clone(),
     )
     .await
-    {
+    .map_err(|(error, _)| error);
+    let (sandbox_info, _exclusion) = match ensured {
         Ok(info) => info,
         // A stop that won during preparation is a cancellation, whatever the preparation returned.
         Err(_) if cancelled.is_cancelled() => return Err(PrepFailure::Cancelled),
@@ -1187,6 +1196,7 @@ pub(crate) async fn trigger_resume_observing(
                 }
                 return;
             }
+            let image_build = crate::session::hold_sandbox_image_build(&target.id);
             if let Err(error) =
                 close_orphaned_turn(&service, reservation.lease(), AdoptDecision::FreshSpawn).await
             {
@@ -1214,7 +1224,11 @@ pub(crate) async fn trigger_resume_observing(
                 }
             };
             let agent = req.agent.clone();
-            match service.acp_supervisor.spawn_inner(req, reservation).await {
+            match service
+                .acp_supervisor
+                .spawn_inner(req, reservation.holding(image_build))
+                .await
+            {
                 // The supervisor already parked the session; a startup error would bury it,
                 // and a prompt into a live limit lands here by design now that one can wake a
                 // parked session. Same exemption `resume_one` makes.

@@ -666,10 +666,7 @@ mod tests {
         .unwrap();
         let state = crate::server::test_support::build_test_app_state(Vec::new());
         let runtime = ContainerRuntime::from(ContainerRuntimeName::default());
-        let pull_key = image_pull::PullKey {
-            runtime: runtime.display_name(),
-            image: IMAGE.into(),
-        };
+        let pull_key = runtime.pull_key(IMAGE);
         let status = || {
             let state = state.clone();
             async move {

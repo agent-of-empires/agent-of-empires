@@ -42,12 +42,20 @@ pub(crate) async fn project_sessions(
     state: &Arc<AppState>,
     worker_states: &HashMap<String, crate::acp::supervisor::WorkerSnapshot>,
     queue_controls: &HashMap<String, crate::acp::state::AcpState>,
+    building_images: &std::collections::BTreeSet<String>,
 ) -> anyhow::Result<Vec<SessionResponse>> {
     let recovery = state
         .session_service
         .recovery_snapshots(!state.read_only && !state.cityhall_mode)
         .await?;
-    project_sessions_with_recovery(state, worker_states, queue_controls, &recovery).await
+    project_sessions_with_recovery(
+        state,
+        worker_states,
+        queue_controls,
+        &recovery,
+        building_images,
+    )
+    .await
 }
 pub(crate) async fn queue_control_states(
     state: &Arc<AppState>,
@@ -92,12 +100,13 @@ pub(crate) async fn queue_control_states(
     controls
 }
 
-/// Project from worker, queue and recovery state sampled before publication exclusion.
+/// Project from the caller's snapshots without probing recovery under publication exclusion.
 pub(crate) async fn project_sessions_with_recovery(
     state: &Arc<AppState>,
     worker_states: &HashMap<String, crate::acp::supervisor::WorkerSnapshot>,
     queue_controls: &HashMap<String, crate::acp::state::AcpState>,
     recovery: &HashMap<String, crate::server::session_service::RecoverySnapshot>,
+    building_images: &std::collections::BTreeSet<String>,
 ) -> anyhow::Result<Vec<SessionResponse>> {
     let instances = state.instances.read().await;
     // Every positional overlay shares this filtered view.
@@ -154,8 +163,12 @@ pub(crate) async fn project_sessions_with_recovery(
                 active_monitor,
             );
             session.acp_worker_start = worker.and_then(|worker| worker.start.clone());
-            let unused_since = state.unused.since(inst, &pinned);
-            session.unused_since = unused_since.map(|at| at.to_rfc3339());
+            session.sandbox_image_building = building_images.contains(&inst.id);
+            // The last look may be older than the build, which counts as use.
+            if !session.sandbox_image_building {
+                let unused_since = state.unused.since(inst, &pinned);
+                session.unused_since = unused_since.map(|at| at.to_rfc3339());
+            }
             session.access_request = state.access_requests.get(&inst.id).map(Box::new);
             session.plugin_prompts = state.plugin_prompts.for_session(&inst.id);
             // Archived and trashed rows render stopped; skip the resume check.
@@ -1949,6 +1962,8 @@ mod workspace_ordering_tests {
             access_request: None,
             plugin_prompts: Vec::new(),
             sandbox_container_name: None,
+            sandbox_image_error: None,
+            sandbox_image_building: false,
             outside_repository: false,
             scratch: false,
             created_without_setup: false,
@@ -2174,7 +2189,7 @@ mod workspace_ordering_tests {
                 Known(false)
             );
             let controls = queue_control_states(&state).await;
-            let projected = project_sessions(&state, &workers, &controls)
+            let projected = project_sessions(&state, &workers, &controls, &Default::default())
                 .await
                 .expect("canonical projection");
             let response = &projected[0];
@@ -2202,7 +2217,9 @@ mod workspace_ordering_tests {
                     .unwrap();
                 state.acp_event_store.control_cache().forget(&row.id);
                 let controls = queue_control_states(&state).await;
-                let unknown = project_sessions(&state, &workers, &controls).await.unwrap();
+                let unknown = project_sessions(&state, &workers, &controls, &Default::default())
+                    .await
+                    .unwrap();
                 assert_eq!(
                     serde_json::to_value(&unknown[0]).unwrap()["rate_limit_known"],
                     false
@@ -2214,7 +2231,9 @@ mod workspace_ordering_tests {
                     .acp_event_store
                     .record(&row.id, next, &new_input, &EventMetadata::host(&new_input))
                     .unwrap();
-                let absent = project_sessions(&state, &workers, &controls).await.unwrap();
+                let absent = project_sessions(&state, &workers, &controls, &Default::default())
+                    .await
+                    .unwrap();
                 assert_eq!(absent[0].rate_limit_known, Some(true));
                 assert!(absent[0].rate_limit.is_none());
                 state
@@ -2225,7 +2244,9 @@ mod workspace_ordering_tests {
                     )
                     .unwrap();
                 state.acp_event_store.control_cache().forget(&row.id);
-                let unreadable = project_sessions(&state, &workers, &controls).await.unwrap();
+                let unreadable = project_sessions(&state, &workers, &controls, &Default::default())
+                    .await
+                    .unwrap();
                 assert_eq!(unreadable[0].rate_limit_known, Some(false));
                 assert!(unreadable[0].rate_limit.is_none());
                 state
@@ -2263,9 +2284,14 @@ mod workspace_ordering_tests {
             )
             .unwrap();
 
-        let sessions = project_sessions(&state, &HashMap::new(), &HashMap::new())
-            .await
-            .unwrap();
+        let sessions = project_sessions(
+            &state,
+            &HashMap::new(),
+            &HashMap::new(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
         let broken = sessions.iter().find(|row| row.id == broken.id).unwrap();
         assert_eq!(broken.rate_limit_known, Some(false));
         assert!(broken.rate_limit.is_none());
@@ -2575,9 +2601,10 @@ mod shared_recovery_tests {
     };
 
     async fn projected(state: &Arc<AppState>, id: &str) -> SessionResponse {
+        let building_images = crate::session::sessions_building_sandbox_image();
         let workers = state.acp_supervisor.worker_states_snapshot().await;
         let controls = queue_control_states(state).await;
-        project_sessions(state, &workers, &controls)
+        project_sessions(state, &workers, &controls, &building_images)
             .await
             .unwrap()
             .into_iter()

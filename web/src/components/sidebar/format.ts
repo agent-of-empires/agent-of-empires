@@ -1,3 +1,5 @@
+import type { SessionResponse } from "../../lib/types";
+
 /** Mirrors the TUI presets in `src/tui/dialogs/snooze_duration.rs`. */
 export const SNOOZE_PRESETS: readonly { label: string; minutes: number }[] = [
   { label: "1 hour", minutes: 60 },
@@ -39,3 +41,24 @@ export function formatSnoozeRemainingShort(snoozedUntilIso: string): string {
 
 /** The id of the subagent summary a Session link is described by. */
 export const subagentSummaryId = (sessionId: string) => `subagent-summary-${sessionId}`;
+
+const IMAGE_ERRORS: Record<NonNullable<SessionResponse["sandbox_image_error"]>, string> = {
+  build_failed:
+    "Couldn't add the plugin's tools to this sandbox, so its agent may be missing. Run `aoe logs` for the reason. To try again, recreate the container from the web dashboard.",
+  build_timed_out:
+    "Adding the plugin's tools took longer than 10 minutes, so this sandbox started without them and its agent may be missing. To try again, recreate the container from the web dashboard.",
+  unsupported_runtime:
+    "Apple Container can't add the plugin's tools, so this sandbox's agent may be missing. Use Docker or Podman for this agent.",
+  base_image_onbuild:
+    "The sandbox image declares ONBUILD steps, so AoE can't add the plugin's tools and this sandbox's agent may be missing. Use an image without ONBUILD steps: recreating the container helps only once the image has changed.",
+  unknown:
+    "Couldn't add the plugin's tools to this sandbox, so its agent may be missing. To try again, recreate the container from the web dashboard.",
+};
+
+/** Why the first affected Session runs its base sandbox image, or null. Skips archived and trashed Sessions, which can't recreate, and ones being rebuilt. */
+export function sandboxImageErrorText(sessions: SessionResponse[]): string | null {
+  const error = sessions.find(
+    (s) => s.sandbox_image_error && !s.sandbox_image_building && !s.archived_at && !s.trashed_at,
+  )?.sandbox_image_error;
+  return error ? IMAGE_ERRORS[error] : null;
+}

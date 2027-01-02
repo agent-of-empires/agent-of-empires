@@ -63,6 +63,11 @@ describe("sessionState", () => {
       ["new Session starting", { waitingFor: "Codex" }, { card: null, reason: delayed("Sends when Codex is ready.") }],
       ["restarting", { workerStarting: true }, { card: null, reason: delayed("Sends when Claude Code starts.") }],
       [
+        "an image build offers no recovery",
+        { building: true, containerGone: GONE, stopped: true, workerDown: true },
+        { card: null, reason: delayed("Sends when Claude Code starts.") },
+      ],
+      [
         "a start under way shows no card, and its line outranks stopped",
         { workerStarting: true, workerDown: true, stopped: true },
         { card: null, reason: delayed("Sends when Claude Code starts.") },

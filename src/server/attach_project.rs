@@ -390,7 +390,7 @@ where
     let profile = profile.to_owned();
     let id = id.to_owned();
     let failure_profile = profile.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::server::preparation::spawn_blocking(move || {
         let store =
             super::session_store::NativeSessionStore::open(worker_state, &profile, Some(id))?;
         action(&store)
