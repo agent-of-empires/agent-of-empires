@@ -16,6 +16,7 @@ import {
 } from "./helpers/acpMock";
 import { iPhone13 } from "./helpers/viewports";
 
+import type { SessionRecovery } from "../src/lib/acpTypes";
 const composerBox = (page: Page) => page.getByRole("textbox", { name: /Send a message/i });
 const acpViewport = (page: Page) => page.getByTestId("acp-viewport");
 
@@ -104,6 +105,69 @@ test("Enter sends a multi-line message that keeps its line breaks and renders th
   await expect(userBubble.locator("br")).toHaveCount(2);
   await expect(userBubble).toContainText("line b");
   await expect(userBubble).toContainText("line c");
+});
+
+test("starter chip sends its exact prompt and renders the reply", async ({ page }) => {
+  const mock = await mockAcpSession(page, {
+    onPrompt: () => [agentMessageChunk("Here is the codebase overview."), stopped()],
+  });
+  await openStructuredSession(page, mock);
+  await waitForComposerConnected(page);
+
+  await page.getByRole("button", { name: "Explain this codebase", exact: true }).click();
+
+  await expect(page.getByText("Here is the codebase overview.", { exact: true })).toBeVisible();
+  expect(mock.promptBodies).toEqual([
+    { text: "Explain this codebase", prompt_id: expect.stringMatching(/\S+/), attachments: [] },
+  ]);
+  await expect(page.getByText("Explain this codebase", { exact: true })).toBeVisible();
+});
+
+test("Compact now sends the compact command and renders the reply", async ({ page }) => {
+  const mock = await mockAcpSession(page, {
+    about: { acp_compaction_reminder: true },
+    reducedState: { available_commands: [{ name: "compact", description: "Compact the context" }] },
+    initialEvents: [usageUpdated({ used: 80, size: 100, cost: null })],
+    onPrompt: () => [agentMessageChunk("Context compacted successfully."), stopped()],
+  });
+  await openStructuredSession(page, mock);
+  await waitForComposerConnected(page);
+
+  await page.getByRole("button", { name: "Compact now", exact: true }).click();
+
+  await expect(page.getByText("Context compacted successfully.", { exact: true })).toBeVisible();
+  expect(mock.promptBodies).toEqual([{ text: "/compact", prompt_id: expect.stringMatching(/\S+/), attachments: [] }]);
+});
+
+test("earlier cleared turns expand and collapse without sending a prompt", async ({ page }) => {
+  const mock = await mockAcpSession(page, {
+    initialEvents: [
+      { UserPromptSent: { text: "The old question", prompt_id: "old-prompt" } },
+      agentMessageChunk("The old answer"),
+      "SessionCleared",
+      agentMessageChunk("The fresh answer"),
+      stopped(),
+    ],
+  });
+  await openStructuredSession(page, mock);
+  await waitForComposerConnected(page);
+  const oldQuestion = page.getByText("The old question", { exact: true });
+  const oldAnswer = page.getByText("The old answer", { exact: true });
+  await expect(page.getByText("The fresh answer", { exact: true })).toBeVisible();
+  await expect(oldQuestion).toBeHidden();
+  await expect(oldAnswer).toBeHidden();
+
+  await page.getByRole("button", { name: /^Show \d+ earlier turns/ }).click();
+  await expect(oldQuestion).toBeVisible();
+  await expect(oldAnswer).toBeVisible();
+  await page.getByRole("button", { name: /^Hide \d+ earlier turns/ }).click();
+  await expect(oldQuestion).toBeHidden();
+  await expect(oldAnswer).toBeHidden();
+  await expect(page.getByText("The fresh answer", { exact: true })).toBeVisible();
+  await observeFor(page, 500, async () => {
+    expect(await publishedRequests(page, `/api/sessions/${mock.sessionId}/acp/prompt`, "POST")).toEqual([]);
+    expect(mock.promptBodies).toEqual([]);
+  });
 });
 
 // ─────────────────────────── composer ────────────────────────────
@@ -505,4 +569,65 @@ test.describe("current native control authority", () => {
     expect(mock.promptBodies.map((body) => body.text)).toEqual(["one governed wake intent"]);
     expect(mock.configOptionBodies).toEqual([]);
   });
+});
+
+test("shared recovery opens a blank explicit composition and keeps native controls independent from stale recovery", async ({
+  page,
+}) => {
+  const recovery: SessionRecovery = {
+    reason: "operation_failed",
+    diagnostic: "The provider rejected this operation.",
+    evidence: {
+      source: "local_prompt_result",
+      operation: "prompt",
+      runtime: "unknown",
+      blocking_scope: "operation",
+      retryable: true,
+      observed_at_ms: 10,
+    },
+    runtime: "acp_transport_ready",
+    work_in_progress: false,
+    uncertainty: null,
+    guidance: "Repair provider configuration in the Agent, then compose a new operation.",
+    actions: { attach: true, retry_operation: true, restart_same: false, stop: true, fresh: false },
+    expected: "opaque-current-exact-selection",
+    observe_expected: "opaque-current-exact-runner",
+  };
+  const mutations: string[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST" && /\/(?:restart|ensure|spawn)$/.test(new URL(request.url()).pathname)) {
+      mutations.push(request.url());
+    }
+  });
+  const mock = await mockAcpSession(page, {
+    title: "shared-recovery",
+    acpSessionId: "original-exact-native-history",
+    recovery,
+    onPrompt: () => [agentMessageChunk("Explicit operation completed."), stopped()],
+  });
+  await openStructuredSession(page, mock);
+  await waitForComposerConnected(page);
+  await expect(page.getByTestId("session-recovery")).toHaveAttribute("data-session-id", mock.sessionId);
+  await expect(page.getByTestId("session-recovery")).toHaveAttribute("data-reason", "operation_failed");
+  const composer = composerBox(page);
+  await composer.fill("retained draft must not be replayed");
+  await page.getByTestId("session-recovery-retry-operation").click();
+  await expect(composer).toHaveValue("");
+  expect(mock.promptBodies).toEqual([]);
+  expect(mutations).toEqual([]);
+
+  mock.setNativeState({ ready: true });
+  await expect(page.getByTestId("session-recovery-retry-operation")).toBeDisabled();
+  await expect(page.getByText(recovery.diagnostic)).toBeVisible();
+  // Missing recovery does not revoke C's independently qualified native input.
+  await expect(page.getByRole("button", { name: "Send message" })).toBeVisible();
+  mock.setNativeState({ ready: true, recovery });
+  await expect(page.getByTestId("session-recovery-retry-operation")).toBeEnabled();
+  await composer.fill("new explicit operation");
+  await composer.press("Enter");
+  await expect(page.getByText("Explicit operation completed.")).toBeVisible();
+  expect(mock.promptBodies.map((body) => body.text)).toEqual(["new explicit operation"]);
+  expect(mutations).toEqual([]);
+  mock.setNativeState({ ready: true, recovery: null });
+  await expect(page.getByTestId("session-recovery")).toHaveCount(0);
 });

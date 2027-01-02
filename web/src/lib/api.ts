@@ -1269,6 +1269,8 @@ export interface PluginUpdateConsent {
   build_steps: string[];
   /** Container path a sandboxed provider's integration reports are read from. */
   sandbox_report_dir: string;
+  /** Tools whose declared sandbox launches receive the writable report directory. */
+  sandbox_report_tools?: string[];
   runtime_change: string | null;
   trust_downgrade: boolean;
   /** Files the plugin runs that were edited since the last approval; the update discards the edits. */
@@ -1350,6 +1352,8 @@ export interface PluginInstallConsent {
   build_steps: string[];
   /** Container path a sandboxed provider's integration reports are read from. */
   sandbox_report_dir: string;
+  /** Tools whose declared sandbox launches receive the writable report directory. */
+  sandbox_report_tools?: string[];
   fingerprint: string;
 }
 
@@ -3732,6 +3736,18 @@ export async function switchSessionAccount(id: string, tool: string): Promise<{ 
   return okWithMessage(
     `/api/sessions/${encodeURIComponent(id)}/restart`,
     jsonInit("POST", { tool, require_account_carry: true }),
+  );
+}
+
+/** Explicit shared recovery. Never replay a prompt or reinterpret the server's selection token. */
+export async function recoverSession(
+  id: string,
+  action: "same" | "fresh",
+  expected: string,
+): Promise<{ ok: boolean; message?: string }> {
+  return okWithMessage(
+    `/api/sessions/${encodeURIComponent(id)}/restart`,
+    jsonInit("POST", { recovery: { action, expected } }),
   );
 }
 
