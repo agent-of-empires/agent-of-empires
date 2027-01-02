@@ -546,6 +546,176 @@ mod tests {
         .await;
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn automatic_retirement_requires_the_packaged_launch_and_its_selected_transcript() {
+        use crate::acp::mcp_stamp::McpStamp;
+        use crate::server::{managed::with_managed, test_support::managed_packaged_claude_session};
+        use crate::session::{capture::store, Storage};
+
+        with_managed(|scope| {
+            Box::pin(async move {
+                crate::session::config::update_config(|config| config.acp.auto_stop_idle_secs = 60)
+                    .unwrap();
+                crate::server::test_support::refresh_canonical_metadata_for_test(&scope.state).await;
+                let storage = Storage::open_reference("test").unwrap();
+                for reason in ["opaque", "cli-override", "idle", "mcp"] {
+                    let attested = matches!(reason, "idle" | "mcp");
+                    let folder = scope.tempdir();
+                    crate::session::config::update_config(|config| {
+                        config.environment = if reason == "cli-override" {
+                            vec!["CLAUDE_CODE_EXECUTABLE=/unverified/claude".into()]
+                        } else {
+                            Vec::new()
+                        };
+                    })
+                    .unwrap();
+                    crate::server::test_support::refresh_canonical_metadata_for_test(&scope.state)
+                        .await;
+                    let mut live = managed_packaged_claude_session(
+                        scope,
+                        reason,
+                        folder.path().into(),
+                        reason != "opaque",
+                    )
+                    .await;
+                    let request = live.start_prompt("save this exact conversation").await;
+                    packaged_reply(&live, "msg_packaged_1", "first packaged reply").await;
+                    finish_managed_idle_turn(&mut live, &request).await;
+                    if attested {
+                        assert!(live.state.acp_supervisor.has_native_save_evidence(&live.client.lease).await);
+                        let request = live.start_prompt("reply without flushing the transcript").await;
+                        packaged_reply(&live, "msg_packaged_2", "latest packaged reply").await;
+                        finish_managed_idle_turn(&mut live, &request).await;
+                    }
+                    let id = live.id();
+                    let supervisor = &live.state.acp_supervisor;
+                    let lease = &live.client.lease;
+                    let row = || storage.load().unwrap().into_iter().find(|row| row.id == id).unwrap();
+                    let saved = row();
+                    assert_eq!(saved.acp_session_id.as_deref(), Some(live.sid.as_str()));
+                    assert!(saved.agent_session_binding.is_none(), "not a Terminal binding");
+                    let cwd = std::path::Path::new(&saved.project_path).canonicalize().unwrap();
+                    let transcript = store::transcript_path(
+                        store::transcript_layout("claude").unwrap(), folder.path(),
+                        cwd.to_str().unwrap(), &live.sid,
+                    );
+                    let first = std::fs::read(&transcript).expect("the launched CLI wrote the transcript");
+                    let receipt = live.client.original_request_context().unwrap().receipt.unwrap();
+                    assert_eq!(receipt.store.is_some(), attested);
+                    assert_eq!(
+                        saved.selected_claude_store_pin().map(|pin| pin.store),
+                        attested.then(|| folder.path().to_owned()),
+                    );
+
+                    if attested {
+                        // The file still has the same SID and a complete earlier reply.
+                        assert!(!supervisor.has_native_save_evidence(lease).await);
+                        if reason == "idle" {
+                            reap_idle_workers(&live.state).await;
+                        } else {
+                            assert_mcp_retirement(&live, false).await;
+                        }
+                        assert_eq!(supervisor.running_lease(id).as_ref(), Some(lease));
+                        let mut complete = first;
+                        let second = serde_json::json!({"type":"assistant", "sessionId":live.sid,
+                            "message":{"id":"msg_packaged_2", "role":"assistant", "content":[
+                                {"type":"text", "text":"latest packaged reply"}
+                            ]}});
+                        serde_json::to_writer(&mut complete, &second).unwrap();
+                        complete.push(b'\n');
+                        std::fs::remove_file(&transcript).unwrap();
+                        assert!(!supervisor.has_native_save_evidence(lease).await);
+                        let mut torn = complete.clone();
+                        torn.remove(torn.len() - 2); // Keep the newline, remove only the last brace.
+                        std::fs::write(&transcript, torn).unwrap();
+                        assert!(!supervisor.has_native_save_evidence(lease).await);
+                        let wrong = String::from_utf8_lossy(&complete)
+                            .replace(live.sid.as_str(), "other-sid");
+                        std::fs::write(&transcript, wrong).unwrap();
+                        assert!(!supervisor.has_native_save_evidence(lease).await);
+                        if reason == "idle" {
+                            reap_idle_workers(&live.state).await;
+                        } else {
+                            assert_mcp_retirement(&live, false).await;
+                        }
+                        assert_eq!(supervisor.running_lease(id).as_ref(), Some(lease));
+                        std::fs::write(&transcript, &complete).unwrap();
+                    }
+                    assert_eq!(supervisor.has_native_save_evidence(lease).await, attested);
+                    if reason == "mcp" {
+                        assert_mcp_retirement(&live, true).await;
+                    } else {
+                        reap_idle_workers(&live.state).await;
+                    }
+                    assert_eq!(supervisor.running_lease(id), (!attested).then(|| lease.clone()));
+                    assert_eq!(row().is_idle_dormant(), reason == "idle");
+                    assert_eq!(McpStamp::reload_held(id), reason == "mcp");
+                    assert_eq!(row().acp_session_id.as_deref(), Some(live.sid.as_str()));
+                    if reason == "mcp" {
+                        // The managed harness does not run reconciliation for the old owner's ACK.
+                        live.client.shutdown().await.expect("settle the captured MCP predecessor");
+                        assert!(supervisor.current_lease(id).is_none());
+                        assert!(McpStamp::reload_held(id));
+                        let drift = scope.tempdir();
+                        std::env::set_var("CLAUDE_CONFIG_DIR", drift.path());
+                        let sid = live.sid.clone();
+                        let (mut config, native) = scope.native_peer(cwd, "claude", "claude", move |request| {
+                            let result = match request["method"].as_str().unwrap() {
+                                "initialize" => serde_json::json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
+                                "session/load" => {
+                                    assert_eq!(request["params"]["sessionId"], sid);
+                                    serde_json::json!({})
+                                }
+                                method => panic!("the replacement must only Load: {method}"),
+                            };
+                            Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
+                        });
+                        let launcher = &receipt.store.as_ref().unwrap().configuration[0].path;
+                        scope.use_packaged_claude(&mut config, true, launcher.parent());
+                        let events = scope.bind_external_launch(id, config);
+                        let trigger = super::super::resume::trigger_resume_background(
+                            &live.state.session_service,
+                            id,
+                            crate::process::worker_registry::ResumeAuthority::Automatic,
+                            crate::server::sandbox_login::LaunchOrigin::Unattended,
+                            None,
+                        ).await.unwrap();
+                        assert!(matches!(trigger, super::super::resume::ResumeTrigger::Started));
+                        let replacement = scope.observe_external_resume(id.to_owned(), events).await;
+                        replacement.ready().await;
+                        let receipt = replacement.original_request_context().unwrap().receipt.unwrap();
+                        assert_eq!(receipt.store.as_ref().unwrap().stores, [folder.path().to_owned()]);
+                        assert_eq!(receipt.store.as_ref().unwrap().configuration[0].path, *launcher);
+                        assert_eq!(native.requests(), ["initialize", "session/load"]);
+                        let loaded: serde_json::Value = serde_json::from_slice(
+                            &std::fs::read(folder.path().join("fixture-loaded-reply.json")).unwrap(),
+                        ).unwrap();
+                        assert_eq!(loaded["id"], "msg_packaged_2");
+                        assert_eq!(loaded["content"][0]["text"], "latest packaged reply");
+                        assert!(!drift.path().join("fixture-loaded-reply.json").exists());
+                    }
+                }
+            })
+        })
+        .await;
+    }
+
+    async fn packaged_reply(
+        live: &crate::server::test_support::ManagedControlSession,
+        message_id: &str,
+        text: &str,
+    ) {
+        live.native
+            .send(
+                serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
+                    "sessionId":live.sid,"update":{"sessionUpdate":"agent_message_chunk",
+                        "messageId":message_id,"content":{"type":"text","text":text}}
+                }}),
+            )
+            .await;
+    }
+
     async fn assert_mcp_retirement(
         live: &crate::server::test_support::ManagedControlSession,
         saved: bool,

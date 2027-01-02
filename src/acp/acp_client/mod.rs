@@ -19,6 +19,7 @@ mod handshake;
 pub mod lifecycle;
 mod list;
 mod opencode;
+pub(crate) mod packaged;
 pub mod pending;
 mod permission_handlers;
 mod plan;
@@ -1335,7 +1336,9 @@ impl AcpClient {
                 socket_path,
                 launch,
                 runner_identity,
-                native_store.filter(|_| !prebuilt_adapter),
+                native_store.filter(|binding| {
+                    !prebuilt_adapter || packaged::launcher_configuration(binding).is_some()
+                }),
                 Some(runner_exit),
             )?;
             pending.reattach = Some(Box::new(reattach));
@@ -1670,7 +1673,17 @@ impl AcpClient {
             .map_or(true, |pending| !pending.is_empty())
     }
 
+    pub(crate) fn needs_packaged_save_reply(&self) -> bool {
+        self.native_store
+            .as_ref()
+            .is_some_and(|store| packaged::launcher_configuration(store).is_some())
+    }
+
     pub(crate) fn has_native_save_evidence(&self) -> bool {
+        self.has_host_save_evidence(None)
+    }
+
+    pub(crate) fn has_host_save_evidence(&self, reply_id: Option<&str>) -> bool {
         use crate::session::capture::store;
         let Some(projection) = self.establishment_projection() else {
             return false;
@@ -1700,6 +1713,9 @@ impl AcpClient {
                 .join(store::encode_claude_project_path(execution.cwd.to_str()?))
                 .join(leaf);
             let dir = crate::session::AnchoredDir::open_reference(root).ok()?;
+            if packaged::launcher_configuration(execution).is_some() {
+                return Some(packaged::transcript_saved(&dir, &relative, sid, reply_id?));
+            }
             let nonempty = |path: &std::path::Path| {
                 dir.open_file(path, false)
                     .and_then(|file| file.metadata().map_err(Into::into))

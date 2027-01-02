@@ -1697,14 +1697,44 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     pub async fn has_native_save_evidence(&self, lease: &Lease) -> bool {
-        let client = self
-            .workers
+        let Some(client) = self.leased_client(lease).await else {
+            return false;
+        };
+        let head = self.settled_seq(lease.session_id());
+        let reply = self
+            .packaged_reply_at(&client, lease.session_id(), head)
+            .await;
+        match reply.as_deref() {
+            Some(reply) => client.has_host_save_evidence(Some(reply)),
+            None => client.has_native_save_evidence(),
+        }
+    }
+
+    async fn leased_client(&self, lease: &Lease) -> Option<Arc<AcpClient>> {
+        self.workers
             .lock()
             .await
             .get(lease.session_id())
             .filter(|handle| &handle.lease == lease)
-            .map(|handle| Arc::clone(&handle.client));
-        client.is_some_and(|client| client.has_native_save_evidence())
+            .map(|handle| Arc::clone(&handle.client))
+    }
+
+    async fn packaged_reply_at(
+        &self,
+        client: &AcpClient,
+        session_id: &str,
+        head: Option<u64>,
+    ) -> Option<String> {
+        if !client.needs_packaged_save_reply() {
+            return None;
+        }
+        let head = head?;
+        let store = self.sink.establishment_store()?;
+        let id = session_id.to_owned();
+        tokio::task::spawn_blocking(move || store.latest_packaged_reply_id(&id, head))
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Retire an observed idle worker for MCP reload without changing its saved Native choice.
@@ -2337,6 +2367,21 @@ impl<S: BroadcastSink> Supervisor<S> {
             None
         };
         let expected = expected.or(captured.as_ref());
+        let reply = if let Some(lease) = fence.observed.filter(|_| {
+            fence.reload_revision.is_some()
+                || fence.dormancy_stamp.is_some()
+                || fence.stale_build.is_some()
+        }) {
+            match self.leased_client(lease).await {
+                Some(client) => {
+                    self.packaged_reply_at(&client, session_id, fence.activity_seq)
+                        .await
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
             match self.try_accept_stop(
@@ -2344,7 +2389,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 stop_reason,
                 delete_adapter_state,
                 expected,
-                &fence,
+                (&fence, reply.as_deref()),
             ) {
                 Err(SupervisorError::RegistryBusy)
                     if fence.observed.is_none() && tokio::time::Instant::now() < deadline => {}
@@ -2364,7 +2409,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         stop_reason: &str,
         delete_adapter_state: bool,
         expected: Option<&RetirementTarget>,
-        fence: &StopFence<'_>,
+        (fence, reply): (&StopFence<'_>, Option<&str>),
     ) -> Result<Option<(Lease, Option<crate::acp::runner_lifecycle::StopDriver>)>, SupervisorError>
     {
         let term_grace = expected.and_then(|target| target.term_grace);
@@ -2485,7 +2530,10 @@ impl<S: BroadcastSink> Supervisor<S> {
                                     .is_some_and(|record| owner.owns_record(record))
                             })
                             && !handle.client.has_pending_decisions()
-                            && handle.client.has_native_save_evidence()
+                            && match reply {
+                                Some(reply) => handle.client.has_host_save_evidence(Some(reply)),
+                                None => handle.client.has_native_save_evidence(),
+                            }
                     }))
                 || (requires_saved
                     && (observed.has_unsettled_admission()

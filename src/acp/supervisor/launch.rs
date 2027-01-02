@@ -2441,7 +2441,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 admission.clone(),
                 session_id.to_owned(),
                 DurableRowAdmission::DeferredLaunch,
-                || Ok(()),
+                |_| Ok(()),
             )
         };
         tokio::select! {
@@ -3968,7 +3968,7 @@ async fn capture_attach_store(
         Some(admission),
         session_id.to_owned(),
         DurableRowAdmission::Attach,
-        move || {
+        move |_| {
             let validate = || -> anyhow::Result<Option<crate::session::ExecutionBinding>> {
                 let row = captured
                     .store
@@ -4019,7 +4019,7 @@ async fn admit_durable_attach(
         admission.cloned(),
         session_id.to_owned(),
         DurableRowAdmission::Attach,
-        || Ok(()),
+        |_| Ok(()),
     )
     .await
 }
@@ -4029,6 +4029,14 @@ pub async fn with_durable_launch<T: Send + 'static>(
     admission: Option<super::LaunchAdmission>,
     session_id: String,
     operation: impl FnOnce() -> Result<T, AcpError> + Send + 'static,
+) -> Result<T, SupervisorError> {
+    with_durable_launch_row(admission, session_id, |_| operation()).await
+}
+
+pub(crate) async fn with_durable_launch_row<T: Send + 'static>(
+    admission: Option<super::LaunchAdmission>,
+    session_id: String,
+    operation: impl FnOnce(Option<&crate::session::Instance>) -> Result<T, AcpError> + Send + 'static,
 ) -> Result<T, SupervisorError> {
     with_durable_row(
         admission,
@@ -4049,10 +4057,10 @@ async fn with_durable_row<T: Send + 'static>(
     admission: Option<super::LaunchAdmission>,
     session_id: String,
     mode: DurableRowAdmission,
-    operation: impl FnOnce() -> Result<T, AcpError> + Send + 'static,
+    operation: impl FnOnce(Option<&crate::session::Instance>) -> Result<T, AcpError> + Send + 'static,
 ) -> Result<T, SupervisorError> {
     let Some(mut admission) = admission else {
-        return operation().map_err(SupervisorError::Acp);
+        return operation(None).map_err(SupervisorError::Acp);
     };
     let nonblocking = matches!(mode, DurableRowAdmission::DeferredLaunch);
     let namespace = match admission.namespace.take() {
@@ -4145,7 +4153,7 @@ async fn with_durable_row<T: Send + 'static>(
                         "structured session launch is not finalized".into(),
                     )));
                 }
-                operation().map_err(SupervisorError::Acp)
+                operation(Some(&row)).map_err(SupervisorError::Acp)
             }
         }
     })

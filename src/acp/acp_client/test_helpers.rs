@@ -56,6 +56,8 @@ pub struct SdkTestOptions {
         Option<tokio::sync::mpsc::UnboundedSender<crate::acp::control_protocol::ControlBody>>,
     pub native_session_seen: Option<tokio::sync::oneshot::Sender<()>>,
     pub update: Option<SdkTestGate>,
+    /// Replace the compile-time package prefix inside this launch only.
+    pub packaged_adapter_dir: Option<std::path::PathBuf>,
 }
 
 tokio::task_local! {
