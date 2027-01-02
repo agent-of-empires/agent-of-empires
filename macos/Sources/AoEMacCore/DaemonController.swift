@@ -141,7 +141,17 @@ public struct SystemCommandRunner: CommandRunning {
         var timedOut = false
         var buffer = [UInt8](repeating: 0, count: 65536)
         while outOpen || errOpen || process.isRunning {
-            if let deadlineAt, DispatchTime.now() >= deadlineAt {
+            // One clock sample decides both expiry and the poll timeout, so the
+            // unsigned subtraction can never run past the deadline.
+            let waitMilliseconds: Int32 = {
+                let step: UInt64 = 10
+                guard let deadlineAt else { return Int32(step) }
+                let now = DispatchTime.now().uptimeNanoseconds
+                let deadline = deadlineAt.uptimeNanoseconds
+                guard now < deadline else { return 0 }
+                return Int32(min(step, (deadline - now) / 1_000_000))
+            }()
+            if waitMilliseconds == 0 {
                 timedOut = true
                 break
             }
@@ -158,14 +168,6 @@ public struct SystemCommandRunner: CommandRunning {
             var fds: [pollfd] = []
             if outOpen { fds.append(pollfd(fd: outFD, events: Int16(POLLIN), revents: 0)) }
             if errOpen { fds.append(pollfd(fd: errFD, events: Int16(POLLIN), revents: 0)) }
-            let waitMilliseconds: Int32 = {
-                let step: Int32 = 10
-                guard let deadlineAt else { return step }
-                let remaining = deadlineAt.uptimeNanoseconds > DispatchTime.now().uptimeNanoseconds
-                    ? deadlineAt.uptimeNanoseconds - DispatchTime.now().uptimeNanoseconds
-                    : 0
-                return Int32(min(UInt64(step), remaining / 1_000_000))
-            }()
             if fds.isEmpty {
                 Thread.sleep(forTimeInterval: 0.01)
             } else {
@@ -215,14 +217,23 @@ public struct SystemCommandRunner: CommandRunning {
         }
     }
 
-    /// Reads all currently available bytes. Returns true at EOF or a closed fd.
-    private func drain(_ fd: Int32, into data: inout Data, buffer: inout [UInt8]) -> Bool {
-        while true {
+    /// Reads up to `byteLimit` bytes, so continuous output cannot keep the
+    /// probe past its deadline or starve the other pipe. Returns true at EOF or
+    /// a closed fd.
+    private func drain(
+        _ fd: Int32,
+        into data: inout Data,
+        buffer: inout [UInt8],
+        byteLimit: Int = 64 * 1024
+    ) -> Bool {
+        var remaining = byteLimit
+        while remaining > 0 {
             let count = buffer.withUnsafeMutableBytes { bytes in
-                read(fd, bytes.baseAddress, bytes.count)
+                read(fd, bytes.baseAddress, min(bytes.count, remaining))
             }
             if count > 0 {
                 data.append(buffer, count: count)
+                remaining -= count
                 continue
             }
             if count == 0 {
@@ -236,6 +247,7 @@ public struct SystemCommandRunner: CommandRunning {
             }
             return true
         }
+        return false
     }
 }
 

@@ -135,6 +135,102 @@ final class OnboardingTests: XCTestCase {
         )
     }
 
+    func testSignInCommandExpandsAQuotedHomeArgument() {
+        let candidate = AgentCandidate(
+            id: "acme",
+            displayName: "Acme",
+            command: "PATH=/opt/agents/auth acme-auth",
+            executable: "acme-auth",
+            signInCommand: "PATH=/opt/agents/auth acme-auth login --config \"$HOME/.acme/config.json\"",
+            signInArgv: [
+                "PATH=/opt/agents/auth",
+                "acme-auth",
+                "login",
+                "--config",
+                "$HOME/.acme/config.json",
+            ],
+            credentialPaths: [".acme/auth.json"]
+        )
+        let declared = ["/opt/agents/auth/acme-auth"]
+        let item = OnboardingProbe(
+            bundleURL: bundle,
+            homeDirectory: home,
+            pathEnvironment: "/usr/bin",
+            fileExists: { declared.contains($0) },
+            isExecutable: { declared.contains($0) },
+            isRegularFile: { _ in true },
+            declaredAgents: [candidate]
+        ).inspect().agent
+        XCTAssertEqual(
+            item.action,
+            .openAgentSignIn(
+                agent: "Acme",
+                command: "PATH='/opt/agents/auth' '/opt/agents/auth/acme-auth' 'login' '--config' '/Users/ada/.acme/config.json'"
+            )
+        )
+    }
+
+    func testCustomOnlyAgentIsUnknownRatherThanMissing() {
+        let candidate = AgentCandidate(
+            id: "acme",
+            displayName: "Acme",
+            command: "PATH=/opt/acme/bin acme-agent",
+            executable: "acme-agent",
+            signInCommand: "PATH=/opt/acme/bin acme-agent",
+            signInArgv: ["PATH=/opt/acme/bin", "acme-agent"],
+            credentialPaths: []
+        )
+        let declared = ["/opt/acme/bin/acme-agent"]
+        let item = OnboardingProbe(
+            bundleURL: bundle,
+            homeDirectory: home,
+            pathEnvironment: "/usr/bin",
+            fileExists: { declared.contains($0) },
+            isExecutable: { declared.contains($0) },
+            isRegularFile: { _ in true },
+            declaredAgents: [candidate]
+        ).inspect().agent
+        XCTAssertEqual(item.status, .unknown)
+        XCTAssertEqual(
+            item.detail,
+            "Acme is installed, but AoE could not verify whether it is signed in."
+        )
+        XCTAssertEqual(
+            item.action,
+            .openAgentSignIn(
+                agent: "Acme",
+                command: "PATH='/opt/acme/bin' '/opt/acme/bin/acme-agent'"
+            )
+        )
+    }
+
+    func testAttachedDaemonsTmuxReadinessUsesTheDaemonEnvironment() {
+        let runner = FakeRunner()
+        let daemonTmux = "/daemon/bin/tmux"
+        runner.handler = { invocation in
+            guard invocation.executable.path == "/bin/ps" else {
+                return CommandResult(stdout: "", stderr: "", exitCode: 0)
+            }
+            return CommandResult(
+                stdout: "  PID TTY COMMAND\n  77 ?? aoe serve PATH=/daemon/bin:/usr/bin HOME=/Users/ada\n",
+                stderr: "",
+                exitCode: 0
+            )
+        }
+        let status = DaemonStatus(running: true, pid: 77)
+        let appHasTmuxOnly = makeProbe(
+            files: [home.appendingPathComponent(".local/bin/tmux").path],
+            runner: runner
+        )
+        let needsSetup = appHasTmuxOnly.inspect(daemonStatus: status).tmux
+        XCTAssertEqual(needsSetup.status, .needsSetup)
+
+        let daemonHasTmux = makeProbe(files: [daemonTmux], runner: runner)
+        let ready = daemonHasTmux.inspect(daemonStatus: status).tmux
+        XCTAssertEqual(ready.status, .ready)
+        XCTAssertEqual(ready.detail, "Found at \(daemonTmux).")
+    }
+
     func testAgentDetectionNeedsASignedInAgent() {
         let installedOnly = makeProbe(files: ["/opt/homebrew/bin/claude"])
         let notSignedIn = installedOnly.inspect().agent
