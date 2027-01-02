@@ -129,9 +129,6 @@ export function OverflowMenu({ items, phoneFloating = false, openOn, label = "Mo
     >
       <button
         ref={triggerRef}
-        onKeyDown={(e) => {
-          if (e.repeat && e.key === "Enter") e.preventDefault();
-        }}
         onClick={() => setOpen((o) => !o)}
         className={`w-8 h-8 flex items-center justify-center rounded-md cursor-pointer text-text-muted hover:text-text-secondary hover:bg-surface-700/50 transition-colors ${
           phoneFloating

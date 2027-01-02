@@ -35,4 +35,17 @@ describe("StopSessionDialog", () => {
     fireEvent.keyDown(cancel, { key: "Tab", shiftKey: true });
     expect(document.activeElement).toBe(stop);
   });
+
+  it("keeps the Enter that closed it from what is behind until it is released", () => {
+    const { unmount } = setup();
+    const behind = vi.fn();
+    document.addEventListener("keydown", behind);
+    unmount();
+    expect(fireEvent.keyDown(document.body, { key: "Enter", repeat: true })).toBe(false);
+    expect(behind).not.toHaveBeenCalled();
+    fireEvent.keyUp(document.body, { key: "Enter" });
+    fireEvent.keyDown(document.body, { key: "Enter", repeat: true });
+    expect(behind).toHaveBeenCalledTimes(1);
+    document.removeEventListener("keydown", behind);
+  });
 });

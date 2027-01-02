@@ -26,27 +26,12 @@ import {
   SHEET,
   SHEET_HANDLE,
 } from "../lib/surfaces";
+import { keepHeldKey } from "../lib/heldKey";
 import { isDragActive } from "../lib/menuBus";
 import { moveMenuFocus } from "./menuFocus";
 
 // Below Tailwind's `md`, where `sheetOnMobile` docks the menu as a sheet.
 const MOBILE_QUERY = "(max-width: 767.98px)";
-
-/** The Escape that closed a menu stays that menu's until its keyup: its repeats reach nothing underneath. */
-function keepHeldEscape() {
-  const swallow = (e: globalThis.KeyboardEvent) => {
-    if (e.key !== "Escape" || !e.repeat) return;
-    e.preventDefault();
-    e.stopImmediatePropagation();
-  };
-  const release = (e: globalThis.KeyboardEvent) => {
-    if (e.key !== "Escape") return;
-    window.removeEventListener("keydown", swallow, true);
-    window.removeEventListener("keyup", release, true);
-  };
-  window.addEventListener("keydown", swallow, true);
-  window.addEventListener("keyup", release, true);
-}
 
 /** A phone's floating menu is frosted; a menu docked as a sheet takes SHEET instead. */
 
@@ -124,7 +109,7 @@ export function ContextMenu({
       const active = document.activeElement;
       const inside = menuRef.current?.contains(active) ?? false;
       const outside = active instanceof HTMLElement && active !== document.body && !inside;
-      keepHeldEscape();
+      keepHeldKey("Escape");
       if (!inside) {
         onClose();
         if (outside) active.focus({ preventScroll: true });
@@ -183,7 +168,7 @@ export function ContextMenu({
           // to a surface in front.
           if (modal && e.key === "Escape" && onClose && !isDragActive()) {
             e.preventDefault();
-            keepHeldEscape();
+            keepHeldKey("Escape");
             onClose();
           }
         }}

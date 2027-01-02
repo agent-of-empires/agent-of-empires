@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { keepHeldKey } from "../lib/heldKey";
 
 /** Focuses `target` on mount; on unmount returns focus to `returnTo`, else the previously focused element. */
 export function useDialogFocus(
@@ -59,7 +60,7 @@ const OWNS_ENTER = ["INPUT", "TEXTAREA", "BUTTON", "SELECT"];
 
 /**
  * Escape cancels; Enter confirms unless a focused control already handles Enter. Repeats of a held Enter press
- * nothing, so the press that opened the dialog can't also answer it.
+ * nothing, so the press that opened the dialog can't also answer it, nor the one that closed it press what is behind.
  */
 export function useConfirmKeys(onCancel: () => void, onConfirm: () => void, busy = false) {
   useLayoutEffect(() => {
@@ -75,4 +76,5 @@ export function useConfirmKeys(onCancel: () => void, onConfirm: () => void, busy
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [onCancel, onConfirm, busy]);
+  useLayoutEffect(() => () => keepHeldKey("Enter"), []);
 }
