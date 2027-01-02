@@ -176,11 +176,11 @@ impl RealRunnerOrdering {
         self.next_original_prompt().await
     }
 
-    async fn complete(&self, request: &serde_json::Value) {
+    async fn complete(&self, request: &serde_json::Value, result: serde_json::Value) {
         self.native
             .send(serde_json::json!({
                 "jsonrpc":"2.0", "id": request["id"],
-                "result":{"stopReason":"end_turn"}
+                "result": result
             }))
             .await;
     }
@@ -386,6 +386,7 @@ async fn prompt_completion_follows_usage_update_and_rejects_agent_marker() {
         return;
     }
     with_managed(|scope| Box::pin(async move {
+            use crate::acp::state::Event;
             let mut fixture = Box::pin(RealRunnerOrdering::new(scope, NAME, false, false)).await;
             let request = fixture.start_prompt().await;
             let id = request["id"].as_i64().unwrap();
@@ -409,7 +410,24 @@ async fn prompt_completion_follows_usage_update_and_rejects_agent_marker() {
             fixture.native.send(serde_json::json!({
                 "jsonrpc":"2.0", "method":"session/update", "params":usage
             })).await;
-            fixture.complete(&request).await;
+            let result = serde_json::json!({
+                "stopReason":"end_turn",
+                "usage":{
+                    "totalTokens":2500, "inputTokens":1500, "cachedReadTokens":500,
+                    "cachedWriteTokens":0, "outputTokens":450, "thoughtTokens":50
+                },
+                "_meta":{"quota":{
+                    "token_count":{
+                        "totalTokens":2500, "inputTokens":1500, "cachedInputTokens":500,
+                        "cacheWriteInputTokens":0, "outputTokens":450, "reasoningOutputTokens":50
+                    },
+                    "model_usage":[{"model":"model-id", "token_count":{
+                        "totalTokens":2500, "inputTokens":1500, "cachedInputTokens":500,
+                        "cacheWriteInputTokens":0, "outputTokens":450, "reasoningOutputTokens":50
+                    }}]
+                }}
+            });
+            fixture.complete(&request, result.clone()).await;
             let snapshot = producer_until(&fixture.inspection, |snapshot| {
                 producer_frames(snapshot, "committed").iter().any(|frame|
                     matches!(frame, ControlBody::PromptCompleted { prompt_req_id, .. } if *prompt_req_id == id))
@@ -430,7 +448,14 @@ async fn prompt_completion_follows_usage_update_and_rejects_agent_marker() {
                 assert_eq!(params["update"], usage["update"]);
                 assert!(params["_meta"][crate::acp::aoe_meta::RECEIVED_AT_META].is_i64());
                 assert_eq!(*replay, None);
-                assert_eq!(outcome, &PromptOutcome::Completed { stop_reason: Some("end_turn".into()) });
+                assert_eq!(
+                    outcome,
+                    &PromptOutcome::Completed {
+                        stop_reason: Some("end_turn".into()),
+                        usage: result.get("usage").cloned(),
+                        meta: result.get("_meta").cloned(),
+                    }
+                );
                 assert_eq!(evidence.prompt_req_id, id);
                 assert_eq!(&evidence.window_id, window_id);
                 assert_eq!(evidence.scope.correlation(), *correlation);
@@ -444,6 +469,22 @@ async fn prompt_completion_follows_usage_update_and_rejects_agent_marker() {
             }
             assert!(snapshot["pending"].as_array().unwrap().iter().all(|call| call["id"] != id));
             assert!(snapshot["loss"].is_null());
+            let usage = ordering_deadline(async {
+                loop {
+                    if let Event::UsageUpdated { usage } =
+                        fixture.client.next_event().await.expect("end-of-turn usage event")
+                    {
+                        if usage.tokens_are_turn {
+                            break usage;
+                        }
+                    }
+                }
+            })
+            .await;
+            assert_eq!(usage.model.as_deref(), Some("model-id"));
+            let tokens = usage.tokens.expect("prompt response tokens");
+            assert_eq!(tokens.input, Some(1500));
+            assert_eq!(tokens.reasoning, Some(50));
             fixture.client.shutdown().await.unwrap();
         })).await;
 }
@@ -530,7 +571,9 @@ async fn prompt_start_precedes_agent_write_and_is_not_replayed() {
                 "detached original cannot write even before the Native callback runs");
             assert_eq!(fixture.native.requests().iter().filter(|method| method.as_str() == PROMPT_METHOD).count(), 1);
             assert_eq!(fixture.native.requests().iter().filter(|method| method.as_str() == "session/cancel").count(), 0);
-            fixture.complete(&request).await;
+            fixture
+                .complete(&request, serde_json::json!({"stopReason":"end_turn"}))
+                .await;
             let completed = producer_until(&fixture.inspection, |snapshot| {
                 snapshot["events"].as_array().unwrap().iter().any(|event|
                     event["stage"] == "committed" && event["attachment"] == replacement
@@ -546,7 +589,14 @@ async fn prompt_start_precedes_agent_write_and_is_not_replayed() {
                 = replacement_prompt_frames.as_slice()
                 else { panic!("only actual durable original completion reaches replacement: {replacement_prompt_frames:?}"); };
             assert_eq!(*prompt_req_id, id);
-            assert_eq!(outcome, &PromptOutcome::Completed { stop_reason: Some("end_turn".into()) });
+            assert_eq!(
+                outcome,
+                &PromptOutcome::Completed {
+                    stop_reason: Some("end_turn".into()),
+                    usage: None,
+                    meta: None,
+                }
+            );
             assert_eq!(serde_json::to_value(&evidence.scope).unwrap(), admitted["scope"]);
             let committed = completed["events"].as_array().unwrap();
             let signals: Vec<_> = committed.iter().enumerate().filter(|(_, event)| {

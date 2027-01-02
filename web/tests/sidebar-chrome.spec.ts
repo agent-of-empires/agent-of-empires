@@ -110,23 +110,25 @@ test("the footer shows the server's whole name and CPU and memory inside the sid
   await page.route("**/api/settings", (r) =>
     r.fulfill({ json: { session: { show_diagnostics_pane: true }, web: { server_name: "office-workstation" } } }),
   );
-  await page.route("**/api/system/health", (r) =>
-    r.fulfill({
-      json: {
-        status: "critical",
-        cpu_fraction: 1,
-        memory_used_bytes: 8,
-        memory_total_bytes: 8,
-        load_average: null,
-        swap_used_bytes: 0,
-        swap_total_bytes: 0,
-        agent_count: 12,
-        proc_count: 140,
-        cost_window: "7d",
-        cost_totals: [],
-        agents: [],
-      },
-    }),
+  await page.route(
+    (url) => url.pathname === "/api/system/health",
+    (r) =>
+      r.fulfill({
+        json: {
+          status: "critical",
+          cpu_fraction: 1,
+          memory_used_bytes: 8,
+          memory_total_bytes: 8,
+          load_average: null,
+          swap_used_bytes: 0,
+          swap_total_bytes: 0,
+          agent_count: 12,
+          proc_count: 140,
+          cost_window: "7d",
+          cost_totals: [],
+          agents: [],
+        },
+      }),
   );
   await page.goto("/");
   const sidebar = (await page.getByRole("navigation", { name: "Sessions sidebar" }).boundingBox())!;

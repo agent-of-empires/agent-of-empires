@@ -2707,6 +2707,8 @@ fn drive_terminal_handoff(
                         // Read from disk, so a cleanup resumed after a failure or a restart still
                         // reports the ending.
                         let ended = recorded.selector_ended;
+                        let fresh_conversation = recorded.outcome
+                            == crate::session::TerminalHandoffOutcome::Fresh;
                         recorded.ensure_original_stopped(&cleanup_id)?;
                         recorded.ensure_retirement_target(&cleanup_id, &mut target)?;
                         cleanup_state
@@ -2716,6 +2718,7 @@ fn drive_terminal_handoff(
                             &cleanup_state,
                             &cleanup_id,
                             true,
+                            fresh_conversation,
                         )?;
                         match finish_handoff_in(&native, &cleanup_id, key) {
                             Ok(()) => {}
@@ -2883,8 +2886,14 @@ fn discard_superseded_handoff_in(
         .transpose()?;
     // The Terminal view is committed, so the cleanup stage this refusal skips is owed here.
     if refused_launch {
+        let fresh_conversation = intent.outcome == crate::session::TerminalHandoffOutcome::Fresh;
         intent.ensure_original_stopped(session_id)?;
-        crate::server::api::sessions::forget_structured_topic(state, session_id, true)?;
+        crate::server::api::sessions::forget_structured_topic(
+            state,
+            session_id,
+            true,
+            fresh_conversation,
+        )?;
     }
     let discard = (&native as &dyn SessionStore).update(|rows, _| {
         let row = rows

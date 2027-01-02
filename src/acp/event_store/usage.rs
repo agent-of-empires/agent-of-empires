@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use super::EventStore;
 use crate::process::usage::{
-    add_cost, delta_from_baseline, AgentUsage, ModelUsage, ReportedUsage, TokenCounts,
-    UsageBaseline, UsageCost, UsageTurnRecord,
+    add_cost, delta_from_baseline, normalize_currency, AgentUsage, ModelUsage, ReportedUsage,
+    TokenCounts, UsageBaseline, UsageCost, UsageTurnRecord,
 };
 
 pub(super) const USAGE_TURNS_TABLE: &str = "acp_usage_turns";
@@ -171,7 +171,10 @@ fn insert_row(
             opt_u64(row.tokens.cached_write),
             opt_u64(row.tokens.reasoning),
             row.cost.as_ref().map(|c| c.amount),
-            row.cost.as_ref().map(|c| c.currency.as_str()),
+            row.cost
+                .as_ref()
+                .map(|c| normalize_currency(&c.currency))
+                .as_deref(),
             i64::from(row.cost_is_prompt_level),
             row.source,
             baseline_json,
@@ -380,7 +383,7 @@ fn apply_turn_in_tx(
         )
     };
     let (cost_amount, cost_currency) = match &reported.cost {
-        Some(cost) => (Some(cost.amount), Some(cost.currency.clone())),
+        Some(cost) => (Some(cost.amount), Some(normalize_currency(&cost.currency))),
         None => (previous.cost_amount, previous.cost_currency.clone()),
     };
     let baseline = UsageBaseline {
@@ -747,15 +750,34 @@ impl EventStore {
                 .cmp(&b.currency.to_ascii_lowercase())
         });
         let cost = (costs.len() == 1).then(|| costs[0].clone());
-        let (model, source): (Option<String>, String) = conn.query_row(
-            &format!(
-                "SELECT model, source FROM {USAGE_TURNS_TABLE}
-                 WHERE session_id = ?1 AND recorded_at_ms >= ?2
-                 ORDER BY recorded_at_ms DESC, turn_id DESC LIMIT 1"
-            ),
-            params![session_id, cutoff],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let latest_acp: Option<(Option<String>, String, i64)> = conn
+            .query_row(
+                &format!(
+                    "SELECT model, source, recorded_at_ms FROM {USAGE_TURNS_TABLE}
+                     WHERE session_id = ?1 AND recorded_at_ms >= ?2 AND journal_seq IS NOT NULL
+                     ORDER BY journal_generation DESC, journal_seq DESC, turn_id DESC LIMIT 1"
+                ),
+                params![session_id, cutoff],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let latest_plugin: Option<(Option<String>, String, i64)> = conn
+            .query_row(
+                &format!(
+                    "SELECT model, source, recorded_at_ms FROM {USAGE_TURNS_TABLE}
+                     WHERE session_id = ?1 AND recorded_at_ms >= ?2 AND journal_seq IS NULL
+                     ORDER BY recorded_at_ms DESC, turn_id DESC LIMIT 1"
+                ),
+                params![session_id, cutoff],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let (model, source) = match (latest_acp, latest_plugin) {
+            (Some(acp), Some(plugin)) if plugin.2 > acp.2 => (plugin.0, plugin.1),
+            (Some(acp), _) => (acp.0, acp.1),
+            (None, Some(plugin)) => (plugin.0, plugin.1),
+            (None, None) => (None, "acp".into()),
+        };
         Ok(Some(AgentUsage {
             tokens: TokenCounts {
                 input: from_i64(input),
@@ -777,10 +799,10 @@ impl EventStore {
         let cutoff = since_ms.max(retention_cutoff(daemon_now_ms()));
         let conn = self.reader();
         let mut statement = conn.prepare(&format!(
-            "SELECT cost_currency, SUM(cost_amount) FROM {USAGE_TURNS_TABLE}
+            "SELECT UPPER(TRIM(cost_currency)), SUM(cost_amount) FROM {USAGE_TURNS_TABLE}
              WHERE recorded_at_ms >= ?1 AND cost_currency IS NOT NULL
                AND cost_amount IS NOT NULL
-             GROUP BY cost_currency ORDER BY cost_currency"
+             GROUP BY UPPER(TRIM(cost_currency)) ORDER BY UPPER(TRIM(cost_currency))"
         ))?;
         let rows = statement.query_map(params![cutoff], |row| {
             Ok(UsageCost {
@@ -822,7 +844,10 @@ impl EventStore {
                 },
                 cost: cost_amount
                     .zip(cost_currency)
-                    .map(|(amount, currency)| UsageCost { amount, currency }),
+                    .map(|(amount, currency)| UsageCost {
+                        amount,
+                        currency: normalize_currency(&currency),
+                    }),
                 cost_is_prompt_level: row.get::<_, i64>(14)? != 0,
                 source: row.get(15)?,
             })
@@ -1511,6 +1536,117 @@ mod tests {
         assert!((totals[0].amount - 0.9).abs() < 1e-9);
         assert!(store.session_usage_totals("missing").unwrap().is_none());
         crate::process::usage::forget_cached_usage("s-1");
+    }
+
+    #[test]
+    fn latest_model_uses_acp_sequence_and_plugin_observation_time() {
+        let (_dir, store) = store();
+        let now = daemon_now_ms();
+        let attribution = UsageAttribution::default();
+        let acp = |input: u64, model: &str| ReportedUsage {
+            tokens: TokenCounts {
+                input: Some(input),
+                ..TokenCounts::default()
+            },
+            model: Some(model.into()),
+            tokens_are_turn: false,
+            source: "acp".into(),
+            as_of: now,
+            ..ReportedUsage::default()
+        };
+        store
+            .record_acp_usage_turn("s-model", 9, &acp(10, "old"), &attribution)
+            .unwrap();
+        store
+            .record_acp_usage_turn("s-model", 10, &acp(20, "new"), &attribution)
+            .unwrap();
+        assert_eq!(
+            store
+                .session_usage_totals("s-model")
+                .unwrap()
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("new")
+        );
+        let plugin = |turn: &str, model: &str, at: i64| UsageTurnRecord {
+            session_id: "s-model".into(),
+            turn_id: turn.into(),
+            turn_key: turn.into(),
+            recorded_at_ms: at,
+            agent: None,
+            model: Some(model.into()),
+            project_path: None,
+            tokens: TokenCounts {
+                input: Some(1),
+                ..TokenCounts::default()
+            },
+            cost: None,
+            cost_is_prompt_level: false,
+            source: "plugin-omp".into(),
+        };
+        store
+            .record_plugin_usage_turn(&plugin("old-backfill", "old-plugin", now - 1_000))
+            .unwrap();
+        assert_eq!(
+            store
+                .session_usage_totals("s-model")
+                .unwrap()
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("new")
+        );
+        store
+            .record_plugin_usage_turn(&plugin("fresh-plugin", "plugin-new", now + 1_000))
+            .unwrap();
+        assert_eq!(
+            store
+                .session_usage_totals("s-model")
+                .unwrap()
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("plugin-new")
+        );
+    }
+
+    #[test]
+    fn currency_spelling_shares_one_baseline_and_aggregate_identity() {
+        let (_dir, store) = store();
+        let now = daemon_now_ms();
+        let attribution = UsageAttribution::default();
+        let reported = |input: u64, amount: f64, currency: &str| ReportedUsage {
+            tokens: TokenCounts {
+                input: Some(input),
+                ..TokenCounts::default()
+            },
+            cost: Some(UsageCost {
+                amount,
+                currency: currency.into(),
+            }),
+            tokens_are_turn: false,
+            source: "acp".into(),
+            as_of: now,
+            ..ReportedUsage::default()
+        };
+        store
+            .record_acp_usage_turn("s-usd", 1, &reported(10, 1.0, "USD"), &attribution)
+            .unwrap();
+        store
+            .record_acp_usage_turn("s-usd", 2, &reported(20, 1.5, "usd"), &attribution)
+            .unwrap();
+        let turns = store.usage_turns(0).unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1].cost.as_ref().unwrap().currency, "USD");
+        assert!((turns[1].cost.as_ref().unwrap().amount - 0.5).abs() < 1e-9);
+        let totals = store.usage_cost_totals(0).unwrap();
+        assert_eq!(totals.len(), 1);
+        assert_eq!(totals[0].currency, "USD");
+        assert!((totals[0].amount - 1.5).abs() < 1e-9);
+        let session = store.session_usage_totals("s-usd").unwrap().unwrap();
+        assert_eq!(session.costs.len(), 1);
+        assert!((session.cost.unwrap().amount - 1.5).abs() < 1e-9);
     }
 
     #[test]

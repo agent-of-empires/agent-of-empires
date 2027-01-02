@@ -4584,7 +4584,8 @@ api_version = 76
         let _fence = state.instance_lock(id).await.lock_owned().await;
         let (state, id) = (state.clone(), id.to_owned());
         tokio::task::spawn_blocking(move || {
-            crate::server::api::sessions::forget_structured_topic(&state, &id, true).unwrap();
+            crate::server::api::sessions::forget_structured_topic(&state, &id, true, false)
+                .unwrap();
             let native =
                 crate::server::session_store::NativeSessionStore::open(state, "default", None)
                     .unwrap();

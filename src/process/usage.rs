@@ -160,7 +160,7 @@ impl UsageBaseline {
     /// previous value: absent means "not reported", not zero or reset.
     pub fn merged(&self, reported: &ReportedUsage) -> Self {
         let (cost_amount, cost_currency) = match &reported.cost {
-            Some(cost) => (Some(cost.amount), Some(cost.currency.clone())),
+            Some(cost) => (Some(cost.amount), Some(normalize_currency(&cost.currency))),
             None => (self.cost_amount, self.cost_currency.clone()),
         };
         Self {
@@ -228,14 +228,18 @@ pub fn delta_from_baseline(previous: &UsageBaseline, current: &ReportedUsage) ->
         reasoning: delta(previous.tokens.reasoning, current.tokens.reasoning),
     };
     let cost = current.cost.as_ref().map(|cur| {
-        let same_currency = previous.cost_currency.as_deref() == Some(cur.currency.as_str());
+        let currency = normalize_currency(&cur.currency);
+        let same_currency = previous
+            .cost_currency
+            .as_deref()
+            .is_some_and(|old| normalize_currency(old) == currency);
         let delta = match (previous.cost_amount, same_currency) {
             (Some(old), true) if cur.amount >= old => cur.amount - old,
             _ => cur.amount,
         };
         UsageCost {
             amount: delta,
-            currency: cur.currency.clone(),
+            currency,
         }
     });
     TurnDelta { tokens, cost }
@@ -430,6 +434,12 @@ fn string_field(value: &serde_json::Value, names: &[&str]) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// One canonical identity for a currency, so spelling variants share a
+/// baseline and aggregate total.
+pub fn normalize_currency(currency: &str) -> String {
+    currency.trim().to_ascii_uppercase()
+}
+
 /// Format an amount with the currency's symbol, or as `<amount> <currency>`
 /// when the code has no well-known symbol.
 pub fn format_cost(cost: &UsageCost) -> String {
@@ -448,13 +458,18 @@ pub fn format_cost(cost: &UsageCost) -> String {
 
 /// Add `amount` to `currency`'s total in `costs`, keeping one entry per currency.
 pub fn add_cost(costs: &mut Vec<UsageCost>, cost: &UsageCost) {
+    let currency = normalize_currency(&cost.currency);
     if let Some(existing) = costs
         .iter_mut()
-        .find(|c| c.currency.eq_ignore_ascii_case(&cost.currency))
+        .find(|c| normalize_currency(&c.currency) == currency)
     {
+        existing.currency = currency;
         existing.amount += cost.amount;
     } else {
-        costs.push(cost.clone());
+        costs.push(UsageCost {
+            amount: cost.amount,
+            currency,
+        });
     }
 }
 
@@ -581,7 +596,7 @@ pub fn aggregate_usage(
     since_ms: Option<i64>,
 ) -> UsageStats {
     let mut rows: Vec<UsageStatsRow> = Vec::new();
-    let mut turns_seen: Vec<HashSet<String>> = Vec::new();
+    let mut turns_seen: Vec<HashSet<(String, String)>> = Vec::new();
     let mut totals: Vec<UsageCost> = Vec::new();
     for turn in turns {
         if since_ms.is_some_and(|since| turn.recorded_at_ms < since) {
@@ -623,7 +638,7 @@ pub fn aggregate_usage(
                 rows.len() - 1
             }
         };
-        if turns_seen[index].insert(turn.turn_key.clone()) {
+        if turns_seen[index].insert((turn.session_id.clone(), turn.turn_key.clone())) {
             rows[index].turns += 1;
         }
         rows[index].tokens.add(&turn.tokens);
@@ -733,7 +748,22 @@ mod tests {
             delta_from_baseline(&previous, &other).cost,
             Some(UsageCost {
                 amount: 3.0,
-                currency: "credits".into()
+                currency: "CREDITS".into()
+            })
+        );
+        // Currency spelling does not start a new baseline or a second identity.
+        let lower = ReportedUsage {
+            cost: Some(UsageCost {
+                amount: 0.75,
+                currency: "usd".into(),
+            }),
+            ..other.clone()
+        };
+        assert_eq!(
+            delta_from_baseline(&previous, &lower).cost,
+            Some(UsageCost {
+                amount: 0.25,
+                currency: "USD".into()
             })
         );
     }
@@ -949,44 +979,47 @@ mod tests {
 
     #[test]
     fn logical_prompt_turns_count_once_across_model_rows() {
-        let turn = |model: &str, input: u64, key: &str, cost: Option<f64>| UsageTurnRecord {
-            session_id: "s".into(),
-            turn_id: format!("{key}:{model}"),
-            turn_key: key.into(),
-            recorded_at_ms: 0,
-            agent: Some("claude".into()),
-            model: Some(model.into()),
-            project_path: Some("/repo".into()),
-            tokens: TokenCounts {
-                input: Some(input),
-                ..TokenCounts::default()
-            },
-            cost: cost.map(|amount| UsageCost {
-                amount,
-                currency: "USD".into(),
-            }),
-            cost_is_prompt_level: true,
-            source: "acp".into(),
+        let turn = |session: &str, model: &str, input: u64, key: &str, cost: Option<f64>| {
+            UsageTurnRecord {
+                session_id: session.into(),
+                turn_id: format!("{key}:{model}"),
+                turn_key: key.into(),
+                recorded_at_ms: 0,
+                agent: Some("claude".into()),
+                model: Some(model.into()),
+                project_path: Some("/repo".into()),
+                tokens: TokenCounts {
+                    input: Some(input),
+                    ..TokenCounts::default()
+                },
+                cost: cost.map(|amount| UsageCost {
+                    amount,
+                    currency: "USD".into(),
+                }),
+                cost_is_prompt_level: true,
+                source: "acp".into(),
+            }
         };
         let turns = [
-            turn("a", 60, "1", Some(1.0)),
-            turn("b", 40, "1", None),
-            turn("a", 30, "2", Some(0.5)),
+            turn("s", "a", 60, "1", Some(1.0)),
+            turn("s", "b", 40, "1", None),
+            turn("s", "a", 30, "2", Some(0.5)),
+            turn("other", "a", 10, "1", Some(0.25)),
         ];
         let by_day = aggregate_usage(&turns, UsageGroupBy::Day, None);
-        assert_eq!(by_day.rows[0].turns, 2);
-        assert_eq!(by_day.rows[0].tokens.input_tokens, 130);
-        assert_eq!(by_day.rows[0].costs[0].amount, 1.5);
-        assert_eq!(by_day.costs[0].amount, 1.5);
+        assert_eq!(by_day.rows[0].turns, 3);
+        assert_eq!(by_day.rows[0].tokens.input_tokens, 140);
+        assert_eq!(by_day.rows[0].costs[0].amount, 1.75);
+        assert_eq!(by_day.costs[0].amount, 1.75);
 
         let by_model = aggregate_usage(&turns, UsageGroupBy::Model, None);
         let model_a = by_model.rows.iter().find(|r| r.key == "a").unwrap();
         let model_b = by_model.rows.iter().find(|r| r.key == "b").unwrap();
-        assert_eq!(model_a.turns, 2);
+        assert_eq!(model_a.turns, 3);
         assert_eq!(model_b.turns, 1);
         assert!(model_a.costs.is_empty());
         assert!(model_b.costs.is_empty());
-        assert_eq!(by_model.costs[0].amount, 1.5);
+        assert_eq!(by_model.costs[0].amount, 1.75);
     }
 
     #[test]

@@ -429,7 +429,7 @@ pub(super) async fn finish_committed_purge<S: crate::session::SessionStore + 'st
             )?;
             store.check_available()?;
             if structured {
-                forget_structured_topic(&state, id, false)?;
+                forget_structured_topic(&state, id, false, false)?;
             }
             // A pane Session holds no supervisor state, but a plugin may have recorded its
             // turns, so its rows go too. A failure keeps the journal owner, which retries.
@@ -450,6 +450,7 @@ pub(crate) fn forget_structured_topic(
     state: &AppState,
     id: &str,
     checked: bool,
+    fresh_conversation: bool,
 ) -> anyhow::Result<()> {
     state
         .retry_starting
@@ -457,7 +458,9 @@ pub(crate) fn forget_structured_topic(
         .unwrap_or_else(|e| e.into_inner())
         .remove(id);
     state.session_service.forget_failed_handoffs(id);
-    state.acp_supervisor.purge_session(id, checked)
+    state
+        .acp_supervisor
+        .purge_session(id, checked, fresh_conversation)
 }
 
 /// Whether a pane Session's row is gone, which is what makes its provided turns orphaned.
@@ -529,7 +532,7 @@ fn cleanup_abandoned_native(
         "session identity was reused before abandoned runtime cleanup"
     );
     if instance.is_structured() {
-        forget_structured_topic(&state, &instance.id, false)?;
+        forget_structured_topic(&state, &instance.id, false, false)?;
     }
     let id = instance.id.clone();
     prune_unused_session_locks(&state, &id);

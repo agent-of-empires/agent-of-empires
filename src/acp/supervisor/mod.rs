@@ -1326,14 +1326,20 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// Forget a session whose Structured history is going away and delete its events behind every
     /// queued write. The writer then refuses any publication still carrying the removed counter's
     /// life. `checked` reports a failed delete.
-    pub fn purge_session(&self, session_id: &str, checked: bool) -> anyhow::Result<()> {
+    pub fn purge_session(
+        &self,
+        session_id: &str,
+        checked: bool,
+        fresh_conversation: bool,
+    ) -> anyhow::Result<()> {
         self.forget_with(session_id, || {
             let removed = lock_recover(&self.next_seqs).remove(session_id);
             let life = removed.map(|counter| {
                 counter.retired.store(true, Ordering::Release);
                 counter.life
             });
-            self.sink.delete_session_events(session_id, life, checked)
+            self.sink
+                .delete_session_events(session_id, life, checked, fresh_conversation)
         })?;
         crate::acp::mcp_stamp::McpStamp::forget(session_id)
     }

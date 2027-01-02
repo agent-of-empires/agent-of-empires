@@ -42,8 +42,8 @@ pub async fn run(args: StatsArgs) -> Result<()> {
 fn print_table(stats: &UsageStats) {
     println!("By {}", stats.by.as_str());
     println!(
-        "{:<28} {:>6} {:>10} {:>10} {:>10} {:>10}  Reported cost",
-        "Key", "Turns", "Input", "Output", "Cached R", "Cached W"
+        "{:<28} {:>6} {:>10} {:>10} {:>10} {:>10} {:>10}  Reported cost",
+        "Key", "Turns", "Input", "Output", "Reasoning", "Cached R", "Cached W"
     );
     for row in &stats.rows {
         let costs = if row.costs.is_empty() {
@@ -56,11 +56,12 @@ fn print_table(stats: &UsageStats) {
                 .join(", ")
         };
         println!(
-            "{:<28} {:>6} {:>10} {:>10} {:>10} {:>10}  {}",
+            "{:<28} {:>6} {:>10} {:>10} {:>10} {:>10} {:>10}  {}",
             row.key,
             row.turns,
             row.tokens.input_tokens,
             row.tokens.output_tokens,
+            row.tokens.reasoning_tokens,
             row.tokens.cached_read_tokens,
             row.tokens.cached_write_tokens,
             costs

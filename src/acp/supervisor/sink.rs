@@ -113,12 +113,14 @@ pub trait BroadcastSink: Send + Sync + 'static {
     /// start error and a limit it hits is that account's.
     fn launch_started(&self, _session_id: &str, _account: Option<&str>) {}
     /// Delete a removed session's events after every earlier write; with `retired_life`, refuse
-    /// later publications from that counter life. `checked` reports a failed delete.
+    /// later publications from that counter life. `checked` reports a failed delete, and
+    /// `fresh_conversation` resets the usage baseline because no conversation continues.
     fn delete_session_events(
         &self,
         _session_id: &str,
         _retired_life: Option<u64>,
         _checked: bool,
+        _fresh_conversation: bool,
     ) -> anyhow::Result<()> {
         Ok(())
     }
@@ -406,6 +408,7 @@ enum Job {
         session_id: String,
         retired_life: Option<u64>,
         checked: bool,
+        fresh_conversation: bool,
         done: std::sync::mpsc::SyncSender<anyhow::Result<()>>,
     },
     Startup {
@@ -738,6 +741,7 @@ impl BroadcastSink for ChannelSink {
         session_id: &str,
         retired_life: Option<u64>,
         checked: bool,
+        fresh_conversation: bool,
     ) -> anyhow::Result<()> {
         #[cfg(any(test, debug_assertions))]
         self.topic_deletes
@@ -747,6 +751,7 @@ impl BroadcastSink for ChannelSink {
             session_id: session_id.to_string(),
             retired_life,
             checked,
+            fresh_conversation,
             done,
         });
         blocking_io(|| wait.recv()).unwrap_or_else(|_| Err(anyhow::anyhow!("event writer stopped")))
@@ -990,6 +995,22 @@ fn inheritable_rate_limit_reset(
     })
 }
 
+/// Usage follows current events and the original qualified completion an
+/// adopted turn publishes after reattach, but never a replayed history event.
+fn observes_usage(metadata: &EventMetadata, event: &Event, replaying: bool) -> bool {
+    matches!(
+        metadata.scope,
+        EventScope::SessionCurrent | EventScope::OperationCurrent
+    ) || (!replaying
+        && metadata.scope == EventScope::HistoryOnly
+        && metadata.native_origin.is_some()
+        && metadata
+            .operation
+            .as_ref()
+            .is_some_and(|operation| operation.outcome.is_some())
+        && matches!(event, Event::Stopped { .. }))
+}
+
 impl Persister {
     fn bind_pending_publication(&self, session_id: &str, seq: u64, data: &AcpEventData) {
         let Some(publication) = &data.pending_request else {
@@ -1180,17 +1201,38 @@ impl Persister {
                 session_id,
                 retired_life,
                 checked,
+                fresh_conversation,
                 done,
             } => {
                 let mut retired = lock_retired(&self.retired_lives);
-                let deleted = if checked {
-                    self.event_store.delete_session_checked(&session_id)
+                let prepared = if fresh_conversation {
+                    self.event_store.advance_usage_journal(&session_id)
                 } else {
-                    self.event_store.delete_session(&session_id);
-                    Ok(())
+                    self.event_store
+                        .advance_usage_journal_preserving_baseline(&session_id)
+                };
+                let deleted = match prepared {
+                    Ok(_) => {
+                        if checked {
+                            self.event_store.delete_session_checked(&session_id)
+                        } else {
+                            self.event_store.delete_session(&session_id);
+                            Ok(())
+                        }
+                    }
+                    Err(error) => Err(anyhow::anyhow!("start a usage journal generation: {error}")),
                 };
                 self.event_store.control_cache().forget(&session_id);
                 super::lock_recover(&self.launch_accounts).remove(&session_id);
+                self.acp_usage
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&session_id);
+                self.turn_usage
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&session_id);
+                crate::process::usage::forget_cached_usage(&session_id);
                 // Retired even when the delete failed: the counter is already forgotten.
                 if let Some(life) = retired_life {
                     let entry = retired.entry(session_id).or_default();
@@ -1348,10 +1390,11 @@ impl Persister {
         native_subject: Option<crate::acp::state::NativeEventSubject>,
         replay: Option<(u64, &mut crate::acp::event_store::ReplayCommit)>,
     ) -> (u64, bool) {
+        let replaying = replay.is_some();
         let inherited = match data.event.as_ref() {
             Event::RateLimit { info }
                 if info.resets_at.is_none()
-                    && replay.is_none()
+                    && !replaying
                     && matches!(
                         data.metadata.scope,
                         EventScope::SessionCurrent | EventScope::OperationCurrent
@@ -1471,12 +1514,7 @@ impl Persister {
                 .control_cache()
                 .record_start_error(session_id, &data.event);
         }
-        if persisted
-            && matches!(
-                metadata.scope,
-                EventScope::SessionCurrent | EventScope::OperationCurrent
-            )
-        {
+        if persisted && observes_usage(metadata, &event, replaying) {
             let at_ms = recorded_at
                 .map(|at| at.as_millis())
                 .unwrap_or_else(|| crate::time::Timestamp::now().as_millis());
@@ -1753,7 +1791,7 @@ mod tests {
         let contended = FENCE_CONTENDED.load(SeqCst);
         let purge = {
             let sink = Arc::clone(&sink);
-            std::thread::spawn(move || sink.delete_session_events(id, Some(life), false))
+            std::thread::spawn(move || sink.delete_session_events(id, Some(life), false, false))
         };
         // Either the purge is waiting on the fence, or it finished ahead of the store.
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -2495,6 +2533,173 @@ mod tests {
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[1].tokens.input, Some(150));
         assert_eq!(turns[1].cost.as_ref().map(|c| c.amount), Some(1.5));
+    }
+
+    /// A turn whose adopted qualified completion arrives after reattach records
+    /// its staged usage; an unqualified history stop and a replay do not.
+    #[test]
+    fn adopted_qualified_completion_records_the_staged_turn() {
+        use crate::acp::establishment::NativeOperationCorrelation;
+        use crate::acp::event_sender::{AcpEventData, EventMetadata, EventScope};
+        use crate::acp::protocol::{
+            AcpOperationMetadata, AcpOriginalRequestResult, AcpPromptObservation, AcpPromptWindowId,
+        };
+        use crate::acp::state::{NativeEventOrigin, SessionUsage, UsageCost};
+        let (sink, store, _rx, _tmp) = channel_sink();
+        let origin = NativeEventOrigin {
+            context: serde_json::from_value(serde_json::to_value([41u8; 32]).unwrap()).unwrap(),
+            generation: 9,
+            attempt_id: serde_json::from_value(serde_json::json!(uuid::Uuid::new_v4())).unwrap(),
+            producer: uuid::Uuid::new_v4(),
+            owner: Some(super::super::test_support::attested_test_identity(
+                505309, 9,
+            )),
+        };
+        let current = EventMetadata {
+            scope: EventScope::SessionCurrent,
+            native_origin: Some(origin),
+            ..EventMetadata::history()
+        };
+        let adopted = EventMetadata {
+            scope: EventScope::HistoryOnly,
+            operation: Some(AcpOperationMetadata {
+                correlation: NativeOperationCorrelation::new(None),
+                outcome: Some(AcpOriginalRequestResult::Succeeded),
+            }),
+            prompt_observation: Some(AcpPromptObservation::Written {
+                window_id: AcpPromptWindowId::new(),
+            }),
+            ..current.clone()
+        };
+        let publish = |seq: u64, event: Event, metadata: EventMetadata| {
+            metadata.validate_for_event(&event).unwrap();
+            let data = AcpEventData {
+                event: Arc::new(event),
+                metadata,
+                current_scope: None,
+                constructor_scope: None,
+                journal_publication: None,
+                pending_request: None,
+            };
+            assert!(sink.publish_persisted("s-adopt", seq, &data), "seq {seq}");
+        };
+        let usage = || Event::UsageUpdated {
+            usage: SessionUsage {
+                used: 0,
+                size: 0,
+                context_reading: false,
+                cost: Some(UsageCost {
+                    amount: 1.0,
+                    currency: "USD".into(),
+                }),
+                tokens: Some(crate::process::usage::TokenCounts {
+                    input: Some(100),
+                    ..Default::default()
+                }),
+                model: Some("sonnet".into()),
+                models: Vec::new(),
+                tokens_are_turn: true,
+            },
+        };
+        let stopped = || Event::Stopped {
+            reason: "end_turn".into(),
+            initiator: None,
+        };
+        publish(1, usage(), current.clone());
+        publish(2, stopped(), adopted);
+        let turns = store.usage_turns(0).unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].cost.as_ref().map(|c| c.amount), Some(1.0));
+
+        publish(3, usage(), current);
+        publish(4, stopped(), EventMetadata::history());
+        assert_eq!(store.usage_turns(0).unwrap().len(), 1);
+    }
+
+    /// Terminal handoff retirement advances the journal generation and keeps
+    /// the baseline unless a fresh conversation was confirmed.
+    #[test]
+    fn delete_topic_advances_usage_journal_at_retirement() {
+        use crate::acp::event_sender::{AcpEventData, EventMetadata, EventScope};
+        use crate::acp::state::{SessionUsage, UsageCost};
+        let (sink, store, _rx, _tmp) = channel_sink();
+        let origin = crate::acp::state::NativeEventOrigin {
+            context: serde_json::from_value(serde_json::to_value([41u8; 32]).unwrap()).unwrap(),
+            generation: 9,
+            attempt_id: serde_json::from_value(serde_json::json!(uuid::Uuid::new_v4())).unwrap(),
+            producer: uuid::Uuid::new_v4(),
+            owner: Some(super::super::test_support::attested_test_identity(
+                505309, 9,
+            )),
+        };
+        let metadata = EventMetadata {
+            scope: EventScope::SessionCurrent,
+            native_origin: Some(origin),
+            ..EventMetadata::history()
+        };
+        let publish = |session: &str, seq: u64, event: Event| {
+            let data = AcpEventData {
+                event: Arc::new(event),
+                metadata: metadata.clone(),
+                current_scope: None,
+                constructor_scope: None,
+                journal_publication: None,
+                pending_request: None,
+            };
+            assert!(sink.publish_persisted(session, seq, &data), "seq {seq}");
+        };
+        let usage = |input: u64, cost: f64| Event::UsageUpdated {
+            usage: SessionUsage {
+                used: 0,
+                size: 0,
+                context_reading: false,
+                cost: Some(UsageCost {
+                    amount: cost,
+                    currency: "USD".into(),
+                }),
+                tokens: Some(crate::process::usage::TokenCounts {
+                    input: Some(input),
+                    ..Default::default()
+                }),
+                model: None,
+                models: Vec::new(),
+                tokens_are_turn: false,
+            },
+        };
+        let stopped = || Event::Stopped {
+            reason: "end_turn".into(),
+            initiator: None,
+        };
+        for session in ["s-keep", "s-fresh"] {
+            publish(session, 1, usage(100, 1.0));
+            publish(session, 2, stopped());
+        }
+        sink.delete_session_events("s-keep", None, false, false)
+            .unwrap();
+        sink.delete_session_events("s-fresh", None, false, true)
+            .unwrap();
+        for (session, input, cost) in [("s-keep", 150, 1.5), ("s-fresh", 20, 0.2)] {
+            publish(session, 1, usage(input, cost));
+            publish(session, 2, stopped());
+        }
+        let keep: Vec<_> = store
+            .usage_turns(0)
+            .unwrap()
+            .into_iter()
+            .filter(|turn| turn.session_id == "s-keep")
+            .collect();
+        assert_eq!(keep.len(), 2);
+        assert_eq!(keep[1].tokens.input, Some(50));
+        assert!((keep[1].cost.as_ref().unwrap().amount - 0.5).abs() < 1e-9);
+        let fresh: Vec<_> = store
+            .usage_turns(0)
+            .unwrap()
+            .into_iter()
+            .filter(|turn| turn.session_id == "s-fresh")
+            .collect();
+        assert_eq!(fresh.len(), 2);
+        assert_eq!(fresh[1].tokens.input, Some(20));
+        assert!((fresh[1].cost.as_ref().unwrap().amount - 0.2).abs() < 1e-9);
     }
 
     /// A usage row that failed after its Stopped event was committed is retried

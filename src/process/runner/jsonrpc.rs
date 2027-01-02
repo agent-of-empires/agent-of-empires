@@ -166,15 +166,28 @@ pub(super) fn parse_prompt_outcome(
             data: error.data,
         });
     }
-    let stop_reason = value
-        .get_mut("result")
+    let mut result = value.get_mut("result");
+    let stop_reason = result
+        .as_deref_mut()
         .and_then(|result| result.get_mut("stopReason"))
         .map(std::mem::take)
         .and_then(|reason| match reason {
             serde_json::Value::String(reason) => Some(reason),
             _ => None,
         });
-    Ok(PromptOutcome::Completed { stop_reason })
+    let take = |result: Option<&mut serde_json::Value>, key: &str| {
+        result
+            .and_then(|result| result.get_mut(key))
+            .map(std::mem::take)
+            .filter(|value| !value.is_null())
+    };
+    let usage = take(result.as_deref_mut(), "usage");
+    let meta = take(result, "_meta");
+    Ok(PromptOutcome::Completed {
+        stop_reason,
+        usage,
+        meta,
+    })
 }
 
 #[cfg(test)]
@@ -220,12 +233,26 @@ mod tests {
     fn native_responses_classify_lines() {
         let completed = |reason: &str| PromptOutcome::Completed {
             stop_reason: Some(reason.into()),
+            usage: None,
+            meta: None,
         };
-        let cases: [(&[u8], Option<i64>, Option<(i64, PromptOutcome)>); 9] = [
+        let cases: [(&[u8], Option<i64>, Option<(i64, PromptOutcome)>); 10] = [
             (
                 br#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#,
                 Some(3),
                 Some((3, completed("end_turn"))),
+            ),
+            (
+                br#"{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn","usage":{"inputTokens":12},"_meta":{"quota":{}}}}"#,
+                Some(5),
+                Some((
+                    5,
+                    PromptOutcome::Completed {
+                        stop_reason: Some("end_turn".into()),
+                        usage: Some(serde_json::json!({"inputTokens": 12})),
+                        meta: Some(serde_json::json!({"quota": {}})),
+                    },
+                )),
             ),
             (
                 br#"{"jsonrpc":"2.0","id":4,"error":{"code":-32000,"message":"boom","data":{"errorKind":"rate_limit"}}}"#,
