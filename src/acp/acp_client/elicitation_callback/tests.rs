@@ -298,12 +298,14 @@ async fn callback_timeout_keeps_pending_and_blocks_competing_resolutions() {
         ))
     ));
     phase.set("waiting for the original delivery to time out");
-    assert!(matches!(
-        send.await,
-        Err(AcpError::ElicitationCallback(
-            ElicitationCallbackError::Failed
-        ))
-    ));
+    let Err(AcpError::ElicitationCallback(error @ ElicitationCallbackError::Failed)) = send.await
+    else {
+        panic!("expected unconfirmed delivery after the listener received the request");
+    };
+    assert_eq!(
+        error.to_string(),
+        "Delivery of the sign-in address was not confirmed. Check whether sign-in completed before sending the address again."
+    );
     assert!(matches!(
         answer.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)

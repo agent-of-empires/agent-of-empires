@@ -311,6 +311,8 @@ pub struct SessionIngress {
     parked: AtomicUsize,
     changed: Notify,
     failure: Notify,
+    #[cfg(any(test, debug_assertions))]
+    test_sandbox_destination: AtomicBool,
 }
 
 pub(super) struct FreshPredecessorIngress {
@@ -1533,6 +1535,12 @@ impl SessionIngress {
         state.history.as_ref()?.constructor.get().cloned()
     }
 
+    // Exercise the refusal with a host fixture, without starting an OCI guest.
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_capture_sandbox_destination(&self) {
+        self.test_sandbox_destination.store(true, Ordering::Release);
+    }
+
     pub(super) fn capture_native_callback(
         self: &Arc<Self>,
         evidence: crate::acp::control_protocol::NativeNotifyEvidence,
@@ -1576,9 +1584,18 @@ impl SessionIngress {
         let history = history.filter(|history| {
             reported_session.is_some_and(|session| history.accepts_session(session))
         });
+        let expected = Arc::clone(&original.attempt);
+        #[cfg(any(test, debug_assertions))]
+        let expected = if self.test_sandbox_destination.load(Ordering::Acquire) {
+            let mut sandbox = (*expected).clone();
+            sandbox.destination.sandboxed = true;
+            Arc::new(sandbox)
+        } else {
+            expected
+        };
         let ingress = IngressRequestScope {
             generation,
-            expected: Some(Arc::clone(&original.attempt)),
+            expected: Some(expected),
         };
         let context = NativeRequestContext::callback(
             original,

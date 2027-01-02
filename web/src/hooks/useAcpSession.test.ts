@@ -106,18 +106,21 @@ async function openSession(...args: HookArgs) {
 const posts = (fragment: string) => calls.filter((c) => c.method === "POST" && c.url.includes(fragment));
 
 describe("remote sign-in address", () => {
+  const unconfirmed =
+    "Delivery of the sign-in address was not confirmed. Check whether sign-in completed before sending the address again.";
+
   it.each([
-    [422, "elicitation_callback_invalid"],
-    [403, "elicitation_callback_refused"],
-    [502, "elicitation_callback_failed"],
-    [409, "elicitation_callback_busy"],
-    [403, "elevation_required"],
-    [403, "cityhall_mode"],
-    [403, "read_only"],
-    [500, "elicitation_callback_invalid"],
-    [400, ""],
-    [422, ""],
-  ])("keeps a refused address pending (%s %s), then settles on a retry", async (status, code) => {
+    [422, "elicitation_callback_invalid", "The address was refused. Paste the correct address."],
+    [403, "elicitation_callback_refused", "The address was refused. Paste the correct address."],
+    [502, "elicitation_callback_failed", unconfirmed],
+    [409, "elicitation_callback_busy", "The sign-in address is being sent. Wait for it to finish before trying again."],
+    [403, "elevation_required", "Confirm your passphrase, then send the address again."],
+    [403, "cityhall_mode", "This dashboard cannot forward sign-in addresses."],
+    [403, "read_only", "This dashboard cannot forward sign-in addresses."],
+    [500, "elicitation_callback_invalid", unconfirmed],
+    [400, "", unconfirmed],
+    [422, "", unconfirmed],
+  ])("retains the card and classifies the reply (%s %s), then settles on a retry", async (status, code, message) => {
     const sid = "sess-callback";
     cacheSet(sid, {
       ...emptyAcpState(),
@@ -149,17 +152,7 @@ describe("remote sign-in address", () => {
       callback_url: "http://127.0.0.1:49152/callback?code=synthetic-code&state=s",
     };
     await act(async () => {
-      await expect(result.current.resolveElicitation("link-1", resolution)).rejects.toThrow(
-        status === 400 || (status === 422 && !code)
-          ? "Check that the dashboard and Daemon are up to date"
-          : code === "elevation_required"
-            ? "Confirm your passphrase"
-            : code === "cityhall_mode" || code === "read_only"
-              ? "This dashboard cannot forward"
-              : status === 500
-                ? "The server did not confirm delivery"
-                : "The address was refused",
-      );
+      await expect(result.current.resolveElicitation("link-1", resolution)).rejects.toThrow(message);
     });
     expect(result.current.state.pendingElicitations.map((e) => e.nonce)).toContain("link-1");
     expect(JSON.parse(posts("/elicitations/")[0]!.body!)).toEqual(resolution);
@@ -204,7 +197,9 @@ describe("callback delivery confirmation", () => {
       callback_url: "http://127.0.0.1:49152/callback?state=synthetic&code=synthetic",
     };
     await act(async () => {
-      await expect(result.current.resolveElicitation("link", resolution)).rejects.toThrow("did not confirm delivery");
+      await expect(result.current.resolveElicitation("link", resolution)).rejects.toThrow(
+        "Delivery of the sign-in address was not confirmed. Check whether sign-in completed before sending the address again.",
+      );
     });
     expect(result.current.state.pendingElicitations.map((e) => e.nonce)).toContain("link");
     const request = vi.mocked(fetch).mock.calls.find(([url]) => String(url).endsWith("/elicitations/link"));

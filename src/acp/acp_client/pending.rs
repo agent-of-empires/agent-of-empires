@@ -416,6 +416,11 @@ pub(super) async fn resolve_elicitation_with_callback(
     {
         return Err(super::AcpError::UnknownNonce);
     }
+    let guard_refusal = if callback.is_some() {
+        CallbackRequest::guard_refusal
+    } else {
+        decision_refusal
+    };
     let _guard = match publication
         .as_ref()
         .map(|publication| publication.try_publication_guard())
@@ -430,7 +435,7 @@ pub(super) async fn resolve_elicitation_with_callback(
             let (responders, native, registry) = publication
                 .lock_responders_for_publication(pending)
                 .await
-                .map_err(decision_refusal)?;
+                .map_err(guard_refusal)?;
             map = responders;
             if !map.get(nonce).is_some_and(|responder| {
                 responder.is_live()
@@ -444,7 +449,7 @@ pub(super) async fn resolve_elicitation_with_callback(
             }
             Some((native, registry))
         }
-        Err(error) => return Err(decision_refusal(error)),
+        Err(error) => return Err(guard_refusal(error)),
     };
     let PendingResolver::Elicitation {
         callback_in_flight, ..

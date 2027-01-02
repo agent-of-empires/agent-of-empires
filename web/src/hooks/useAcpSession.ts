@@ -242,6 +242,8 @@ interface QueuePosts {
 }
 const queuePosts = new Map<string, QueuePosts>();
 const DELIVERY_UNKNOWN_MESSAGE = "The Daemon could not confirm delivery of this prompt.";
+const CALLBACK_DELIVERY_UNCONFIRMED =
+  "Delivery of the sign-in address was not confirmed. Check whether sign-in completed before sending the address again.";
 const QUEUE_POST_FAILED = "Couldn't queue your message on the server; it may not send. Remove it and try again.";
 const QUEUE_EDIT_FAILED = "The Daemon could not save the queued prompt edit.";
 const QUEUE_REMOVE_FAILED = "Could not remove the queued message. It may still be sent.";
@@ -1077,6 +1079,7 @@ export function useAcpSession(
       if (!sessionId) return;
       if (!requireNativeInput({ kind: "elicitation", nonce }, "decision")) throw new Error(NATIVE_INPUT_UNCONFIRMED);
       const callback = resolution.action === "open_callback";
+      if (callback) dispatch({ kind: "clear_error", target: { kind: "elicitation", nonce } });
       let res: Response;
       try {
         const request = jsonPost(resolution);
@@ -1085,45 +1088,42 @@ export function useAcpSession(
           callback ? { ...request, redirect: "error" } : request,
         );
       } catch (e) {
-        const message = callback
-          ? "The address was not confirmed. The question is still open. Check your dashboard sign-in and connection, then try again."
-          : `Network error resolving question: ${describeError(e)}`;
-        dispatch({ kind: "error", message, target: { kind: "elicitation", nonce } });
-        throw callback ? new Error(message) : e;
+        // The URL card reports callback errors without implying the action did not complete.
+        if (callback) throw new Error(CALLBACK_DELIVERY_UNCONFIRMED, { cause: e });
+        dispatch({
+          kind: "error",
+          message: `Network error resolving question: ${describeError(e)}`,
+          target: { kind: "elicitation", nonce },
+        });
+        throw e;
       }
       const detail = res.ok ? "" : await safeText(res);
       const confirmed = callback ? res.status === 204 && !res.redirected : res.ok;
-      const code = res.headers.get("AoE-Error-Code") ?? "";
-      const callbackGone = res.status === 404 && code === "pending_target_gone" && !res.redirected;
+      const code = res.redirected ? "" : (res.headers.get("AoE-Error-Code") ?? "");
+      const callbackGone = res.status === 404 && code === "pending_target_gone";
       const outcome =
         callback && !confirmed && !callbackGone
-          ? { kind: "error" as const, message: "The server did not confirm delivery." }
+          ? { kind: "error" as const, message: CALLBACK_DELIVERY_UNCONFIRMED }
           : classifyResolveResponse("elicitation", confirmed || (callback && callbackGone), res.status, detail, nonce);
       const callbackBusy = res.status === 409 && code === "elicitation_callback_busy";
-      if (outcome.kind === "error" && (callback || callbackBusy)) {
-        const statuses: Record<string, number> = {
-          elicitation_callback_invalid: 422,
-          elicitation_callback_refused: 403,
-          elicitation_callback_failed: 502,
-          elicitation_callback_busy: 409,
-        };
-        outcome.message = callbackBusy
-          ? "The sign-in address is being sent. The question is still open. Wait for it to finish, then try again."
-          : "The server did not confirm delivery. The question is still open. Check your dashboard sign-in and connection, then try again.";
-        if (res.status === 400 || (res.status === 422 && !code)) {
-          outcome.message =
-            "The server refused this sign-in address. The question is still open. Check that the dashboard and Daemon are up to date, then try again.";
-        } else if (res.status === 403 && code === "elevation_required") {
+      if (outcome.kind === "error" && callbackBusy) {
+        outcome.message = "The sign-in address is being sent. Wait for it to finish before trying again.";
+      } else if (outcome.kind === "error" && callback) {
+        if (res.status === 403 && code === "elevation_required") {
           outcome.message = "Confirm your passphrase, then send the address again.";
         } else if (res.status === 403 && (code === "cityhall_mode" || code === "read_only")) {
           outcome.message =
             "This dashboard cannot forward sign-in addresses. Open the link on the agent's machine instead.";
-        } else if (statuses[code] === res.status) {
+        } else if (
+          (res.status === 422 && code === "elicitation_callback_invalid") ||
+          (res.status === 403 && code === "elicitation_callback_refused")
+        ) {
+          outcome.message = "The server refused the sign-in address and did not send it.";
           try {
             const body = JSON.parse(detail) as { message?: unknown };
             if (typeof body.message === "string" && body.message.trim()) outcome.message = body.message;
           } catch {
-            // A proxy may have replaced the Daemon's body; keep the address for another try.
+            // A proxy may replace the body while preserving the Daemon's refusal code.
           }
         }
       }
@@ -1131,7 +1131,7 @@ export function useAcpSession(
         dispatch({ kind: "elicitation_resolved_locally", nonce, resolution });
         return;
       }
-      dispatch({ kind: "error", message: outcome.message, target: { kind: "elicitation", nonce } });
+      if (!callback) dispatch({ kind: "error", message: outcome.message, target: { kind: "elicitation", nonce } });
       throw callbackBusy ? new ElicitationBusyError(outcome.message) : new Error(outcome.message);
     },
     [sessionId, requireNativeInput],

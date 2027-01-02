@@ -25,7 +25,7 @@ pub enum ElicitationCallbackError {
     Sandbox,
     #[error("This sign-in address points to the Daemon, so it was not sent. The question is still waiting. Use the original link instead.")]
     DaemonPort,
-    #[error("The sign-in address could not be delivered. The question is still waiting. Check that the sign-in listener is running and try again.")]
+    #[error("Delivery of the sign-in address was not confirmed. Check whether sign-in completed before sending the address again.")]
     Failed,
     #[error("A sign-in address is already being sent for this question. Wait for it to finish before trying again.")]
     Busy,
@@ -71,7 +71,7 @@ impl CallbackRequest {
                 let (map, native, registry) = publication
                     .lock_responders_for_publication(pending)
                     .await
-                    .map_err(pending::decision_refusal)?;
+                    .map_err(Self::guard_refusal)?;
                 (map, Some((native, registry)))
             }
             None => (pending.lock().await, None),
@@ -90,6 +90,19 @@ impl CallbackRequest {
             return Err(AcpError::UnknownNonce);
         }
         use_responder(&responder.resolver)
+    }
+
+    pub(super) fn guard_refusal(error: anyhow::Error) -> AcpError {
+        if matches!(
+            error.downcast_ref::<AcpError>(),
+            Some(AcpError::UnknownNonce | AcpError::AgentExited)
+        ) {
+            AcpError::UnknownNonce
+        } else {
+            // Failing to verify custody is not proof that the responder is gone.
+            // This guard is also used for settlement after the address may have been sent.
+            ElicitationCallbackError::Failed.into()
+        }
     }
 
     async fn cancelled(&self) {

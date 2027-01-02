@@ -326,6 +326,16 @@ impl super::connection::ConnectionState {
 }
 
 impl super::pending::PendingResponder {
+    pub fn test_elicitation_identity(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        let super::pending::PendingResolver::Elicitation {
+            callback_in_flight, ..
+        } = &self.resolver
+        else {
+            panic!("expected a parked elicitation");
+        };
+        callback_in_flight.in_flight.clone()
+    }
+
     pub fn test_is_approval(&self) -> bool {
         matches!(self.resolver, super::pending::PendingResolver::Approval(_))
     }

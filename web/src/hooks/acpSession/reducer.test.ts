@@ -1010,6 +1010,23 @@ describe("bounded reset rows (#6787)", () => {
     expect(run(failed, { kind: "clear_error", message: "not queued" }).interactionError).toBeNull();
   });
 
+  it("clears only the interaction error targeted by a retry", () => {
+    const target = { kind: "elicitation", nonce: "retry" } as const;
+    const clear = { kind: "clear_error", target } as const;
+    const state = { ...empty(), lastError: "Agent unavailable" };
+    const retryError = { ...state, interactionError: { message: "Busy", target } };
+    expect(run(retryError, clear)).toEqual(state);
+    expect(run(state, clear)).toBe(state);
+    for (const other of [
+      undefined,
+      { kind: "approval", nonce: "retry" },
+      { kind: "elicitation", nonce: "other" },
+    ] as const) {
+      const unrelated = { ...state, interactionError: { message: "Busy", target: other } };
+      expect(run(unrelated, clear)).toBe(unrelated);
+    }
+  });
+
   it("drop_rows clears the rows and their cursor but keeps control state", () => {
     const held: AcpState = { ...empty(), activity: older, oldestSeq: 9, lastSeq: 12, serverTurnActive: true };
     expect(run(held, { kind: "drop_rows" })).toMatchObject({

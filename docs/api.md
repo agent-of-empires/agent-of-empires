@@ -2052,14 +2052,21 @@ See [URL question cards](structured-view/controls.md#questions-askuserquestion) 
 browser workflow.
 
 Success is `204`. Callback clients must require a non-redirected `204`; a proxy's
-sign-in page is not delivery confirmation. A competing Open, Decline or Cancel
-also returns the busy refusal while an address is being sent. Callback failures
-leave the question pending and carry
-`AoE-Error-Code` and a JSON `{error, message}` body: `422`
-`elicitation_callback_invalid` for a mismatched or unsupported return address,
-`403` `elicitation_callback_refused` for an unavailable destination, `502`
-`elicitation_callback_failed` for delivery failure, and `409`
-`elicitation_callback_busy` while another Client is sending the address.
+sign-in page is not delivery confirmation. A `404` with `AoE-Error-Code:
+pending_target_gone` has a plain-text body and tells the Client to remove the
+question, not that the address was delivered. A `404` without that code does not
+confirm delivery or establish that the question is gone.
+
+A competing Open, Decline or Cancel also returns the busy refusal while an
+address is being sent. The four callback-specific errors below carry
+`AoE-Error-Code` and a JSON `{error, message}` body. `422`
+`elicitation_callback_invalid` and `403` `elicitation_callback_refused` mean
+that submission was not forwarded. `409` `elicitation_callback_busy` means
+another submission is in progress. `502` `elicitation_callback_failed` means
+delivery was not confirmed; the Daemon may have been unable to verify that the
+request was still live, or the listener may already have received the address.
+A lost HTTP reply does not tell the Client whether the question was resolved.
+Even confirmed delivery does not prove sign-in completed.
 
 ## GET /api/sessions/{id}/acp/replay?view=retained
 

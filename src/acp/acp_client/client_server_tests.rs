@@ -3838,9 +3838,41 @@ mod test_helpers {
     }
 
     #[cfg(unix)]
+    fn make_worker_record_unreadable(id: &str) -> impl Drop {
+        use crate::process::worker_registry;
+        use std::{fs, path::PathBuf};
+
+        struct RestoreRecord {
+            path: PathBuf,
+            backup: PathBuf,
+        }
+
+        impl Drop for RestoreRecord {
+            fn drop(&mut self) {
+                let result = fs::remove_dir(&self.path);
+                let restored = fs::rename(&self.backup, &self.path);
+                if !std::thread::panicking() {
+                    result.expect("remove the unreadable registry fixture");
+                    restored.expect("restore the live registry record");
+                }
+            }
+        }
+
+        let _registry = worker_registry::acquire_registry_lock(id).unwrap();
+        let path = worker_registry::record_path(id).unwrap();
+        let backup = path.with_extension("callback-test-backup");
+        assert!(!backup.exists());
+        fs::rename(&path, &backup).unwrap();
+        let restore = RestoreRecord { path, backup };
+        fs::create_dir(&restore.path).unwrap();
+        restore
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn original_url_callback_revalidates_lock_waits_and_presend_retirement() {
-        use crate::acp::acp_client::AcpError;
+        use crate::acp::acp_client::pending::forward_elicitation_callback;
+        use crate::acp::acp_client::{AcpError, ElicitationCallbackError};
         use crate::acp::approvals::Nonce;
         use crate::acp::state::Event;
         use std::time::Duration;
@@ -3848,15 +3880,21 @@ mod test_helpers {
         crate::server::managed::with_managed(|scope| {
             Box::pin(async move {
                 for case in [
-                    "lifecycle-release", "registry-release", "publication-replaced",
-                    "lock-revoked", "presend-remove", "presend-revoke",
-                    "postdelivery-registry-release", "postdelivery-registry-revoke",
+                    "sandbox", "lifecycle-release", "registry-release", "publication-replaced",
+                    "lock-revoked", "presend-remove", "presend-revoke", "presend-registry-io",
+                    "postdelivery-registry-release", "postdelivery-registry-revoke", "postdelivery-registry-io",
                     "postdelivery-publication-replaced", "postdelivery-map-remove",
                 ] {
                     let _diag = crate::test_diag::on_panic("managed Original URL callback", || {
                         format!("case: {case}")
                     });
-                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                    probe.set_nonblocking(true).unwrap();
+                    let listener = tokio::net::TcpListener::from_std(probe.try_clone().unwrap()).unwrap();
+                    let assert_no_connection = || match probe.accept() {
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
+                        other => panic!("{case}: expected no connection, got {other:?}"),
+                    };
                     let redirect = format!("http://{}/callback", listener.local_addr().unwrap());
                     let mut authorization = reqwest::Url::parse("https://identity.example/authorize").unwrap();
                     authorization.query_pairs_mut()
@@ -3893,6 +3931,9 @@ mod test_helpers {
                             ),
                         })
                     };
+                    if case == "sandbox" {
+                        actual.test_control().ingress.test_capture_sandbox_destination();
+                    }
                     peer.send(send_url_request("original-url")).await;
                     let nonce: Nonce = tokio::time::timeout(Duration::from_secs(10), async {
                         loop {
@@ -3904,10 +3945,22 @@ mod test_helpers {
                         }
                     }).await.unwrap();
                     let responders = actual.test_pending_responders();
-                    let publication = responders.lock().await.get(&nonce).unwrap().publication.clone().unwrap();
+                    let (publication, responder_identity) = {
+                        let pending = responders.lock().await;
+                        let responder = pending.get(&nonce).unwrap();
+                        assert!(responder.is_live());
+                        (responder.publication.clone().unwrap(), responder.test_elicitation_identity())
+                    };
                     assert!(publication.is_original());
                     assert!(publication.published_at(u64::MAX));
                     assert_eq!(publication.metadata().scope, crate::acp::event_sender::EventScope::HistoryOnly);
+                    let assert_parked = || async {
+                        let pending = responders.lock().await;
+                        let responder = pending.get(&nonce).expect("the Original responder must remain parked");
+                        assert!(responder.is_live(), "{case}: the Native request must still be awaiting a reply");
+                        assert!(std::sync::Arc::ptr_eq(&publication, responder.publication.as_ref().unwrap()));
+                        assert!(std::sync::Arc::ptr_eq(&responder_identity, &responder.test_elicitation_identity()));
+                    };
                     let mut replacement = if case.ends_with("publication-replaced") {
                         peer.send(send_url_request("replacement-url")).await;
                         let replacement_nonce = tokio::time::timeout(Duration::from_secs(10), async {
@@ -3953,7 +4006,14 @@ mod test_helpers {
                     }
                     drop(lifecycle_lock);
                     drop(registry_lock);
-                    if matches!(case, "publication-replaced" | "lock-revoked") {
+                    if case == "sandbox" {
+                        assert!(actual.establishment_projection().unwrap().applied().is_none());
+                        release.send(()).unwrap();
+                        let result = tokio::time::timeout(Duration::from_secs(10), delivery).await.unwrap();
+                        assert!(matches!(result, Err(AcpError::ElicitationCallback(ElicitationCallbackError::Sandbox))), "{case}: {result:?}");
+                        assert_parked().await;
+                        assert_no_connection();
+                    } else if matches!(case, "publication-replaced" | "lock-revoked") {
                         let result = tokio::time::timeout(Duration::from_secs(10), delivery).await.unwrap();
                         assert!(matches!(result, Err(AcpError::UnknownNonce)), "{case}: {result:?}");
                         assert!(futures_util::poll!(Box::pin(listener.accept())).is_pending(), "{case} transmitted a stale callback");
@@ -3973,8 +4033,10 @@ mod test_helpers {
                         } else if case == "presend-revoke" {
                             actual.test_control().ingress.revoke_requests();
                         }
+                        let presend_fault = (case == "presend-registry-io")
+                            .then(|| make_worker_record_unreadable(&client.id));
                         release.send(()).unwrap();
-                        if case.starts_with("presend-") {
+                        if matches!(case, "presend-remove" | "presend-revoke") {
                             let result = tokio::time::timeout(Duration::from_secs(10), delivery).await.unwrap();
                             assert!(matches!(result, Err(AcpError::UnknownNonce)), "{case}: {result:?}");
                             assert!(futures_util::poll!(Box::pin(listener.accept())).is_pending(),
@@ -3991,7 +4053,18 @@ mod test_helpers {
                                 assert!(request.starts_with(b"GET /callback?state=synthetic&code=synthetic HTTP/1.1\r\n"));
                                 socket.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.unwrap();
                             };
-                            let result = if let Some((entered, resume)) = resolution_gate {
+                            let result = if let Some(fault) = presend_fault {
+                                let result = tokio::time::timeout(Duration::from_secs(10), delivery).await.unwrap();
+                                assert!(matches!(result, Err(AcpError::ElicitationCallback(ElicitationCallbackError::Failed))), "{case}: {result:?}");
+                                assert_parked().await;
+                                assert_no_connection();
+                                drop(fault);
+                                let retry = forward_elicitation_callback(&responders, nonce.clone(), &callback_url, &[]);
+                                let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                                    tokio::join!(retry, serve)
+                                }).await.unwrap();
+                                result
+                            } else if let Some((entered, resume)) = resolution_gate {
                                 tokio::time::timeout(Duration::from_secs(10), async {
                                     tokio::select! {
                                         result = &mut delivery => panic!("{case} bypassed the post-delivery gate: {result:?}"),
@@ -4002,6 +4075,12 @@ mod test_helpers {
                                     responders.lock().await.get_mut(&nonce).unwrap().publication = Some(replacement);
                                     resume.send(()).unwrap();
                                     tokio::time::timeout(Duration::from_secs(10), delivery).await.unwrap()
+                                } else if case == "postdelivery-registry-io" {
+                                    let fault = make_worker_record_unreadable(&client.id);
+                                    resume.send(()).unwrap();
+                                    let result = tokio::time::timeout(Duration::from_secs(10), delivery).await.unwrap();
+                                    drop(fault);
+                                    result
                                 } else if case == "postdelivery-map-remove" {
                                     let mut pending = responders.lock().await;
                                     resume.send(()).unwrap();
@@ -4037,7 +4116,10 @@ mod test_helpers {
                                 }).await.unwrap();
                                 result
                             };
-                            if matches!(case, "postdelivery-registry-revoke" | "postdelivery-publication-replaced" | "postdelivery-map-remove") {
+                            if case == "postdelivery-registry-io" {
+                                assert!(matches!(result, Err(AcpError::ElicitationCallback(ElicitationCallbackError::Failed))), "{case}: {result:?}");
+                                assert_parked().await;
+                            } else if matches!(case, "postdelivery-registry-revoke" | "postdelivery-publication-replaced" | "postdelivery-map-remove") {
                                 assert!(matches!(result, Err(AcpError::UnknownNonce)), "{case}: {result:?}");
                                 assert_eq!(responders.lock().await.contains_key(&nonce), case != "postdelivery-map-remove",
                                     "{case}: only explicit removal may consume the responder");
@@ -4047,8 +4129,7 @@ mod test_helpers {
                                 assert_eq!(reply["id"], "original-url");
                                 assert_eq!(reply["result"]["action"], "accept");
                             }
-                            assert!(futures_util::poll!(Box::pin(listener.accept())).is_pending(),
-                                "Original callback must deliver exactly once even when final resolution fails");
+                            assert_no_connection();
                             assert!(actual.establishment_projection().unwrap().applied().is_none());
                         }
                     }
