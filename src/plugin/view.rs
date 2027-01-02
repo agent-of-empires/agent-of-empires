@@ -23,6 +23,8 @@ pub struct PluginView {
     pub ui_contributions: Vec<UiContributionView>,
     pub granted: bool,
     pub needs_reapproval: bool,
+    /// Its version was withdrawn, so it does not load until it is updated.
+    pub withdrawn: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,6 +70,24 @@ pub struct PluginPageView {
     pub revision: Option<String>,
 }
 
+impl PluginRegistry {
+    /// What a plugin list shows: the loaded plugins, then the withdrawn ones.
+    pub fn listed(&self) -> Vec<PluginView> {
+        let withdrawn = self.withdrawn().iter().map(|p| PluginView {
+            // Its icon is not served, and an approval would not load it.
+            icon_asset_url: None,
+            needs_reapproval: false,
+            withdrawn: true,
+            ..p.view()
+        });
+        self.all()
+            .iter()
+            .map(LoadedPlugin::view)
+            .chain(withdrawn)
+            .collect()
+    }
+}
+
 pub fn page_url(plugin_id: &str, page_id: &str) -> String {
     format!("/api/plugins/{plugin_id}/pages/{page_id}")
 }
@@ -101,6 +121,7 @@ impl LoadedPlugin {
                 .collect(),
             granted: self.granted,
             needs_reapproval: self.needs_reapproval(),
+            withdrawn: false,
         }
     }
 

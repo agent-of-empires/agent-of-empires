@@ -21,6 +21,7 @@ export function PluginBadges({ plugin, update }: { plugin: PluginView; update: P
           needs approval
         </span>
       )}
+      {plugin.withdrawn && <span className={WARNING_PILL}>withdrawn</span>}
       {update?.needs_update && (
         <span className={ACCENT} data-testid={`plugin-update-available-${plugin.id}`}>
           update available

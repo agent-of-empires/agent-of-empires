@@ -139,6 +139,14 @@ fn bump(
             continue;
         };
         let repository = repository.to_owned();
+        // A withdrawn version still bounds what is new, or its older releases would be pinned.
+        let revoked: Vec<semver::Version> = entry
+            .get("revoked")
+            .and_then(|revoked| revoked.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|version| semver::Version::parse(version.as_str()?).ok())
+            .collect();
         let versions = entry
             .get_mut("versions")
             .and_then(|versions| versions.as_inline_table_mut())
@@ -147,6 +155,7 @@ fn bump(
         let newest = versions
             .iter()
             .filter_map(|(pinned, _)| semver::Version::parse(pinned).ok())
+            .chain(revoked)
             .max();
         let missing = match published_releases(&repository) {
             Ok(releases) => releases_to_pin(releases, newest.as_ref(), exclude),

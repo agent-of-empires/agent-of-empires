@@ -324,6 +324,7 @@ dependencies = [
  "nix 0.32.0",
  "notify",
  "oauth2",
+ "p256",
  "parking_lot 0.13.0",
  "percent-encoding",
  "pulldown-cmark",

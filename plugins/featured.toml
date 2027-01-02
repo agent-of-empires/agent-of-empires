@@ -1,6 +1,9 @@
 # Curated / featured plugin index (issue #2364).
 #
-# This file is compiled into the aoe binary. Each entry attests an exact plugin
+# This file is compiled into the aoe binary, and each change on `main` is also
+# signed and published to builds already in use (docs/development/releases.md),
+# which take new and revoked versions of the plugins they know from it. Each
+# entry attests an exact plugin
 # source tree: install and update refuse unless the plugin's fetched source slug
 # matches, and a featured entry is the only thing that lets a community install
 # claim a reserved (`aoe.*` / `agent-of-empires.*`) namespace.
@@ -16,8 +19,12 @@
 # pass and each tag hashes to its pin again (docs/development/releases.md).
 # Every other change to this file, a pin added by hand included, follows
 # MAINTAINERS.md: a code-owner approval, or @Seluj78's `self-merge` lane, which
-# is open to this file. A pin removed here, or in a pin PR that was closed, is
-# not proposed again.
+# is open to this file.
+#
+# A pin is permanent: its hash never changes, and withdrawing it means moving the
+# version from `versions` to `revoked`, for good. The plugin then stops loading at
+# that version, and ships its fix under a new one. CI checks this. A release in a
+# pin PR that was closed is not proposed again.
 #
 # Each entry lists one or more pinned releases as `version -> tree_hash`. An
 # install whose fetched manifest version is listed and whose source tree hashes
@@ -41,7 +48,8 @@
 #
 #   [plugins."agent-of-empires.example"]
 #   source = "gh:agent-of-empires/example"
-#   versions = { "1.0" = "sha256:<hex>", "1.1" = "sha256:<hex>" }
+#   versions = { "1.0.0" = "sha256:<hex>", "1.1.0" = "sha256:<hex>" }
+#   revoked = ["0.9.0"]  # optional; withdrawn versions
 #   suggestions = true  # optional; see below
 #   provides_agents = ["example"]  # optional; see below
 #

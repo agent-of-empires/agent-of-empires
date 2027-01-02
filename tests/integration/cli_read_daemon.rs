@@ -91,6 +91,73 @@ impl Drop for Fixture {
     }
 }
 
+#[tokio::test]
+#[parallel]
+async fn an_approved_page_launches_from_its_selected_noncanonical_directory() {
+    use agent_of_empires::daemon::PluginPageTerminalBody;
+    use std::os::unix::fs::PermissionsExt;
+
+    if !Command::new("tmux")
+        .arg("-V")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        agent_of_empires::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let fixture = Fixture::new();
+    let source = fixture.home.path().join("source");
+    std::fs::create_dir_all(source.join("bin")).unwrap();
+    let ran = fixture.home.path().join("view-started");
+    let script = source.join("bin/view");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf '%s' \"$1\" > \"$2\"\nexec sleep 600\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        source.join("aoe-plugin.toml"),
+        format!(
+            "id = \"acme.board\"\nname = \"Board\"\nversion = \"1.0.0\"\napi_version = {api_version}\n\
+             capabilities = [\"process.spawn\"]\n[[ui]]\nslot = \"page\"\nid = \"board\"\n\
+             title = \"Board\"\nentry = \"board.html\"\nterminal = [\"bin/view\", \"selected directory\", {ran:?}]\n",
+            api_version = aoe_plugin_api::API_VERSION,
+        ),
+    )
+    .unwrap();
+    let installed = fixture.run(&["plugin", "install", source.to_str().unwrap(), "--yes"]);
+    assert!(installed.status.success(), "{installed:?}");
+    let canonical = fixture.app.join("plugins/acme.board");
+    let selected = fixture.app.join("plugins/board's checkout");
+    std::fs::rename(&canonical, &selected).unwrap();
+    assert!(!canonical.exists());
+
+    let client =
+        agent_of_empires::daemon::local_unix_client(fixture.app.join("daemon/api.sock")).unwrap();
+    client
+        .open_plugin_page_terminal(
+            "acme.board",
+            "board",
+            &PluginPageTerminalBody {
+                size: None,
+                restart: false,
+                only_if_running: false,
+                link: None,
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while std::fs::read_to_string(&ran).ok().as_deref() != Some("selected directory") {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the approved noncanonical page must execute its program");
+    assert_eq!(std::fs::read_to_string(ran).unwrap(), "selected directory");
+}
+
 fn plugin_catalog_entry(
     plugin: &str,
     id: &str,

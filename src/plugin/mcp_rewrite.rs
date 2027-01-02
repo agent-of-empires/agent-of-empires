@@ -242,11 +242,10 @@ impl McpRewriter for PluginMcpRewriter {
         Box::pin(async move {
             let registry = crate::plugin::registry();
             if ctx.sandboxed() {
-                if let Some(plugin) = registry.paused_sandbox_rewriter() {
+                if let Some((plugin, cause)) = registry.paused_sandbox_rewriter() {
                     return Err(RewriteError {
                         plugin: plugin.to_owned(),
-                        cause: "sandbox MCP filtering is paused until the plugin is updated or approved again"
-                            .into(),
+                        cause: cause.into(),
                     });
                 }
             }
@@ -552,6 +551,7 @@ command = "agy-next"
             "adapter lock",
             "edited file",
             "edited file, pin lost",
+            "pin lost",
         ] {
             std::fs::write(bin.join("filter"), "approved").unwrap();
             crate::session::test_support::install_agent_plugin(ID, manifest);
@@ -568,12 +568,15 @@ command = "agy-next"
                             [("agy".into(), "sha256:stale".into())].into()
                     }
                     // Its reserved id then keeps it out of the registry.
-                    "edited file, pin lost" => plugin.dev = false,
+                    "edited file, pin lost" | "pin lost" => plugin.dev = false,
                     _ => {}
                 }
             })
             .unwrap();
-            crate::plugin::reload_registry();
+            let registry = crate::plugin::reload_registry();
+            let (_, fix) = registry.paused_sandbox_rewriter().unwrap();
+            let approval_resumes = !paused_by.ends_with("pin lost");
+            assert_eq!(fix.contains("approved again"), approval_resumes, "{fix}");
             assert!(rewrite(&sandbox).await.servers.is_empty(), "{paused_by}");
             assert_eq!(rewrite(&host).await.servers, vec![stdio("before")]);
         }

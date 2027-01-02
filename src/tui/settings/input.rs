@@ -389,7 +389,8 @@ impl SettingsView {
         // Space stages enable/disable into this view's config so it saves
         // through Ctrl-s like any other row, unless the manager is itself
         // capturing input (consent popup, discovery search).
-        if key.code == KeyCode::Char(' ') && !self.plugin_manager.captures_input() {
+        let withdrawn = self.plugin_manager.selected().is_some_and(|p| p.withdrawn);
+        if key.code == KeyCode::Char(' ') && !self.plugin_manager.captures_input() && !withdrawn {
             if let Some(p) = self.plugin_manager.selected() {
                 let id = p.id.clone();
                 let enabled = !p.enabled;
@@ -1196,6 +1197,32 @@ mod tests {
         assert!(view.open_plugin.is_none());
         press(&mut view, KeyCode::Enter);
         assert!(view.open_plugin.is_none() && view.plugin_manager.captures_input());
+        press(&mut view, KeyCode::Esc);
+
+        // Something else reloads the registry: the pane of a plugin it disabled closes, its
+        // row follows, and the unsaved toggle of another row stays.
+        view.plugin_manager.select_plugin("acme.radar");
+        press(&mut view, KeyCode::Char(' '));
+        view.show_plugin("acme.desks");
+        crate::session::config::update_config(|config| {
+            config.plugins.get_mut("acme.desks").unwrap().enabled = false;
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+        assert!(view.tick_status());
+        assert!(view.open_plugin.is_none());
+        for (id, enabled) in [
+            ("acme.desks", false),
+            ("acme.radar", false),
+            ("acme.bare", true),
+        ] {
+            view.plugin_manager.select_plugin(id);
+            assert_eq!(
+                view.plugin_manager.selected().unwrap().enabled,
+                enabled,
+                "{id}"
+            );
+        }
     }
 
     mod mouse_routing {
