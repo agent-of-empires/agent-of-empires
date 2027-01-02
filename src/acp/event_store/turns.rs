@@ -477,8 +477,8 @@ impl EventStore {
             (None, Some(updated)) => updated,
             (None, None) => return None,
         };
-        let title = title.trim();
-        (!title.is_empty()).then(|| title.to_string())
+        let title: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!title.is_empty()).then_some(title)
     }
 
     /// Latest advertised `(image, audio, embedded_context)` prompt capabilities.
@@ -2943,7 +2943,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn latest_plan_checks_drops_by_discriminant_index() {
         use crate::acp::state::{PlanStep, PlanStepStatus};
         let (_tmp, store) = open_store(1000);

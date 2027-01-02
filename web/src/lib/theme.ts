@@ -130,6 +130,8 @@ function statusWordSurfaces(vars: Record<string, string>): Rgb[] {
   const border = parseColor(vars["--color-surface-700"]);
   const drawer = parseColor(vars["--color-surface-950"]);
   if (border && drawer) surfaces.push(mixColor(border, drawer, 0.3));
+  // The open sidebar row is surface-700 at 70% over surface-950.
+  if (border && drawer) surfaces.push(mixColor(drawer, border, 0.7));
   return surfaces;
 }
 

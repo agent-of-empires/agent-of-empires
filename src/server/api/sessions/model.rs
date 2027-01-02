@@ -365,8 +365,9 @@ pub(super) fn activity_title(s: &str) -> String {
 }
 
 pub(super) fn truncate_title(s: &str, max: usize) -> String {
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if s.chars().count() <= max {
-        return s.to_string();
+        return s;
     }
     let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
     out.push('…');
