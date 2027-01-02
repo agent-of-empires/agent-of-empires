@@ -4057,6 +4057,28 @@ impl AvailableTools {
         &self.available
     }
 
+    /// Names an implicit default may pick: an ACP-only identity is excluded when the
+    /// config and operator policy cannot launch it in Structured view.
+    pub fn implicit_default_list(&self, config: &crate::session::Config) -> Vec<String> {
+        let policy = crate::acp::agent_policy::AgentPolicy::load();
+        self.available
+            .iter()
+            .filter(|name| {
+                let acp_only = config
+                    .session
+                    .agent_acp_cmd
+                    .get(*name)
+                    .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(name, cmd).is_ok())
+                    && config.session.launch_command_for(name).trim().is_empty();
+                !acp_only
+                    || (config.acp.structured_view.is_offered()
+                        && crate::session::builder::structured::tool_acp_capable(name, config)
+                        && policy.allows(name))
+            })
+            .cloned()
+            .collect()
+    }
+
     pub fn into_list(self) -> Vec<String> {
         self.available
     }
@@ -4844,6 +4866,44 @@ pub(crate) mod tests {
         let names = cached.available_list();
         assert!(names.iter().any(|name| name == "worker-only"), "{names:?}");
         assert!(!names.iter().any(|name| name == "broken"), "{names:?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn implicit_defaults_skip_acp_only_names_when_acp_cannot_launch() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let session = crate::session::config::SessionConfig {
+            custom_agents: [("zz", "/bin/sh")]
+                .into_iter()
+                .map(|(name, cmd)| (name.to_owned(), cmd.to_owned()))
+                .collect(),
+            agent_acp_cmd: [("aa", "my-acp")]
+                .into_iter()
+                .map(|(name, cmd)| (name.to_owned(), cmd.to_owned()))
+                .collect(),
+            ..Default::default()
+        };
+        let cached =
+            AvailableTools::from_detected(HashSet::new(), false, None, false, Some(&session));
+        assert!(cached.available_list().iter().any(|name| name == "aa"));
+        let config = |structured_view| crate::session::Config {
+            session: session.clone(),
+            acp: crate::session::config::AcpConfig {
+                structured_view,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            cached.implicit_default_list(&config(crate::session::config::StructuredView::Off)),
+            ["zz"]
+        );
+        assert_eq!(
+            cached
+                .implicit_default_list(&config(crate::session::config::StructuredView::Structured)),
+            ["aa", "zz"]
+        );
     }
 
     #[test]

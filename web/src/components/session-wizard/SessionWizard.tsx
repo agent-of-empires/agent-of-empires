@@ -1350,6 +1350,13 @@ export function SessionWizard({
     // Without the profile settings, preserve the runtime the form showed so its displayed
     // permissions stay the ones the launch gets. Import and a manual view already send one.
     const preserveUnconfirmedView = !viewConfirmed && !edited.importAcpSessionId && !edited.structuredViewDirty;
+    // A Command override hides a missing adapter in the form, but the Daemon ignores it for a
+    // custom adapter, so name the displayed Structured view instead of letting it fall back.
+    const preserveMaskedAdapterView =
+      structured &&
+      edited.useStructuredView &&
+      selectedAgent?.acp_create_ready === false &&
+      !!edited.commandOverride.trim();
     // A plain form's First message goes only to a Structured session: a terminal agent's popup can swallow typed text.
     const d = showPrompt || (structured && edited.useStructuredView) ? edited : { ...edited, initialPrompt: "" };
     // A seeded default can leave the sandbox on while it is unavailable; the server would reject it.
@@ -1378,7 +1385,9 @@ export function SessionWizard({
       }),
       // A plain First message goes only to a worker; name the runtime so the Daemon cannot fall back to a pane.
       ...(plainWorkerPrompt ? { view: "structured" as const } : {}),
-      ...(preserveUnconfirmedView ? { view: predictedView as "structured" | "terminal" } : {}),
+      ...(preserveUnconfirmedView || preserveMaskedAdapterView
+        ? { view: predictedView as "structured" | "terminal" }
+        : {}),
       // Always named: the Daemon that takes the request may serve another Profile than the form shows.
       profile: d.profile || servedProfile,
       suggestion: prefill?.suggestion ?? restore?.suggestion,

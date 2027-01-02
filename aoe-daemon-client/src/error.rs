@@ -181,6 +181,8 @@ pub enum ApiErrorCode {
     AgentUnavailable,
     /// The configured default agent names no agent the Daemon can launch.
     DefaultAgentUnresolved,
+    /// A structured Session has no adapter for its Agent and no Terminal fallback.
+    AcpAdapterMissing,
     /// A sandbox image cancel named a pull that has ended; another pull of the image runs.
     PullReplaced,
     /// `sandbox.allow_image_pull` is off, so the Daemon won't pull a sandbox image for a client.
@@ -393,6 +395,7 @@ impl ApiErrorCode {
             Self::UnknownAgent => "unknown_agent",
             Self::AgentUnavailable => "agent_unavailable",
             Self::DefaultAgentUnresolved => "default_agent_unresolved",
+            Self::AcpAdapterMissing => "acp_adapter_missing",
             Self::PullReplaced => "pull_replaced",
             Self::PullDisabled => "pull_disabled",
             Self::ProviderPluginInactive => "provider_plugin_inactive",
@@ -573,6 +576,7 @@ impl ApiErrorCode {
             | Self::UnknownAgent
             | Self::AgentUnavailable
             | Self::DefaultAgentUnresolved
+            | Self::AcpAdapterMissing
             | Self::InvalidSnoozeDuration
             | Self::InvalidMcpToggleKey
             | Self::McpServerUnsupported
@@ -795,6 +799,7 @@ impl ApiErrorCode {
             b"unknown_agent" => Self::UnknownAgent,
             b"agent_unavailable" => Self::AgentUnavailable,
             b"default_agent_unresolved" => Self::DefaultAgentUnresolved,
+            b"acp_adapter_missing" => Self::AcpAdapterMissing,
             b"pull_replaced" => Self::PullReplaced,
             b"pull_disabled" => Self::PullDisabled,
             b"provider_plugin_inactive" => Self::ProviderPluginInactive,
@@ -1405,6 +1410,7 @@ mod tests {
             UnknownAgent,
             AgentUnavailable,
             DefaultAgentUnresolved,
+            AcpAdapterMissing,
             ProviderPluginInactive,
             ProviderCallUndeclared,
             ProviderRequestTooLarge,

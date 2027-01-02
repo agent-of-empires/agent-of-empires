@@ -6892,7 +6892,7 @@ async fn a_worker_only_tool_without_its_adapter_is_refused() {
     support::seed_instances_on_disk_for_test("test", Vec::new());
     let state = support::build_test_app_state(Vec::new());
     support::refresh_canonical_metadata_for_test(&state).await;
-    let (status, body) = post_create(
+    let (status, code, body) = post_create_raw(
         &state,
         serde_json::json!({
             "path": project.path(), "tool": "worker-only", "profile": "test", "cli": {},
@@ -6900,6 +6900,7 @@ async fn a_worker_only_tool_without_its_adapter_is_refused() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(code.as_deref(), Some("acp_adapter_missing"));
     assert_eq!(body["error"], "acp_adapter_missing", "{body}");
     let message = body["message"].as_str().unwrap_or_default();
     assert!(message.contains(&adapter), "{body}");

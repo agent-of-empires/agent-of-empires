@@ -1941,6 +1941,10 @@ async fn create_session_submits_an_omitted_views_prompt_into_the_structured_view
 #[tokio::test]
 #[serial_test::serial]
 async fn create_session_prompt_follows_the_terminal_fallback() {
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
     let _guard = crate::session::test_support::isolate_app_dir();
     let app_dir = crate::session::get_app_dir().unwrap();
     crate::session::purge_owners::initialize(&app_dir).unwrap();
@@ -2050,6 +2054,10 @@ async fn create_session_refuses_an_unknown_explicit_agent_before_storing_a_turn(
 #[tokio::test]
 #[serial_test::serial]
 async fn create_session_prompt_owner_follows_the_account_fallback() {
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
     let _guard = crate::session::test_support::isolate_app_dir();
     let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
     let app_dir = crate::session::get_app_dir().unwrap();

@@ -4,9 +4,10 @@ import type { WizardData } from "./wizardReducer";
 /** The create payload for the wizard state. Scratch omits every worktree field
  *  (the server rejects scratch plus a worktree branch); the server re-validates
  *  structured view capability. A plain create leaves `view` unset so the Daemon resolves the
- *  runtime from the Agent and its config; a prefill or fork that names a runtime sends one, and
- *  an active import always sends `structured`. `pullLatest`: the "Pull latest image first" box is
- *  offered and checked. */
+ *  runtime from the Agent and its config; a prefill or fork that names a runtime sends one, an
+ *  active import always sends `structured`, and Create without setup names the displayed
+ *  `structured` view so skipping its adapter hook cannot fall back to Terminal. `pullLatest`: the
+ *  "Pull latest image first" box is offered and checked. */
 export function buildCreateRequest(
   d: WizardData,
   acpCapable: boolean,
@@ -55,7 +56,9 @@ export function buildCreateRequest(
         ? structured
           ? "structured"
           : "terminal"
-        : undefined,
+        : skipOnCreate && structured
+          ? "structured"
+          : undefined,
     agent_model: structured && d.agentModel ? d.agentModel : undefined,
     agent_effort: structured && d.agentEffort ? d.agentEffort : undefined,
     scratch: d.scratch || undefined,

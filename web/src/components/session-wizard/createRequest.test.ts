@@ -136,5 +136,7 @@ describe("buildCreateRequest body", () => {
     expect(buildCreateRequest(activeImport, true).view).toBe("structured");
     const prefillTerminal = { ...base, structuredViewDirty: true, useStructuredView: false };
     expect(buildCreateRequest(prefillTerminal, true).view).toBe("terminal");
+    const skipSetup = { ...base, structuredViewDirty: false };
+    expect(buildCreateRequest(skipSetup, true, { skipOnCreate: true }).view).toBe("structured");
   });
 });

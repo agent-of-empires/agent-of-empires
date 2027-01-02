@@ -1,6 +1,7 @@
 //! Session creation: validation, hooks, idempotency, restart sync.
 
 use super::*;
+use crate::server::api::api_error_with_code_header;
 
 /// A failed on_create hook in the words the TUI and local owners have always seen. It keeps
 /// its cause, so the Web dashboard can still name a Repo hook; no `source`, so `{:#}` doesn't
@@ -2434,7 +2435,10 @@ pub(crate) async fn create_session_with(
             missing_structured_adapter(&body, validation_profile, &requested_tool).await
         {
             if miss.not_capable || !miss.has_terminal_command {
-                return api_error(StatusCode::BAD_REQUEST, "acp_adapter_missing", miss.message);
+                return api_error_with_code_header(
+                    crate::daemon::ApiErrorCode::AcpAdapterMissing,
+                    miss.message,
+                );
             }
             resolution_warnings.push(format!("{}; using terminal view", miss.message));
             body.view = Some(crate::session::View::Terminal);
@@ -2490,7 +2494,10 @@ pub(crate) async fn create_session_with(
             let falls_back =
                 !importing && miss.not_capable && !explicit_agent && miss.has_terminal_command;
             if !falls_back && !(importing && miss.not_capable) {
-                return api_error(StatusCode::BAD_REQUEST, "acp_adapter_missing", miss.message);
+                return api_error_with_code_header(
+                    crate::daemon::ApiErrorCode::AcpAdapterMissing,
+                    miss.message,
+                );
             }
         }
     }

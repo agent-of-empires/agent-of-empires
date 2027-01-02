@@ -2689,6 +2689,33 @@ describe("SessionWizard First message", () => {
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
     expect(payload()).toMatchObject({ tool: "own-pi", view: "structured", yolo_mode: false });
   });
+
+  it("preserves the displayed Structured view when a Command override hides a missing adapter", async () => {
+    const ownPi = agent("own-pi", {
+      kind: "custom",
+      always_yolo: true,
+      acp_always_yolo: false,
+      acp_create_ready: false,
+    });
+    vi.mocked(fetchProfileAgents).mockResolvedValue([ownPi]);
+    vi.mocked(fetchSettings).mockResolvedValue({ acp: { structured_view: "structured" } } as never);
+    renderWizard({ path: "/tmp/proj", tool: "own-pi" });
+    await waitFor(() => expect(screen.getByTestId("wizard-agent-row").textContent).toContain("own-pi"));
+    fireEvent.click(screen.getByTestId("wizard-agent-row"));
+    fireEvent.change(screen.getByLabelText("Command override"), { target: { value: "pi" } });
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("wizard-yolo-row").textContent).toContain("asks before running commands"),
+    );
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload()).toMatchObject({
+      tool: "own-pi",
+      command_override: "pi",
+      view: "structured",
+      yolo_mode: false,
+    });
+  });
 });
 
 describe("SessionWizard suggestion link", () => {

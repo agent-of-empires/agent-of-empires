@@ -2459,9 +2459,10 @@ fn canonical_tool(session: &crate::session::config::SessionConfig, tool: String)
 }
 
 /// The default agent for a client that only shows it: an unresolved name stays as configured.
-pub fn session_default_or_configured(session: &crate::session::config::SessionConfig) -> String {
-    let available = crate::tmux::AvailableTools::detect_with_custom_agents(session);
-    match resolve_session_default(session, available.available_list()) {
+pub fn session_default_or_configured(config: &crate::session::Config) -> String {
+    let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
+    let defaults = available.implicit_default_list(config);
+    match resolve_session_default(&config.session, &defaults) {
         Ok(tool) => tool,
         Err(DefaultToolError::Unresolved { name, .. }) => name,
         Err(DefaultToolError::NoneAvailable(_)) => String::new(),
@@ -2611,11 +2612,14 @@ mod tests {
         let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
         let mut mismatches = Vec::new();
         for (default, expected) in [("Claude", "claude"), ("nope", "nope")] {
-            let session = crate::session::config::SessionConfig {
-                default_tool: Some(default.into()),
+            let config = crate::session::Config {
+                session: crate::session::config::SessionConfig {
+                    default_tool: Some(default.into()),
+                    ..Default::default()
+                },
                 ..Default::default()
             };
-            let got = session_default_or_configured(&session);
+            let got = session_default_or_configured(&config);
             if got != expected {
                 mismatches.push(format!("{default}: got {got:?}, want {expected:?}"));
             }

@@ -632,7 +632,8 @@ pub async fn list_agents(
             agents.extend(missing);
         }
         // Marked as a create resolves it, and only when a client could select that row.
-        if let Ok(name) = crate::agents::resolve_session_default(&config.session, available) {
+        let defaults = tools.implicit_default_list(&config);
+        if let Ok(name) = crate::agents::resolve_session_default(&config.session, &defaults) {
             if let Some(agent) = agents.iter_mut().find(|agent| agent.name == name) {
                 agent.default =
                     agent.unavailable.is_none() && (agent.kind == "custom" || agent.installed);

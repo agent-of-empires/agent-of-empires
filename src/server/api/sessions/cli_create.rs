@@ -208,8 +208,9 @@ fn retired_agent_refusal(name: &str) -> anyhow::Error {
     )
 }
 
-/// Whether `name` is a configured exact identity: a custom agent with a
-/// command, a valid `[session.agent_acp_cmd]` adapter, or a detected base.
+/// Whether `name` is a configured exact launch identity: a custom agent with a
+/// command or a valid `[session.agent_acp_cmd]` adapter. Detection metadata
+/// alone does not shadow a built-in alias.
 fn configured_agent_name(config: &crate::session::Config, name: &str) -> bool {
     let named = |command: &String| !command.trim().is_empty();
     config.session.custom_agents.get(name).is_some_and(named)
@@ -218,7 +219,6 @@ fn configured_agent_name(config: &crate::session::Config, name: &str) -> bool {
             .agent_acp_cmd
             .get(name)
             .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(name, cmd).is_ok())
-        || config.session.agent_detect_as.get(name).is_some_and(named)
 }
 
 /// Whether the resolved config defines a custom tool under the retired name.
@@ -300,16 +300,14 @@ pub(crate) fn resolve_offer_tool(
         return Ok(resolved);
     }
     let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
+    let defaults = available.implicit_default_list(config);
     let resolved = match inherited_tool {
         Some(tool) => crate::agents::resolve_inherited_tool(
             &config.session,
             tool.to_owned(),
             available.available_list(),
         )?,
-        None => match crate::agents::resolve_session_default(
-            &config.session,
-            available.available_list(),
-        ) {
+        None => match crate::agents::resolve_session_default(&config.session, &defaults) {
             Ok(tool) => tool,
             Err(crate::agents::DefaultToolError::Unresolved { name, .. }) => name,
             Err(crate::agents::DefaultToolError::NoneAvailable(error)) => return Err(error),
@@ -653,26 +651,24 @@ fn resolve_host_creation(
         }
     } else {
         let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
+        let defaults = available.implicit_default_list(&config);
         body.tool = match inherited_tool {
             Some(tool) => crate::agents::resolve_inherited_tool(
                 &config.session,
                 tool,
                 available.available_list(),
             )?,
-            None => {
-                crate::agents::resolve_session_default(&config.session, available.available_list())
-                    .map_err(|error| match error {
-                        crate::agents::DefaultToolError::Unresolved {
-                            held: Some(held), ..
-                        } => anyhow::Error::new(DefaultAgentUnresolved(format!(
-                            "{held}{default_fix}"
-                        ))),
-                        crate::agents::DefaultToolError::Unresolved { name, held: None } => {
-                            unresolved_tool(&name, true)
-                        }
-                        crate::agents::DefaultToolError::NoneAvailable(error) => error,
-                    })?
-            }
+            None => crate::agents::resolve_session_default(&config.session, &defaults).map_err(
+                |error| match error {
+                    crate::agents::DefaultToolError::Unresolved {
+                        held: Some(held), ..
+                    } => anyhow::Error::new(DefaultAgentUnresolved(format!("{held}{default_fix}"))),
+                    crate::agents::DefaultToolError::Unresolved { name, held: None } => {
+                        unresolved_tool(&name, true)
+                    }
+                    crate::agents::DefaultToolError::NoneAvailable(error) => error,
+                },
+            )?,
         };
     }
     // Every selection path lands here with its canonical tool, so this one check
@@ -1086,6 +1082,39 @@ provider_versions = ["^18"]
         let (resolved, _) = resolve_host_creation(command_body, options, None, None, "default")
             .expect("exact ACP command resolves");
         assert_eq!(resolved.tool, "aoe-agent");
+    }
+
+    /// Detection metadata alone must not shadow a built-in alias on any tool path.
+    #[test]
+    #[serial_test::serial]
+    fn detection_metadata_does_not_shadow_a_builtin_alias() {
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        crate::session::update_config(|config| {
+            config
+                .session
+                .agent_detect_as
+                .insert("open-code".into(), "opencode".into());
+            config
+                .session
+                .custom_agents
+                .insert("opencode".into(), "/bin/true".into());
+        })
+        .unwrap();
+        let config =
+            crate::session::config::repo_config::resolve_config_with_repo("default", home.path())
+                .unwrap();
+        assert_eq!(
+            resolve_offer_tool("open-code", None, &config).unwrap(),
+            "opencode"
+        );
+        let body: CreateSessionBody = serde_json::from_value(serde_json::json!({
+            "path": home.path(), "tool": "open-code"
+        }))
+        .unwrap();
+        let (resolved, _) = resolve_host_creation(body, Default::default(), None, None, "default")
+            .expect("the alias resolves to its built-in");
+        assert_eq!(resolved.tool, "opencode");
     }
 
     /// An exact ACP-only tool name must not be matched as a substring of a built-in agent name.

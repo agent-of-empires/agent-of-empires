@@ -27,7 +27,7 @@ pub struct Preset {
 
 /// The new-Session defaults of `config`, with the plugin's own prompt.
 pub fn default_preset(config: &Config) -> Preset {
-    let agent = crate::agents::session_default_or_configured(&config.session);
+    let agent = crate::agents::session_default_or_configured(config);
     // Same rule as the web wizard, including the Agent's own default view; the spawn
     // fills model and effort from `acp_defaults`.
     // A suggestion starts from the dashboard, where `auto` means Structured view.
