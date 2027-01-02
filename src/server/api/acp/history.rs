@@ -183,10 +183,17 @@ impl IgnoreSourcePolicy {
         Self::sandboxed(&host_paths)
     }
 
+    /// A source inside another mount is skipped: that mount already covers
+    /// it, and the Session could replace it through that mount with a link
+    /// before it is opened here.
     fn sandboxed(host_paths: &[&std::path::Path]) -> Self {
-        Self::Sandboxed {
-            authorized_roots: host_paths
+        let outermost = host_paths.iter().filter(|path| {
+            !host_paths
                 .iter()
+                .any(|other| other != *path && path.starts_with(other))
+        });
+        Self::Sandboxed {
+            authorized_roots: outermost
                 .filter_map(|path| AuthorizedRoot::open(path))
                 .collect(),
         }
@@ -273,6 +280,8 @@ struct LocalGitConfig {
     excludes_file: ExcludesFile,
     ignore_case: bool,
     worktree_config: bool,
+    /// `extensions.objectFormat = sha256`, whose index holds 32-byte ids.
+    sha256: bool,
 }
 
 impl LocalGitConfig {
@@ -309,6 +318,9 @@ impl LocalGitConfig {
                 ("core", "ignorecase") => self.ignore_case = config_bool(val.as_deref()),
                 ("extensions", "worktreeconfig") => {
                     self.worktree_config = config_bool(val.as_deref());
+                }
+                ("extensions", "objectformat") => {
+                    self.sha256 = val.is_some_and(|v| v.eq_ignore_ascii_case("sha256"));
                 }
                 _ => {}
             }
@@ -469,6 +481,12 @@ impl SharedBudget {
         self.0.get().exhausted
     }
 
+    fn exhaust(&self) {
+        let mut budget = self.0.get();
+        budget.exhausted = true;
+        self.0.set(budget);
+    }
+
     #[cfg(test)]
     fn limited(rules: usize, bytes: usize) -> Self {
         Self(std::rc::Rc::new(std::cell::Cell::new(ListingBudget {
@@ -490,6 +508,8 @@ struct TrackedPaths {
 
 /// Mode of an index entry that records a submodule's commit.
 const GITLINK_MODE: u32 = 0o160000;
+/// Mode of a sparse index entry that stands for a whole directory.
+const SPARSE_DIR_MODE: u32 = 0o040000;
 
 /// `None` means an index exists but cannot be read, or holds more than the
 /// listing budget allows, so the caller lists without Git filtering rather
@@ -497,55 +517,110 @@ const GITLINK_MODE: u32 = 0o160000;
 fn load_tracked_paths(
     policy: &IgnoreSourcePolicy,
     index_path: &std::path::Path,
+    oid_len: usize,
     budget: &SharedBudget,
 ) -> Option<TrackedPaths> {
     let mut tracked = TrackedPaths::default();
     if let Err(e) = std::fs::symlink_metadata(index_path) {
         return (e.kind() == std::io::ErrorKind::NotFound).then_some(tracked);
     }
-    // libgit2 opens the index by path, so a sandboxed index is copied from
-    // the confined descriptor to a private file first.
-    let mut private_copy = None;
-    let index_file = match policy {
-        IgnoreSourcePolicy::Host => {
-            open_regular_file_nonblock(index_path)?;
-            index_path
-        }
-        IgnoreSourcePolicy::Sandboxed { .. } => {
-            use std::io::Write;
-            let bytes = policy.read_authorized_bytes(index_path, MAX_INDEX_BYTES)?;
-            let mut tmp = tempfile::NamedTempFile::new().ok()?;
-            tmp.write_all(&bytes).ok()?;
-            private_copy.insert(tmp).path()
-        }
-    };
-    let index = git2::Index::open(index_file).ok()?;
-    for entry in index.iter() {
-        let Ok(path_str) = std::str::from_utf8(&entry.path) else {
-            continue;
+    let bytes = policy.read_authorized_bytes(index_path, MAX_INDEX_BYTES)?;
+    let mut insert = |mode: u32, raw: &[u8]| -> Option<()> {
+        let Ok(path_str) = std::str::from_utf8(raw) else {
+            return Some(());
         };
-        let path = PathBuf::from(path_str);
+        let path = PathBuf::from(path_str.trim_end_matches('/'));
         let mut parent = path.parent();
         while let Some(dir) = parent {
             if dir.as_os_str().is_empty() || tracked.dirs.contains(dir) {
                 break;
             }
-            if !budget.charge(0, dir.as_os_str().len()) {
-                return None;
-            }
-            tracked.dirs.insert(dir.to_path_buf());
+            budget
+                .charge(0, dir.as_os_str().len())
+                .then(|| tracked.dirs.insert(dir.to_path_buf()))?;
             parent = dir.parent();
         }
-        if !budget.charge(0, path_str.len()) {
-            return None;
+        budget.charge(0, path_str.len()).then_some(())?;
+        match mode & 0o170000 {
+            GITLINK_MODE => tracked.submodules.insert(path),
+            SPARSE_DIR_MODE => tracked.dirs.insert(path),
+            _ => tracked.files.insert(path),
+        };
+        Some(())
+    };
+    for_each_index_entry(&bytes, oid_len, &mut insert)?;
+    Some(tracked)
+}
+
+/// Calls `entry` with the mode and path of each entry of a version 2, 3 or
+/// 4 index, reading the bytes directly so that nothing beyond one path is
+/// held unless `entry` keeps it. `None` for a malformed index, or when
+/// `entry` declines.
+fn for_each_index_entry(
+    bytes: &[u8],
+    oid_len: usize,
+    entry: &mut impl FnMut(u32, &[u8]) -> Option<()>,
+) -> Option<()> {
+    let word = |at: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    };
+    if bytes.get(..4)? != b"DIRC" {
+        return None;
+    }
+    let version = word(4)?;
+    let count = usize::try_from(word(8)?).ok()?;
+    // Stat data, object id and flags, then at least one byte of path data.
+    let fixed = 40 + oid_len + 2;
+    if !(2..=4).contains(&version) || count > (bytes.len() - 12) / (fixed + 1) {
+        return None;
+    }
+    let mut at = 12;
+    let mut path = Vec::new();
+    for _ in 0..count {
+        let mode = word(at + 24)?;
+        let flags = u16::from_be_bytes(bytes.get(at + fixed - 2..at + fixed)?.try_into().ok()?);
+        let mut cursor = at + fixed;
+        if flags & 0x4000 != 0 {
+            if version < 3 {
+                return None;
+            }
+            cursor += 2;
         }
-        if entry.mode == GITLINK_MODE {
-            tracked.submodules.insert(path);
+        if version == 4 {
+            // The path repeats the previous one minus a varint-counted tail.
+            let (strip, used) = read_index_varint(bytes.get(cursor..)?)?;
+            path.truncate(path.len().checked_sub(strip)?);
+            cursor += used;
         } else {
-            tracked.files.insert(path);
+            path.clear();
+        }
+        let name = bytes.get(cursor..)?;
+        let len = name.iter().position(|&b| b == 0)?;
+        path.extend_from_slice(&name[..len]);
+        cursor += len + 1;
+        if version < 4 {
+            // 1 to 8 NULs pad the entry to a multiple of 8 bytes.
+            cursor = at + ((cursor - 1 - at + 8) & !7);
+        }
+        entry(mode, &path)?;
+        at = cursor;
+    }
+    Some(())
+}
+
+/// Git's offset varint: 7 bits per byte, each continuation adding one.
+fn read_index_varint(bytes: &[u8]) -> Option<(usize, usize)> {
+    let mut value: usize = 0;
+    for (i, &byte) in bytes.iter().enumerate().take(10) {
+        if i > 0 {
+            value = value.checked_add(1)?.checked_mul(128)?;
+        }
+        value |= usize::from(byte & 0x7f);
+        if byte & 0x80 == 0 {
+            return Some((value, i + 1));
         }
     }
-    Some(tracked)
+    None
 }
 
 struct IgnoreRule {
@@ -578,9 +653,21 @@ const POSIX_CLASSES: &[&str] = &[
     "upper", "xdigit",
 ];
 
-/// Translates a gitignore glob with Git's wildmatch rules. `None` means Git
-/// can never match it (an unclosed `[` or an unknown `[:class:]`).
-fn glob_to_regex(pattern: &str, ignore_case: bool) -> Option<regex::Regex> {
+/// A gitignore glob translated for matching.
+enum Glob {
+    Regex(regex::Regex),
+    /// Git can never match it (an unclosed `[` or an unknown `[:class:]`).
+    Never,
+    /// Its regex would pass `MAX_RULE_REGEX_BYTES`.
+    TooBig,
+}
+
+/// Bounds one rule's compiled regex. The listing budget charges an estimate
+/// of the compiled size up front; this catches a pattern it underestimates.
+const MAX_RULE_REGEX_BYTES: usize = 1024 * 1024;
+
+/// Translates a gitignore glob with Git's wildmatch rules.
+fn glob_to_regex(pattern: &str, ignore_case: bool) -> Glob {
     let chars: Vec<char> = pattern.chars().collect();
     let n = chars.len();
     let mut re = String::with_capacity(n * 2 + 2);
@@ -616,7 +703,9 @@ fn glob_to_regex(pattern: &str, ignore_case: bool) -> Option<regex::Regex> {
             }
             '?' => re.push_str("[^/]"),
             '[' => {
-                let (class, close) = bracket_to_regex(&chars, i)?;
+                let Some((class, close)) = bracket_to_regex(&chars, i) else {
+                    return Glob::Never;
+                };
                 re.push_str(&class);
                 i = close;
             }
@@ -625,10 +714,15 @@ fn glob_to_regex(pattern: &str, ignore_case: bool) -> Option<regex::Regex> {
         i += 1;
     }
     re.push('$');
-    regex::RegexBuilder::new(&re)
+    match regex::RegexBuilder::new(&re)
         .case_insensitive(ignore_case)
+        .size_limit(MAX_RULE_REGEX_BYTES)
         .build()
-        .ok()
+    {
+        Ok(regex) => Glob::Regex(regex),
+        Err(regex::Error::CompiledTooBig(_)) => Glob::TooBig,
+        Err(_) => Glob::Never,
+    }
 }
 
 /// Translates the bracket expression opening at `start`, returning the regex
@@ -730,16 +824,28 @@ fn parse_ignore_rules(contents: &str, ignore_case: bool, budget: &SharedBudget) 
         if pat.is_empty() {
             continue;
         }
-        if !budget.charge(1, pat.len()) {
+        // A wildcard or class compiles to a UTF-8 class of about 1 KiB;
+        // literals stay small, even case-folded.
+        let wildcards = pat
+            .bytes()
+            .filter(|b| matches!(b, b'*' | b'?' | b'['))
+            .count();
+        if !budget.charge(1, pat.len() * 64 + wildcards * 2048) {
             return Vec::new();
         }
-        if let Some(regex) = glob_to_regex(pat, ignore_case) {
-            rules.push(IgnoreRule {
+        match glob_to_regex(pat, ignore_case) {
+            Glob::Regex(regex) => rules.push(IgnoreRule {
                 regex,
                 negated,
                 dir_only,
                 anchored,
-            });
+            }),
+            Glob::Never => {}
+            // Dropping it could hide what a negation shows, so no rules at all.
+            Glob::TooBig => {
+                budget.exhaust();
+                return Vec::new();
+            }
         }
     }
     rules
@@ -849,7 +955,8 @@ impl<'a> GitIgnore<'a> {
             global_rules.extend(parse_ignore_rules(&contents, ignore_case, budget));
         }
 
-        let tracked = load_tracked_paths(policy, &layout.git_dir.join("index"), budget)?;
+        let oid_len = if local_config.sha256 { 32 } else { 20 };
+        let tracked = load_tracked_paths(policy, &layout.git_dir.join("index"), oid_len, budget)?;
 
         let mut gi = Self {
             workdir: layout.workdir,
@@ -2091,12 +2198,12 @@ mod tests {
         };
         // Four rules: three in the root `.gitignore`, one in `sub/.gitignore`,
         // which is only read part way through the walk.
-        assert_eq!(limited(4, 1024), Some((filtered.clone(), false)));
-        assert_eq!(limited(3, 1024), None);
-        // 35 pattern bytes plus 28 of tracked paths (`generated` and
-        // `generated/schema.rs`).
-        assert_eq!(limited(4, 63), Some((filtered, false)));
-        assert_eq!(limited(4, 62), None);
+        assert_eq!(limited(4, 1 << 20), Some((filtered.clone(), false)));
+        assert_eq!(limited(3, 1 << 20), None);
+        // 4,288 bytes for the rules (64 a character, 2 KiB a wildcard) and 28
+        // of tracked paths (`generated` and `generated/schema.rs`).
+        assert_eq!(limited(4, 4316), Some((filtered, false)));
+        assert_eq!(limited(4, 4315), None);
 
         // Each parent directory's bytes count, so a deep path cannot grow them
         // quadratically.
@@ -2123,8 +2230,29 @@ mod tests {
             })
             .unwrap();
         index.write().unwrap();
-        assert!(load_tracked_paths(&IgnoreSourcePolicy::Host, &index_path, &budget).is_none());
+        assert!(load_tracked_paths(&IgnoreSourcePolicy::Host, &index_path, 20, &budget).is_none());
         assert!(budget.exhausted());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mount_source_inside_another_mount_is_not_a_root() {
+        let host = tempfile::tempdir().unwrap();
+        let outer = host.path().join("outer");
+        let inner = outer.join("inner");
+        write_files(&inner, &[("rules", "inner\n")]);
+        write_files(host.path(), &[("outside/rules", "outside\n")]);
+        // The Session swaps the inner source for a link through the outer mount.
+        std::fs::rename(&inner, outer.join("moved")).unwrap();
+        std::os::unix::fs::symlink(host.path().join("outside"), &inner).unwrap();
+        let policy = IgnoreSourcePolicy::sandboxed(&[outer.as_path(), inner.as_path()]);
+        assert_eq!(policy.read_authorized_file(&inner.join("rules")), None);
+        assert_eq!(
+            policy
+                .read_authorized_file(&outer.join("moved/rules"))
+                .as_deref(),
+            Some("inner\n")
+        );
     }
 
     #[cfg(unix)]
@@ -2217,8 +2345,12 @@ mod tests {
             ("[[:a]", false, ":", true),
             ("[[:a]", false, "b", false),
         ];
+        let compiled = |pattern: &str, ignore_case| match glob_to_regex(pattern, ignore_case) {
+            Glob::Regex(regex) => Some(regex),
+            Glob::Never | Glob::TooBig => None,
+        };
         for (pattern, ignore_case, path, matches) in cases {
-            let hit = glob_to_regex(pattern, ignore_case).is_some_and(|re| re.is_match(path));
+            let hit = compiled(pattern, ignore_case).is_some_and(|re| re.is_match(path));
             assert_eq!(hit, matches, "{pattern} against {path}");
         }
         let config = LocalGitConfig::parse("[core]\n\tignorecase = true\n");
@@ -2227,8 +2359,83 @@ mod tests {
         // Each `[:` reuses the `]` found for the one before it. Searching
         // again from every one would take minutes here.
         let pattern = format!("[{}x]", "[:".repeat(100_000));
-        let class = glob_to_regex(&pattern, false).unwrap();
+        let class = compiled(&pattern, false).unwrap();
         assert!(class.is_match(":") && !class.is_match("y"));
+
+        // A rule whose regex would be too big ends Git filtering rather than
+        // being dropped, and the budget charges compiled size, not text.
+        let huge = "?".repeat(10_000);
+        assert!(matches!(glob_to_regex(&huge, false), Glob::TooBig));
+        let budget = SharedBudget::default();
+        assert!(parse_ignore_rules(&format!("*.log\n{huge}\n"), false, &budget).is_empty());
+        assert!(budget.exhausted());
+        let budget = SharedBudget::limited(100, 1024 * 1024);
+        let many = format!("{}\n", "?".repeat(100)).repeat(100);
+        assert!(parse_ignore_rules(&many, false, &budget).is_empty());
+        assert!(budget.exhausted(), "100 rules of 100 wildcards pass 1 MiB");
+    }
+
+    fn index_entries(index_path: &std::path::Path) -> Vec<(u32, String)> {
+        let bytes = std::fs::read(index_path).unwrap();
+        let mut seen = Vec::new();
+        for_each_index_entry(&bytes, 20, &mut |mode, path| {
+            seen.push((mode, String::from_utf8(path.to_vec()).unwrap()));
+            Some(())
+        })
+        .unwrap();
+        seen
+    }
+
+    #[test]
+    fn the_index_reader_matches_libgit2_for_every_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let index_path = dir.path().join("index");
+        let mut index = git2::Index::open(&index_path).unwrap();
+        let id = git2::Oid::from_str("0123456789abcdef0123456789abcdef01234567").unwrap();
+        let paths = [
+            ("a.rs", 0o100644),
+            ("src/deep/name_that_is_longer.rs", 0o100755),
+            ("src/deep/name_that_is_longest.rs", 0o120000),
+            ("vendor/lib", GITLINK_MODE),
+        ];
+        for (path, mode) in paths {
+            let path = path.as_bytes().to_vec();
+            index
+                .add(&git2::IndexEntry {
+                    ctime: git2::IndexTime::new(0, 0),
+                    mtime: git2::IndexTime::new(0, 0),
+                    dev: 0,
+                    ino: 0,
+                    mode,
+                    uid: 0,
+                    gid: 0,
+                    file_size: 0,
+                    id,
+                    flags: path.len() as u16,
+                    flags_extended: 0,
+                    path,
+                })
+                .unwrap();
+        }
+        for version in [2, 3, 4] {
+            index.set_version(version).unwrap();
+            index.write().unwrap();
+            let expected: Vec<_> = git2::Index::open(&index_path)
+                .unwrap()
+                .iter()
+                .map(|entry| (entry.mode, String::from_utf8(entry.path).unwrap()))
+                .collect();
+            assert_eq!(expected.len(), paths.len());
+            assert_eq!(index_entries(&index_path), expected, "version {version}");
+        }
+
+        // A header that claims more entries than the file can hold is refused
+        // before anything is read.
+        let mut forged = b"DIRC".to_vec();
+        forged.extend_from_slice(&2u32.to_be_bytes());
+        forged.extend_from_slice(&u32::MAX.to_be_bytes());
+        forged.extend_from_slice(&[0; 128]);
+        assert!(for_each_index_entry(&forged, 20, &mut |_, _| Some(())).is_none());
     }
 
     #[tokio::test]
