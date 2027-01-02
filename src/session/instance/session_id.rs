@@ -30,23 +30,10 @@ pub(super) fn session_selector(
     words: &[String],
 ) -> Option<String> {
     let strategy = agent.session_support.as_ref()?.resume;
-    // The word after a value option is its value, whatever it looks like.
-    let value_options = agent.managed_argv_table().value_options;
-    let mut is_value = false;
-    let options: Vec<&String> = words
-        .iter()
-        .skip(1)
-        .filter(|word| {
-            if std::mem::take(&mut is_value) {
-                return false;
-            }
-            is_value = value_options.contains(&word.as_str());
-            true
-        })
-        .collect();
+    let options = agent.option_words(words);
     let flag_present = |flag: &str| {
-        options.iter().any(|word| {
-            word.as_str() == flag
+        options.clone().any(|(word, _)| {
+            word == flag
                 || word
                     .strip_prefix(flag)
                     .is_some_and(|rest| rest.starts_with('='))
@@ -1722,19 +1709,40 @@ mod tests {
 
     #[test]
     fn an_option_value_is_not_read_as_a_session_selector() {
-        let claude = crate::agents::native_definition("claude").unwrap();
-        for (args, selector) in [
-            ("--system-prompt --continue", None),
-            ("--append-system-prompt --resume", None),
-            ("--system-prompt '--agent' --continue", Some("--continue")),
-            ("--system-prompt x --continue", Some("--continue")),
-            ("--system-prompt=x --resume y", Some("--resume")),
+        for (tool, args, selector) in [
+            ("claude", "--system-prompt --continue", None),
+            ("claude", "--append-system-prompt --resume", None),
+            ("claude", "--name --continue", None),
+            ("claude", "--setting-sources --continue", None),
+            (
+                "claude",
+                "--system-prompt '--agent' --continue",
+                Some("--continue"),
+            ),
+            ("claude", "--system-prompt x --continue", Some("--continue")),
+            ("claude", "--system-prompt=x --resume y", Some("--resume")),
+            ("omp", "--provider --resume", None),
+            ("omp", "--hook --resume", None),
+            ("omp", "--hook x --resume y", Some("--resume")),
         ] {
-            let words = shell_words::split(&format!("claude {args}")).unwrap();
+            let agent = crate::agents::native_definition(tool).unwrap();
+            let words = shell_words::split(&format!("{tool} {args}")).unwrap();
             assert_eq!(
-                super::session_selector(claude, &words).as_deref(),
+                super::session_selector(agent, &words).as_deref(),
                 selector,
-                "{args}"
+                "{tool} {args}"
+            );
+        }
+        for (tool, args) in [
+            ("claude", "--name title"),
+            ("omp", "--provider example"),
+            ("omp", "--hook example"),
+        ] {
+            let agent = crate::agents::native_definition(tool).unwrap();
+            let words = shell_words::split(args).unwrap();
+            assert!(
+                super::super::execution::validate_managed_arguments(agent, &words).is_err(),
+                "{tool} {args} must remain unmanaged"
             );
         }
     }
@@ -1745,11 +1753,17 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let _registry = crate::plugin::install_test_registry(vec![crate::plugin::LoadedPlugin {
             manifest: toml::from_str(
-                "id = \"aoe.zeta\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 75\n\
+                "id = \"aoe.zeta\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 76\n\
                  [[agent_integrations]]\ntool = \"zeta\"\ncommand = \"zeta\"\n\
+                 [agent_integrations.launch]\ninstruction_flag = \"--context {}\"\n\
+                 model_flag = \"-m\"\nsession_name_flag = \"--name\"\n\
+                 oneshot_flag = \"run\"\noneshot_flag_takes_prompt = true\n\
                  [agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--pick\"\n\
                  [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
-                 host = \"pane_scoped\"\nsandbox = \"unsupported\"\n",
+                 host = \"pane_scoped\"\nsandbox = \"unsupported\"\n\
+                 [agent_integrations.launch.startup_turns]\noptional_value_options = [\"--mode\"]\n\
+                 [agent_integrations.launch.managed_argv]\nvalue_options = [\"--system-prompt\"]\n\
+                 hook_disabling_unless = [{ option = \"--mode\", contains = \"project\" }]\n",
             )
             .unwrap(),
             enabled: true,
@@ -1767,13 +1781,150 @@ mod tests {
         )
         .unwrap();
         for (args, selector) in [
+            ("--mode --pick id", Some("--pick")),
+            ("--pick", Some("--pick")),
+            ("--mode= --pick id", Some("--pick")),
+            ("--mode '' --pick id", Some("--pick")),
             ("--system-prompt --pick", None),
             ("--system-prompt x --pick y", Some("--pick")),
+            ("--context --pick", None),
+            ("--context --name --pick external", Some("--pick")),
+            ("run --pick", None),
+            ("run --name --pick external", Some("--pick")),
+            ("--mode run --pick external", Some("--pick")),
+            ("--mode=run --pick external", Some("--pick")),
+            ("--mode '' run --pick external", None),
         ] {
             let words = shell_words::split(&format!("zeta {args}")).unwrap();
             let found = declared.with_definition(|agent| super::session_selector(agent, &words));
             assert_eq!(found.unwrap().as_deref(), selector, "{args}");
         }
+        declared
+            .with_definition(|agent| {
+                let args = shell_words::split("--mode run").unwrap();
+                assert!(super::super::execution::validate_managed_arguments(agent, &args).is_err());
+
+                let mut agent = agent.clone();
+                agent.managed_argv = Some(crate::agents::ManagedArgv {
+                    // Prefer the later selector so the result shows whether it was scanned.
+                    selector_flags: &["--bare", "--pick"],
+                    ..agent.managed_argv.unwrap()
+                });
+                for args in ["--pick run --bare", "--pick --bare", "--pick '' --bare"] {
+                    let words = shell_words::split(&format!("zeta {args}")).unwrap();
+                    assert_eq!(
+                        super::session_selector(&agent, &words).as_deref(),
+                        Some("--bare"),
+                        "{args}"
+                    );
+                }
+
+                agent.managed_argv = Some(crate::agents::ManagedArgv {
+                    switches: &["--mode"],
+                    ..agent
+                        .managed_argv
+                        .unwrap_or(crate::agents::GENERIC_MANAGED_ARGV)
+                });
+                let words = shell_words::split("zeta --mode run --pick external").unwrap();
+                assert_eq!(super::session_selector(&agent, &words), None);
+
+                agent.managed_argv = Some(crate::agents::ManagedArgv {
+                    value_options: &["--system-prompt", "--mode"],
+                    switches: &[],
+                    ..agent.managed_argv.unwrap()
+                });
+                let words = shell_words::split("zeta --mode --pick id").unwrap();
+                assert_eq!(super::session_selector(&agent, &words), None);
+
+                agent.session_support.as_mut().unwrap().resume =
+                    crate::agents::ResumeStrategy::FlagPair {
+                        existing: "--pick",
+                        new_session: "--new",
+                    };
+                for flag in ["--pick", "--new"] {
+                    let words = shell_words::split(&format!("zeta {flag} run --bare")).unwrap();
+                    assert_eq!(
+                        super::session_selector(&agent, &words).as_deref(),
+                        Some("--bare"),
+                        "{flag} must consume the conversation name"
+                    );
+                }
+
+                agent.oneshot_flag = Some("--draft");
+                for (template, args, selector) in [
+                    (
+                        "--format markdown {}",
+                        "markdown --pick external",
+                        Some("--pick"),
+                    ),
+                    (
+                        "--format=markdown {}",
+                        "--format=markdown --pick external",
+                        Some("--pick"),
+                    ),
+                    ("--context={}", "--context --pick external", Some("--pick")),
+                    (
+                        "--context={}",
+                        "--context=--name --pick external",
+                        Some("--pick"),
+                    ),
+                    (
+                        "--config developer_instructions={}",
+                        "--config --pick",
+                        None,
+                    ),
+                    (
+                        "--config developer_instructions={}",
+                        "--config --name --pick external",
+                        Some("--pick"),
+                    ),
+                    ("--quiet --context {}", "--quiet --context --pick", None),
+                    (
+                        "--quiet --context={}",
+                        "--quiet --pick external",
+                        Some("--pick"),
+                    ),
+                ] {
+                    agent.instruction_flag = Some(template);
+                    let words = shell_words::split(&format!("zeta {args}")).unwrap();
+                    assert_eq!(
+                        super::session_selector(&agent, &words).as_deref(),
+                        selector,
+                        "{template}: {args}"
+                    );
+                }
+                agent.oneshot_flag_takes_prompt = false;
+                let words = shell_words::split("zeta --draft --pick external").unwrap();
+                assert_eq!(
+                    super::session_selector(&agent, &words).as_deref(),
+                    Some("--pick")
+                );
+
+                agent.instruction_flag = Some("--context {}");
+                agent.oneshot_flag_takes_prompt = true;
+                agent.managed_argv = Some(crate::agents::ManagedArgv {
+                    value_options: &["--system-prompt"],
+                    switches: &["-m", "--name", "--context", "--draft"],
+                    ..agent
+                        .managed_argv
+                        .unwrap_or(crate::agents::GENERIC_MANAGED_ARGV)
+                });
+                agent.startup_turns = Some(crate::agents::StartupTurns {
+                    value_options: &["--context"],
+                    optional_value_options: &[],
+                    switches: &[],
+                });
+                for switch in ["-m", "--name", "--context", "--draft"] {
+                    let words =
+                        shell_words::split(&format!("zeta {switch} --pick external")).unwrap();
+                    assert_eq!(
+                        super::session_selector(&agent, &words).as_deref(),
+                        Some("--pick"),
+                        "{switch} must stay a switch"
+                    );
+                }
+            })
+            .unwrap();
     }
 
     /// A command's own session selector skips AoE injection, and conflicts with AoE state.

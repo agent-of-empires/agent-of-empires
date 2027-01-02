@@ -19,36 +19,27 @@ pub(super) fn hook_publisher_allowed(agent: &crate::agents::AgentDef, words: &[S
                 .strip_prefix(flag)
                 .is_some_and(|rest| rest.starts_with('='))
     };
-    if words
-        .iter()
-        .any(|word| argv.hook_disabling.iter().any(|flag| given(word, flag)))
+    let options = agent.option_words(words);
+    if options
+        .clone()
+        .any(|(word, _)| argv.hook_disabling.iter().any(|flag| given(word, flag)))
     {
         return false;
     }
     argv.hook_disabling_unless.iter().all(|&(option, member)| {
         // The last occurrence wins; a missing value disables hooks.
-        let mut value: Option<Option<&str>> = None;
-        let mut index = 0;
-        while index < words.len() {
-            let word = words[index].as_str();
-            if word == option {
-                value = Some(
-                    words
-                        .get(index + 1)
-                        .map(String::as_str)
-                        .filter(|value| !value.starts_with('-')),
-                );
-                index += 2;
-                continue;
-            }
-            if let Some(inline) = word
-                .strip_prefix(option)
-                .and_then(|rest| rest.strip_prefix('='))
-            {
-                value = Some(Some(inline));
-            }
-            index += 1;
-        }
+        let value = options
+            .clone()
+            .filter_map(|(word, operand)| {
+                if word == option {
+                    Some(operand.filter(|value| !value.starts_with('-')))
+                } else {
+                    word.strip_prefix(option)
+                        .and_then(|rest| rest.strip_prefix('='))
+                        .map(Some)
+                }
+            })
+            .last();
         match value {
             None => true,
             Some(Some(value)) => value.split(',').any(|entry| entry.trim() == member),
@@ -2026,5 +2017,129 @@ mod tests {
             std::fs::canonicalize(&mounted).unwrap(),
             std::fs::canonicalize(inst.sandbox_capture_store_path().unwrap()).unwrap()
         );
+    }
+
+    #[test]
+    fn an_option_value_is_not_read_as_a_hook_disabling_flag() {
+        let mut claude = crate::agents::native_definition("claude").unwrap().clone();
+        claude.instruction_flag = Some("--context {}");
+        claude.model_flag = Some("-m");
+        claude.oneshot_flag = Some("run");
+        claude.oneshot_flag_takes_prompt = true;
+        claude.session_support.as_mut().unwrap().resume =
+            crate::agents::ResumeStrategy::Flag("--pick");
+        claude.startup_turns = Some(crate::agents::StartupTurns {
+            value_options: &[],
+            optional_value_options: &["--mode"],
+            switches: &[],
+        });
+        claude.managed_argv = Some(crate::agents::ManagedArgv {
+            value_options: &["--system-prompt", "--model"],
+            switches: &["-m"],
+            hook_disabling_unless: &[("--setting-sources", "user"), ("--mode", "project")],
+            ..claude
+                .managed_argv
+                .unwrap_or(crate::agents::GENERIC_MANAGED_ARGV)
+        });
+        for (args, allowed) in [
+            ("--pick run --bare", false),
+            ("--mode --bare --mode project", false),
+            ("--pick --bare", false),
+            ("--pick '' --bare", false),
+            ("--pick", true),
+            ("--continue run --bare", true),
+            ("--mode project", true),
+            ("--mode=project", true),
+            ("--mode= --bare --mode project", false),
+            ("--mode '' --bare --mode project", false),
+            ("--mode", false),
+            ("--mode=", false),
+            ("--mode ''", false),
+            ("--system-prompt --bare", true),
+            ("--context --bare", true),
+            ("--context --setting-sources project", true),
+            ("--context x --bare", false),
+            ("run --bare", true),
+            ("--mode run --bare", false),
+            ("--mode --bare", false),
+            ("-m --bare", false),
+            ("-m --setting-sources project", false),
+            ("--name --safe-mode", true),
+            ("--system-prompt --setting-sources project", true),
+            ("--model --setting-sources=project", true),
+            ("--system-prompt x --bare", false),
+            ("--setting-sources project", false),
+        ] {
+            let words = shell_words::split(&format!("claude {args}")).unwrap();
+            assert_eq!(
+                super::hook_publisher_allowed(&claude, &words),
+                allowed,
+                "{args}"
+            );
+        }
+        claude.managed_argv = Some(crate::agents::ManagedArgv {
+            value_options: &["--system-prompt", "--model", "--mode"],
+            ..claude.managed_argv.unwrap()
+        });
+        let words = shell_words::split("claude --mode --bare --mode project").unwrap();
+        assert!(super::hook_publisher_allowed(&claude, &words));
+
+        claude.managed_argv = Some(crate::agents::ManagedArgv {
+            value_options: &["--system-prompt", "--model"],
+            switches: &["-m", "--mode"],
+            ..claude.managed_argv.unwrap()
+        });
+        let words = shell_words::split("claude --mode run --bare --mode project").unwrap();
+        assert!(!super::hook_publisher_allowed(&claude, &words));
+        let words = shell_words::split("claude --mode run --bare --mode=project").unwrap();
+        assert!(super::hook_publisher_allowed(&claude, &words));
+
+        for (template, args) in [
+            ("--format=markdown {}", "--format=markdown --bare"),
+            ("--format markdown {}", "markdown --bare"),
+        ] {
+            claude.instruction_flag = Some(template);
+            let words = shell_words::split(&format!("claude {args}")).unwrap();
+            assert!(!super::hook_publisher_allowed(&claude, &words), "{args}");
+        }
+    }
+
+    #[test]
+    fn declared_startup_switch_preserves_following_hook_flag() {
+        let mut claude = crate::agents::native_definition("claude").unwrap().clone();
+        claude.startup_turns = Some(crate::agents::StartupTurns {
+            value_options: &[],
+            optional_value_options: &[],
+            switches: &["--mode"],
+        });
+        let argv = crate::agents::ManagedArgv {
+            hook_disabling_unless: &[("--mode", "project")],
+            ..claude.managed_argv.unwrap()
+        };
+        let cases = [
+            ("--mode project", false, true),
+            ("--mode --bare --mode=project", false, true),
+            ("--mode=project", true, true),
+            ("--verbose", true, true),
+        ];
+        for (value_options, managed) in [(argv.value_options, false), (&["--mode"][..], true)] {
+            claude.managed_argv = Some(crate::agents::ManagedArgv {
+                value_options,
+                ..argv
+            });
+            for (args, switch_allowed, value_allowed) in cases {
+                let words = shell_words::split(&format!("claude {args}")).unwrap();
+                let expected = if managed {
+                    value_allowed
+                } else {
+                    switch_allowed
+                };
+                assert_eq!(
+                    super::hook_publisher_allowed(&claude, &words),
+                    expected,
+                    "{args}, managed value: {managed}"
+                );
+            }
+        }
     }
 }

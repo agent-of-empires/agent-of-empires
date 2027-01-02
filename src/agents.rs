@@ -1251,6 +1251,80 @@ impl AgentDef<'_> {
         self.managed_argv.unwrap_or(GENERIC_MANAGED_ARGV)
     }
 
+    /// Whether the scanner consumes `next` as a value, independent of managed admission.
+    fn takes_value(&self, option: &str, next: Option<&str>) -> bool {
+        let argv = self.managed_argv_table();
+        if argv.value_options.contains(&option) {
+            return true;
+        }
+        if argv.switches.contains(&option) {
+            return false;
+        }
+        let has_operand = next.is_some_and(|value| !value.starts_with('-') && !value.is_empty());
+        if let Some(turns) = self.startup_turns {
+            if turns.value_options.contains(&option) {
+                return true;
+            }
+            if turns.optional_value_options.contains(&option) {
+                return has_operand;
+            }
+            if turns.switches.contains(&option) {
+                return false;
+            }
+        }
+        let resume_operand = self
+            .session_support
+            .is_some_and(|support| match support.resume {
+                ResumeStrategy::Flag(flag) => option == flag,
+                ResumeStrategy::FlagPair {
+                    existing,
+                    new_session,
+                } => option == existing || option == new_session,
+                ResumeStrategy::Subcommand(_) => false,
+            });
+        if resume_operand {
+            return has_operand;
+        }
+        argv.hook_disabling_unless
+            .iter()
+            .any(|(name, _)| *name == option)
+            || [self.model_flag, self.session_name_flag].contains(&Some(option))
+            || (self.oneshot_flag_takes_prompt && self.oneshot_flag == Some(option))
+            || self.instruction_value_option() == Some(option)
+    }
+
+    /// The unbound option immediately before the instruction value, if it is separate.
+    fn instruction_value_option(&self) -> Option<&str> {
+        let (before, _) = self.instruction_flag?.split_once("{}")?;
+        let (head, argument) = before.rsplit_once(' ')?;
+        if argument.starts_with('-') {
+            return None;
+        }
+        head.rsplit(' ').next().filter(|option| {
+            option.starts_with('-') && !matches!(*option, "-" | "--") && !option.contains('=')
+        })
+    }
+
+    /// Each non-value word of a command (program first), with its consumed separate value.
+    pub(crate) fn option_words<'w>(
+        &'w self,
+        words: &'w [String],
+    ) -> impl Iterator<Item = (&'w str, Option<&'w str>)> + Clone {
+        let mut is_value = false;
+        words
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(move |(index, word)| {
+                if std::mem::take(&mut is_value) {
+                    return None;
+                }
+                let next = words.get(index + 1).map(String::as_str);
+                is_value = self.takes_value(word, next);
+                Some((word.as_str(), next.filter(|_| is_value)))
+            })
+    }
+
     /// The backend whose argv rules managed validation applies.
     pub fn argv_grammar(&self) -> Option<SessionCaptureBackend> {
         self.argv_grammar.or_else(|| {
