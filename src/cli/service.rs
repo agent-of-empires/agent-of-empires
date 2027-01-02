@@ -366,6 +366,9 @@ fn install_with_reserved(
     let earlier_supervised = existing_record
         .as_ref()
         .is_some_and(|record| record.supervised);
+    // Resolve the launch mode before the reservation so a Web-disabled
+    // configuration writes a definition the Daemon can actually start.
+    let core_only = login_service_core_only()?;
     let definition = ServiceDefinition {
         namespace,
         profile: profile.to_string(),
@@ -380,6 +383,7 @@ fn install_with_reserved(
         } else {
             true
         },
+        core_only,
     };
     backend.check_job_origin(&name, &unit_path, args.adopt)?;
     let earlier_supervised = existing_record
@@ -708,6 +712,11 @@ fn ensure_install_profile(app_dir: &Path, profile: &str) -> Result<()> {
     );
 }
 
+fn login_service_core_only() -> Result<bool> {
+    let config = crate::session::config::Config::load()?;
+    Ok(crate::cli::serve::web_disabled(&config))
+}
+
 /// Whether a managed login service is installed for this build namespace.
 /// Clients must not start an unmanaged Daemon while the service manager owns
 /// the lifecycle.
@@ -718,6 +727,32 @@ pub(crate) fn service_installed() -> Result<bool> {
         read_record(&paths.record_path(), &*backend, paths.namespace)?
             .is_some_and(|record| record.supervised),
     )
+}
+
+/// A Daemon that a service manager started records that supervision, so a
+/// staged install does not let a Client start an unmanaged Daemon.
+pub(crate) fn bind_running_supervision() {
+    if let Err(error) = bind_running_supervision_with(crate::process::own_service_name().as_deref())
+    {
+        tracing::warn!(target: "service", %error, "could not record service supervision");
+    }
+}
+
+fn bind_running_supervision_with(own_service: Option<&str>) -> Result<()> {
+    let Some(own_service) = own_service else {
+        return Ok(());
+    };
+    let paths = ServicePaths::from_env()?;
+    let backend = backend()?;
+    let record_path = paths.record_path();
+    let Some(mut record) = read_record(&record_path, &*backend, paths.namespace)? else {
+        return Ok(());
+    };
+    if record.supervised || record.name != own_service {
+        return Ok(());
+    }
+    record.supervised = true;
+    write_record(&record_path, &record)
 }
 
 fn read_record(
@@ -892,10 +927,11 @@ mod tests {
 
         fn render(&self, definition: &ServiceDefinition) -> String {
             format!(
-                "{}\nprofile={}\nbin={}\n",
+                "{}\nprofile={}\nbin={}\ncore_only={}\n",
                 self.marker,
                 definition.profile,
-                definition.binary.display()
+                definition.binary.display(),
+                definition.core_only
             )
         }
 
@@ -1561,5 +1597,64 @@ mod tests {
         assert!(backend.loads.borrow().is_empty());
         assert!(!paths.record_path().exists());
         assert!(!paths.home.join("fake-units").exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn staged_install_binds_manager_start_to_supervision() {
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let backend = backend().unwrap();
+        let namespace = BuildNamespace::current();
+        let name = backend.name(namespace, "main", true);
+        let record = ServiceRecord {
+            schema: RECORD_SCHEMA,
+            platform: backend.platform_name().to_string(),
+            namespace: namespace.as_str().to_string(),
+            profile: "main".to_string(),
+            is_default_profile: true,
+            name: name.clone(),
+            unit_path: home.path().join("unit"),
+            binary: home.path().join("aoe"),
+            supervised: false,
+        };
+        write_record(&app_dir.join(RECORD_FILE), &record).unwrap();
+        assert!(!service_installed().unwrap());
+        bind_running_supervision_with(Some(&name)).unwrap();
+        assert!(service_installed().unwrap());
+        let client = tokio::spawn(crate::cli::serve::ensure_local_daemon(Some(""), true));
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(31)).await;
+        tokio::task::yield_now().await;
+        let error = client.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("login service is installed"), "{error}");
+    }
+
+    #[cfg(feature = "web")]
+    #[test]
+    #[serial_test::serial]
+    fn web_disabled_install_writes_a_core_only_definition() {
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        crate::session::update_config(|config| {
+            config.plugins.entry("aoe.web".into()).or_default().enabled = false;
+        })
+        .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, _) = setup(temp.path());
+        let backend = FakeBackend::new();
+        install_with(
+            &backend,
+            &paths,
+            "main",
+            "main",
+            &install_args(),
+            DaemonStatus::Absent,
+        )
+        .unwrap();
+        let unit = paths.home.join("fake-units/fake-release-default.unit");
+        let contents = std::fs::read_to_string(unit).unwrap();
+        assert!(contents.contains("core_only=true"), "{contents}");
     }
 }

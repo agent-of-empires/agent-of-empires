@@ -4685,3 +4685,17 @@ fn daemon_start_recovers_from_stale_self_pid_across_handoff_and_v044_recovery() 
         h.run_cli_ok(&["serve", "--stop"]);
     }
 }
+
+#[test]
+#[parallel]
+fn malformed_service_record_keeps_attach_working_and_refuses_a_new_daemon() {
+    let mut h = TuiTestHarness::new_in_tmp("malformed_service_record");
+    h.stop_daemon_on_drop();
+    h.start_daemon();
+    let app = app_dir_in(h.home_path());
+    std::fs::write(app.join("service.json"), "{not json").unwrap();
+    h.run_cli_ok(&["--no-autostart", "profile", "list"]);
+    h.run_cli_ok(&["serve", "--stop"]);
+    let error = h.run_cli_exit(2, &["--no-autostart", "profile", "list"]);
+    assert!(error.contains("unreadable or malformed"), "{error}");
+}
