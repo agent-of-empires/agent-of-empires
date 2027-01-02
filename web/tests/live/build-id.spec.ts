@@ -1,78 +1,70 @@
-import { currentWebBuildId } from "../../src/lib/webBuildId";
+import type { ReplacedBinaryStatus, ServerAbout, UpdateStatus } from "../../src/lib/api";
 import { test, expect, bootDashboard } from "../helpers/liveTest";
 
-type WatchCommit = { buildId: string; dashboardVersion: string | null };
-
-test("served dashboard matches the daemon's web build without a stale-dashboard banner", async ({ page, serve }) => {
-  await page.addInitScript(() => {
-    type Hook = { memoizedState: unknown; next: Hook | null };
-    type Fiber = {
-      child: Fiber | null;
-      sibling: Fiber | null;
-      return: Fiber | null;
-      memoizedState: Hook | null;
-      memoizedProps: {
-        about?: { refresh?: () => unknown; replaced?: unknown; dashboardVersion?: string | null };
-      } | null;
-    };
-    function findWatch(fiber: Fiber | null): WatchCommit | undefined {
-      for (; fiber; fiber = fiber.sibling) {
-        const watch = fiber.memoizedProps?.about;
-        if (typeof watch?.refresh === "function" && watch.dashboardVersion !== undefined) {
-          for (let owner = fiber.return; owner; owner = owner.return) {
-            for (let hook = owner.memoizedState; hook; hook = hook.next) {
-              const callback = hook.memoizedState;
-              if (!Array.isArray(callback) || callback[0] !== watch.refresh) continue;
-              // useAboutWatch's useMemo immediately after refresh derives replaced from [about]. Its
-              // committed dependency is the watch's actual answer, not the shell's bootstrap answer.
-              const memo = hook.next?.memoizedState;
-              if (!Array.isArray(memo) || memo[0] !== watch.replaced) continue;
-              const buildId = memo[1]?.[0]?.web_build_id;
-              if (typeof buildId === "string") return { buildId, dashboardVersion: watch.dashboardVersion };
-            }
-          }
-        }
-        const child = findWatch(fiber.child);
-        if (child) return child;
-      }
-      return undefined;
-    }
-
-    const probe = window as Window & { __aboutWatchCommit?: WatchCommit };
-    // Matching About data produces no banner to await. Observe its React commit without touching fetch or the app.
-    Object.assign(probe, {
-      __REACT_DEVTOOLS_GLOBAL_HOOK__: {
-        supportsFiber: true,
-        renderers: new Map(),
-        inject: () => 1,
-        onCommitFiberRoot: (_id: number, root: { current: Fiber }) => {
-          probe.__aboutWatchCommit = findWatch(root.current);
-        },
-        onCommitFiberUnmount: () => {},
-        onScheduleFiberRoot: () => {},
-      },
-    });
+test("served dashboard matches the daemon's web build and warns when stale", async ({ page, serve }) => {
+  const { origin } = new URL(serve.baseUrl);
+  const aboutUrl = `${origin}/api/about`;
+  const releaseUpdate: UpdateStatus = {
+    update_check_mode: "notify",
+    current_version: "1.0.0",
+    latest_version: "2.0.0",
+    update_available: true,
+    release_url: null,
+    error: null,
+    dismissed_version: null,
+  };
+  await page.route(`${origin}/api/system/update-status`, (route) => route.fulfill({ json: releaseUpdate }));
+  const scriptsServed = new Set<string>();
+  page.on("response", (res) => {
+    if (res.ok() && res.request().resourceType() === "script") scriptsServed.add(res.url());
   });
-
-  await bootDashboard(page, serve);
-  const entries = await page.locator('script[type="module"][src]').evaluateAll((scripts) =>
-    scripts.flatMap((script) => {
-      const url = URL.parse((script as HTMLScriptElement).src);
-      if (url?.origin !== location.origin) return [];
-      const match = /^\/assets\/(index-[A-Za-z0-9_-]+\.js)$/.exec(url.pathname);
-      return match ? [match[1]] : [];
-    }),
-  );
-  expect(entries, "hashed dashboard module entries").toHaveLength(1);
-  const parsedBuildId = await page.evaluate(currentWebBuildId, undefined);
-  expect(parsedBuildId, "dashboard parser must recognize the served entry").toBe(entries[0]);
-
+  const [aboutResponse] = await Promise.all([
+    page.waitForResponse((res) => res.url() === aboutUrl && res.request().method() === "GET" && res.ok()),
+    bootDashboard(page, serve),
+  ]);
+  const about: ServerAbout = await aboutResponse.json();
   await expect(page.getByRole("button", { name: "Go to dashboard" })).toBeVisible();
-  const commit = await page.waitForFunction(
-    () => (window as Window & { __aboutWatchCommit?: WatchCommit }).__aboutWatchCommit,
-    undefined,
-    { timeout: 15_000 },
-  );
-  expect(await commit.jsonValue()).toEqual({ buildId: entries[0], dashboardVersion: null });
-  await expect(page.getByRole("status", { name: "Dashboard update available", exact: true })).toHaveCount(0);
+  const scripts = await page
+    .locator('script[type="module"][src]')
+    .evaluateAll((nodes) => nodes.map((node) => (node as HTMLScriptElement).src));
+  const entries = scripts
+    .map((src) => new URL(src))
+    .filter((url) => url.origin === origin && /^\/assets\/index-[A-Za-z0-9_-]+\.js$/.test(url.pathname));
+  expect(entries, "hashed dashboard module entries").toHaveLength(1);
+  const entry = entries[0]!;
+  entry.hash = ""; // A URL fragment is not sent in the module's HTTP request.
+  expect(scriptsServed, "the entry module was served to the browser").toContain(entry.href);
+  const buildId = entry.pathname.slice("/assets/".length);
+  expect(about.web_build_id, "live About must identify the served entry").toBe(buildId);
+
+  const replaced: ReplacedBinaryStatus = {
+    report_id: 1,
+    app_version: about.version,
+    build_version: about.version,
+    schema_version: 2,
+    daemon_build_version: about.version,
+    daemon_schema_version: 1,
+    can_restart: false,
+    restarting: false,
+    restart_failure: null,
+  };
+  const refreshAbout = () => page.evaluate(() => window.dispatchEvent(new Event("vite:preloadError")));
+  let override: ServerAbout | null = { ...about, replaced_binary: replaced };
+  await page.route(aboutUrl, (route) => (override ? route.fulfill({ json: override }) : route.continue()));
+
+  const replacedBanner = page.getByRole("status", { name: "Out of date: the aoe binary was replaced", exact: true });
+  const releaseBanner = page.getByRole("status", { name: `Update available: v${releaseUpdate.latest_version}` });
+  const dashboardBanner = page.getByRole("status", { name: "Dashboard update available", exact: true });
+  await refreshAbout();
+  await expect(replacedBanner).toBeVisible();
+  override = null;
+  await refreshAbout();
+  // The lower-priority release notice proves the real matching About cleared the
+  // replaced marker without a dashboard warning or another banner masking it.
+  await expect(releaseBanner).toBeVisible();
+
+  override = { ...about, web_build_id: `index-stale-check-${buildId}` };
+  await refreshAbout();
+  await expect(dashboardBanner).toBeVisible();
+  await expect(dashboardBanner).toContainText(`Dashboard updated to v${about.version}.`);
 });
