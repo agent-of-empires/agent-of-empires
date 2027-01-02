@@ -11253,6 +11253,18 @@ async fn creation_progress_http_preserves_web_access_and_hides_unix_owner_entrie
     Ok(())
 }
 
+#[test]
+fn activity_title_is_one_line_of_at_most_eighty_characters() {
+    assert_eq!(
+        super::model::activity_title("Run\n  cargo test\tnow"),
+        "Run cargo test now"
+    );
+    let long = format!("a\nb {}", "x".repeat(100));
+    let title = super::model::activity_title(&long);
+    assert!(!title.contains('\n'));
+    assert_eq!(title.chars().count(), 80);
+}
+
 #[tokio::test]
 async fn list_sessions_projects_the_latest_tool_activity() {
     use crate::acp::event_sender::EventMetadata;

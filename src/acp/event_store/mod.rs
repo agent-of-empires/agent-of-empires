@@ -522,9 +522,13 @@ impl EventStore {
             .context("limit the recycled ACP WAL size")?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_acp_events_session_discriminant_created_at
-             ON acp_events(session_id, discriminant, created_at)",
+             ON acp_events(session_id, discriminant, created_at);
+             CREATE INDEX IF NOT EXISTS idx_acp_events_titled_tool_updates
+             ON acp_events(session_id, seq)
+             WHERE discriminant = 'ToolCallUpdated'
+               AND json_extract(event_json, '$.ToolCallUpdated.title') IS NOT NULL",
         )
-        .context("create background-agent probe index")?;
+        .context("create background-agent probe and titled tool update indexes")?;
         identity::install(&mut conn)?;
         transcript_grouping::ensure_schema(&conn)?;
         if max_events_per_session != 0 {

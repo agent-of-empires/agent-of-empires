@@ -261,13 +261,15 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
     css.insert("--color-accent-700".into(), hex(mix(secondary, BLACK, 0.3)));
 
     // Body text sits on surface-900, -850, the modal surface-800, the code-block
-    // surface-950 and the startup error banner's tint.
+    // surface-950, the startup error banner's tint and the open sidebar row's fill.
+    let row_open = composite(theme.border, deeper, 0.7);
     let text_surfaces = [
         bg,
         elevated_1,
         elevated_2,
         deeper,
         composite(theme.error, bg, 0.1),
+        row_open,
     ];
     // Secondary stops short of the best primary the background allows, so a mid-tone
     // background cannot push both roles to the same pole colour.
@@ -318,7 +320,7 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
     css.insert("--color-status-starting".into(), hex(starting));
     css.insert("--color-status-stopped".into(), hex(stopped));
     let backdrops = group_header_backdrops(deeper, elevated_2);
-    let [row_wait_hover, row_open] = session_row_surfaces(waiting, deeper, theme.border);
+    let [row_wait_hover, _] = session_row_surfaces(waiting, deeper, theme.border);
     for (role, hue, row_fills, count_tint) in [
         ("error", theme.error, &[row_open][..], Some(10)),
         ("warning", theme.waiting, &[][..], None),
@@ -974,6 +976,7 @@ mod tests {
                     "{name}: {fg} on {label} is {ratio:.2}, below body-text AA"
                 );
             }
+            let open_row = composite(var("--color-surface-700"), var("--color-surface-950"), 0.7);
             for (fg, floor) in [
                 ("--color-text-primary", READING_TEXT_CONTRAST_RATIO),
                 ("--color-text-secondary", READING_TEXT_CONTRAST_RATIO),
@@ -986,6 +989,7 @@ mod tests {
                     (var("--color-surface-800"), "surface-800"),
                     (var("--color-surface-950"), "surface-950"),
                     (tint, "bg-status-error/10"),
+                    (open_row, "surface-700/70 over surface-950"),
                 ] {
                     let ratio = contrast_ratio(var(fg), surface);
                     assert!(
@@ -995,11 +999,10 @@ mod tests {
                 }
             }
             // A row's activity line is secondary prose under the open row's fill (`sessionRowChrome.ts`).
-            let open_row = composite(var("--color-surface-700"), var("--color-surface-950"), 0.7);
             let activity = contrast_ratio(var("--color-text-secondary"), open_row);
             assert!(
-                activity >= TEXT_CONTRAST_RATIO,
-                "{name}: --color-text-secondary on surface-700/70 over surface-950 is {activity:.2}, below body-text AA"
+                activity >= READING_TEXT_CONTRAST_RATIO,
+                "{name}: --color-text-secondary on surface-700/70 over surface-950 is {activity:.2}, below secondary prose AAA"
             );
             let canvas = var("--color-surface-900");
             let (primary, secondary) = (

@@ -414,10 +414,17 @@ impl EventStore {
                 .flatten()
                 .and_then(|(seq, title)| title.map(|title| (seq, title)))
         };
+        // A certified Clear keeps the retained prefix up to `clear_after_seq`; legacy
+        // Clears and agent switches cut at their own seq.
         let reset_seq = snapshot
             .query_row(
                 &format!(
-                    "SELECT COALESCE(MAX(seq), 0) FROM {table}
+                    "SELECT COALESCE(MAX(CASE
+                         WHEN discriminant = 'SessionCleared'
+                              AND json_extract(qualification_json, '$.clear_after_seq') IS NOT NULL
+                         THEN CAST(json_extract(qualification_json, '$.clear_after_seq') AS INTEGER)
+                         ELSE seq
+                     END), 0) FROM {table}
                      WHERE session_id = ?1 AND discriminant IN ('SessionCleared', 'AgentSwitched')"
                 ),
                 params![session_id],
@@ -2808,6 +2815,67 @@ mod tests {
         assert_eq!(store.latest_activity("s").as_deref(), Some("cargo test"));
         record_from(&store, "s", 7, [Event::SessionCleared]);
         assert!(store.latest_activity("s").is_none());
+    }
+
+    #[test]
+    fn latest_activity_uses_a_certified_clear_cut_but_not_a_legacy_clear() {
+        use crate::acp::event_sender::EventMetadata;
+        use crate::acp::state::{Event, NativeEventOrigin, ToolCall};
+        let start = Event::ToolCallStarted {
+            tool_call: ToolCall {
+                id: "t1".into(),
+                name: "Read".into(),
+                kind: "read".into(),
+                args_preview: String::new(),
+                prompt: None,
+                started_at: Timestamp::now(),
+                parent_tool_call_id: None,
+                memory_recall: None,
+                tool_presentation: None,
+                diffs: Vec::new(),
+            },
+        };
+        let update = Event::ToolCallUpdated {
+            tool_call_id: "t1".into(),
+            title: Some("Reading package.json".into()),
+            args_preview: None,
+            prompt: None,
+            started_at: None,
+            diffs: None,
+            parent_tool_call_id: None,
+            tool_presentation: None,
+        };
+        let origin = NativeEventOrigin {
+            context: serde_json::from_value(serde_json::to_value([31u8; 32]).unwrap()).unwrap(),
+            generation: 1,
+            attempt_id: serde_json::from_value(serde_json::json!(uuid::Uuid::new_v4())).unwrap(),
+            producer: uuid::Uuid::new_v4(),
+            owner: None,
+        };
+        let (_tmp, store) = open_store(0);
+        for (session, metadata, expected) in [
+            (
+                "certified",
+                EventMetadata {
+                    native_origin: Some(origin),
+                    clear_after_seq: Some(1),
+                    ..EventMetadata::history()
+                },
+                Some("Reading package.json"),
+            ),
+            ("legacy", EventMetadata::history(), None),
+        ] {
+            record_from(&store, session, 2, [start.clone()]);
+            record_from(&store, session, 3, [update.clone()]);
+            store
+                .record(session, 4, &Event::SessionCleared, &metadata)
+                .unwrap();
+            assert_eq!(
+                store.latest_activity(session).as_deref(),
+                expected,
+                "{session}"
+            );
+        }
     }
 
     #[test]

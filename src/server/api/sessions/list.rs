@@ -1,6 +1,6 @@
 //! Listing, recent projects, and workspace ordering endpoints.
 
-use super::model::truncate_title;
+use super::model::activity_title;
 use super::*;
 
 /// A structured session's pending approvals that can still be settled. A pending nonce only
@@ -131,7 +131,7 @@ pub(crate) async fn project_sessions(
             let activity = if inst.is_structured() {
                 approval_activity
                     .or_else(|| state.acp_event_store.latest_activity(&inst.id))
-                    .map(|title| truncate_title(&title, 80))
+                    .map(|title| activity_title(&title))
             } else {
                 None
             };

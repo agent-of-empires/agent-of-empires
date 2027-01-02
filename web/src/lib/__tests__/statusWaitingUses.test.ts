@@ -37,6 +37,6 @@ it("keeps the waiting colour to the uses that show what needs you", () => {
     "lib/session.ts": 3,
     "lib/sessionRowChrome.ts": 3,
     "lib/statusLegend.ts": 1,
-    "lib/theme.ts": 5,
+    "lib/theme.ts": 7,
   });
 });

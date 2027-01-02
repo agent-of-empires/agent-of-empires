@@ -279,7 +279,8 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
           <div className="flex items-start gap-2">
             {model.isUnread && (
               <span className="flex shrink-0 items-center self-start text-[17px] md:text-body before:content-['\200b']">
-                <Tooltip text={unreadMeaning} multiline>
+                {/* The focused row's tooltip already describes Unread; hide this one so the two never overlap. */}
+                <Tooltip text={unreadMeaning} multiline open={glyphTip === null ? undefined : false}>
                   <span
                     role="img"
                     aria-label="Unread"
@@ -329,6 +330,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
                         createdAt={model.createdAt}
                         idleEnteredAt={model.idleEnteredAt}
                         dormant={model.dormant}
+                        animate={wideViewport}
                       />
                     </span>
                   </Tooltip>
@@ -390,6 +392,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
                         createdAt={model.createdAt}
                         idleEnteredAt={model.idleEnteredAt}
                         dormant={model.dormant}
+                        animate={!wideViewport}
                       />
                     </span>
                   </Tooltip>

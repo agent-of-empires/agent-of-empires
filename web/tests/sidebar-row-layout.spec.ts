@@ -4,6 +4,20 @@
 import { test, expect } from "./helpers/mockedTest";
 import { installSidebarMocks } from "./helpers/sidebarMocks";
 import { iPhone13 } from "./helpers/viewports";
+import { withThemeFallbacks } from "../src/lib/theme";
+
+const rgb = (hex: string) => `rgb(${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(", ")})`;
+const contrastOn = (fg: string, bg: string): number => {
+  const lum = (hex: string) => {
+    const [r, g, b] = [1, 3, 5].map((i) => {
+      const v = parseInt(hex.slice(i, i + 2), 16) / 255;
+      return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+  };
+  const [a, b] = [lum(fg), lum(bg)];
+  return (Math.max(a!, b!) + 0.05) / (Math.min(a!, b!) + 0.05);
+};
 
 const LONG_NAME = "Investigate the long session name that must wrap on a phone without being cut off";
 const TWELVE_DAYS_AGO = new Date(Date.now() - (12 * 86_400_000 + 86_400_000 / 2)).toISOString();
@@ -139,6 +153,12 @@ test("narrow keyboard focus anchors the status tooltip to the visible phone glyp
   const overflow = await unreadTooltip.evaluate((el) => el.scrollWidth - el.clientWidth);
   expect(overflow).toBeLessThanOrEqual(1);
 
+  // Hovering the dot while the row keeps keyboard focus leaves one tooltip, the row's focus one.
+  await build.getByTestId("sidebar-unread-dot").hover();
+  await expect(page.getByRole("tooltip")).toHaveCount(1);
+  await expect(page.getByRole("tooltip")).toContainText("Press Enter to open");
+
+  await page.mouse.move(0, 0);
   await build.evaluate((el) => (el as HTMLElement).blur());
   await build.getByTestId("sidebar-unread-dot").hover();
   const dotTooltip = page.getByRole("tooltip");
@@ -147,6 +167,67 @@ test("narrow keyboard focus anchors the status tooltip to the visible phone glyp
   expect(dotBox.x).toBeGreaterThanOrEqual(0);
   expect(dotBox.x + dotBox.width).toBeLessThanOrEqual(390);
 });
+
+const OLD_LATTE = {
+  name: "catppuccin-latte",
+  source: "builtin",
+  appearance: "light",
+  web: {
+    cssVars: {
+      "--color-surface-950": "#e3e5e9",
+      "--color-surface-900": "#eff1f5",
+      "--color-surface-850": "#f5f6f9",
+      "--color-surface-800": "#e8eaee",
+      "--color-surface-700": "#bcc0cc",
+      "--color-text-primary": "#2f3141",
+      "--color-text-secondary": "#0f4c57",
+      "--color-text-dim": "#5d5f67",
+      "--color-status-running": "#40a02b",
+      "--color-status-starting": "#f59e0b",
+      "--color-status-stopped": "#525252",
+      "--color-status-error": "#d20f39",
+      "--color-status-waiting": "#da5609",
+    },
+  },
+  terminal: { cssVars: {} },
+  syntax: { shikiTheme: "catppuccin-latte" },
+};
+
+for (const mode of ["held", "failed"] as const) {
+  test(`a cached old light theme keeps the phone Running word readable when the theme request is ${mode}`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await installSidebarMocks(page, {
+      sessions: [
+        {
+          id: "build",
+          title: "Build",
+          project_path: "/repo/shop",
+          branch: "aoe-ui-worker",
+          fields: { status: "Running" },
+        },
+      ],
+    });
+    await page.route("**/api/theme/current", (route) => {
+      if (mode === "failed") return route.fulfill({ status: 500, body: "" });
+    });
+    await page.addInitScript((cached) => localStorage.setItem("aoe-resolved-theme", JSON.stringify(cached)), OLD_LATTE);
+    await page.goto("/");
+    await page.getByTestId("topbar-menu").click();
+    const word = page
+      .getByTestId("sidebar-session-row")
+      .filter({ hasText: "Build" })
+      .getByTestId("sidebar-row-status-line")
+      .getByText("Running", { exact: true });
+    await expect(word).toBeVisible();
+    const vars = OLD_LATTE.web.cssVars;
+    const fallback = withThemeFallbacks(vars)["--color-status-running-text"]!;
+    await expect(word).toHaveCSS("color", rgb(fallback));
+    expect(contrastOn(fallback, vars["--color-surface-950"])).toBeGreaterThanOrEqual(4.5);
+    expect(contrastOn(fallback, "#c8cbd5")).toBeGreaterThanOrEqual(4.5);
+  });
+}
 
 test("hovering the narrow glyph shows the recorded Error detail", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });

@@ -358,6 +358,12 @@ pub(super) fn plan_summary_from_plan(plan: crate::acp::state::Plan) -> PlanSumma
     }
 }
 
+/// One line for the activity field: runs of whitespace, including newlines, become one space.
+pub(super) fn activity_title(s: &str) -> String {
+    let line = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_title(&line, 80)
+}
+
 pub(super) fn truncate_title(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
