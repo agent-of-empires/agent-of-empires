@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { ClockStrip } from "../components/ClockStrip";
 import {
-  fillCachedCountColours,
+  completeCachedTheme,
   readCachedResolvedTheme,
   setResolvedTheme,
   withCountFallbacks,
@@ -51,6 +51,15 @@ describe("setResolvedTheme", () => {
     expect(root.style.colorScheme).toBe("dark");
     expect(localStorage.getItem(STORAGE_KEY)).toContain("dracula");
   });
+});
+
+// Below the change-over, a light theme's dark text on a light tint is harder to read than the pale text it replaces.
+it.each([
+  ["#7c7c7c", true],
+  ["#eff1f5", false],
+])("marks %s as a dark ground: %s", (background, marked) => {
+  setResolvedTheme(theme({ appearance: "light", web: { cssVars: { "--color-surface-900": background } } }));
+  expect(document.documentElement.hasAttribute("data-dark-ground")).toBe(marked);
 });
 
 // A grey palette from before the count colours: white unread text reads 4.17:1 on its #7c7c7c page.
@@ -97,7 +106,7 @@ describe("withCountFallbacks", () => {
     ["cssVars that aren't an object", "#7c7c7c"],
   ])("leaves the page alone before the first render for a cached theme with %s", (_, cssVars) => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...theme(), web: { cssVars } }));
-    fillCachedCountColours();
+    completeCachedTheme();
     expect(document.documentElement.getAttribute("style")).toBeNull();
   });
 });

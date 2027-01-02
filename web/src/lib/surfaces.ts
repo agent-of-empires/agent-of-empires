@@ -164,3 +164,16 @@ export const CHOICE_SELECTED = `${CHOICE_BASE} border-brand-600 bg-brand-600/10`
 /** A phone's app banners (Daemon down, updates, install steps) as one card under the page's top controls. */
 export const PHONE_BANNER_CARD =
   "rounded-xl overflow-hidden border border-surface-700/60 bg-surface-850 shadow-xl empty:hidden";
+
+/** Fixed light text on a dark tint only reads in dark themes. Append the hue's entry for light ones. */
+export const LIGHT_TINT = {
+  error: "light-ground:bg-status-error/10 light-ground:text-status-error-text",
+  warning: "light-ground:bg-status-warning/10 light-ground:text-status-warning-text",
+  sky: "light-ground:bg-sky-500/10 light-ground:text-sky-800",
+  violet: "light-ground:bg-violet-500/10 light-ground:text-violet-800",
+  cyan: "light-ground:bg-cyan-500/10 light-ground:text-cyan-800",
+};
+
+/** The hover of a button that stops an agent. */
+export const STOP_HOVER =
+  "hover:border-rose-700/60 hover:bg-rose-950/30 hover:text-rose-300 light-ground:hover:bg-status-error/10 light-ground:hover:text-status-error-text";

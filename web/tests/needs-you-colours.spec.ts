@@ -3,7 +3,13 @@
 // a desktop, and the toggles' counts in a grey user palette.
 
 import type { Locator, Page } from "@playwright/test";
-import { mockAcpSession, openStructuredSession, usageUpdated } from "./helpers/acpMock";
+import {
+  configOptionsUpdated,
+  mockAcpSession,
+  openStructuredSession,
+  toolCallStarted,
+  usageUpdated,
+} from "./helpers/acpMock";
 import { mockSettingsApis, mockStaticApis } from "./helpers/apiMocks";
 import { test, expect } from "./helpers/mockedTest";
 import { sessionResponse } from "./helpers/sessions";
@@ -62,6 +68,8 @@ const THEMES = {
       "--color-status-unread-count-text": "#445198",
       "--color-status-waiting-count": "#da560926",
       "--color-status-waiting-count-text": "#943a06",
+      "--color-brand-300": "#722d05",
+      "--color-brand-500": "#fe640b",
       "--color-text-primary": "#2f3141",
       "--color-text-secondary": "#0f4c57",
       "--color-text-dim": "#5d5f67",
@@ -78,8 +86,8 @@ const SESSIONS = [
 
 const rgb = (hex: string) => `rgb(${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(", ")})`;
 
-/** The element's text colour, and its contrast on the colour the page paints behind it: the colour most of the
- *  element's screenshot shows with its text hidden. */
+/** The element's text colour, and its contrast, opacity included, on the colour the page paints behind it: the colour
+ *  most of the element's screenshot shows with its text hidden. */
 const ink = async (el: Locator) => {
   await el.evaluate((n) => n.setAttribute("data-ink-probe", ""));
   const hide = await el.page().addStyleTag({
@@ -103,10 +111,13 @@ const ink = async (el: Locator) => {
     const under = [...seen].reduce((a, b) => (b[1] > a[1] ? b : a))[0];
     // The text colour laid over that background, as the page lays it.
     const color = getComputedStyle(node).color;
+    let opacity = 1;
+    for (let n: Element | null = node; n; n = n.parentElement) opacity *= Number(getComputedStyle(n).opacity);
     ctx.clearRect(0, 0, 1, 1);
     for (const c of [under, color]) {
       ctx.fillStyle = c;
       ctx.fillRect(0, 0, 1, 1);
+      ctx.globalAlpha = opacity;
     }
     const lum = (c: ArrayLike<number>) => {
       const [r, g, b] = Array.from(c)
@@ -247,6 +258,8 @@ const WARNINGS: Record<string, (page: Page) => Promise<Locator[]>> = {
   },
 };
 
+const MODE_TOOLS_ROW = "the mode, an approval's numbers, tool results, a row's labels and a full context";
+
 // Texts whose fixed colour only reads in dark themes, so a light one needs its own.
 const LIGHT_TEXTS: Record<string, (page: Page) => Promise<Locator[]>> = {
   "the notices above the message box and the context use": async (page) => {
@@ -272,6 +285,53 @@ const LIGHT_TEXTS: Record<string, (page: Page) => Promise<Locator[]>> = {
       page.getByTestId("composer-usage"),
     ];
   },
+  [MODE_TOOLS_ROW]: async (page) => {
+    const tool = (id: string, name: string, kind: string, args: object, error = "") => [
+      toolCallStarted({ id, name, kind, args_preview: JSON.stringify(args) }),
+      { ToolCallCompleted: { tool_call_id: id, is_error: !!error, content: error } },
+    ];
+    const args_preview = JSON.stringify({ days: 5 });
+    const session = await mockAcpSession(page, {
+      agent: "claude",
+      sessionFields: { monitor_active: true, rate_limit: { status: "limited", resets_at: null, kind: "usage" } },
+      reducedState: {
+        available_modes: [{ id: "bypassPermissions", name: "Bypass" }],
+        current_mode_id: "bypassPermissions",
+        pending_approvals: [
+          { nonce: "n", destructive: true, tool_call: { id: "a", name: "report", kind: "other", args_preview } },
+        ],
+      },
+      initialEvents: [
+        ...tool("edit", "Edit", "edit", { file_path: "/a.md", old_string: "a", new_string: "b" }),
+        ...tool("todo", "TodoWrite", "other", { todos: [{ content: "read the data", status: "completed" }] }),
+        ...tool("bash", "Bash", "execute", { command: "make" }, "no rule to make"),
+        usageUpdated({ used: 95, size: 100, cost: null }),
+      ],
+    });
+    await openStructuredSession(page, session);
+    return [
+      page.getByRole("button", { name: "Bypass" }),
+      page.getByText("5", { exact: true }),
+      page.getByText("+1", { exact: true }),
+      page.getByText("−1", { exact: true }),
+      page.getByText("read the data"),
+      page.getByText("tool failed"),
+      page.locator("pre", { hasText: "no rule to make" }),
+      page.getByLabel("Monitoring", { exact: true }),
+      page.getByLabel("Rate-limited", { exact: true }),
+      page.getByTestId("composer-usage"),
+    ];
+  },
+  "the active choice in a model menu": async (page) => {
+    const options = [{ value: "large", name: "Large" }];
+    const model = { id: "model", name: "Model", category: "model", current_value: "large", options };
+    await page.route("**/api/sessions/*/acp-default-model", (route) =>
+      route.fulfill({ json: { profile: "default", agent_key: "claude", model: null, pinned: false } }),
+    );
+    await openStructuredSession(page, await mockAcpSession(page, { initialEvents: [configOptionsUpdated([model])] }));
+    await page.getByTestId("config-option-model").click();
+    return [page.getByText("Active", { exact: true })];
+  },
 };
 
 for (const [what, open] of Object.entries({ ...WARNINGS, ...LIGHT_TEXTS })) {
@@ -295,6 +355,20 @@ for (const [what, open] of Object.entries({ ...WARNINGS, ...LIGHT_TEXTS })) {
     }
   });
 }
+
+// `aoe theme export light` writes `appearance = "light"`, which stays when only the background is made dark.
+test("text reads on a dark background declared light", async ({ page }) => {
+  await serveTheme("night", "light", {
+    "--color-surface-900": "#14181f",
+    "--color-surface-850": "#66696d",
+    "--color-status-warning-text": "#f1e6e2",
+  })(page);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const texts = (await LIGHT_TEXTS[MODE_TOOLS_ROW]!(page)).slice(-3);
+  await expect(page.locator("html")).toHaveAttribute("data-theme-appearance", "light");
+  await page.addStyleTag({ content: "* { transition: none !important; }" });
+  for (const text of texts) expect((await ink(text)).contrast).toBeGreaterThanOrEqual(4.5);
+});
 
 // A user palette whose unread text stays white because no step reads on both its grey page and darker sidebar: at
 // 4.17:1 on the toggles' page-coloured fill, so their counts take the token stepped for that fill (resolved.rs).

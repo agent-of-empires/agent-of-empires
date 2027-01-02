@@ -81,8 +81,8 @@ const COUNT_VARS = [
   ["--color-status-waiting", "--color-status-waiting-count", "--color-status-waiting-count-text"],
 ] as const;
 
-/** Whether black reads better than white on a `#rgb` or `#rrggbb` colour, by WCAG contrast; null for anything else, as a cache may hold. */
-function blackReads(color: unknown): boolean | null {
+/** The WCAG luminance of a `#rgb` or `#rrggbb` colour; null for anything else, as a cache may hold. */
+function luminance(color: unknown): number | null {
   const m = typeof color === "string" && color.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i)?.[1];
   if (!m) return null;
   const hex = m.length === 3 ? [...m].map((c) => c + c).join("") : m;
@@ -90,12 +90,12 @@ function blackReads(color: unknown): boolean | null {
     const v = parseInt(hex.slice(i, i + 2), 16) / 255;
     return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
   });
-  const lum = 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
-  return (lum + 0.05) / 0.05 >= 1.05 / (lum + 0.05);
+  return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
 }
+/** Black or white, whichever reads better by WCAG contrast. */
 const readableOn = (color: unknown) => {
-  const black = blackReads(color);
-  return black === null ? null : black ? "#000000" : "#ffffff";
+  const lum = luminance(color);
+  return lum === null ? null : (lum + 0.05) / 0.05 >= 1.05 / (lum + 0.05) ? "#000000" : "#ffffff";
 };
 
 /**
@@ -119,10 +119,19 @@ export function withCountFallbacks(vars: Record<string, string>): Record<string,
   return out;
 }
 
-/** Before the first render: the bootstrap painted the cached projection, without the count colours an older one lacks. */
-export function fillCachedCountColours(): void {
+/** Marks a background on which pale text on a dark tint still reads better than the dark text on a light tint that
+ *  `light-ground:` utilities (index.css) hold. Measured: the last hue, sky, changes over at a luminance of 0.44. */
+function markGround(vars: Record<string, string>): void {
+  const lum = luminance(vars["--color-surface-900"]);
+  document.documentElement.toggleAttribute("data-dark-ground", lum !== null && lum < 0.45);
+}
+
+/** Before the first render: the bootstrap painted the cached projection, without the count colours an older one lacks
+ *  and the mark for a dark background. */
+export function completeCachedTheme(): void {
   const vars: unknown = readCachedResolvedTheme()?.web?.cssVars;
   if (!vars || typeof vars !== "object") return;
+  markGround(vars as Record<string, string>);
   for (const [name, value] of Object.entries(withCountFallbacks(vars as Record<string, string>))) {
     if (!(name in vars)) document.documentElement.style.setProperty(name, value);
   }
@@ -137,6 +146,7 @@ export function setResolvedTheme(theme: ResolvedTheme, persist = true): void {
   }
   root.dataset.theme = theme.name;
   root.dataset.themeAppearance = theme.appearance;
+  markGround(theme.web.cssVars);
   root.style.colorScheme = theme.appearance;
   paintThemeColor();
   if (persist) safeSetItem(THEME_STORAGE_KEY, JSON.stringify(theme));
