@@ -5997,14 +5997,24 @@ async fn prepare_agent_session_inner(
         return crate::server::api::cityhall_response();
     }
     if state.read_only && preparation == AgentPreparation::Ensure {
-        return super::ensure::agent_target_response(&state, &id, None, None, false).await;
+        return super::ensure::agent_target_response(&state, &id, None, None, false, false).await;
     }
     if state.read_only {
         return crate::server::api::read_only_response();
     }
+    let require_idle_evidence = matches!(&body, Ok(Some(Json(body))) if body.require_idle_evidence)
+        || send_admission.is_some();
     let only_if_running = matches!(&body, Ok(Some(Json(body))) if body.only_if_running);
     if only_if_running && preparation == AgentPreparation::Ensure {
-        return super::ensure::agent_target_response(&state, &id, None, None, true).await;
+        return super::ensure::agent_target_response(
+            &state,
+            &id,
+            None,
+            None,
+            true,
+            require_idle_evidence,
+        )
+        .await;
     }
     let report_start = guarded_start.is_some();
     let resume_policy = match (restart_origin, preparation) {
@@ -6727,7 +6737,7 @@ async fn prepare_agent_session_inner(
             let terminal_start =
                 preparation == AgentPreparation::Start && !instance.is_structured();
             let observation = if worker_restart.is_none() {
-                let snapshot = store
+                let mut snapshot = store
                     .load()?
                     .into_iter()
                     .find(|row| row.id == instance.id)
@@ -6778,7 +6788,12 @@ async fn prepare_agent_session_inner(
                         };
                         let pane = live.observation();
                         if !terminal_start
-                            && super::ensure::captured_agent_ready(&snapshot, pane, false)?
+                            && super::ensure::captured_agent_ready(
+                                &mut snapshot,
+                                pane,
+                                false,
+                                require_idle_evidence,
+                            )?
                         {
                             return Ok((None, true));
                         }
@@ -6791,7 +6806,12 @@ async fn prepare_agent_session_inner(
                             // The preserved shell is never a revival or input target.
                             return Ok((None, false));
                         }
-                        if super::ensure::captured_agent_ready(&snapshot, pane, true)? {
+                        if super::ensure::captured_agent_ready(
+                            &mut snapshot,
+                            pane,
+                            true,
+                            require_idle_evidence,
+                        )? {
                             return Ok((None, true));
                         }
                         Err(super::ensure::RestoredShellCollision.into())
@@ -6817,6 +6837,20 @@ async fn prepare_agent_session_inner(
                             !current.is_structured(),
                             crate::session::LifecycleReservationError::Superseded
                         );
+                        if matches!(&outcome, Ok((_, true)))
+                            && snapshot.sandbox_idle_required_generation.is_none()
+                        {
+                            let generation = current.lifecycle_generation;
+                            store.update(|rows, _| {
+                                if let Some(row) = rows.iter_mut().find(|row| row.id == instance.id)
+                                {
+                                    if row.lifecycle_generation == generation {
+                                        row.sandbox_idle_required_generation = None;
+                                    }
+                                }
+                                Ok(())
+                            })?;
+                        }
                         return outcome.map(|_| None);
                     }
                     Some(outcome)
@@ -6898,6 +6932,9 @@ async fn prepare_agent_session_inner(
                     let (target, ready) =
                         observed.ok_or(crate::session::LifecycleReservationError::Superseded)??;
                     if ready {
+                        if snapshot.sandbox_idle_required_generation.is_none() {
+                            row.sandbox_idle_required_generation = None;
+                        }
                         return Ok(None);
                     }
                     revival = target;
@@ -7567,9 +7604,15 @@ async fn prepare_agent_session_inner(
     }
     if preparation == AgentPreparation::Ensure {
         let launch_generation = restart_identity.as_ref().map(|(generation, _)| *generation);
-        let mut response =
-            super::ensure::agent_target_response(&state, &id, outcome, launch_generation, false)
-                .await;
+        let mut response = super::ensure::agent_target_response(
+            &state,
+            &id,
+            outcome,
+            launch_generation,
+            false,
+            require_idle_evidence,
+        )
+        .await;
         if response.status().is_success() {
             if let Some(admission) = send_admission {
                 let (generation, pane) = match &restart_identity {

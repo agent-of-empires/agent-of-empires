@@ -491,10 +491,26 @@ async fn send_terminal_message_inner(
                 !instance.is_structured(),
                 "Session no longer has a terminal agent"
             );
+            let idle_before = instance.sandbox_idle_required_generation;
             anyhow::ensure!(
-                super::ensure::ready_agent_session(&instance)?.is_some(),
+                super::ensure::ready_agent_session(&mut instance)?.is_some(),
                 TerminalNotRunning
             );
+            if instance.sandbox_idle_required_generation != idle_before {
+                let generation = instance.lifecycle_generation;
+                let marker = instance.sandbox_idle_required_generation;
+                let store: &dyn crate::session::SessionStore = &native;
+                store.update(|rows, _| {
+                    let row = rows
+                        .iter_mut()
+                        .find(|row| row.id == instance.id)
+                        .ok_or(crate::session::SessionGone)?;
+                    if row.lifecycle_generation == generation {
+                        row.sandbox_idle_required_generation = marker;
+                    }
+                    Ok(())
+                })?;
+            }
             let session = instance.tmux_session()?;
             // Readiness, the draft check and the keys all address this one pane.
             let receipt = match (admitted, target.checked) {
@@ -645,6 +661,16 @@ async fn send_terminal_message_inner(
             SendKeysError::Ignored
         } else if error.is::<crate::session::SessionGone>() {
             SendKeysError::Gone
+        } else if let Some(cause) = error.downcast_ref::<crate::session::LaunchIndeterminateCause>()
+        {
+            SendKeysError::Preparation {
+                response: Box::new(super::ensure::indeterminate_launch_response(*cause)),
+                detail: serde_json::json!({
+                    "error": "launch_indeterminate",
+                    "cause": cause.as_str(),
+                    "message": cause.message(),
+                }),
+            }
         } else if error.is::<TerminalNotRunning>() {
             SendKeysError::NotRunning
         } else if error.is::<RecoveryRetryRefused>() {

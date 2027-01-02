@@ -1865,6 +1865,7 @@ Before delivery, the HTTP endpoint removes bracketed-paste delimiters and remain
 | `404` | `{"error": "not_found"}` | No session with that id |
 | `409` | `{"error": "session_not_running"}` | Session exists but the tmux pane is gone |
 | `409` | `{"error": "resume_failed", "message": "...", "resume_session_id": "..."}` | Auto-revive attempted the stored conversation, but the pane exited during the probe. The ID, binding, and durable failure marker are preserved. The exit does not prove that native history was missing or never loaded. |
+| `409` | `{"error": "launch_indeterminate", "cause": "...", "message": "..."}` | The pane is live but launch or readiness evidence is indeterminate, including a sandboxed launch still awaiting its first manifest idle screen. Nothing was typed; the process, conversation and durable hold are retained. |
 | `409` | `{"error": "managed_resume_refused", "message": "..."}` | A retained failed probe prevents revival. No new native invocation occurs, and no input is sent to another conversation. |
 | `409` | `{"error": "restored_shell_collision", "message": "..."}` | Automatic recovery could not safely free the managed tmux name. No input was sent. |
 | `409` | `{"error": "session_transient", "status": "..."}` | Session is mid-lifecycle and cannot accept input yet |

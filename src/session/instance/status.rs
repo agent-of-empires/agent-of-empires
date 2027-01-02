@@ -173,6 +173,8 @@ pub struct PassiveStatusPatch {
     pub idle_entered_at: Option<Timestamp>,
     /// Stays `None` for a never-touched row; idle-reap and freshness sort rely on it.
     pub last_accessed_at: Option<Timestamp>,
+    /// Carries an observed clear of the sandbox idle-screen requirement.
+    pub sandbox_idle_required_generation: Option<u64>,
 }
 
 impl PassiveStatusPatch {
@@ -182,6 +184,7 @@ impl PassiveStatusPatch {
             lifecycle_generation: inst.lifecycle_generation,
             idle_entered_at: inst.idle_entered_at,
             last_accessed_at: inst.last_accessed_at,
+            sandbox_idle_required_generation: inst.sandbox_idle_required_generation,
         }
     }
 }

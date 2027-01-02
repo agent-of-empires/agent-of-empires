@@ -423,6 +423,16 @@ fn capture_pane_in_session(
     session_name: &str,
     lines: usize,
 ) -> std::io::Result<Option<String>> {
+    let deadline = crate::tmux::TmuxCommandDeadline::new();
+    capture_pane_in_session_before(pane_id, session_name, lines, &deadline)
+}
+
+fn capture_pane_in_session_before(
+    pane_id: &str,
+    session_name: &str,
+    lines: usize,
+    deadline: &crate::tmux::TmuxCommandDeadline,
+) -> std::io::Result<Option<String>> {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let mut command = crate::tmux::tmux_command();
     command.args([
@@ -445,7 +455,7 @@ fn capture_pane_in_session(
         "-S",
         &format!("-{lines}"),
     ]);
-    let output = match crate::tmux::TmuxCommandDeadline::new().run(&mut command) {
+    let output = match deadline.run(&mut command) {
         Ok(output) => output,
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Ok(None),
         Err(e) => return Err(e),
@@ -1349,6 +1359,18 @@ impl Session {
     /// or moved id never reads as a blank pane.
     pub fn capture_pane_at(&self, pane_id: &str, lines: usize) -> Option<String> {
         capture_pane_in_session(pane_id, &self.name, lines)
+            .ok()
+            .flatten()
+    }
+
+    /// [`Self::capture_pane_at`] within an existing tmux command deadline.
+    pub fn capture_pane_at_before(
+        &self,
+        pane_id: &str,
+        lines: usize,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Option<String> {
+        capture_pane_in_session_before(pane_id, &self.name, lines, deadline)
             .ok()
             .flatten()
     }

@@ -171,6 +171,7 @@ pub(crate) enum SessionRequest {
     EnsureAgent {
         size: Option<TerminalSize>,
         only_if_running: bool,
+        require_idle_evidence: bool,
     },
     StartAgent {
         size: Option<TerminalSize>,
@@ -1036,6 +1037,7 @@ async fn run_queued_command(
                     let body = StartSessionBody {
                         size,
                         only_if_running,
+                        ..Default::default()
                     };
                     let receipt = match target {
                         AuxiliaryTarget::Host { index } => {
@@ -1066,12 +1068,14 @@ async fn run_queued_command(
                 SessionRequest::EnsureAgent {
                     size,
                     only_if_running,
+                    require_idle_evidence,
                 } => client
                     .ensure_agent(
                         &id,
                         &StartSessionBody {
                             size,
                             only_if_running,
+                            require_idle_evidence,
                         },
                         epoch,
                     )
@@ -2128,7 +2132,16 @@ impl SessionFeed {
         size: Option<(u16, u16)>,
         only_if_running: bool,
     ) -> anyhow::Result<NativePreparation> {
-        self.prepare_agent(id, size, false, only_if_running)
+        self.prepare_agent(id, size, false, only_if_running, false)
+    }
+
+    pub(crate) fn ensure_agent_for_send(
+        &mut self,
+        id: String,
+        size: Option<(u16, u16)>,
+        only_if_running: bool,
+    ) -> anyhow::Result<NativePreparation> {
+        self.prepare_agent(id, size, false, only_if_running, true)
     }
 
     pub(crate) fn start_agent(
@@ -2136,7 +2149,7 @@ impl SessionFeed {
         id: String,
         size: Option<(u16, u16)>,
     ) -> anyhow::Result<NativePreparation> {
-        self.prepare_agent(id, size, true, false)
+        self.prepare_agent(id, size, true, false, false)
     }
 
     fn prepare_agent(
@@ -2145,6 +2158,7 @@ impl SessionFeed {
         size: Option<(u16, u16)>,
         start: bool,
         only_if_running: bool,
+        require_idle_evidence: bool,
     ) -> anyhow::Result<NativePreparation> {
         let generation = self.native_grant.load(Ordering::SeqCst);
         anyhow::ensure!(generation & 1 == 1, "Native interaction is unavailable");
@@ -2187,6 +2201,7 @@ impl SessionFeed {
                 SessionRequest::EnsureAgent {
                     size,
                     only_if_running,
+                    require_idle_evidence,
                 }
             },
             Some(lease.clone()),

@@ -111,7 +111,7 @@ pub use instance::{
     DirectoryIdentity, EnsureReadyError, EnsureReadyOutcome, ExecutionBinding, ExecutionLocation,
     Instance, LaunchDeclaration, LaunchIndeterminateCause, LaunchSidOutcome, LegacyToolAdoption,
     LegacyToolIdentity, LegacyToolObservation, LifecycleOperation, LifecycleReservation,
-    LifecycleReservationError, ManagedResumeCause, PaneObservation, PanePresence,
+    LifecycleReservationError, ManagedResumeCause, PaneObservation, PanePresence, PaneReadiness,
     PendingInitialTurn, PluginCreateIdempotency, PollerStart, SandboxConfigUnreadable, SandboxInfo,
     SandboxLoginRequired, SandboxLoginUnsupported, SessionBucket, SessionGone, StartBlocked,
     StartOutcome, Status, SuggestionOrigin, TerminalInfo, TmuxServerIdentity, View, WorkspaceInfo,

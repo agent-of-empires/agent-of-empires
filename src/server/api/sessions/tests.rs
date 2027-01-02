@@ -911,6 +911,7 @@ async fn auxiliary_ensure_returns_the_pane_it_prepared() -> anyhow::Result<()> {
                 Ok(Some(Json(crate::daemon::StartSessionBody {
                     size: None,
                     only_if_running,
+                    ..Default::default()
                 }))),
             )
             .await
@@ -1020,6 +1021,7 @@ async fn only_if_running_starts_no_container_for_its_terminal() {
         Ok(Some(Json(crate::daemon::StartSessionBody {
             size: None,
             only_if_running: true,
+            ..Default::default()
         }))),
     )
     .await

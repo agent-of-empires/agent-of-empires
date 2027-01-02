@@ -105,7 +105,7 @@ pub use kill::RevivalStateChangedBeforeRemoval;
 pub use last_error::LastError;
 pub use last_error::TmuxAbsence;
 pub use polling::PollerStart;
-pub use ready::{EnsureReadyError, EnsureReadyOutcome, SessionGone};
+pub use ready::{EnsureReadyError, EnsureReadyOutcome, PaneReadiness, SessionGone};
 pub use resume::{
     LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused, PinnedLaunchExited,
     ResumeAttemptPolicy, ResumeLaunchOptions,
@@ -1372,6 +1372,14 @@ pub struct Instance {
     /// A pane launch was dispatched but its birth has not been proved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unproven_native_birth_generation: Option<u64>,
+
+    /// A sandboxed launch still needs its first manifest idle screen before it is ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_idle_required_generation: Option<u64>,
+
+    /// Transient: the current probe expired waiting for manifest idle, not its post-shell fallback.
+    #[serde(skip)]
+    probe_stabilization_requires_idle: bool,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_birth_checkpoint: Option<Box<NativeBirthCheckpoint>>,

@@ -312,6 +312,7 @@ impl Instance {
         let session = crate::tmux::Session::from_name(&probe.tmux_session);
         #[cfg(test)]
         let max = tests::probe_max(max);
+        self.probe_stabilization_requires_idle = false;
         let started_at = std::time::Instant::now();
         let mut deadline = started_at + max;
         let mut watch_screen = self.is_sandboxed();
@@ -407,6 +408,7 @@ impl Instance {
                 first_post_shell = None;
             }
             if now >= deadline {
+                self.probe_stabilization_requires_idle = watch_screen;
                 return ProbeResult::Indeterminate(LaunchIndeterminateCause::StabilizationExpired);
             }
             std::thread::sleep(poll);
@@ -735,7 +737,7 @@ impl Instance {
     }
 
     /// The boolean marks a ready pane that needs no launch.
-    pub fn capture_terminal_start_target(&self) -> Result<(Option<RevivalTarget>, bool)> {
+    pub fn capture_terminal_start_target(&mut self) -> Result<(Option<RevivalTarget>, bool)> {
         use crate::tmux::utils::PaneProbe;
 
         anyhow::ensure!(
@@ -754,6 +756,12 @@ impl Instance {
                 LaunchIndeterminateCause::StabilizationExpired
             );
             if self.pane_is_ready(metadata, false)? {
+                if self.sandbox_idle_required_generation.is_some()
+                    && !self.expects_shell()
+                    && self.launches_agent_for_terminal_pane()
+                {
+                    self.sandbox_idle_required_generation = None;
+                }
                 return Ok((None, true));
             }
         }
@@ -801,6 +809,13 @@ impl Instance {
             self.last_error_evidence = None;
         }
         self.last_error_check = Some(std::time::Instant::now());
+        let requires_idle = std::mem::take(&mut self.probe_stabilization_requires_idle);
+        if self.is_sandboxed()
+            && cause == LaunchIndeterminateCause::StabilizationExpired
+            && requires_idle
+        {
+            self.sandbox_idle_required_generation = Some(generation);
+        }
         self.release_indeterminate_launch(storage, generation, probe, sandbox_prior)
             .map_err(|error| {
                 error.context(LaunchFinalizationPending {

@@ -324,6 +324,7 @@ impl Instance {
             }
             stored.first_launch_names_agent = false;
             stored.unproven_native_birth_generation = None;
+            stored.sandbox_idle_required_generation = None;
             stored.native_birth_checkpoint = None;
             stored.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, generation);
             Ok(true)
@@ -331,6 +332,7 @@ impl Instance {
         anyhow::ensure!(committed, LifecycleReservationError::Superseded);
         self.lifecycle_reservation = None;
         self.unproven_native_birth_generation = None;
+        self.sandbox_idle_required_generation = None;
         self.native_birth_checkpoint = None;
         self.first_launch_names_agent = false;
         Ok(())
@@ -344,7 +346,7 @@ impl Instance {
         sandbox_prior: Option<&resume::LaunchSandboxSnapshot>,
     ) -> Result<()> {
         let birth_proven = probe.probe_birth()?;
-        let (status, unproven_birth) = storage.update(|rows, _| {
+        let (status, unproven_birth, idle_required) = storage.update(|rows, _| {
             let row = rows
                 .iter_mut()
                 .find(|row| row.id == self.id)
@@ -360,10 +362,15 @@ impl Instance {
                 sandbox_prior,
                 birth_proven,
             );
-            Ok((row.status, row.unproven_native_birth_generation))
+            Ok((
+                row.status,
+                row.unproven_native_birth_generation,
+                row.sandbox_idle_required_generation,
+            ))
         })?;
         self.lifecycle_reservation = None;
         self.unproven_native_birth_generation = unproven_birth;
+        self.sandbox_idle_required_generation = idle_required;
         self.status = status;
         Ok(())
     }
@@ -463,6 +470,7 @@ impl Instance {
                 row.unproven_native_birth_generation = None;
                 row.native_birth_checkpoint = None;
             }
+            row.sandbox_idle_required_generation = self.sandbox_idle_required_generation;
             row.capture_started_at = self.capture_started_at;
             row.launch_executable.clone_from(&self.launch_executable);
             row.launch_declaration.clone_from(&self.launch_declaration);

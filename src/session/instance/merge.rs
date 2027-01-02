@@ -125,6 +125,7 @@ impl Instance {
             self.last_idle_at = self.last_idle_at.max(src.last_idle_at);
             self.last_error_check = src.last_error_check;
             self.last_error_evidence = src.last_error_evidence;
+            self.sandbox_idle_required_generation = src.sandbox_idle_required_generation;
         }
         self.lifecycle_generation = src.lifecycle_generation;
         self.status = src.status;
@@ -498,6 +499,9 @@ impl Instance {
         self.lifecycle_generation = patch.lifecycle_generation;
         self.status = patch.status;
         self.set_idle_entry(patch.idle_entered_at);
+        if patch.sandbox_idle_required_generation.is_none() {
+            self.sandbox_idle_required_generation = None;
+        }
         // Ignore pane observations captured before a concurrent archive.
         if self.is_archived() {
             self.settle_archived_status();
@@ -736,6 +740,7 @@ mod tests {
             status,
             idle_entered_at,
             last_accessed_at,
+            sandbox_idle_required_generation: None,
         }
     }
 
@@ -1477,6 +1482,23 @@ mod tests {
             "and the poller that watched it went with the execution"
         );
         assert!(inst.capture_poller.handle().is_none());
+    }
+
+    #[test]
+    fn same_launch_merge_preserves_a_cleared_sandbox_idle_hold() {
+        let mut live = Instance::new("idle-merge", "/tmp/idle-merge");
+        live.lifecycle_generation = 4;
+        let mut snapshot = live.clone();
+        snapshot.sandbox_idle_required_generation = Some(4);
+        live.merge_post_start(&snapshot);
+        assert_eq!(
+            live.sandbox_idle_required_generation, None,
+            "a pending snapshot cannot restore a hold already acknowledged on the same launch"
+        );
+        snapshot.lifecycle_generation = 5;
+        snapshot.sandbox_idle_required_generation = Some(5);
+        live.merge_post_start(&snapshot);
+        assert_eq!(live.sandbox_idle_required_generation, Some(5));
     }
 
     /// A tool swap moves neither the lifecycle counter nor the capture generation, so a relaunch

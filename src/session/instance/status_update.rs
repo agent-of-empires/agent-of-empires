@@ -116,6 +116,21 @@ fn try_capture_for_status(
         .or_else(|| tmux::first_pane_id(session.name()).and_then(capture))
 }
 
+/// The poller accepts only the first window's pane as the Agent pane. Batch metadata
+/// can carry pane zero from a later window when the first window has none.
+fn authoritative_agent_pane<'a>(
+    metadata: Option<&'a tmux::PaneMetadata>,
+    session: &tmux::Session,
+) -> Option<&'a tmux::PaneMetadata> {
+    metadata.filter(|pane| {
+        pane.first_window
+            && !pane.pane_dead
+            && !pane.pane_id.is_empty()
+            && tmux::SessionKind::of(session.name(), pane.session_kind.as_deref())
+                == Some(tmux::SessionKind::Agent)
+    })
+}
+
 /// One read of the hook file, taken at `read_at`.
 #[derive(Debug, Clone, Copy)]
 struct HookRead {
@@ -197,6 +212,13 @@ fn skip_capture(
         && observation == last_observation
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScreenIdleState {
+    Idle,
+    NotIdle,
+    Unavailable,
+}
+
 impl Instance {
     // Local polling measures from finalization; the Daemon uses persisted pane birth.
     pub const STARTUP_GRACE_SECS: u64 = 3;
@@ -232,7 +254,25 @@ impl Instance {
             self.detection.pending = None;
         }
         let baseline = self.live_status_baseline;
-        self.update_status_with_metadata_inner(metadata, resolved_name);
+        let captured_agent_idle = self.update_status_with_metadata_inner(metadata, resolved_name);
+        if self.sandbox_idle_required_generation.is_some() {
+            match captured_agent_idle {
+                Some(ScreenIdleState::Idle) => self.sandbox_idle_required_generation = None,
+                Some(_) => {}
+                None => {
+                    let session = resolved_name
+                        .map(tmux::Session::from_name)
+                        .or_else(|| self.tmux_session().ok());
+                    if let Some(session) = session {
+                        if let Some(pane) = authoritative_agent_pane(metadata, &session) {
+                            if self.screen_reads_idle(&session, &pane.pane_id) == Some(true) {
+                                self.sandbox_idle_required_generation = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if single_poll {
             if let Some(pending) = self.detection.pending.take() {
                 // Only a plain Idle is ever held, so there is no error explanation to keep or
@@ -497,11 +537,14 @@ impl Instance {
         &mut self,
         metadata: Option<&tmux::PaneMetadata>,
         resolved_name: Option<&str>,
-    ) {
+    ) -> Option<ScreenIdleState> {
         let prior = self.agent_mode.take();
         let had_mode = prior.is_some();
-        let evidence = self.poll_screen(metadata, resolved_name, had_mode);
+        let mut captured_agent_idle = None;
+        let evidence =
+            self.poll_screen(metadata, resolved_name, had_mode, &mut captured_agent_idle);
         self.settle_mode(prior, evidence);
+        captured_agent_idle
     }
 
     /// One poll, returning what it saw of the screen the mode is read from.
@@ -510,6 +553,7 @@ impl Instance {
         metadata: Option<&tmux::PaneMetadata>,
         resolved_name: Option<&str>,
         has_mode: bool,
+        captured_agent_idle: &mut Option<ScreenIdleState>,
     ) -> ModeEvidence {
         if matches!(
             self.status,
@@ -732,7 +776,7 @@ impl Instance {
             // mutates.
             let agent = hook_tool.to_string();
             let rules_tool = pane_tool.to_string();
-            return self.update_status_from_manifest(
+            let (evidence, idle) = self.update_status_from_manifest(
                 &session,
                 metadata,
                 (&agent, &rules_tool),
@@ -740,6 +784,10 @@ impl Instance {
                 (is_dead, has_mode),
                 rules_generation,
             );
+            if let Some(idle) = idle {
+                *captured_agent_idle = Some(idle);
+            }
+            return evidence;
         }
 
         // Agents still on hand-written detectors: the hook file decides.
@@ -1205,6 +1253,25 @@ impl Instance {
     /// `None` when no manifest rule can read idle from the screen, or configured rules replace
     /// the manifest (their no-match default reads idle on any screen).
     pub(super) fn screen_reads_idle(&self, session: &tmux::Session, pane_id: &str) -> Option<bool> {
+        self.screen_reads_idle_before(session, pane_id, &crate::tmux::TmuxCommandDeadline::new())
+    }
+
+    pub(super) fn screen_reads_idle_before(
+        &self,
+        session: &tmux::Session,
+        pane_id: &str,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Option<bool> {
+        self.screen_idle_state_before(session, pane_id, deadline)
+            .map(|state| state == ScreenIdleState::Idle)
+    }
+
+    pub(super) fn screen_idle_state_before(
+        &self,
+        session: &tmux::Session,
+        pane_id: &str,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Option<ScreenIdleState> {
         let profile = &self.source_profile;
         let alias = tmux::status_rules::effective_detect_as(profile, &self.tool, &self.detect_as);
         let manifest_tool: &str = if alias.is_empty() { &self.tool } else { &alias };
@@ -1213,15 +1280,21 @@ impl Instance {
         if !plan.screen_can_read_idle() {
             return None;
         }
-        let Some(content) = session.capture_pane_at(pane_id, plan.capture_policy().scope.lines())
+        let Some(content) =
+            session.capture_pane_at_before(pane_id, plan.capture_policy().scope.lines(), deadline)
         else {
-            return Some(false);
+            return Some(ScreenIdleState::Unavailable);
         };
         let clean = tmux::utils::strip_ansi(&content);
         let detection = plan.detect(&clean, &tmux::Observation::new("", None));
         Some(
-            detection.status == Some(Status::Idle)
-                && detection.rule != tmux::detect::Detection::idle_by_default().rule,
+            if detection.status == Some(Status::Idle)
+                && detection.rule != tmux::detect::Detection::idle_by_default().rule
+            {
+                ScreenIdleState::Idle
+            } else {
+                ScreenIdleState::NotIdle
+            },
         )
     }
 
@@ -1360,7 +1433,7 @@ impl Instance {
         hook: Option<HookRead>,
         (is_dead, has_mode): (bool, bool),
         rules_generation: u64,
-    ) -> ModeEvidence {
+    ) -> (ModeEvidence, Option<ScreenIdleState>) {
         // An edited command can make a named remedy stale, or due again, without moving the
         // screen, so this runs before the returns below that reuse or keep the last verdict.
         if self.status == Status::Error {
@@ -1377,11 +1450,11 @@ impl Instance {
             // A plugin reload withdrew the declaration between selection and this read, so
             // nothing describes the screen now: keep the last verdict and let the next poll
             // select again.
-            return ModeEvidence::Kept { pane: None };
+            return (ModeEvidence::Kept { pane: None }, None);
         };
         let observed_hook = hook.map(HookRead::observation);
         if let Some(status) = plan.hook_before_pane(observed_hook) {
-            return self.apply_hook_status(status, session, metadata);
+            return (self.apply_hook_status(status, session, metadata), None);
         }
         let policy = plan.capture_policy();
         let fetched_title;
@@ -1427,18 +1500,35 @@ impl Instance {
         if screen_unchanged && self.detection.pane_dead == is_dead && !recheck_wait {
             self.detection.rule = Some("screen_unchanged");
             let pane = self.mode_pane(has_mode, metadata, session, is_dead, ownership);
-            return ModeEvidence::Kept { pane: Some(pane) };
+            return (ModeEvidence::Kept { pane: Some(pane) }, None);
         }
 
         // Stamped before the capture, never after.
         let captured_at = Timestamp::now().as_unix_secs();
         let captured = try_capture_for_status(session, metadata, policy.scope.lines());
+        let captured_authoritative_agent = captured.as_ref().is_some_and(|(pane_id, _)| {
+            authoritative_agent_pane(metadata, session).is_some_and(|pane| pane.pane_id == *pane_id)
+        });
         // A failed capture must not stamp the hook, or the next poll skips the retry.
         let hook_stamp = captured.as_ref().and(hook_stamp);
         let capture_ok = captured.is_some();
         let (pane_id, pane_content) = captured.unwrap_or_default();
         let clean = tmux::utils::strip_ansi(&pane_content);
         let detection = plan.detect(&clean, &observation);
+        let captured_agent_idle = if captured_authoritative_agent && plan.screen_can_read_idle() {
+            let idle = plan.detect(&clean, &tmux::Observation::new("", None));
+            Some(
+                if idle.status == Some(Status::Idle)
+                    && idle.rule != tmux::detect::Detection::idle_by_default().rule
+                {
+                    ScreenIdleState::Idle
+                } else {
+                    ScreenIdleState::NotIdle
+                },
+            )
+        } else {
+            None
+        };
         let label = detection.mode.map(str::to_owned);
         let mode_evidence = if capture_ok {
             let pane = self.mode_pane(label.is_some(), metadata, session, is_dead, ownership);
@@ -1474,7 +1564,7 @@ impl Instance {
                 self.detection.rules_generation = rules_generation;
             }
             self.detection.hook = hook_stamp;
-            return mode_evidence;
+            return (mode_evidence, captured_agent_idle);
         };
 
         let declared_wait = !is_dead && plan.declared_wait(detection.status);
@@ -1541,7 +1631,7 @@ impl Instance {
         tracing::trace!(target: "session.store",
             "status '{}': manifest rule={} candidate={:?} visible={} -> {:?}",
             self.title, rule, candidate, detection.visible, self.status);
-        mode_evidence
+        (mode_evidence, captured_agent_idle)
     }
 
     /// A failed capture read nothing, so it leaves no stamp a later poll could skip on.
@@ -3526,5 +3616,65 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
             "one observation is all this caller gets, so its proposal decides (#3712)"
         );
         assert_eq!(once.detection.pending, None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn stale_title_idle_does_not_clear_the_sandbox_idle_hold() {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("stale-title-idle", "/tmp");
+        inst.tool = "claude".into();
+        inst.command = "claude".into();
+        inst.runtime = crate::session::View::Terminal;
+        inst.status = Status::Starting;
+        inst.sandbox_idle_required_generation = Some(inst.lifecycle_generation);
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        let _pane = spawn_pane(&name, "printf 'Claude Code starting...\\n'; exec cat");
+        assert!(wait_for_pane(&name, "Claude Code starting"));
+        let mut metadata = live_pane_metadata(&name, "claude", None);
+        metadata.pane_title = Some("\u{2733} stale title".into());
+        let cache = tmux::SessionCacheGuard::capture();
+        cache.force_present(&[name.as_str()]);
+        inst.update_status_with_metadata(Some(&metadata), Some(&name));
+        assert_eq!(
+            inst.status,
+            Status::Idle,
+            "the stale title still reads Idle"
+        );
+        assert_eq!(
+            inst.sandbox_idle_required_generation,
+            Some(inst.lifecycle_generation),
+            "screen-only idle must not accept the stale title"
+        );
+    }
+
+    #[test]
+    fn later_window_pane_metadata_is_not_the_authoritative_agent_pane() {
+        let session = tmux::Session::from_name("aoe_authoritative_agent");
+        let pane = tmux::PaneMetadata {
+            server: None,
+            session_id: "$1".into(),
+            pane_id: "%0".into(),
+            session_kind: Some("agent".into()),
+            tool_owner: tmux::ToolPaneOwner::Unmarked,
+            pane_dead: false,
+            pane_current_command: Some("claude".into()),
+            pane_start_command_is_protected: false,
+            pane_pid: Some(42),
+            first_window: true,
+            pane_title: None,
+            window_activity: None,
+            window_size: None,
+        };
+        assert!(authoritative_agent_pane(Some(&pane), &session).is_some());
+        let later = tmux::PaneMetadata {
+            first_window: false,
+            ..pane
+        };
+        assert!(authoritative_agent_pane(Some(&later), &session).is_none());
     }
 }

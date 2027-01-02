@@ -225,7 +225,12 @@ impl HomeView {
             })
             .ok_or_else(|| anyhow::anyhow!("Session is unknown to this view"))?;
         let only_if_running = intent.only_if_running();
+        let require_idle_evidence = matches!(&intent, PaneIntent::Send { .. });
         let preparation = match &pane {
+            NativePane::Agent if require_idle_evidence => {
+                self.session_feed
+                    .ensure_agent_for_send(id.into(), size, only_if_running)?
+            }
             NativePane::Agent => {
                 self.session_feed
                     .ensure_agent(id.into(), size, only_if_running)?

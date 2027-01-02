@@ -1449,6 +1449,58 @@ fn external_session_changes<'a>(
     changes
 }
 
+async fn persist_idle_acknowledgements(
+    state: &Arc<AppState>,
+    acknowledgements: Vec<(String, Vec<IdleAcknowledgement>)>,
+    transition: Option<&Arc<crate::session::StorageTransition>>,
+) {
+    let Some(transition) = transition else {
+        return;
+    };
+    for (profile, acknowledgements) in acknowledgements {
+        let file_watch = state.file_watch.clone();
+        let transition = transition.clone();
+        let profile_for_open = profile.clone();
+        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let storage = crate::session::Storage::open(&profile_for_open, file_watch)?;
+            transition.update_with_snapshot(&storage, |instances, _| {
+                for acknowledgement in &acknowledgements {
+                    if let Some(row) = instances
+                        .iter_mut()
+                        .find(|row| row.id == acknowledgement.id)
+                    {
+                        if row.lifecycle_generation == acknowledgement.lifecycle_generation
+                            && row.is_sandboxed()
+                            && row.sandbox_idle_required_generation.is_some()
+                        {
+                            row.sandbox_idle_required_generation = None;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result);
+        if let Err(error) = result {
+            tracing::warn!(
+                target: "session.store",
+                profile = %profile,
+                %error,
+                "retaining observed first-idle acknowledgement after reload drop failed"
+            );
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct IdleAcknowledgement {
+    pub id: String,
+    pub lifecycle_generation: u64,
+}
+
 pub(super) async fn reload_state_instances_from_disk(
     state: &Arc<AppState>,
     loaded: LoadedInstances,
@@ -1463,6 +1515,11 @@ pub(super) async fn reload_state_instances_from_disk(
         instances: mut fresh,
         mut cache,
     } = loaded;
+    let idle_acknowledgements: Vec<(String, Vec<IdleAcknowledgement>)> = passive
+        .iter()
+        .filter(|(_, bundle)| !bundle.idle_acknowledgements.is_empty())
+        .map(|(profile, bundle)| (profile.clone(), bundle.idle_acknowledgements.clone()))
+        .collect();
     let (mut metadata, native_health, native_diagnostics) = match metadata {
         Ok(metadata) => (metadata, crate::daemon::RuntimeHealth::Healthy, Vec::new()),
         Err(error) => {
@@ -1525,7 +1582,10 @@ pub(super) async fn reload_state_instances_from_disk(
         repair_guards.push(guard);
     }
 
-    let transition = if repair_records.is_empty() && passive.is_empty() {
+    let transition = if repair_records.is_empty()
+        && passive.is_empty()
+        && idle_acknowledgements.is_empty()
+    {
         None
     } else {
         match tokio::task::spawn_blocking(crate::session::StorageTransition::acquire)
@@ -1564,6 +1624,7 @@ pub(super) async fn reload_state_instances_from_disk(
             current_epoch,
             "dropping a disk reload whose snapshot predates an in-memory session mutation"
         );
+        persist_idle_acknowledgements(state, idle_acknowledgements, transition.as_ref()).await;
         return Vec::new();
     }
     // Failed enumeration is unknown, not empty.
