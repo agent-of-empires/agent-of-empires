@@ -789,8 +789,18 @@ impl EventStore {
                 last_seq += 1;
                 let json = serde_json::to_string(event)?;
                 events::insert_event(&tx, &self.schema, session_id, last_seq, &json, now_ms)?;
+                if self.max_events_per_session == 0 {
+                    transcript_grouping::record(
+                        &tx,
+                        session_id,
+                        last_seq,
+                        event,
+                        &EventMetadata::history(),
+                    )?;
+                }
             }
-            // With the turn's rows, so the identity cannot be recorded for a block that rolled back.
+            // The turn identity, events and grouping commit together; capped stores
+            // deliberately retain no grouping.
             tx.execute(
                 &format!("INSERT INTO {PROVIDER_TURN_TABLE} (session_id, turn_id) VALUES (?1, ?2)"),
                 rusqlite::params![session_id, turn_id],
@@ -2225,6 +2235,113 @@ mod tests {
                 .is_err(),
             "an empty turn is not a turn"
         );
+    }
+
+    fn provider_grouping_turn(id: &str) -> Vec<Event> {
+        vec![
+            user_prompt("go"),
+            Event::AgentMessageChunk {
+                text: "first".into(),
+                message_id: Some(format!("{id}#1")),
+            },
+            Event::AgentMessageChunk {
+                text: "second".into(),
+                message_id: Some(format!("{id}#2")),
+            },
+            stopped("prompt_complete"),
+        ]
+    }
+
+    fn provider_grouping_at(
+        store: &EventStore,
+        id: &str,
+        before: u64,
+    ) -> crate::acp::transcript::TranscriptGrouping {
+        let mut model = crate::acp::transcript::TranscriptModel::new();
+        for stored in store.replay_from(id, 0).unwrap() {
+            if stored.seq >= before {
+                break;
+            }
+            model.observe_prior(stored.seq, &stored.event, &stored.metadata);
+        }
+        model.grouping()
+    }
+
+    #[test]
+    fn provider_appends_keep_grouping_and_dedup_in_one_transaction() {
+        for cap in [0, 100] {
+            for mixed in [false, true] {
+                let store = EventStore::temporary_for_test(cap).unwrap();
+                let first = if mixed {
+                    store
+                        .record(
+                            "s",
+                            1,
+                            &stopped("prompt_complete"),
+                            &EventMetadata::history(),
+                        )
+                        .unwrap();
+                    2
+                } else {
+                    1
+                };
+                let turn = provider_grouping_turn("t");
+                assert!(matches!(
+                    store.append_provider_turn("s", "t", first, &turn).unwrap(),
+                    TurnAppend::Appended { first_seq, last_seq, .. }
+                        if first_seq == first && last_seq == first + 3
+                ));
+                let before_second = first + 2;
+                let expected = (cap == 0).then(|| provider_grouping_at(&store, "s", before_second));
+                assert_eq!(
+                    store.transcript_grouping_before("s", before_second),
+                    expected,
+                    "cap={cap} mixed={mixed}"
+                );
+                let next = first + 4;
+                assert_eq!(
+                    store.append_provider_turn("s", "t", next, &turn).unwrap(),
+                    TurnAppend::Duplicate
+                );
+                assert_eq!(store.highest_seq("s").unwrap(), next - 1);
+
+                // A failed dedup insert must roll back both event rows and grouping.
+                let before_failure = store.transcript_grouping_before("s", next);
+                store
+                    .conn()
+                    .execute_batch(
+                        "CREATE TRIGGER reject_provider_id BEFORE INSERT ON acp_provider_turns
+                         BEGIN SELECT RAISE(ABORT, 'injected'); END",
+                    )
+                    .unwrap();
+                let next_turn = provider_grouping_turn("next");
+                assert!(store
+                    .append_provider_turn("s", "next", next, &next_turn)
+                    .is_err());
+                assert_eq!(store.highest_seq("s").unwrap(), next - 1);
+                assert_eq!(
+                    store.transcript_grouping_before("s", next + 4),
+                    before_failure
+                );
+                assert!(!provider_turn_present(&store.conn(), "s", "next").unwrap());
+                store
+                    .conn()
+                    .execute_batch("DROP TRIGGER reject_provider_id")
+                    .unwrap();
+                assert!(matches!(
+                    store
+                        .append_provider_turn("s", "next", next, &next_turn)
+                        .unwrap(),
+                    TurnAppend::Appended { first_seq, last_seq, .. }
+                        if first_seq == next && last_seq == next + 3
+                ));
+                assert_eq!(
+                    store.transcript_grouping_before("s", next + 2),
+                    (cap == 0).then(|| provider_grouping_at(&store, "s", next + 2))
+                );
+                assert_eq!(store.highest_seq("s").unwrap(), next + 3);
+            }
+        }
     }
 
     #[test]

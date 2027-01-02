@@ -106,6 +106,7 @@ mod v091_mcp_drift_stores;
 mod v092_reconcile_acp;
 mod v093_instance_runtime;
 mod v094_handoff_native_history;
+mod v095_provider_transcript_grouping;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -140,7 +141,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 94;
+const CURRENT_VERSION: u32 = 95;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -436,6 +437,11 @@ const MIGRATIONS: &[Migration] = &[
         94,
         "handoff_native_history",
         v094_handoff_native_history::run,
+    ),
+    (
+        95,
+        "provider_transcript_grouping",
+        v095_provider_transcript_grouping::run,
     ),
 ];
 
