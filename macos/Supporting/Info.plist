@@ -8,6 +8,8 @@
     <string>Agent of Empires</string>
     <key>CFBundleExecutable</key>
     <string>AoEMac</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.agentofempires.mac</string>
     <key>CFBundleInfoDictionaryVersion</key>
