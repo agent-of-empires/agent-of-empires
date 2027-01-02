@@ -265,6 +265,8 @@ pub enum ApiErrorCode {
     VoiceToolRateLimited,
     /// Adding a device needs a passphrase, so each one has its own sign-in.
     DeviceCodeNeedsPassphrase,
+    /// This Daemon does not serve the Web dashboard login route.
+    DeviceCodeNeedsDashboard,
     /// No address another device can open.
     DeviceCodeUnreachable,
     /// The code is wrong, used, closed or too old; which one is not said.
@@ -457,6 +459,7 @@ impl ApiErrorCode {
             Self::VoiceToolConfirmationRequired => "voice_tool_confirmation_required",
             Self::VoiceToolRateLimited => "voice_tool_rate_limited",
             Self::DeviceCodeNeedsPassphrase => "device_code_needs_passphrase",
+            Self::DeviceCodeNeedsDashboard => "device_code_needs_dashboard",
             Self::DeviceCodeUnreachable => "device_code_unreachable",
             Self::DeviceCodeEnded => "device_code_ended",
             Self::TerminalSwitchRefused(reason) => reason.as_str(),
@@ -531,6 +534,7 @@ impl ApiErrorCode {
             | Self::DaemonRestartUnavailable
             | Self::SpeechNotConfigured
             | Self::DeviceCodeNeedsPassphrase
+            | Self::DeviceCodeNeedsDashboard
             | Self::DeviceCodeUnreachable
             | Self::SpeechChanged
             | Self::SandboxLoginRequired
@@ -863,6 +867,7 @@ impl ApiErrorCode {
             b"voice_tool_confirmation_required" => Self::VoiceToolConfirmationRequired,
             b"voice_tool_rate_limited" => Self::VoiceToolRateLimited,
             b"device_code_needs_passphrase" => Self::DeviceCodeNeedsPassphrase,
+            b"device_code_needs_dashboard" => Self::DeviceCodeNeedsDashboard,
             b"device_code_unreachable" => Self::DeviceCodeUnreachable,
             b"device_code_ended" => Self::DeviceCodeEnded,
             other => Self::TerminalSwitchRefused(
@@ -1489,6 +1494,7 @@ mod tests {
             VoiceToolTimeout,
             VoiceUnreachable,
             DeviceCodeNeedsPassphrase,
+            DeviceCodeNeedsDashboard,
             DeviceCodeUnreachable,
             DeviceCodeEnded,
         ];

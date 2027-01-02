@@ -127,7 +127,20 @@ fn is_ended(error: &CodedError) -> bool {
     )
 }
 
+fn browser_pairing_refusal(info: &serde_json::Value) -> Option<&'static str> {
+    match info.get("browser_pairing").and_then(serde_json::Value::as_bool) {
+        Some(true) => None,
+        _ => Some(
+            "This Daemon cannot serve a browser pairing link because it does not run the Web dashboard. Start a Daemon with the dashboard, or use a build that includes the web feature, then try again.",
+        ),
+    }
+}
+
 async fn create(client: &HttpClient, args: CreateArgs) -> Result<()> {
+    let info = call(client, Method::GET, "/api/runtime").await?;
+    if let Some(refusal) = browser_pairing_refusal(&info) {
+        bail!("{refusal}");
+    }
     let value = call(client, Method::POST, CODES).await?;
     let made: NewDeviceCode =
         serde_json::from_value(value).context("The Daemon answered with an unexpected code")?;
@@ -321,6 +334,16 @@ mod tests {
         assert!(error.to_string().contains("local Daemon"), "{error}");
         refuse_remote_daemon(Some(OsStr::new("  "))).unwrap();
         refuse_remote_daemon(None).unwrap();
+    }
+
+    #[test]
+    fn pairing_refuses_a_daemon_without_the_web_dashboard() {
+        let mut info = serde_json::json!({});
+        assert!(browser_pairing_refusal(&info).is_some());
+        info["browser_pairing"] = serde_json::json!(false);
+        assert!(browser_pairing_refusal(&info).is_some());
+        info["browser_pairing"] = serde_json::json!(true);
+        assert!(browser_pairing_refusal(&info).is_none());
     }
 
     #[test]

@@ -625,6 +625,7 @@ impl NativeRuntime {
             cli_set_session_id: true,
             cli_worktree_cleanup_guarded: true,
             cli_acp_prune: true,
+            browser_pairing: cfg!(feature = "web") && !state.core_only,
             epoch: self.epoch.clone(),
             namespace: self.namespace.clone(),
             tmux_socket: self.tmux_socket.clone(),
