@@ -5989,7 +5989,7 @@ mod tests {
         // visible to a Client that reads it before the lock.
         let reservation = crate::daemon::lifecycle::Transaction::acquire().await?;
         let client =
-            tokio::spawn(async { crate::cli::serve::ensure_local_daemon(Some(""), true).await });
+            tokio::spawn(async { crate::cli::serve::ensure_local_daemon(Some(""), false).await });
         tokio::task::yield_now().await;
         let platform = if cfg!(target_os = "macos") {
             "launchd"
@@ -6022,7 +6022,10 @@ mod tests {
         );
         drop(reservation);
         let error = client.await?.unwrap_err().to_string();
-        assert!(error.contains("login service is installed"), "{error}");
+        assert!(
+            error.contains("Local daemon autostart is disabled"),
+            "{error}"
+        );
         Ok(())
     }
 

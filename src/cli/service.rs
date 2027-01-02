@@ -15,6 +15,7 @@ use crate::session::config::effective_profile;
 const SERVICE_LOG: &str = "service.log";
 const RECORD_FILE: &str = "service.json";
 const RECORD_SCHEMA: u32 = 1;
+const STAGED_UNIT_FILE: &str = "service.staged";
 
 #[derive(Args)]
 pub struct ServiceArgs {
@@ -291,26 +292,67 @@ impl Drop for ServiceOperationLock {
 }
 
 /// The directory entry that was at the unit path before install replaced it.
+/// The original bytes are kept on disk next to the unit before replacement so
+/// rollback can rename them back even when the filesystem has no free space.
 enum PreviousUnit {
     Absent,
-    File(Vec<u8>),
-    Symlink(PathBuf),
+    File { backup: PathBuf },
+    Symlink { backup: PathBuf },
+}
+
+impl PreviousUnit {
+    fn backup(&self) -> Option<&Path> {
+        match self {
+            Self::Absent => None,
+            Self::File { backup } | Self::Symlink { backup } => Some(backup),
+        }
+    }
 }
 
 fn capture_previous_unit(path: &Path) -> Result<PreviousUnit> {
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Ok(PreviousUnit::Symlink(
-            std::fs::read_link(path).with_context(|| format!("reading {}", path.display()))?,
-        )),
-        Ok(metadata) if metadata.file_type().is_file() => Ok(PreviousUnit::File(
-            std::fs::read(path).with_context(|| format!("reading {}", path.display()))?,
-        )),
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            let target =
+                std::fs::read_link(path).with_context(|| format!("reading {}", path.display()))?;
+            let backup = create_backup_symlink(path, &target)?;
+            Ok(PreviousUnit::Symlink { backup })
+        }
+        Ok(metadata) if metadata.file_type().is_file() => {
+            let contents =
+                std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            let backup = write_temp_sibling(path, "backup", &contents)?;
+            Ok(PreviousUnit::File { backup })
+        }
         Ok(_) => bail!(
             "Refusing to replace {}: it is not a file or symlink.",
             path.display()
         ),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(PreviousUnit::Absent),
         Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn create_backup_symlink(path: &Path, target: &Path) -> Result<PathBuf> {
+    let parent = path
+        .parent()
+        .context("destination path has no parent directory")?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("destination path has no file name")?;
+    loop {
+        let candidate = parent.join(format!(
+            ".{file_name}.{}.{}.backup",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::os::unix::fs::symlink(target, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("creating {}", candidate.display()))
+            }
+        }
     }
 }
 
@@ -321,12 +363,16 @@ fn restore_previous_unit(path: &Path, previous: &PreviousUnit) -> Result<()> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error).with_context(|| format!("removing {}", path.display())),
         },
-        PreviousUnit::File(contents) => write_atomic(path, contents),
-        PreviousUnit::Symlink(target) => {
-            _ = std::fs::remove_file(path);
-            std::os::unix::fs::symlink(target, path)
-                .with_context(|| format!("restoring {}", path.display()))
+        PreviousUnit::File { backup } | PreviousUnit::Symlink { backup } => {
+            std::fs::rename(backup, path)
+                .with_context(|| format!("restoring {} from {}", path.display(), backup.display()))
         }
+    }
+}
+
+fn discard_previous_unit_backup(previous: &PreviousUnit) {
+    if let Some(backup) = previous.backup() {
+        _ = std::fs::remove_file(backup);
     }
 }
 
@@ -476,6 +522,36 @@ fn install_with_reserved(
             true
         },
     };
+    let staged_path = paths.app_dir.join(STAGED_UNIT_FILE);
+    if args.no_start {
+        // Stage outside the manager's load path so a staged definition cannot
+        // be started until an applying install publishes and reserves it.
+        // Persist the ownership reservation before the staged definition exists.
+        write_record_locked(&record_path, &record)?;
+        if let Err(error) = write_atomic(&staged_path, rendered.as_bytes()) {
+            match &existing_record {
+                None => {
+                    _ = std::fs::remove_file(&record_path);
+                }
+                Some(previous) => {
+                    _ = write_record_locked(&record_path, previous);
+                }
+            }
+            return Err(error);
+        }
+        drop(admission);
+        drop(reservation);
+        println!(
+            "Staged the {} service {} for {}",
+            backend.platform_name(),
+            name,
+            unit_path.display()
+        );
+        println!(
+            "Not started (--no-start). Run `aoe service install` again to publish and activate it."
+        );
+        return Ok(());
+    }
     let previous_unit = capture_previous_unit(&unit_path)?;
     // Persist the ownership reservation before the definition exists, so a
     // failed record write never leaves a RunAtLoad job that no record covers.
@@ -490,6 +566,7 @@ fn install_with_reserved(
                 _ = write_record_locked(&record_path, previous);
             }
         }
+        discard_previous_unit_backup(&previous_unit);
         return Err(error);
     }
     drop(admission);
@@ -500,10 +577,6 @@ fn install_with_reserved(
         name,
         unit_path.display()
     );
-    if args.no_start {
-        println!("Not started (--no-start). Run `aoe service install` again or start it with your service manager.");
-        return Ok(());
-    }
     // Keep the definition and supervision for a retry or uninstall: the
     // manager may already start the service at login, and a concurrent retry
     // may now own the same identity. Roll back only when no login start or
@@ -515,18 +588,37 @@ fn install_with_reserved(
         let job_remains = failure.start_attempted()
             && !matches!(backend.has_running_or_pending_job(&name), Ok(false));
         if !login_start_remains && !job_remains {
-            match &existing_record {
-                None => {
-                    _ = rollback_fresh_install(backend, &unit_path, &record_path, &previous_unit);
-                }
+            let rollback = match &existing_record {
+                None => rollback_fresh_install(backend, &unit_path, &record_path, &previous_unit),
                 Some(previous) if !previous.supervised => {
-                    _ = write_record(&record_path, previous);
+                    restore_previous_unit(&unit_path, &previous_unit)
+                        .and_then(|()| write_record(&record_path, previous))
                 }
-                Some(_) => {}
+                Some(_) => Ok(()),
+            };
+            if let Err(rollback_error) = rollback {
+                let backup = previous_unit
+                    .backup()
+                    .map(|path| {
+                        format!(
+                            " The previous service definition is preserved at {}.",
+                            path.display()
+                        )
+                    })
+                    .unwrap_or_default();
+                return Err(anyhow::anyhow!(
+                    "{}\n\nThe service definition could not be rolled back ({rollback_error:#}).{backup}",
+                    failure.into_error()
+                ));
             }
+        }
+        if login_start_remains || job_remains {
+            discard_previous_unit_backup(&previous_unit);
         }
         return Err(failure.into_error());
     }
+    discard_previous_unit_backup(&previous_unit);
+    _ = std::fs::remove_file(&staged_path);
     println!("Started the aoe daemon as a login service. Check it with `aoe service status`.");
     Ok(())
 }
@@ -591,6 +683,11 @@ fn uninstall_with_reserved(
     if record_path.exists() {
         std::fs::remove_file(&record_path)
             .with_context(|| format!("removing {}", record_path.display()))?;
+    }
+    let staged_path = paths.app_dir.join(STAGED_UNIT_FILE);
+    if staged_path.exists() {
+        std::fs::remove_file(&staged_path)
+            .with_context(|| format!("removing {}", staged_path.display()))?;
     }
     backend.reload()?;
     println!(
@@ -801,9 +898,9 @@ fn login_service_core_only() -> Result<bool> {
     Ok(crate::cli::serve::web_disabled(&config))
 }
 
-/// Whether a managed login service is installed for this build namespace.
-/// Clients must not start an unmanaged Daemon while the service manager owns
-/// the lifecycle.
+/// Whether a managed login service owns the Daemon lifecycle for this build
+/// namespace. A staged `--no-start` definition is outside the manager's load
+/// path and does not block local reads.
 #[cfg(test)]
 pub(crate) fn service_installed() -> Result<bool> {
     let paths = ServicePaths::from_env()?;
@@ -834,10 +931,10 @@ fn service_owns_running_daemon_with(
     Ok(record.supervised && backend.job_owned_by_manager(&record.name)?)
 }
 
-/// Whether a Client must not start an unmanaged Daemon: a staged record
-/// always reserves admission so a manager child cannot race it, and a
-/// supervised record blocks while the manager still owns its job. After the
-/// manager stops the job, a manual start is allowed and Stop allows it too.
+/// Whether a Client must not start an unmanaged Daemon: a supervised record
+/// blocks while the manager still owns its job. A staged `--no-start`
+/// definition is outside the manager's load path and does not block, and after
+/// the manager stops its job a manual start is allowed and Stop allows it too.
 pub(crate) fn service_blocks_unmanaged_start() -> Result<bool> {
     let paths = ServicePaths::from_env()?;
     let backend = backend()?;
@@ -852,22 +949,23 @@ fn service_blocks_unmanaged_start_with(
         return Ok(false);
     };
     if !record.supervised {
-        return Ok(true);
+        return Ok(false);
     }
     backend.job_owned_by_manager(&record.name)
 }
 
-/// Refuse a profile rename while a login service runs the profile, so the
-/// installed definition and record never point at a missing profile.
+/// Refuse a profile rename while a login service definition or staged install
+/// belongs to the profile, so the installed definition and record never point
+/// at a missing profile.
 pub(crate) fn ensure_profile_rename_allowed(profile: &str, new_name: &str) -> Result<()> {
     let paths = ServicePaths::from_env()?;
     let backend = backend()?;
     let Some(record) = read_record(&paths.record_path(), &*backend, paths.namespace)? else {
         return Ok(());
     };
-    if record.profile == profile && record.supervised {
+    if record.profile == profile {
         bail!(
-            "The login service {} runs profile '{}'. Run `aoe -p {} service uninstall`, rename the profile to '{}', then run `aoe -p {} service install` again.",
+            "The login service {} is installed for profile '{}'. Run `aoe -p {} service uninstall`, rename the profile to '{}', then run `aoe -p {} service install` again.",
             record.name,
             profile,
             profile,
@@ -944,9 +1042,10 @@ fn write_record_locked(path: &Path, record: &ServiceRecord) -> Result<()> {
     write_atomic(path, &bytes)
 }
 
-fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn write_temp_sibling(path: &Path, tag: &str, contents: &[u8]) -> Result<PathBuf> {
     use std::os::unix::fs::OpenOptionsExt as _;
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let parent = path
         .parent()
         .context("destination path has no parent directory")?;
@@ -957,7 +1056,7 @@ fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
         .context("destination path has no file name")?;
     let (temp, mut file) = loop {
         let candidate = parent.join(format!(
-            ".{file_name}.{}.{}.tmp",
+            ".{file_name}.{}.{}.{tag}.tmp",
             std::process::id(),
             TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
@@ -977,10 +1076,18 @@ fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     let result = file
         .write_all(contents)
         .and_then(|()| file.sync_all())
-        .with_context(|| format!("writing {}", temp.display()))
-        .and_then(|()| {
-            std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))
-        });
+        .with_context(|| format!("writing {}", temp.display()));
+    if let Err(error) = result {
+        _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(temp)
+}
+
+fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    let temp = write_temp_sibling(path, "write", contents)?;
+    let result =
+        std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()));
     if result.is_err() {
         _ = std::fs::remove_file(&temp);
     }
@@ -1056,6 +1163,7 @@ mod tests {
         origin_fails: Cell<bool>,
         scheduled_at_login: Cell<bool>,
         scheduled_query_fails: Cell<bool>,
+        replaced_unit_with_directory: Cell<bool>,
         loads: RefCell<Vec<String>>,
         stops: RefCell<Vec<String>>,
         reloads: Cell<usize>,
@@ -1074,6 +1182,7 @@ mod tests {
                 origin_fails: Cell::new(false),
                 scheduled_at_login: Cell::new(true),
                 scheduled_query_fails: Cell::new(false),
+                replaced_unit_with_directory: Cell::new(false),
                 loads: RefCell::new(Vec::new()),
                 stops: RefCell::new(Vec::new()),
                 reloads: Cell::new(0),
@@ -1140,8 +1249,12 @@ mod tests {
             Ok(())
         }
 
-        fn load(&self, name: &str, _unit_path: &Path, _adopt: bool) -> Result<(), LoadFailure> {
+        fn load(&self, name: &str, unit_path: &Path, _adopt: bool) -> Result<(), LoadFailure> {
             self.loads.borrow_mut().push(name.to_string());
+            if self.replaced_unit_with_directory.get() {
+                _ = std::fs::remove_file(unit_path);
+                std::fs::create_dir_all(unit_path).unwrap();
+            }
             if self.load_fails.get() {
                 let error = anyhow::anyhow!("load failed");
                 return Err(if self.load_start_attempted.get() {
@@ -1624,7 +1737,15 @@ mod tests {
         let record = read_record(&paths.record_path(), &backend, BuildNamespace::Release)
             .unwrap()
             .unwrap();
-        assert!(record.unit_path.exists());
+        let staged = paths.app_dir.join(STAGED_UNIT_FILE);
+        assert!(
+            !record.unit_path.exists(),
+            "staged outside the manager load path"
+        );
+        assert!(staged.exists());
+        assert!(std::fs::read_to_string(&staged)
+            .unwrap()
+            .starts_with("# fake-service"));
         assert!(!record.supervised);
 
         install_with(
@@ -1640,6 +1761,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(record.supervised);
+        assert!(record.unit_path.exists());
+        assert!(!staged.exists());
 
         backend.load_fails.set(true);
         let error = install_with(
@@ -1831,9 +1954,8 @@ mod tests {
         assert!(!paths.home.join("fake-units").exists());
     }
 
-    #[tokio::test(start_paused = true)]
-    #[serial_test::serial]
-    async fn staged_install_binds_manager_start_to_supervision() {
+    #[test]
+    fn staged_install_binds_manager_start_to_supervision() {
         let home = tempfile::tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(home.path());
         let app_dir = crate::session::get_app_dir().unwrap();
@@ -1853,13 +1975,7 @@ mod tests {
         };
         write_record(&app_dir.join(RECORD_FILE), &record).unwrap();
         assert!(!service_installed().unwrap());
-        assert!(service_blocks_unmanaged_start().unwrap());
-        let client = tokio::spawn(crate::cli::serve::ensure_local_daemon(Some(""), true));
-        tokio::task::yield_now().await;
-        tokio::time::advance(std::time::Duration::from_secs(31)).await;
-        tokio::task::yield_now().await;
-        let error = client.await.unwrap().unwrap_err().to_string();
-        assert!(error.contains("login service is installed"), "{error}");
+        assert!(!service_blocks_unmanaged_start().unwrap());
         bind_running_supervision_with(Some(&name)).unwrap();
         assert!(service_installed().unwrap());
     }
@@ -1887,10 +2003,23 @@ mod tests {
         let error = ensure_profile_rename_allowed("work", "job").unwrap_err();
         assert!(error.to_string().contains("service uninstall"), "{error}");
         ensure_profile_rename_allowed("other", "job").unwrap();
+
+        // A staged definition also blocks the rename so the record and unit
+        // cannot be left pointing at a missing profile.
+        let staged = ServiceRecord {
+            supervised: false,
+            ..read_record(&app_dir.join(RECORD_FILE), &*backend, namespace)
+                .unwrap()
+                .unwrap()
+        };
+        write_record(&app_dir.join(RECORD_FILE), &staged).unwrap();
+        let error = ensure_profile_rename_allowed("work", "job").unwrap_err();
+        assert!(error.to_string().contains("service uninstall"), "{error}");
     }
 
-    #[test]
-    fn client_first_admission_keeps_the_manager_reservation_until_after_its_decision() {
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn staged_service_does_not_block_the_client_spawn_decision() {
         let home = tempfile::tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(home.path());
         let app_dir = crate::session::get_app_dir().unwrap();
@@ -1903,38 +2032,101 @@ mod tests {
             namespace: namespace.as_str().to_string(),
             profile: "main".to_string(),
             is_default_profile: true,
-            name: name.clone(),
+            name,
             unit_path: home.path().join("unit"),
             binary: home.path().join("aoe"),
             supervised: false,
         };
         write_record(&app_dir.join(RECORD_FILE), &record).unwrap();
+        assert!(!service_installed().unwrap());
+        // With no manager job coming, ensure_local_daemon reaches its own
+        // spawn decision instead of waiting out the service timeout.
+        let error = crate::cli::serve::ensure_local_daemon(Some(""), false)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Local daemon autostart is disabled"),
+            "{error}"
+        );
+    }
 
-        // The Client takes admission first and sees the staged service, so it
-        // waits for the manager instead of starting an unmanaged Daemon.
-        let admission = ServiceAdmissionLock::acquire().unwrap();
-        assert!(service_blocks_unmanaged_start().unwrap());
-        assert!(!service_installed().unwrap());
-        let (attempting, attempted) = std::sync::mpsc::channel();
-        let (finished, done) = std::sync::mpsc::channel();
-        let manager = std::thread::spawn(move || {
-            attempting.send(()).unwrap();
-            let result = bind_running_supervision_with(Some(&name));
-            finished
-                .send(result.map_err(|error| error.to_string()))
-                .unwrap();
-        });
-        attempted.recv().unwrap();
-        // The manager child cannot publish supervision while Client admission
-        // is held; the Client sees the staged record and does not spawn.
-        assert!(done
-            .recv_timeout(std::time::Duration::from_millis(100))
-            .is_err());
-        assert!(!service_installed().unwrap());
-        drop(admission);
-        done.recv().unwrap().unwrap();
-        manager.join().unwrap();
-        assert!(service_installed().unwrap());
+    #[test]
+    fn failed_adoption_keeps_a_durable_backup_when_restore_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, _) = setup(temp.path());
+        let backend = FakeBackend::new();
+        let unit = backend.unit_path(
+            BuildNamespace::Release,
+            "main",
+            true,
+            &paths.home,
+            &paths.xdg_config_base,
+        );
+        std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+        std::fs::write(&unit, "hand-written\n").unwrap();
+        backend.load_fails.set(true);
+        backend.load_start_attempted.set(false);
+        backend.job_present.set(false);
+        backend.scheduled_at_login.set(false);
+        // Simulate rollback being unable to replace the unit path.
+        backend.replaced_unit_with_directory.set(true);
+        let adopt = InstallArgs {
+            adopt: true,
+            ..install_args()
+        };
+        let error = install_with(
+            &backend,
+            &paths,
+            "main",
+            "main",
+            &adopt,
+            DaemonStatus::Absent,
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("load failed"), "{message}");
+        let backup = message
+            .split("preserved at ")
+            .nth(1)
+            .and_then(|rest| rest.strip_suffix('.'))
+            .expect("error names the backup path");
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), "hand-written\n");
+        assert!(paths.record_path().exists());
+    }
+
+    #[test]
+    fn install_pins_the_app_dir_even_when_xdg_config_home_is_unset() {
+        let temp = tempfile::tempdir().unwrap();
+        let _env = crate::session::test_support::EnvGuard::set(&[("HOME", temp.path())])
+            .and_unset(&["XDG_CONFIG_HOME"]);
+        let home = temp.path().join(".config");
+        let paths = ServicePaths::from_env().unwrap();
+        assert_eq!(paths.app_dir, crate::session::get_app_dir().unwrap());
+        assert_eq!(paths.xdg_config_base, home);
+        let backend = FakeBackend::new();
+        install_with(
+            &backend,
+            &paths,
+            "main",
+            "main",
+            &install_args(),
+            DaemonStatus::Absent,
+        )
+        .unwrap();
+        let unit = backend.unit_path(
+            paths.namespace,
+            "main",
+            true,
+            &paths.home,
+            &paths.xdg_config_base,
+        );
+        let rendered = std::fs::read_to_string(unit).unwrap();
+        assert!(
+            rendered.contains(&format!("xdg={}", home.display())),
+            "{rendered}"
+        );
     }
 
     #[test]
@@ -1961,14 +2153,15 @@ mod tests {
         backend.active.set(true);
         assert!(service_blocks_unmanaged_start_with(&backend, &paths).unwrap());
         assert!(service_owns_running_daemon_with(&backend, &paths).unwrap());
-        // A staged record blocks admission even when no job runs.
+        // A staged record lives outside the manager load path and does not
+        // block a local Daemon or make Stop refuse.
         backend.active.set(false);
         let staged = ServiceRecord {
             supervised: false,
             ..record
         };
         write_record(&paths.record_path(), &staged).unwrap();
-        assert!(service_blocks_unmanaged_start_with(&backend, &paths).unwrap());
+        assert!(!service_blocks_unmanaged_start_with(&backend, &paths).unwrap());
         assert!(!service_owns_running_daemon_with(&backend, &paths).unwrap());
     }
 
