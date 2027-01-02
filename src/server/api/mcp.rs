@@ -291,7 +291,7 @@ impl McpSettingsRequest {
     }
 }
 
-async fn resolve_mcp_store(
+pub(super) async fn resolve_mcp_store(
     snapshot: Option<native_data::McpSnapshot>,
 ) -> Result<Option<anyhow::Result<NativeCall>>, axum::response::Response> {
     let Some(snapshot) = snapshot else {
@@ -1166,6 +1166,7 @@ pub async fn put_mcp_toggle(
 
 #[cfg(test)]
 mod tests {
+    use super::{native_data, ApiErrorCode, Duration};
     use axum::body::Body;
     use axum::http::{Method, Request, StatusCode};
     use serde_json::{json, Value};
@@ -1567,6 +1568,106 @@ mod tests {
         let reply = tokio::time::timeout(Duration::from_secs(4), listing)
             .await
             .expect("MCP Settings must answer before the filesystem lookup finishes")
+            .unwrap();
+        assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(reply.body["error"], "resolve_failed");
+        assert!(provider.params.lock().unwrap().is_empty());
+        release.send(()).unwrap();
+    }
+
+    fn start_login_with_paused_lookup(
+        app: axum::Router,
+        recheck: bool,
+    ) -> (
+        tokio::task::JoinHandle<Reply>,
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        use native_data::test_support::on_next_store_resolution;
+        let (entered, observed) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let pause = move || {
+            _ = entered.send(());
+            _ = held.recv_timeout(Duration::from_secs(8));
+        };
+        if recheck {
+            on_next_store_resolution(move || on_next_store_resolution(pause));
+        } else {
+            on_next_store_resolution(pause);
+        }
+        let login = tokio::spawn(async move {
+            call(
+                &app,
+                Method::POST,
+                "/api/mcp/auth/start",
+                json!({"agent": "claude", "profile": "work", "server": "native-only"}),
+            )
+            .await
+        });
+        (login, observed, release)
+    }
+
+    async fn login_lookup_allows_profile_rename(recheck: bool) {
+        let f = fixture().await;
+        let home = f._guard.path().canonicalize().unwrap();
+        let _env = crate::session::test_support::isolate_home(&home);
+        configure_claude_store(&home.join("configured"));
+        let (provider, _slot, _registry) = native_data::test_support::FakeProvider::install();
+        provider.answer(Some(
+            json!({"servers": {"native-only": {"command": "native"}}}),
+        ));
+        let (login, observed, release) = start_login_with_paused_lookup(f.app.clone(), recheck);
+        tokio::time::timeout(Duration::from_secs(5), observed)
+            .await
+            .unwrap()
+            .unwrap();
+        let renamed = tokio::time::timeout(
+            Duration::from_secs(1),
+            call(
+                &f.app,
+                Method::PATCH,
+                "/api/profiles/work/rename",
+                json!({"new_name": "moved"}),
+            ),
+        )
+        .await
+        .expect("Profile rename must finish before the native lookup is released");
+        assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.body);
+        release.send(()).unwrap();
+        let reply = login.await.unwrap();
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+        assert_eq!(
+            reply.code.as_deref(),
+            Some(ApiErrorCode::ProfileNotFound.as_str())
+        );
+        assert_eq!(provider.params.lock().unwrap().len(), usize::from(recheck));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn mcp_login_allows_profile_rename_during_initial_lookup() {
+        login_lookup_allows_profile_rename(false).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn mcp_login_allows_profile_rename_during_follow_up_lookup() {
+        login_lookup_allows_profile_rename(true).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn mcp_login_times_out_before_dispatch_when_store_is_stalled() {
+        let f = fixture().await;
+        let (provider, _slot, _registry) = native_data::test_support::FakeProvider::install();
+        let (login, observed, release) = start_login_with_paused_lookup(f.app.clone(), false);
+        tokio::time::timeout(Duration::from_secs(5), observed)
+            .await
+            .unwrap()
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(4), login)
+            .await
+            .expect("MCP sign-in must answer before the filesystem lookup finishes")
             .unwrap();
         assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(reply.body["error"], "resolve_failed");
