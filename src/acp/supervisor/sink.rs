@@ -141,16 +141,29 @@ pub trait BroadcastSink: Send + Sync + 'static {
     /// receipt commits the status and start-error cache, not the listener.
     /// Preparation passes a reserved sequence. A launch passes its expected frontier:
     /// the writer then returns the committed successor or the unchanged frontier on rollback.
-    fn queue_retry_startup(
+    fn queue_startup_receipt(
         &self,
         session_id: &str,
         seq: u64,
         event: Event,
         counter: Arc<super::SeqCounter>,
-        claim: StartupErrorClaim,
+        claim: Option<StartupErrorClaim>,
         cancellation: Option<CancellationToken>,
     ) -> Persisted {
-        // Only the journal writer can certify a contiguous launch append.
+        // A non-journal sink cannot certify a failed write for another attempt.
+        let Some(claim) = claim else {
+            let mut last = super::lock_recover(&counter.next);
+            if *last != seq
+                || counter.retired.load(std::sync::atomic::Ordering::Acquire)
+                || cancellation.is_none_or(|token| token.is_cancelled())
+            {
+                return Persisted(Receipt::Ready(None));
+            }
+            let seq = counter.allocate(&mut last);
+            drop(last);
+            let stored = self.publish_persisted(session_id, seq, &AcpEventData::from_host(event));
+            return Persisted(Receipt::Ready(stored.then_some((seq, true))));
+        };
         if cancellation.is_some() || !admits_retry_startup(session_id, seq, &counter, &claim, None)
         {
             return Persisted(Receipt::Ready(None));
@@ -231,13 +244,28 @@ pub struct Persisted(Receipt);
 enum Receipt {
     Ready(Option<(u64, bool)>),
     Pending(std::sync::mpsc::Receiver<Option<(u64, bool)>>),
+    Startup(std::sync::mpsc::Receiver<StartupResult>),
 }
+
+pub(super) enum StartupFailure {
+    Busy,
+    Uncertain,
+}
+
+type StartupResult = Result<Option<(u64, bool)>, StartupFailure>;
 
 impl Persisted {
     pub fn wait(self) -> Option<(u64, bool)> {
+        self.startup_result().ok().flatten()
+    }
+
+    pub(super) fn startup_result(self) -> StartupResult {
         match self.0 {
-            Receipt::Ready(stored) => stored,
-            Receipt::Pending(wait) => blocking_io(|| wait.recv()).ok().flatten(),
+            Receipt::Ready(stored) => Ok(stored),
+            Receipt::Pending(wait) => Ok(blocking_io(|| wait.recv()).ok().flatten()),
+            Receipt::Startup(wait) => {
+                blocking_io(|| wait.recv()).unwrap_or(Err(StartupFailure::Uncertain))
+            }
         }
     }
 }
@@ -407,13 +435,26 @@ fn admits_retry_startup(
         })
 }
 
+// Keyed setup progress needs gap-free writes too, but is not neutral evidence
+// for a later receipt settling the Session.
+fn protect_retry_write(data: &AcpEventData) -> bool {
+    neutral_after_retry_failure(&data.event, &data.metadata)
+        || (matches!(
+            data.event.as_ref(),
+            Event::SessionNotice { key: Some(_), .. }
+        ) && data.metadata == EventMetadata::host(&data.event))
+}
+
+type NeutralResult = Result<Option<(u64, bool)>, Box<AcpEventData>>;
+
 enum Job {
     Publish(Box<Publication>),
     Summary {
         session_id: String,
         counter: Arc<super::SeqCounter>,
+        during_retry: bool,
         data: Box<AcpEventData>,
-        done: std::sync::mpsc::SyncSender<Option<(u64, bool)>>,
+        done: std::sync::mpsc::SyncSender<NeutralResult>,
     },
     Worker(WorkerPublication),
     Clear(ClearJournal),
@@ -431,7 +472,7 @@ enum Job {
         counter: Arc<super::SeqCounter>,
         claim: Option<StartupErrorClaim>,
         cancellation: Option<CancellationToken>,
-        done: std::sync::mpsc::SyncSender<Option<(u64, bool)>>,
+        done: std::sync::mpsc::SyncSender<StartupResult>,
     },
     #[cfg(any(test, debug_assertions))]
     Test(Box<dyn FnOnce() + Send>),
@@ -504,6 +545,45 @@ impl ChannelSink {
         if let Some(notify) = notify {
             _ = notify.send(());
         }
+    }
+
+    // Only allocator contention returns the unattempted event. Wait on the producer
+    // side, preserving the counter life and producer order without blocking the writer.
+    fn submit_neutral(
+        &self,
+        id: &str,
+        counter: Arc<super::SeqCounter>,
+        data: AcpEventData,
+        mut during_retry: bool,
+    ) -> Persisted {
+        let mut data = Box::new(data);
+        let outcome = blocking_io(|| loop {
+            let (done, wait) = std::sync::mpsc::sync_channel(1);
+            self.submit(Job::Summary {
+                session_id: id.to_owned(),
+                counter: Arc::clone(&counter),
+                during_retry,
+                data,
+                done,
+            });
+            match wait.recv() {
+                Ok(Ok(receipt)) => break receipt,
+                Err(_) => break None,
+                Ok(Err(unattempted)) => {
+                    #[cfg(any(test, debug_assertions))]
+                    crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
+                        "{id}#neutral_busy"
+                    ));
+                    drop(super::lock_recover(&counter.next));
+                    if counter.retired.load(std::sync::atomic::Ordering::Acquire) {
+                        break None;
+                    }
+                    during_retry = true;
+                    data = unattempted;
+                }
+            }
+        });
+        Persisted(Receipt::Ready(outcome))
     }
 
     /// Queue `job` behind earlier publications; run it inline if the writer is gone.
@@ -773,14 +853,23 @@ impl BroadcastSink for ChannelSink {
         counter: Arc<super::SeqCounter>,
         event: Event,
     ) -> Persisted {
-        let (done, wait) = std::sync::mpsc::sync_channel(1);
-        self.submit(Job::Summary {
-            session_id: session_id.to_owned(),
+        let during_retry = counter
+            .active_retry
+            .load(std::sync::atomic::Ordering::Acquire)
+            != 0
+            || matches!(event, Event::SessionNotice { .. });
+        #[cfg(any(test, debug_assertions))]
+        if matches!(event, Event::SessionNotice { .. }) {
+            crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
+                "{session_id}#notice_reserved"
+            ));
+        }
+        self.submit_neutral(
+            session_id,
             counter,
-            data: Box::new(AcpEventData::from_host(event)),
-            done,
-        });
-        Persisted(Receipt::Pending(wait))
+            AcpEventData::from_host(event),
+            during_retry,
+        )
     }
 
     fn queue_persisted_in_life(
@@ -800,29 +889,33 @@ impl BroadcastSink for ChannelSink {
             cancellation: None,
             done,
         });
-        Persisted(Receipt::Pending(wait))
+        Persisted(Receipt::Startup(wait))
     }
 
-    fn queue_retry_startup(
+    fn queue_startup_receipt(
         &self,
         session_id: &str,
         seq: u64,
         event: Event,
         counter: Arc<super::SeqCounter>,
-        claim: StartupErrorClaim,
+        claim: Option<StartupErrorClaim>,
         cancellation: Option<CancellationToken>,
     ) -> Persisted {
         let (done, wait) = std::sync::mpsc::sync_channel(1);
         self.submit(Job::Startup {
             session_id: session_id.to_owned(),
             seq,
-            event: Box::new(AcpEventData::from_history(event)),
+            event: Box::new(if claim.is_some() {
+                AcpEventData::from_history(event)
+            } else {
+                AcpEventData::from_host(event)
+            }),
             counter,
-            claim: Some(claim),
+            claim,
             cancellation,
             done,
         });
-        Persisted(Receipt::Pending(wait))
+        Persisted(Receipt::Startup(wait))
     }
 
     fn clear_session_events(
@@ -863,6 +956,14 @@ impl BroadcastSink for ChannelSink {
         data: AcpEventData,
         expected_seq: Option<u64>,
     ) -> Persisted {
+        if expected_seq.is_none() && protect_retry_write(&data) {
+            let counter = super::sequence_slot(&next_seqs, session_id);
+            let during_retry = counter
+                .active_retry
+                .load(std::sync::atomic::Ordering::Acquire)
+                != 0;
+            return self.submit_neutral(session_id, counter, data, during_retry);
+        }
         let (done, wait) = std::sync::mpsc::sync_channel(1);
         self.submit(Job::Publish(Box::new(Publication {
             session_id: session_id.to_owned(),
@@ -1074,9 +1175,28 @@ impl Persister {
             Job::Summary {
                 session_id,
                 counter,
+                during_retry,
                 data,
                 done,
             } => {
+                if (during_retry
+                    || counter
+                        .active_retry
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        != 0)
+                    && protect_retry_write(&data)
+                {
+                    let receipt = self.publish_retry_event(&session_id, &data, &counter, None);
+                    _ = done.send(match receipt {
+                        Err(StartupFailure::Busy) => Err(data),
+                        Ok(Some(receipt)) => Ok(Some(receipt)),
+                        Ok(None) | Err(StartupFailure::Uncertain) => Ok(Some((
+                            counter.last.load(std::sync::atomic::Ordering::Acquire),
+                            false,
+                        ))),
+                    });
+                    return;
+                }
                 // Allocate in writer order. Release the sequence lock before
                 // fencing the store against an inline purge or journal clear.
                 let outcome = counter.allocate_if_live().and_then(|seq| {
@@ -1098,7 +1218,7 @@ impl Persister {
                     }
                     Some(result)
                 });
-                _ = done.send(outcome);
+                _ = done.send(Ok(outcome));
             }
             Job::Worker(publication) => publication.run(),
             Job::Clear(clear) => {
@@ -1134,7 +1254,23 @@ impl Persister {
                     expected
                         .retired
                         .store(true, std::sync::atomic::Ordering::Release);
-                    sequences.remove(&session_id);
+                    // Reseeding changes the history, not the owning Retry. Purge removes
+                    // the sequence slot separately and never inherits this marker.
+                    if expected
+                        .active_retry
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        != 0
+                    {
+                        sequences.insert(
+                            session_id,
+                            Arc::new(super::SeqCounter {
+                                active_retry: Arc::clone(&expected.active_retry),
+                                ..Default::default()
+                            }),
+                        );
+                    } else {
+                        sequences.remove(&session_id);
+                    }
                     Ok(())
                 })();
                 _ = done.send(result);
@@ -1151,14 +1287,12 @@ impl Persister {
                 cancellation,
                 done,
             } => {
-                if let (Some(claim), Some(cancellation)) = (&claim, &cancellation) {
-                    _ = done.send(self.publish_claimed_launch_startup(
+                if let Some(cancellation) = &cancellation {
+                    _ = done.send(self.publish_retry_event(
                         &session_id,
-                        seq,
                         &event,
                         &counter,
-                        claim,
-                        cancellation,
+                        Some((seq, claim.as_ref(), cancellation)),
                     ));
                     return;
                 }
@@ -1198,7 +1332,7 @@ impl Persister {
                     }
                 };
                 drop(retired);
-                _ = done.send(receipt);
+                _ = done.send(Ok(receipt));
             }
             Job::DeleteTopic {
                 session_id,
@@ -1248,36 +1382,46 @@ impl Persister {
         }));
     }
 
-    fn publish_claimed_launch_startup(
+    /// Only a startup diagnostic needs launch authority. Neutral predecessors still
+    /// belong to their original counter life and commit before spending a sequence.
+    fn publish_retry_event(
         &self,
         session_id: &str,
-        frontier: u64,
         data: &AcpEventData,
         counter: &super::SeqCounter,
-        claim: &StartupErrorClaim,
-        cancellation: &CancellationToken,
-    ) -> Option<(u64, bool)> {
+        launch: Option<(u64, Option<&StartupErrorClaim>, &CancellationToken)>,
+    ) -> StartupResult {
         #[cfg(any(test, debug_assertions))]
-        crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
-            "{session_id}#accepted"
-        ));
+        if launch.is_some() {
+            crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
+                "{session_id}#accepted"
+            ));
+        }
         use std::sync::atomic::Ordering::Acquire;
         let retired = lock_retired(&self.retired_lives);
         if retired
             .get(session_id)
             .is_some_and(|&life| counter.life <= life)
         {
-            return None;
+            return Ok(None);
         }
-        // Do not wait on a competing allocator from the writer. Compare its live
-        // frontier here and the durable frontier inside the same insert transaction.
-        let mut last = super::try_lock_recover(&counter.next)?;
-        if *last != frontier
-            || !admits_retry_startup(session_id, frontier, counter, claim, Some(cancellation))
-        {
-            return None;
+        // The producer waits for the allocator, never the shared writer.
+        let mut last = super::try_lock_recover(&counter.next).ok_or(StartupFailure::Busy)?;
+        let frontier = *last;
+        if let Some((expected, claim, cancellation)) = launch {
+            if expected != frontier
+                || cancellation.is_cancelled()
+                || claim.is_some_and(|claim| {
+                    !admits_retry_startup(session_id, frontier, counter, claim, Some(cancellation))
+                })
+            {
+                return Ok(None);
+            }
         }
-        let seq = frontier.checked_add(1)?;
+        let Some(seq) = frontier.checked_add(1) else {
+            return Ok(None);
+        };
+        let mut committing = false;
         let recorded_at = match self.event_store.record_claimed_launch_startup(
             session_id,
             seq,
@@ -1286,13 +1430,21 @@ impl Persister {
             |tx: rusqlite::Transaction<'_>| {
                 // SQLite and the control slot are already held. Retry admission samples
                 // last under the owner lock, so it cannot miss a committed predecessor.
-                let _owner = claim
-                    .delivery_owner()
-                    .ok_or_else(|| anyhow::anyhow!("startup owner changed"))?;
-                anyhow::ensure!(
-                    !counter.retired.load(Acquire) && !cancellation.is_cancelled(),
-                    "startup history retired"
-                );
+                let _owner = if let Some((_, claim, cancellation)) = launch {
+                    let owner = claim
+                        .map(|claim| {
+                            claim
+                                .delivery_owner()
+                                .ok_or_else(|| anyhow::anyhow!("startup owner changed"))
+                        })
+                        .transpose()?;
+                    anyhow::ensure!(!cancellation.is_cancelled(), "startup cancelled");
+                    owner
+                } else {
+                    None
+                };
+                anyhow::ensure!(!counter.retired.load(Acquire), "Retry history retired");
+                committing = true;
                 tx.commit()?;
                 counter.allocate(&mut last);
                 Ok(())
@@ -1301,13 +1453,37 @@ impl Persister {
             Ok(at) => at,
             Err(error) => {
                 tracing::warn!(target: "acp.event_store", session = %session_id, seq,
-                    "claimed startup not acknowledged: {error:#}");
-                // There is no live frame or failed observation at this unused slot.
-                return error
+                    "Retry journal write not acknowledged: {error:#}");
+                // A failed neutral reservation from before the launch window is
+                // already exposed. Settle without reusing it or writing past it.
+                if let Some(crate::acp::event_store::RetryFrontierMismatch(durable)) =
+                    error.downcast_ref()
+                {
+                    let failures = super::lock_recover(&counter.failed_neutral_writes);
+                    if *durable < frontier
+                        && failures
+                            .iter()
+                            .rev()
+                            .copied()
+                            .take_while(|seq| seq > durable)
+                            .eq((*durable + 1..=frontier).rev())
+                    {
+                        return Ok(Some((frontier, false)));
+                    }
+                }
+                if committing {
+                    return Err(StartupFailure::Uncertain);
+                }
+                return Ok(error
                     .is::<StartupAppendNotCommitted>()
-                    .then_some((frontier, false));
+                    .then_some((frontier, false)));
             }
         };
+        if data.metadata.host_action {
+            self.event_store
+                .control_cache()
+                .record_start_error(session_id, &data.event);
+        }
         let sidebar = self.event_store.control_cache().apply_if_cached(
             session_id,
             seq,
@@ -1328,7 +1504,7 @@ impl Persister {
         drop(last);
         self.checkpoint(session_id, seq);
         drop(retired);
-        Some((seq, true))
+        Ok(Some((seq, true)))
     }
 
     fn publish_tagged(
@@ -1754,6 +1930,140 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn neutral_summary_survives_allocator_contention() {
+        use crate::acp::startup_claim::retry_test_gate::BlockingGate;
+        let (sink, store, mut frames, _tmp) = channel_sink();
+        let id = "summary-busy";
+        let counter = Arc::new(super::super::SeqCounter::default());
+        counter
+            .active_retry
+            .store(1, std::sync::atomic::Ordering::Release);
+        let (producer, busy) = BlockingGate::arm(&format!("{id}#neutral_busy"));
+        let deadline = std::time::Duration::from_secs(5);
+        let event = Event::ConversationSummary {
+            text: "retained".into(),
+            summarized_until_seq: 0,
+        };
+        let publish = tokio::task::spawn_blocking(move || {
+            let guard = counter.next.lock().unwrap();
+            let slot = Arc::clone(&counter);
+            let task = tokio::task::spawn_blocking(move || {
+                sink.queue_summary_in_life(id, slot, event).wait()
+            });
+            tokio::runtime::Handle::current()
+                .block_on(tokio::time::timeout(deadline, busy))
+                .unwrap()
+                .unwrap();
+            assert_eq!(*guard, 0);
+            task
+        })
+        .await
+        .unwrap();
+        assert_eq!(store.highest_seq(id).unwrap(), 0);
+        producer.release();
+        assert_eq!(
+            tokio::time::timeout(deadline, publish)
+                .await
+                .unwrap()
+                .unwrap(),
+            Some((1, true))
+        );
+        let frame = frames.try_recv().unwrap();
+        assert_eq!(frame.seq, 1);
+        assert!(
+            matches!(frame.event.as_ref(), Event::ConversationSummary { text, .. } if text == "retained")
+        );
+        assert!(frames.try_recv().is_err());
+        assert_eq!(store.highest_seq(id).unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn startup_revalidates_after_allocator_contention() {
+        use super::super::publish::{publish_startup_receipt, RetryStartupLaunch};
+        use crate::acp::startup_claim::retry_test_gate::BlockingGate;
+        let (sink, store, mut frames, _tmp) = channel_sink();
+        let id = "allocator-busy";
+        let counters = super::super::SeqMap::default();
+        let counter = super::super::sequence_slot(&counters, id);
+        let (writer, accepted) = BlockingGate::arm(&format!("{id}#accepted"));
+        let (producer, busy) = BlockingGate::arm(&format!("{id}#allocator_busy"));
+        let publish = tokio::task::spawn_blocking(move || {
+            publish_startup_receipt(
+                sink.as_ref(),
+                &counters,
+                id,
+                None,
+                std::borrow::Cow::Owned(Event::startup_error("startup failed")),
+                None,
+                Some(RetryStartupLaunch {
+                    cancellation: &CancellationToken::new(),
+                    pending: &|| true,
+                }),
+            )
+        });
+        let deadline = std::time::Duration::from_secs(5);
+        tokio::time::timeout(deadline, accepted)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::task::spawn_blocking(move || {
+            let guard = counter.next.lock().unwrap();
+            writer.release();
+            tokio::runtime::Handle::current()
+                .block_on(tokio::time::timeout(deadline, busy))
+                .unwrap()
+                .unwrap();
+            assert_eq!(*guard, 0);
+        })
+        .await
+        .unwrap();
+        assert_eq!(store.test_claimed_startup_append_attempts(), 0);
+        producer.release();
+        assert!(
+            tokio::time::timeout(deadline, publish)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .stored
+        );
+        assert_eq!(store.test_claimed_startup_append_attempts(), 1);
+        assert_eq!(store.highest_seq(id).unwrap(), 1);
+        assert_eq!(frames.try_recv().unwrap().seq, 1);
+    }
+
+    #[test]
+    fn unclaimed_startup_does_not_retry_a_commit_error() {
+        let (sink, store, mut frames, _tmp) = channel_sink();
+        // The INSERT succeeds; only COMMIT detects the deferred constraint.
+        store.test_conn().execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TEMP TABLE parent(id INTEGER PRIMARY KEY);
+             CREATE TEMP TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TEMP TRIGGER fail_commit AFTER INSERT ON acp_events
+             BEGIN INSERT INTO child VALUES (1); END;",
+        ).unwrap();
+        let id = "unconfirmed";
+        let counters = super::super::SeqMap::default();
+        let receipt = super::super::publish::publish_startup_receipt(
+            sink.as_ref(),
+            &counters,
+            id,
+            None,
+            std::borrow::Cow::Owned(Event::startup_error("failed")),
+            None,
+            Some(super::super::publish::RetryStartupLaunch {
+                cancellation: &CancellationToken::new(),
+                pending: &|| true,
+            }),
+        );
+        assert!(!receipt.unwrap().stored);
+        assert_eq!(store.test_claimed_startup_append_attempts(), 1);
+        assert_eq!(store.highest_seq(id).unwrap(), 0);
+        assert!(frames.try_recv().is_err());
+    }
+
     #[test]
     fn claimed_startup_does_not_overtake_a_reserved_predecessor() {
         use crate::acp::startup_claim::{RetryAttempt, RetryOrigin};
@@ -1779,12 +2089,12 @@ mod tests {
             attempt: 1,
         };
         let startup = || {
-            sink.queue_retry_startup(
+            sink.queue_startup_receipt(
                 id,
                 predecessor,
                 Event::startup_error("launch failed"),
                 Arc::clone(&counter),
-                claim.clone(),
+                Some(claim.clone()),
                 Some(CancellationToken::new()),
             )
             .wait()
@@ -1805,6 +2115,37 @@ mod tests {
         assert_eq!(store.highest_seq(id).unwrap(), predecessor + 1);
         assert_eq!(frames.try_recv().unwrap().seq, predecessor);
         assert_eq!(frames.try_recv().unwrap().seq, predecessor + 1);
+
+        // A confirmed failure before the Retry window permits settlement only.
+        store.test_set_writes_failing(true);
+        assert_eq!(
+            sink.queue_summary_in_life(
+                id,
+                counter.clone(),
+                Event::ConversationSummary {
+                    text: "late".into(),
+                    summarized_until_seq: 0,
+                }
+            )
+            .wait(),
+            Some((predecessor + 2, false))
+        );
+        store.test_set_writes_failing(false);
+        let exposed = frames.try_recv().unwrap().seq;
+        assert_eq!(
+            sink.queue_startup_receipt(
+                id,
+                exposed,
+                Event::startup_error("failed"),
+                counter.clone(),
+                Some(claim),
+                Some(CancellationToken::new())
+            )
+            .wait(),
+            Some((exposed, false))
+        );
+        assert_eq!(store.highest_seq(id).unwrap(), predecessor + 1);
+        assert!(frames.try_recv().is_err());
     }
 
     /// A failed writer job must not discard the publications queued behind it.

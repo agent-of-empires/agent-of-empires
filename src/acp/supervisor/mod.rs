@@ -5,7 +5,7 @@ mod agents;
 pub mod drain;
 pub mod launch;
 mod publish;
-pub use publish::{NoticeFence, UserPrompt};
+pub use publish::{NoticeFence, RetryWindow, UserPrompt};
 mod requests;
 mod sink;
 pub mod teardown;
@@ -102,6 +102,7 @@ pub struct SeqCounter {
     // Serializes Retry failures with notice, summary and handoff producers.
     // The writer never takes this lock.
     retry_history: std::sync::Mutex<()>,
+    active_retry: Arc<std::sync::atomic::AtomicU64>,
     failed_neutral_writes: std::sync::Mutex<std::collections::VecDeque<u64>>,
     next: std::sync::Mutex<u64>,
     last: std::sync::atomic::AtomicU64,
@@ -120,6 +121,7 @@ impl SeqCounter {
     fn starting_at(seq: u64) -> Self {
         Self {
             retry_history: Default::default(),
+            active_retry: Default::default(),
             failed_neutral_writes: Default::default(),
             next: std::sync::Mutex::new(seq),
             retired: Default::default(),

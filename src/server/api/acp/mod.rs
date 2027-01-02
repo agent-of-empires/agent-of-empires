@@ -1260,37 +1260,90 @@ mod tests {
             event_store::ControlKnowledge::Known, startup_claim::retry_test_gate::BlockingGate,
             state::StartupCause, Event,
         };
-        use crate::server::{peer::ConnectionPeer, test_support as support};
+        use crate::server::{
+            acp_events::RetryOrigin, peer::ConnectionPeer, test_support as support,
+        };
         use crate::session::Status;
         use axum::{body::Body, extract::ConnectInfo, http::Request};
+        use rusqlite::{Connection, Error, ErrorCode, OpenFlags, TransactionBehavior};
         use std::{sync::atomic::Ordering, time::Duration};
         use tokio::sync::broadcast::error::TryRecvError;
         use tower::ServiceExt;
 
-        async fn assert_original_failure(response: Response) {
+        #[derive(Clone, Copy, Debug)]
+        enum Fault {
+            InsertOnce,
+            InsertAbort,
+            InsertRollback,
+            GroupingUpdate,
+            BeginBusy,
+            BeginReadOnly,
+            CommitError,
+        }
+
+        async fn assert_original_failure(response: Response, case: &str) {
             let status = response.status();
             let body = axum::body::to_bytes(response.into_body(), 4096)
                 .await
                 .unwrap();
             let body = std::str::from_utf8(&body).unwrap();
-            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{case}: {body}");
             assert_eq!(
-                body,
-                "spawn failed: acp client error: test launcher: agent CLI missing"
+                body, "spawn failed: acp client error: test launcher: agent CLI missing",
+                "{case}"
             );
         }
 
         let limit = Duration::from_secs(10);
         let project = tempfile::tempdir().unwrap();
-        for persistent in [false, true] {
+        let origins = [
+            (Status::Stopped, RetryOrigin::ResumedStop),
+            (Status::Error, RetryOrigin::Error),
+        ];
+        let faults = [
+            (Fault::InsertOnce, false),
+            (Fault::InsertAbort, true),
+            (Fault::InsertRollback, false),
+            (Fault::InsertRollback, true),
+            (Fault::GroupingUpdate, false),
+            (Fault::GroupingUpdate, true),
+            (Fault::BeginBusy, false),
+            (Fault::BeginBusy, true),
+            (Fault::BeginReadOnly, false),
+            (Fault::BeginReadOnly, true),
+            (Fault::CommitError, true),
+        ];
+        for ((status, origin), (fault, persistent)) in origins
+            .into_iter()
+            .flat_map(|origin| faults.into_iter().map(move |fault| (origin, fault)))
+        {
+            let case = format!("{origin:?}/{fault:?}/persistent={persistent}");
             let _app_dir = crate::session::test_support::isolate_app_dir();
             let id = "retry-append-failure";
-            let mut inst = retry_instance(project.path(), id, Status::Stopped);
+            let mut inst = retry_instance(project.path(), id, status);
             inst.tool = "codex".into();
             inst.agent_name = Some("codex".into());
             support::select_retained_for_test(&mut inst);
             let (launcher, launches) = failing_startup_launcher("codex", true);
-            let state = stored_retry_state(inst, launcher).await;
+            let tests_grouping = matches!(fault, Fault::GroupingUpdate);
+            let state = if tests_grouping {
+                // The default capped test store skips transcript grouping on append.
+                let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+                support::seed_instances_on_disk_for_test(&inst.source_profile, vec![inst.clone()]);
+                let state = support::build_test_app_state_impl_with_event_store(
+                    vec![inst],
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    Some(Arc::new(store)),
+                    |_| {},
+                    |supervisor| supervisor.with_launcher(launcher),
+                );
+                support::refresh_canonical_metadata_for_test(&state).await;
+                state
+            } else {
+                stored_retry_state(inst, launcher).await
+            };
             let store = &state.acp_event_store;
             let supervisor = &state.acp_supervisor;
             let app = support::build_router_for_test(state.clone());
@@ -1308,36 +1361,78 @@ mod tests {
                 app.clone().oneshot(request)
             };
             let assert_frontiers = |seq| {
-                assert_eq!(supervisor.latest_seq(id), seq, "allocated frontier");
-                assert_eq!(store.highest_seq(id).unwrap(), seq, "durable frontier");
+                assert_eq!(supervisor.latest_seq(id), seq, "{case}: allocated frontier");
+                assert_eq!(
+                    store.highest_seq(id).unwrap(),
+                    seq,
+                    "{case}: durable frontier"
+                );
             };
             let assert_clear_quota = || {
                 assert!(
                     matches!(store.rate_limit_park(id).unwrap(), Known(None)),
-                    "warm quota"
+                    "{case}: warm quota"
                 );
                 store.control_cache().invalidate_fold(id);
                 assert!(
                     matches!(store.rate_limit_park(id).unwrap(), Known(None)),
-                    "cold quota"
+                    "{case}: cold quota"
                 );
             };
+            let assert_settled = || async {
+                assert_eq!(
+                    state.instances.read().await[0].status,
+                    Status::Error,
+                    "{case}"
+                );
+                assert_eq!(rolled_back(&state, id), None, "{case}: Retry owner removed");
+                assert!(supervisor.current_lease(id).is_none(), "{case}");
+                assert!(!supervisor.has_unstopped_worker(id), "{case}");
+            };
 
+            let assert_grouping = |seq| {
+                let grouped: bool = store
+                    .hold_writer()
+                    .query_row(
+                        "SELECT transcript_grouping IS NOT NULL FROM acp_events
+                         WHERE session_id = ?1 AND seq = ?2",
+                        rusqlite::params![id, i64::try_from(seq).unwrap()],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(grouped, "{case}: transcript grouping at seq {seq}");
+            };
             // An empty journal can look known-clear even after a failed allocation.
             // Go through the real allocator to retain a nonempty prefix first.
-            assert!(supervisor.publish_notice(
-                &supervisor.notice_fence(id),
-                id,
-                "info",
-                "Retained history",
-                "A durable event before Retry",
-            ));
+            if tests_grouping {
+                // A summary seeds grouping without marking the turn as having output;
+                // the startup error changes that flag and writes a new grouping.
+                assert!(supervisor.publish_if_seq(
+                    id,
+                    &Event::ConversationSummary {
+                        text: "Retained history".into(),
+                        summarized_until_seq: 0,
+                    },
+                    0,
+                ));
+            } else {
+                assert!(supervisor.publish_notice(
+                    &supervisor.notice_fence(id),
+                    id,
+                    "info",
+                    "Retained history",
+                    "A durable event before Retry",
+                ));
+            }
             let before = store.highest_seq(id).unwrap();
             assert!(before > 0);
+            if tests_grouping {
+                assert_grouping(before);
+            }
             let assert_contiguous = |rows: &[crate::acp::event_store::StoredEvent], through| {
                 assert!(
                     rows.iter().map(|row| row.seq).eq(1..=through),
-                    "expected contiguous replay through {through}: {rows:?}"
+                    "{case}: expected contiguous replay through {through}: {rows:?}"
                 );
             };
             assert_contiguous(&store.replay_from(id, 0).unwrap(), before);
@@ -1345,46 +1440,197 @@ mod tests {
             assert_clear_quota();
 
             let mut events = state.acp_events_tx.subscribe();
-            if persistent {
-                store
-                    .hold_writer()
-                    .execute_batch(
-                        "CREATE TRIGGER reject_startup BEFORE INSERT ON acp_events \
-                     WHEN NEW.discriminant = 'AgentStartupError' \
-                     BEGIN SELECT RAISE(ABORT, 'injected'); END",
+            let mut contender = match fault {
+                Fault::InsertOnce => {
+                    store.test_fail_next_startup_append();
+                    None
+                }
+                Fault::InsertAbort | Fault::InsertRollback => {
+                    let action = if matches!(fault, Fault::InsertAbort) {
+                        "ABORT"
+                    } else {
+                        "ROLLBACK"
+                    };
+                    store
+                        .hold_writer()
+                        .execute_batch(&format!(
+                            "CREATE TEMP TRIGGER reject_startup BEFORE INSERT ON acp_events \
+                             WHEN NEW.session_id = 'retry-append-failure' \
+                                  AND NEW.discriminant = 'AgentStartupError' \
+                             BEGIN SELECT RAISE({action}, 'injected'); END"
+                        ))
+                        .unwrap();
+                    None
+                }
+                Fault::GroupingUpdate => {
+                    // Reject both the normal grouping UPDATE and the fallback that
+                    // would mark the already-inserted primary's grouping unknown.
+                    store
+                        .hold_writer()
+                        .execute_batch(
+                            "CREATE TEMP TRIGGER reject_startup_grouping
+                             BEFORE UPDATE OF transcript_grouping ON acp_events
+                             WHEN OLD.session_id = 'retry-append-failure'
+                                  AND OLD.discriminant = 'AgentStartupError'
+                             BEGIN SELECT RAISE(ABORT, 'injected grouping failure'); END;",
+                        )
+                        .unwrap();
+                    None
+                }
+                Fault::CommitError => {
+                    // The startup INSERT succeeds; only COMMIT detects the missing parent.
+                    store
+                        .hold_writer()
+                        .execute_batch(
+                            "PRAGMA foreign_keys = ON;
+                             CREATE TEMP TABLE startup_parent(id INTEGER PRIMARY KEY);
+                             CREATE TEMP TABLE startup_child(
+                                 id INTEGER REFERENCES startup_parent(id) DEFERRABLE INITIALLY DEFERRED
+                             );
+                             CREATE TEMP TRIGGER fail_startup_commit AFTER INSERT ON acp_events
+                             WHEN NEW.session_id = 'retry-append-failure'
+                                  AND NEW.discriminant = 'AgentStartupError'
+                             BEGIN INSERT INTO startup_child VALUES (1); END;",
+                        )
+                        .unwrap();
+                    None
+                }
+                Fault::BeginReadOnly => None,
+                Fault::BeginBusy => {
+                    // The fixture's EventStore is already file-backed. Open the same
+                    // database without CREATE so the contender cannot lock a new file.
+                    let writer = store.hold_writer();
+                    writer.busy_timeout(Duration::ZERO).unwrap();
+                    let path = writer.path().expect("file-backed event store");
+                    Some(
+                        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                            .unwrap(),
                     )
-                    .unwrap();
-            } else {
-                store.test_fail_next_startup_append();
-            }
+                }
+            };
 
-            // Park the first write in the writer, then catch the retry before it is
-            // queued so the first rejection's frontiers cannot be hidden by success.
-            let (accepted, first_write) = BlockingGate::arm(&format!("{id}#accepted"));
-            let first_retry = tokio::spawn(send_retry());
+            let clear_writer_fault = || match fault {
+                Fault::InsertAbort | Fault::InsertRollback => store
+                    .hold_writer()
+                    .execute_batch("DROP TRIGGER reject_startup")
+                    .unwrap(),
+                Fault::GroupingUpdate => store
+                    .hold_writer()
+                    .execute_batch("DROP TRIGGER reject_startup_grouping")
+                    .unwrap(),
+                Fault::CommitError => store
+                    .hold_writer()
+                    .execute_batch("DROP TRIGGER fail_startup_commit")
+                    .unwrap(),
+                Fault::BeginReadOnly => store
+                    .hold_writer()
+                    .pragma_update(None, "query_only", false)
+                    .unwrap(),
+                Fault::BeginBusy | Fault::InsertOnce => {}
+            };
+
+            // Wait until Retry has claimed Starting and the startup primary is at
+            // the writer before blocking BEGIN; do not obstruct Retry admission.
+            let accepted_key = format!("{id}#accepted");
+            let queue_key = format!("{id}#queue");
+            let (accepted, first_write) = BlockingGate::arm(&accepted_key);
+            let mut first_retry = tokio::spawn(send_retry());
             tokio::time::timeout(limit, first_write)
                 .await
-                .expect("first primary reaches the writer")
+                .unwrap_or_else(|_| panic!("{case}: first primary reaches the writer"))
                 .unwrap();
-            let (queued, second_write) = BlockingGate::arm(&format!("{id}#queue"));
-            accepted.release();
-            tokio::time::timeout(limit, second_write)
-                .await
-                .expect("confirmed failure queues one retry")
-                .unwrap();
-            assert_eq!(store.test_claimed_startup_append_attempts(), 1);
-            assert_frontiers(before);
-            queued.release();
+            assert_eq!(
+                state.instances.read().await[0].status,
+                Status::Starting,
+                "{case}"
+            );
+            assert_eq!(
+                state.retry_starting.lock().unwrap()[id].origin,
+                origin,
+                "{case}"
+            );
+            let mut lock = contender.as_mut().map(|conn| {
+                let lock = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .unwrap();
+                let begin = store.hold_writer().execute_batch("BEGIN IMMEDIATE");
+                assert!(
+                    matches!(&begin, Err(Error::SqliteFailure(error, _)) if error.code == ErrorCode::DatabaseBusy),
+                    "{case}: writer's BEGIN IMMEDIATE must hit SQLITE_BUSY: {begin:?}"
+                );
+                lock
+            });
+            if matches!(fault, Fault::BeginReadOnly) {
+                let writer = store.hold_writer();
+                writer.pragma_update(None, "query_only", true).unwrap();
+                let begin = writer.execute_batch("BEGIN IMMEDIATE");
+                assert!(
+                    matches!(&begin, Err(Error::SqliteFailure(error, _)) if error.code == ErrorCode::ReadOnly),
+                    "{case}: writer's BEGIN IMMEDIATE must hit SQLITE_READONLY: {begin:?}"
+                );
+            }
 
-            let response = tokio::time::timeout(limit, first_retry)
-                .await
-                .expect("first HTTP Retry settles")
-                .unwrap()
-                .unwrap();
-            assert_original_failure(response).await;
+            // The counter is inside the insert closure, not at transaction entry.
+            let inserts = match fault {
+                Fault::InsertOnce
+                | Fault::InsertAbort
+                | Fault::InsertRollback
+                | Fault::GroupingUpdate => (1, 2),
+                Fault::BeginBusy | Fault::BeginReadOnly => (0, usize::from(!persistent)),
+                Fault::CommitError => (1, 1),
+            };
+            let response = {
+                let (queued, next_write) = BlockingGate::arm(&queue_key);
+                accepted.release();
+                let (_no_more_writes, extra_queue) = if matches!(fault, Fault::CommitError) {
+                    // A COMMIT error has no confirmed failure receipt. Catch even
+                    // a second submission that would never reach the insert closure.
+                    (queued, next_write)
+                } else {
+                    tokio::time::timeout(limit, next_write)
+                        .await
+                        .unwrap_or_else(|_| panic!("{case}: confirmed failure queues one retry"))
+                        .unwrap();
+                    assert_eq!(
+                        store.test_claimed_startup_append_attempts(),
+                        inserts.0,
+                        "{case}"
+                    );
+                    assert_frontiers(before);
+                    if !persistent {
+                        if let Some(lock) = lock.take() {
+                            lock.rollback().unwrap();
+                        }
+                        clear_writer_fault();
+                    }
+                    let (accepted, second_accepted) = BlockingGate::arm(&accepted_key);
+                    queued.release();
+                    tokio::time::timeout(limit, second_accepted)
+                        .await
+                        .unwrap_or_else(|_| panic!("{case}: second primary reaches the writer"))
+                        .unwrap();
+
+                    // Persistent BEGIN failures never enter the insert closure.
+                    let no_more_writes = BlockingGate::arm(&queue_key);
+                    accepted.release();
+                    no_more_writes
+                };
+                tokio::select! {
+                    result = tokio::time::timeout(limit, &mut first_retry) => result
+                        .unwrap_or_else(|_| panic!("{case}: first HTTP Retry settles"))
+                        .unwrap()
+                        .unwrap(),
+                    entered = extra_queue => panic!("{case}: unexpected additional submission: {entered:?}"),
+                }
+            };
+            assert_original_failure(response, &case).await;
             support::drain_runtime_work_for_test(&state).await;
             supervisor.flush_events();
-            assert_eq!(store.test_claimed_startup_append_attempts(), 2);
+            assert_eq!(
+                store.test_claimed_startup_append_attempts(),
+                inserts.1,
+                "{case}"
+            );
             let through = before + u64::from(!persistent);
             assert_frontiers(through);
             let rows = store.replay_from(id, 0).unwrap();
@@ -1395,21 +1641,32 @@ mod tests {
                     .filter(|row| primary(row.event.as_ref()))
                     .count(),
                 usize::from(!persistent),
-                "durable startup diagnostics: {rows:?}"
+                "{case}: durable startup diagnostics: {rows:?}"
             );
-            if !persistent {
-                let row = rows.last().unwrap();
-                assert_eq!(row.seq, before + 1);
+            let assert_primary = |event: &Event| {
                 assert!(
                     matches!(
-                        row.event.as_ref(),
+                        event,
                         Event::AgentStartupError {
                             message,
                             cause: Some(StartupCause::AgentCliMissing { agent }),
                             ..
                         } if agent == "codex" && message.ends_with("test launcher: agent CLI missing")
                     ),
-                    "{row:?}"
+                    "{case}: expected typed startup error: {event:?}"
+                );
+            };
+            if !persistent {
+                let row = rows.last().unwrap();
+                assert_eq!(row.seq, before + 1, "{case}: durable primary sequence");
+                assert_primary(row.event.as_ref());
+                if tests_grouping {
+                    assert_grouping(row.seq);
+                }
+            } else {
+                assert!(
+                    state.acp_control_cache.start_error(id).is_none(),
+                    "{case}: unacknowledged startup error must not be cached"
                 );
             }
             assert_clear_quota();
@@ -1419,34 +1676,55 @@ mod tests {
                 match events.try_recv() {
                     Ok(frame) if frame.session_id == id => match frame.event.as_ref() {
                         Event::SessionNotice { title, .. } if title == "Event storage failed" => {
-                            panic!("failed primary broadcast a synthetic notice: {frame:?}");
+                            panic!(
+                                "{case}: failed primary broadcast a synthetic notice: {frame:?}"
+                            );
                         }
                         event if primary(event) => {
-                            assert_eq!(frame.seq, before + 1, "live primary sequence");
+                            assert_eq!(frame.seq, before + 1, "{case}: live primary sequence");
+                            assert_primary(event);
                             live_primaries += 1;
                         }
                         _ => {}
                     },
                     Ok(_) => {}
                     Err(TryRecvError::Empty) => break,
-                    Err(error) => panic!("cannot inspect Retry broadcasts: {error}"),
+                    Err(error) => panic!("{case}: cannot inspect Retry broadcasts: {error}"),
                 }
             }
-            assert_eq!(live_primaries, usize::from(!persistent));
-            assert_eq!(launches.load(Ordering::SeqCst), 1);
-            assert_eq!(state.instances.read().await[0].status, Status::Error);
+            assert_eq!(live_primaries, usize::from(!persistent), "{case}");
+            assert_eq!(launches.load(Ordering::SeqCst), 1, "{case}");
+            assert_settled().await;
 
-            if !persistent {
-                assert!(supervisor.current_lease(id).is_none());
-                assert!(!supervisor.has_unstopped_worker(id));
-                let response = tokio::time::timeout(limit, send_retry())
-                    .await
-                    .expect("second ordinary HTTP Retry settles")
-                    .unwrap();
-                assert_original_failure(response).await;
-                assert_eq!(launches.load(Ordering::SeqCst), 2);
-                support::drain_runtime_work_for_test(&state).await;
+            // Only remove persistent faults after observing Error and the retired
+            // owner, then prove a fresh HTTP Retry can reach its own launcher.
+            if let Some(lock) = lock {
+                lock.rollback().unwrap();
             }
+            if persistent {
+                clear_writer_fault();
+            }
+            let response = tokio::time::timeout(limit, send_retry())
+                .await
+                .unwrap_or_else(|_| panic!("{case}: second ordinary HTTP Retry settles"))
+                .unwrap();
+            assert_original_failure(response, &case).await;
+            support::drain_runtime_work_for_test(&state).await;
+            supervisor.flush_events();
+            assert_eq!(launches.load(Ordering::SeqCst), 2, "{case}");
+            assert_eq!(
+                store.test_claimed_startup_append_attempts(),
+                inserts.1 + 1,
+                "{case}"
+            );
+            assert_frontiers(through + 1);
+            let rows = store.replay_from(id, 0).unwrap();
+            assert_contiguous(&rows, through + 1);
+            assert_primary(rows.last().unwrap().event.as_ref());
+            if tests_grouping && persistent {
+                assert_grouping(through + 1);
+            }
+            assert_settled().await;
         }
     }
 

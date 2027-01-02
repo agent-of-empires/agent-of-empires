@@ -57,6 +57,20 @@ fn neutral_history_order<'a>(
     super::lock_recover(&counter.retry_history)
 }
 
+/// Keep neutral writes contiguous through receipt settlement, including takeover.
+#[must_use]
+pub struct RetryWindow(Arc<super::SeqCounter>, u64);
+
+impl Drop for RetryWindow {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        _ = self
+            .0
+            .active_retry
+            .compare_exchange(self.1, 0, AcqRel, Acquire);
+    }
+}
+
 /// The producer-side lease fence. The writer receives only the token, never the lifecycle lock.
 pub(super) struct RetryStartupLaunch<'a> {
     pub cancellation: &'a CancellationToken,
@@ -72,11 +86,11 @@ pub(super) struct ClaimedStartupReceipt {
 
 /// Submit and wait on one exact history. Only a launch may retry a confirmed failed
 /// startup append, once. Preparation keeps its single attempt with no launch lease.
-pub(super) fn publish_claimed_startup(
+pub(super) fn publish_startup_receipt(
     sink: &impl BroadcastSink,
     next_seqs: &SeqMap,
     session_id: &str,
-    claim: &StartupErrorClaim,
+    claim: Option<&StartupErrorClaim>,
     event: Cow<'_, Event>,
     detail: Option<Event>,
     launch: Option<RetryStartupLaunch<'_>>,
@@ -96,7 +110,12 @@ pub(super) fn publish_claimed_startup(
         #[cfg(any(test, debug_assertions))]
         BlockingGate::wait(&format!("{session_id}#counter"));
         let _order = super::lock_recover(&counter.retry_history);
-        let submit = |event: Event, expected: Option<u64>| {
+        enum Append {
+            Stored(u64),
+            RolledBack(u64),
+            Uncertain(u64),
+        }
+        let submit = |event: &Event, mut expected: Option<u64>| loop {
             if !pending() {
                 return None;
             }
@@ -106,7 +125,10 @@ pub(super) fn publish_claimed_startup(
                 if counter.retired.load(Acquire) || expected.is_some_and(|seq| seq != *last) {
                     return None;
                 }
-                let _owned = claim.owned()?;
+                let _owned = match claim {
+                    Some(claim) => Some(claim.owned()?),
+                    None => None,
+                };
                 #[cfg(any(test, debug_assertions))]
                 BlockingGate::wait(&format!("{session_id}#allocate"));
                 if launch.is_some() {
@@ -120,30 +142,48 @@ pub(super) fn publish_claimed_startup(
             if !pending() {
                 return None;
             }
-            sink.queue_retry_startup(
-                session_id,
-                seq,
-                event,
-                Arc::clone(&counter),
-                claim.clone(),
-                launch.as_ref().map(|launch| launch.cancellation.clone()),
-            )
-            .wait()
+            match sink
+                .queue_startup_receipt(
+                    session_id,
+                    seq,
+                    event.clone(),
+                    Arc::clone(&counter),
+                    claim.cloned(),
+                    launch.as_ref().map(|launch| launch.cancellation.clone()),
+                )
+                .startup_result()
+            {
+                Ok(receipt) => {
+                    return receipt.map(|(seq, stored)| {
+                        if stored {
+                            Append::Stored(seq)
+                        } else {
+                            Append::RolledBack(seq)
+                        }
+                    })
+                }
+                Err(super::sink::StartupFailure::Busy) => {
+                    #[cfg(any(test, debug_assertions))]
+                    BlockingGate::wait(&format!("{session_id}#allocator_busy"));
+                    expected = Some(seq);
+                }
+                Err(super::sink::StartupFailure::Uncertain) => return Some(Append::Uncertain(seq)),
+            }
         };
         // Detail is optional. The primary checks its own claim, lease and counter.
-        let acknowledged = detail.and_then(|detail| match submit(detail.clone(), None) {
-            Some((seq, true)) => Some((seq, Box::new(detail))),
+        let acknowledged = detail.and_then(|detail| match submit(&detail, None) {
+            Some(Append::Stored(seq)) => Some((seq, Box::new(detail))),
             _ => None,
         });
-        let (seq, stored) = if launch.is_none() {
-            submit(event.into_owned(), None)
-        } else {
-            let expected = acknowledged.as_ref().map(|(seq, _)| *seq);
-            match submit(event.as_ref().clone(), expected) {
-                Some((seq, false)) => submit(event.into_owned(), Some(seq)),
-                receipt => receipt,
-            }
-        }?;
+        let expected = acknowledged.as_ref().map(|(seq, _)| *seq);
+        let receipt = match submit(&event, expected)? {
+            Append::RolledBack(seq) if launch.is_some() => submit(&event, Some(seq))?,
+            receipt => receipt,
+        };
+        let (seq, stored) = match receipt {
+            Append::Stored(seq) => (seq, true),
+            Append::RolledBack(seq) | Append::Uncertain(seq) => (seq, false),
+        };
         Some(ClaimedStartupReceipt {
             seq,
             stored,
@@ -154,6 +194,14 @@ pub(super) fn publish_claimed_startup(
 }
 
 impl<S: BroadcastSink> Supervisor<S> {
+    pub fn begin_retry_window(&self, id: &str, attempt: u64) -> RetryWindow {
+        let counter = super::sequence_slot(&self.next_seqs, id);
+        counter
+            .active_retry
+            .store(attempt, std::sync::atomic::Ordering::Release);
+        RetryWindow(counter, attempt)
+    }
+
     pub(super) fn publish_next(&self, session_id: &str, event: Event) -> u64 {
         publish_next_persisted(
             self.sink.as_ref(),
@@ -218,6 +266,16 @@ impl<S: BroadcastSink> Supervisor<S> {
         let counter = &fence.0;
         super::sink::blocking_io(|| {
             let _order = neutral_history_order(counter, session_id);
+            if counter
+                .active_retry
+                .load(std::sync::atomic::Ordering::Acquire)
+                != 0
+            {
+                return self
+                    .sink
+                    .queue_summary_in_life(session_id, Arc::clone(counter), event)
+                    .wait();
+            }
             let mut last = super::lock_recover(&counter.next);
             if counter.retired.load(std::sync::atomic::Ordering::Acquire) {
                 return None;
@@ -505,11 +563,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         cause: Option<StartupCause>,
         claim: StartupErrorClaim,
     ) -> Option<(u64, bool)> {
-        publish_claimed_startup(
+        publish_startup_receipt(
             self.sink.as_ref(),
             &self.next_seqs,
             session_id,
-            &claim,
+            Some(&claim),
             Cow::Owned(Event::AgentStartupError {
                 message,
                 cause,

@@ -192,8 +192,12 @@ pub struct EventStore {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("claimed startup insert failed and rolled back")]
+#[error("Retry journal append did not commit")]
 pub(crate) struct StartupAppendNotCommitted;
+
+#[derive(Debug, thiserror::Error)]
+#[error("Retry journal frontier is {0}")]
+pub(crate) struct RetryFrontierMismatch(pub u64);
 
 /// What recording a provider-pushed turn did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

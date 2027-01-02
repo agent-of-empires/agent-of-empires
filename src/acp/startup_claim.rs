@@ -63,16 +63,18 @@ impl StartupErrorClaim {
     }
 }
 
-/// Carries a resumed Stop's claim into the supervisor, and its publication result back out.
+/// Carries a Retry claim into the supervisor and its publication result back out.
 pub struct RetryStartupReport {
     pub(crate) claim: StartupErrorClaim,
+    pub(crate) origin: RetryOrigin,
     pub publication: RetryStartupPublication,
 }
 
 impl RetryStartupReport {
-    pub fn new(claim: StartupErrorClaim) -> Self {
+    pub fn new(claim: StartupErrorClaim, origin: RetryOrigin) -> Self {
         Self {
             claim,
+            origin,
             publication: RetryStartupPublication::NotReported,
         }
     }
@@ -86,10 +88,10 @@ pub enum RetryStartupPublication {
     NotReported,
     /// The report lock failed without revoking the current attempt.
     Unavailable,
-    /// The row, claim or counter refused publication, or the writer returned no receipt.
+    /// The row, claim or counter refused publication.
     Rejected,
-    /// Both appends rolled back; the unchanged frontier fences the acknowledged detail.
-    NotStored {
+    /// No acknowledged primary. The frontier fences any acknowledged detail.
+    Unacknowledged {
         seq: u64,
         life: u64,
         detail: Option<Box<crate::acp::state::Event>>,
@@ -178,8 +180,11 @@ impl RetryAttempt {
 
 impl RetryAttempt {
     pub fn matches_resumed_row(&self, row: &crate::session::Instance) -> bool {
-        self.origin == RetryOrigin::ResumedStop
-            && !row.is_idle_dormant()
+        self.origin == RetryOrigin::ResumedStop && self.matches_retry_row(row)
+    }
+
+    pub fn matches_retry_row(&self, row: &crate::session::Instance) -> bool {
+        !row.is_idle_dormant()
             && self
                 .resumed_row
                 .as_ref()

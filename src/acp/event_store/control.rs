@@ -943,16 +943,29 @@ impl super::EventStore {
     ) -> Result<(super::RecordDisposition, crate::time::Timestamp)> {
         self.control_cache.with_control(session_id, |cached| {
             let mut conn = self.conn();
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            if startup_commit.is_some() {
-                anyhow::ensure!(
-                    Self::highest_seq_in_snapshot(&tx, session_id)?.checked_add(1) == Some(seq),
-                    "claimed startup cannot overtake the durable frontier"
-                );
+            let claimed = startup_commit.is_some();
+            let pre_insert_failure = |error: anyhow::Error| {
+                if claimed {
+                    error.context(StartupAppendNotCommitted)
+                } else {
+                    error
+                }
+            };
+            // BEGIN and the preparatory reads cannot have written the proposed event.
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|error| pre_insert_failure(error.into()))?;
+            if claimed {
+                let durable = Self::highest_seq_in_snapshot(&tx, session_id)
+                    .map_err(pre_insert_failure)?;
+                if durable.checked_add(1) != Some(seq) {
+                    return Err(super::RetryFrontierMismatch(durable).into());
+                }
             }
             let mut next = match *cached {
                 Some(cursor) => cursor,
-                None => ControlCursor::load(&tx, &self.schema, session_id)?,
+                None => ControlCursor::load(&tx, &self.schema, session_id)
+                    .map_err(pre_insert_failure)?,
             };
             let before = next.projection.budget;
             if metadata.legacy_idle_quota == Some(LegacyIdleQuota::HostPark) {
@@ -972,55 +985,82 @@ impl super::EventStore {
                     next.seq.checked_add(1) == Some(seq)
                         && next.projection.main_open == Known(false)
                         && next.projection.autonomous_open == Known(true)
-                        && Self::autonomous_commit(&tx, session_id)?.is_some_and(|run| {
-                            run.identity.as_ref() == identity && run.activity() == Known(true)
-                        }),
+                        && Self::autonomous_commit(&tx, session_id)
+                            .map_err(pre_insert_failure)?
+                            .is_some_and(|run| {
+                                run.identity.as_ref() == identity && run.activity() == Known(true)
+                            }),
                     "autonomous quota no longer belongs to the active Native run"
                 );
             }
-            let recorded = match insert(&tx) {
-                Err(error) if startup_commit.is_some() => {
-                    tx.rollback()?;
+            let insertion = match insert(&tx) {
+                Ok(super::RecordDisposition::Existing { .. }) if claimed => {
+                    anyhow::bail!("claimed startup slot was not inserted");
+                }
+                result => result,
+            };
+            let prepared = insertion.and_then(|recorded| {
+                if recorded == super::RecordDisposition::Inserted {
+                    next.initialize_first_append_budget(seq);
+                    super::wakeups::track_waits(&tx, session_id, seq, event, created_at_ms)?;
+                    if let crate::acp::state::Event::WorkflowRunProgress { run_id, .. } = event {
+                        super::replace_run_progress(&tx, &self.schema, session_id, run_id)?;
+                    }
+                    if self.max_events_per_session == 0 {
+                        super::transcript_grouping::record(&tx, session_id, seq, event, metadata)?;
+                    }
+                    let retires_limited_run =
+                        matches!(event, crate::acp::state::Event::Stopped { reason, .. } if reason == "rate_limited")
+                            && metadata.host_action
+                            && next.projection.autonomous_limit_parked();
+                    Self::record_autonomous_boundary(
+                        &tx,
+                        session_id,
+                        seq,
+                        event,
+                        metadata,
+                        retires_limited_run,
+                    )?;
+                    if next.seq.checked_add(1) == Some(seq) {
+                        next.apply(seq, created_at_ms, event, metadata)?;
+                    } else {
+                        next = ControlCursor::load(&tx, &self.schema, session_id)?;
+                    }
+                    if before != next.projection.budget {
+                        Self::write_control_budget(&tx, session_id, next.projection.budget)?;
+                    }
+                }
+                let stored_ms = match recorded {
+                    super::RecordDisposition::Inserted => created_at_ms,
+                    super::RecordDisposition::Existing { seq } => tx
+                        .query_row(
+                            "SELECT created_at FROM acp_events WHERE session_id=?1 AND seq=?2",
+                            params![session_id, i64::try_from(seq)?],
+                            |row| row.get::<_, i64>(0),
+                        )
+                        .optional()?
+                        .unwrap_or(created_at_ms),
+                };
+                let recorded_at = crate::time::Timestamp::from_millis(stored_ms)
+                    .context("invalid event recording time")?;
+                Ok((recorded, recorded_at))
+            });
+            let (recorded, recorded_at) = match prepared {
+                Err(error) if claimed => {
+                    // COMMIT has not been attempted. Autocommit here means SQLite
+                    // already rolled back, e.g. after a trigger's RAISE(ROLLBACK).
+                    if !tx.is_autocommit() {
+                        tx.rollback().with_context(|| {
+                            format!("rolling back failed startup append: {error:#}")
+                        })?;
+                    }
                     return Err(error.context(StartupAppendNotCommitted));
                 }
                 result => result?,
             };
-            if startup_commit.is_some() {
-                anyhow::ensure!(recorded == super::RecordDisposition::Inserted, "claimed startup slot was not inserted");
-            }
-            if recorded == super::RecordDisposition::Inserted {
-                next.initialize_first_append_budget(seq);
-                super::wakeups::track_waits(&tx, session_id, seq, event, created_at_ms)?;
-                if let crate::acp::state::Event::WorkflowRunProgress { run_id, .. } = event {
-                    super::replace_run_progress(&tx, &self.schema, session_id, run_id)?;
-                }
-                if self.max_events_per_session == 0 {
-                    super::transcript_grouping::record(&tx, session_id, seq, event, metadata)?;
-                }
-                let retires_limited_run =
-                    matches!(event, crate::acp::state::Event::Stopped { reason, .. } if reason == "rate_limited")
-                        && metadata.host_action
-                        && next.projection.autonomous_limit_parked();
-                Self::record_autonomous_boundary(
-                    &tx,
-                    session_id,
-                    seq,
-                    event,
-                    metadata,
-                    retires_limited_run,
-                )?;
-                if next.seq.checked_add(1) == Some(seq) {
-                    next.apply(seq, created_at_ms, event, metadata)?;
-                } else {
-                    next = ControlCursor::load(&tx, &self.schema, session_id)?;
-                }
-                if before != next.projection.budget {
-                    Self::write_control_budget(&tx, session_id, next.projection.budget)?;
-                }
-            }
-let stored_ms=match recorded { super::RecordDisposition::Inserted=>created_at_ms, super::RecordDisposition::Existing{seq}=>tx.query_row("SELECT created_at FROM acp_events WHERE session_id=?1 AND seq=?2", rusqlite::params![session_id,i64::try_from(seq)?],|row| row.get::<_,i64>(0)).optional()?.unwrap_or(created_at_ms) };
-            let recorded_at = crate::time::Timestamp::from_millis(stored_ms).context("invalid event recording time")?;
             if let Some(commit) = startup_commit {
+                // The callback checks ownership and attempts COMMIT. Neither a
+                // refusal nor an unacknowledged commit proves a retryable append failure.
                 commit(tx)?;
             } else {
                 tx.commit()?;

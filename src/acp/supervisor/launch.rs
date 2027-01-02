@@ -14,7 +14,7 @@ use super::agents::{
     wrapper_substitution_for,
 };
 use super::publish::{
-    collect_resumable_background_agent_launches, publish_claimed_startup, RetryStartupLaunch,
+    collect_resumable_background_agent_launches, publish_startup_receipt, RetryStartupLaunch,
 };
 use super::{
     lock_recover, BroadcastSink, PendingContextReset, RestartRequestGuard, ResumeKind,
@@ -1155,7 +1155,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         self.spawn_inner_report(req, reservation, None)
     }
 
-    /// Report a failed launch against the resumed Stop's Retry claim.
+    /// Report a failed launch against the current Retry claim.
     pub fn spawn_inner_with_retry<'a>(
         &'a self,
         req: SpawnRequest,
@@ -1276,7 +1276,9 @@ impl<S: BroadcastSink> Supervisor<S> {
         incompatible_command: Option<String>,
         retry_report: Option<&mut RetryStartupReport>,
     ) -> Result<bool, SupervisorError> {
-        let final_failure = if retry_report.is_some() {
+        let final_failure = if retry_report.as_ref().is_some_and(|report| {
+            report.origin == crate::acp::startup_claim::RetryOrigin::ResumedStop
+        }) {
             error.is_final_resumed_retry_failure()
         } else {
             error.is_final_startup_failure()
@@ -1364,13 +1366,14 @@ impl<S: BroadcastSink> Supervisor<S> {
                         lock_recover(&incompatible_binaries).insert(id.to_owned(), command);
                     }
                 }
-                if let Some(claim) = claim {
+                if matches!(outcome, Event::AgentStartupError { .. }) {
+                    let has_detail = detail.is_some();
                     let pending = || owns_report(&lock_recover(&lifecycle));
-                    let receipt = publish_claimed_startup(
+                    let receipt = publish_startup_receipt(
                         sink.as_ref(),
                         &next_seqs,
                         id,
-                        &claim,
+                        claim.as_ref(),
                         Cow::Borrowed(&outcome),
                         detail,
                         Some(RetryStartupLaunch {
@@ -1378,6 +1381,14 @@ impl<S: BroadcastSink> Supervisor<S> {
                             pending: &pending,
                         }),
                     );
+                    if !claimed {
+                        let stored = receipt
+                            .is_some_and(|r| r.stored && (!has_detail || r.detail.is_some()));
+                        return Ok((
+                            (stored || pending()).then_some(stored),
+                            RetryStartupPublication::NotReported,
+                        ));
+                    }
                     return Ok(match receipt {
                         Some(receipt) if receipt.stored => (
                             Some(true),
@@ -1390,7 +1401,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                         ),
                         Some(receipt) => (
                             Some(false),
-                            RetryStartupPublication::NotStored {
+                            RetryStartupPublication::Unacknowledged {
                                 seq: receipt.seq,
                                 life: receipt.life,
                                 detail: receipt.detail,
@@ -1415,21 +1426,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 };
                 let detail_stored =
                     detail.is_none_or(|event| matches!(append(event), Some((_, true))));
-                let receipt = if matches!(outcome, Event::AgentStartupError { .. }) {
-                    match append(outcome.clone()) {
-                        Some((_, false)) => {
-                            // No receipt could mean the writer stopped after committing. Only
-                            // retry a confirmed failed append, still under the row guard.
-                            if !owns_report(&lock_recover(&lifecycle)) {
-                                return Ok((None, RetryStartupPublication::NotReported));
-                            }
-                            append(outcome)
-                        }
-                        receipt => receipt,
-                    }
-                } else {
-                    append(outcome)
-                };
+                let receipt = append(outcome);
                 Ok((
                     Some(detail_stored && matches!(receipt, Some((_, true)))),
                     RetryStartupPublication::NotReported,
@@ -7332,6 +7329,167 @@ time.sleep(60)
         }
     }
 
+    async fn assert_retry_launch_mcp_notice_rejection(reseed: bool) {
+        use crate::acp::event_store::{ControlKnowledge, EventStore};
+        use crate::acp::startup_claim::{RetryAttempt, RetryOrigin, StartupErrorClaim};
+        use crate::acp::state::StartupCause;
+
+        const ID: &str = "retry-mcp";
+        const NOTICE: &str = "MCP toggles could not be read";
+        const DIAGNOSTIC: &str = "test launcher could not find the agent CLI";
+        const ATTEMPT: u64 = 1;
+
+        // The accepted case proves that this exact launch produces the unkeyed notice.
+        for reject in [false, true] {
+            let (_home, temp) = isolate_home();
+            let store = Arc::new(EventStore::temporary_for_test(1000).unwrap());
+            let (tx, mut live) = tokio::sync::broadcast::channel(16);
+            let sink = Arc::new(super::super::ChannelSink::new(tx, Arc::clone(&store)));
+            let supervisor = Supervisor::new(sink).with_launcher(Arc::new(|_, _| {
+                Box::pin(async {
+                    Err(AcpError::AgentCliMissing {
+                        agent: "claude-code".into(),
+                        message: DIAGNOSTIC.into(),
+                    })
+                })
+            }));
+            supervisor.publish_conversation_summary(ID, "prior journal".into(), 0);
+            let prior = live.try_recv().expect("seed was published");
+            assert_eq!(prior.seq, 1);
+            assert_eq!(store.highest_seq(ID).unwrap(), prior.seq);
+            let assert_quota_clear = |phase| {
+                assert!(
+                    matches!(
+                        store.rate_limit_park(ID).unwrap(),
+                        ControlKnowledge::Known(None)
+                    ),
+                    "reseed={reseed}, reject={reject}: {phase} quota must be known clear"
+                );
+            };
+            assert_quota_clear("before Retry");
+
+            if reject {
+                store
+                    .hold_writer()
+                    .execute_batch(&format!(
+                        "CREATE TRIGGER reject_launch_mcp_notice BEFORE INSERT ON acp_events
+                         WHEN NEW.session_id = '{ID}' AND NEW.discriminant = 'SessionNotice'
+                              AND json_extract(NEW.event_json, '$.SessionNotice.title') = '{NOTICE}'
+                         BEGIN SELECT RAISE(ABORT, 'injected MCP notice rejection'); END;"
+                    ))
+                    .unwrap();
+            }
+            // No stored row: launch preparation really resolves unreadable per-session MCP
+            // toggles, publishes their notice, then calls the failing launcher. In the reseed
+            // case it clears the old journal first, while this same Retry window is active.
+            let mut request = spawn_request(ID);
+            request.cwd = temp.path().to_path_buf();
+            request.config_path = request.cwd.clone();
+            request.seed_history_replay = reseed;
+            let reservation = supervisor
+                .reserve_spawn(
+                    ID,
+                    request.resume_kind(),
+                    worker_registry::ResumeAuthority::Explicit,
+                )
+                .await
+                .unwrap();
+            let _window = supervisor.begin_retry_window(ID, ATTEMPT);
+            let origin = RetryOrigin::Error;
+            let claim = StartupErrorClaim {
+                owners: Arc::new(std::sync::Mutex::new(std::collections::HashMap::from([(
+                    ID.into(),
+                    RetryAttempt {
+                        attempt: ATTEMPT,
+                        watermark: prior.seq,
+                        epoch: Some(reservation.lease().epoch()),
+                        origin,
+                        rolled_back: false,
+                        resumed_row: None,
+                        restored_idle: false,
+                    },
+                )]))),
+                id: ID.into(),
+                attempt: ATTEMPT,
+            };
+            let mut report = RetryStartupReport::new(claim, origin);
+            let result = supervisor
+                .spawn_inner_with_retry(request, reservation, &mut report)
+                .await;
+            assert!(
+                matches!(&result, Err(SupervisorError::Acp(AcpError::AgentCliMissing { agent, message }))
+                    if agent == "claude-code" && message == DIAGNOSTIC),
+                "expected the original typed launcher failure, got {result:?}"
+            );
+
+            let prefix = if reseed { 0 } else { prior.seq };
+            let primary = prefix + u64::from(!reject) + 1;
+            let replay = store.replay_from(ID, 0).unwrap();
+            assert!(
+                replay.iter().map(|frame| frame.seq).eq(1..=primary),
+                "reseed={reseed}, reject={reject}: expected contiguous replay through {primary}, got {:?}",
+                replay.iter().map(|frame| frame.seq).collect::<Vec<_>>()
+            );
+            assert_eq!(store.highest_seq(ID).unwrap(), primary);
+            assert_eq!(supervisor.latest_seq(ID), primary);
+            assert!(matches!(
+                report.publication,
+                RetryStartupPublication::Stored { seq, .. } if seq == primary
+            ));
+            if !reseed {
+                assert!(matches!(
+                    replay[0].event.as_ref(),
+                    Event::ConversationSummary { text, .. } if text == "prior journal"
+                ));
+            }
+            if !reject {
+                let assert_notice = |event: &Event| {
+                    assert!(matches!(
+                        event,
+                        Event::SessionNotice { key: None, title, .. } if title == NOTICE
+                    ));
+                };
+                assert_notice(replay[prefix as usize].event.as_ref());
+                let live_notice = live.try_recv().expect("live MCP notice");
+                assert_eq!(live_notice.seq, prefix + 1);
+                assert_notice(live_notice.event.as_ref());
+            }
+            let assert_primary = |event: &Event| {
+                assert!(matches!(
+                    event,
+                    Event::AgentStartupError {
+                        cause: Some(StartupCause::AgentCliMissing { agent }),
+                        message,
+                        ..
+                    } if agent == "claude-code" && message.contains(DIAGNOSTIC)
+                ));
+            };
+            assert_primary(replay.last().unwrap().event.as_ref());
+            let live_primary = live.try_recv().expect("live typed startup error");
+            assert_eq!(live_primary.seq, primary);
+            assert_primary(live_primary.event.as_ref());
+            assert!(matches!(
+                live.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+            assert_quota_clear("warm");
+            store.control_cache().invalidate_fold(ID);
+            assert_quota_clear("cold");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rejected_launch_mcp_notice_does_not_gap_retry_replay() {
+        assert_retry_launch_mcp_notice_rejection(false).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rejected_launch_mcp_notice_does_not_gap_reseeded_retry_replay() {
+        assert_retry_launch_mcp_notice_rejection(true).await;
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn capacity_counts_workers_detached_runners_and_pending_spawns() {
@@ -10064,8 +10222,8 @@ time.sleep(60)
         let observed_setups = setups.clone();
         let launches = Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed_launches = launches.clone();
-        let sink = VecSink::new();
-        let supervisor = Supervisor::new(sink.clone())
+        let (sink, store, mut frames, _tmp) = crate::acp::supervisor::test_support::channel_sink();
+        let supervisor = Supervisor::new(sink)
             .with_launcher(Arc::new(move |config, _| {
                 observed_launches
                     .lock()
@@ -10093,21 +10251,34 @@ time.sleep(60)
             ..spawn_request(&row.id)
         };
         let explicit = worker_registry::ResumeAuthority::Explicit;
+        store
+            .test_conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_progress BEFORE INSERT ON acp_events
+             WHEN NEW.discriminant = 'SessionNotice'
+             BEGIN SELECT RAISE(ABORT, 'progress rejected'); END;",
+            )
+            .unwrap();
+        let window = supervisor.begin_retry_window(&row.id, 1);
         let first = supervisor.spawn(new_request(), explicit).await;
+        drop(window);
         assert!(
             matches!(&first, Err(SupervisorError::Acp(AcpError::Spawn(message))) if message == "fixture refused adapter setup"),
             "{first:?}"
         );
         assert!(launches.lock().unwrap().is_empty());
-        assert_eq!(
-            sink.frames
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(_, _, event)| matches!(event, Event::AgentStartupError { .. }))
-                .count(),
-            1
-        );
+        let diagnostic = frames.try_recv().unwrap();
+        assert_eq!(diagnostic.seq, 1);
+        assert!(matches!(
+            diagnostic.event.as_ref(),
+            Event::AgentStartupError { .. }
+        ));
+        assert!(frames.try_recv().is_err());
+        assert_eq!(store.highest_seq(&row.id).unwrap(), 1);
+        store
+            .test_conn()
+            .execute_batch("DROP TRIGGER reject_progress")
+            .unwrap();
         let second = supervisor.spawn(new_request(), explicit).await;
         assert!(
             matches!(&second, Err(SupervisorError::Acp(AcpError::Spawn(message))) if message == "observed retry launch"),

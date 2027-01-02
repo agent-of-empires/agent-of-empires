@@ -771,7 +771,7 @@ fn plan_retry_adoption<'a>(
             let owner = owners.get(&prior.id)?;
             (prior.status == Status::Starting
                 && !owner.rolled_back
-                && owner.matches_resumed_row(prior))
+                && owner.matches_retry_row(prior))
             .then_some((prior.id.as_str(), (prior, owner.epoch, owner.attempt)))
         })
         .collect();
@@ -2037,13 +2037,19 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn disk_reload_preserves_only_the_current_rows_admitted_retry() {
-        assert_admitted_retry_replaced(false).await;
+        use crate::server::acp_events::RetryOrigin;
+        for origin in [RetryOrigin::ResumedStop, RetryOrigin::Error] {
+            assert_admitted_retry_replaced(origin, false).await;
+        }
     }
 
     #[tokio::test]
     #[serial_test::serial]
     async fn unproven_disk_profile_change_cannot_borrow_an_admitted_retry() {
-        assert_admitted_retry_replaced(true).await;
+        use crate::server::acp_events::RetryOrigin;
+        for origin in [RetryOrigin::ResumedStop, RetryOrigin::Error] {
+            assert_admitted_retry_replaced(origin, true).await;
+        }
     }
 
     #[tokio::test]
@@ -2079,7 +2085,10 @@ mod tests {
         assert!(changes.try_recv().is_err());
     }
 
-    async fn assert_admitted_retry_replaced(profile_only: bool) {
+    async fn assert_admitted_retry_replaced(
+        origin: crate::server::acp_events::RetryOrigin,
+        profile_only: bool,
+    ) {
         use crate::server::acp_events::{RetryOrigin, RetryStartingGuard};
         use crate::server::test_support::{build_test_app_state, reload_disk_only_for_test};
 
@@ -2087,13 +2096,15 @@ mod tests {
         let mut row = Instance::new("admitted", "/tmp/admitted");
         row.source_profile = "test".into();
         row.runtime = crate::session::View::Structured;
-        row.status = Status::Idle;
+        row.status = match origin {
+            RetryOrigin::ResumedStop => Status::Idle,
+            RetryOrigin::Error => Status::Error,
+        };
         let id = row.id.clone();
         let state = build_test_app_state(vec![row.clone()]);
-        let mut guard = RetryStartingGuard::prepare(&state, &id, RetryOrigin::ResumedStop)
+        let guard = RetryStartingGuard::begin(&state, &id, origin, 42)
             .await
-            .expect("resume owns Starting");
-        guard.admit(42).await;
+            .expect("retry owns Starting");
         let mut changes = state.status_tx.subscribe();
 
         reload_disk_only_for_test(&state, vec![row.clone()], Vec::new()).await;
@@ -2106,6 +2117,7 @@ mod tests {
         } else {
             row.lifecycle_generation += 1;
         }
+        row.status = Status::Idle;
         reload_disk_only_for_test(&state, vec![row], Vec::new()).await;
         assert!(!state.retry_starting.lock().unwrap().contains_key(&id));
         let change = changes.try_recv().expect("obsolete Starting retired");
@@ -2115,6 +2127,49 @@ mod tests {
         state.runtime.work.drain().await;
         assert_eq!(state.instances.read().await[0].status, Status::Idle);
         assert!(changes.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn disk_reload_preserves_retry_retirement_and_fences_quiet_resumed_origin() {
+        use crate::server::acp_events::{RetryOrigin, RetryStartingGuard};
+        use crate::server::test_support::{build_test_app_state, reload_disk_only_for_test};
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut resumed = Instance::new("resumed", "/tmp/resumed");
+        resumed.runtime = crate::session::View::Structured;
+        resumed.status = Status::Idle;
+        let mut failed = Instance::new("failed", "/tmp/failed");
+        failed.runtime = crate::session::View::Structured;
+        failed.status = Status::Error;
+        let state = build_test_app_state(vec![resumed.clone(), failed.clone()]);
+        for (row, origin) in [
+            (&resumed, RetryOrigin::ResumedStop),
+            (&failed, RetryOrigin::Error),
+        ] {
+            let guard = RetryStartingGuard::begin(&state, &row.id, origin, 42)
+                .await
+                .expect("retry owns Starting");
+            drop(guard);
+        }
+        state.runtime.work.drain().await;
+        let error_fence = {
+            let owners = state.retry_starting.lock().unwrap();
+            assert!(owners[&resumed.id].was_resumed_idle(&resumed));
+            assert!(owners[&failed.id].rolled_back);
+            owners[&failed.id].clone()
+        };
+        reload_disk_only_for_test(&state, vec![resumed.clone(), failed.clone()], Vec::new()).await;
+        assert!(state.retry_starting.lock().unwrap()[&resumed.id].was_resumed_idle(&resumed));
+
+        resumed.lifecycle_generation += 1;
+        failed.lifecycle_generation += 1;
+        let resumed_id = resumed.id.clone();
+        let failed_id = failed.id.clone();
+        reload_disk_only_for_test(&state, vec![resumed, failed], Vec::new()).await;
+        let owners = state.retry_starting.lock().unwrap();
+        assert!(!owners.contains_key(&resumed_id));
+        assert_eq!(owners[&failed_id], error_fence);
     }
 
     #[test]

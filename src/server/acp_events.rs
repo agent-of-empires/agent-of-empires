@@ -2552,15 +2552,16 @@ async fn recoverable_sidebar_observation(
     evidence
 }
 
-/// Canonical row replacement invalidates only resumed Stop owners whose
-/// original row identity is gone. Callers hold the rows write lock. Keep
-/// matching retirement fences, including quiet rollbacks, and Error owners.
+/// Canonical row replacement revokes either origin's active claim if its row
+/// identity is gone. Callers hold the rows write lock. A rolled-back Error
+/// only fences retired worker frames; a quiet ResumedStop rollback can also
+/// carry its origin into another Retry, so it remains identity-bound.
 pub(crate) fn prune_superseded_resumed_retries(retry_starting: &RetryStarting, rows: &[Instance]) {
     retry_starting
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|id, owner| {
-            owner.origin != RetryOrigin::ResumedStop
+            (owner.rolled_back && owner.origin == RetryOrigin::Error)
                 || rows.iter().find(|row| row.id == *id).is_some_and(|row| {
                     owner
                         .resumed_row
@@ -2689,6 +2690,7 @@ pub(crate) struct RetryStartingGuard {
     origin: RetryOrigin,
     failure: Option<RetryFailure>,
     launch_failure: Option<RetryStartupPublication>,
+    window: Option<crate::acp::supervisor::RetryWindow>,
     armed: bool,
 }
 
@@ -2783,8 +2785,7 @@ impl RetryStartingGuard {
                 epoch,
                 origin,
                 rolled_back: false,
-                resumed_row: (origin == RetryOrigin::ResumedStop)
-                    .then(|| crate::acp::startup_claim::RetryRowIdentity::of(inst)),
+                resumed_row: Some(crate::acp::startup_claim::RetryRowIdentity::of(inst)),
                 restored_idle: false,
             },
         );
@@ -2804,6 +2805,7 @@ impl RetryStartingGuard {
             origin,
             failure: None,
             launch_failure: None,
+            window: Some(state.acp_supervisor.begin_retry_window(id, attempt)),
             armed: true,
         })
     }
@@ -2865,30 +2867,25 @@ impl RetryStartingGuard {
         request: crate::acp::supervisor::SpawnRequest,
         reservation: crate::acp::supervisor::ResumeReservation,
     ) -> Result<(), crate::acp::supervisor::SupervisorError> {
-        let result = if self.origin == RetryOrigin::ResumedStop {
-            let mut report = RetryStartupReport::new(StartupErrorClaim {
+        let mut report = RetryStartupReport::new(
+            StartupErrorClaim {
                 owners: Arc::clone(&self.state.retry_starting),
                 id: self.id.clone(),
                 attempt: self.attempt,
-            });
-            let result = self
-                .state
-                .acp_supervisor
-                .spawn_inner_with_retry(request, reservation, &mut report)
-                .await;
-            if result
-                .as_ref()
-                .is_err_and(|error| error.is_final_resumed_retry_failure())
-            {
-                self.launch_failure = Some(report.publication);
-            }
-            result
-        } else {
-            self.state
-                .acp_supervisor
-                .spawn_inner(request, reservation)
-                .await
-        };
+            },
+            self.origin,
+        );
+        let result = self
+            .state
+            .acp_supervisor
+            .spawn_inner_with_retry(request, reservation, &mut report)
+            .await;
+        if result.as_ref().is_err_and(|error| match self.origin {
+            RetryOrigin::ResumedStop => error.is_final_resumed_retry_failure(),
+            RetryOrigin::Error => error.is_final_startup_failure(),
+        }) {
+            self.launch_failure = Some(report.publication);
+        }
         if result.is_ok() {
             self.disarm();
         }
@@ -2919,12 +2916,14 @@ impl Drop for RetryStartingGuard {
         let origin = self.origin;
         let failure = self.failure.take();
         let launch_failure = self.launch_failure.take();
+        let window = self.window.take();
         self.state
             .runtime
             .work
             .spawn("server.acp.retry_starting_revert", async move {
                 revert_retry_starting(&state, &id, attempt, epoch, origin, failure, launch_failure)
                     .await;
+                drop(window);
                 #[cfg(test)]
                 retry_test_gate::RevertGate::wait(&format!("{id}#reverted")).await;
             });
@@ -2986,9 +2985,8 @@ async fn revert_retry_starting(
         }
     }
     let mut instances = state.instances.write().await;
-    // A Retry from Error is already settled by its rollback.
+    // Only preparation failures from Stopped need a caller-owned diagnostic.
     let failure = failure.filter(|_| origin == RetryOrigin::ResumedStop);
-    let launch_failure = launch_failure.filter(|_| origin == RetryOrigin::ResumedStop);
     {
         let mut owners = state
             .retry_starting
@@ -3001,13 +2999,12 @@ async fn revert_retry_starting(
         else {
             return;
         };
-        // A replacement may retain the same id and Starting projection. Never
-        // let the old resumed Stop restore or publish for that replacement.
-        if origin == RetryOrigin::ResumedStop
+        // A replacement may retain the same id and Starting projection.
+        if (origin == RetryOrigin::ResumedStop || launch_failure.is_some())
             && !instances
                 .iter()
                 .find(|row| row.id == id)
-                .is_some_and(|row| owner.matches_resumed_row(row))
+                .is_some_and(|row| owner.origin == origin && owner.matches_retry_row(row))
         {
             owners.remove(id);
             return;
@@ -3061,7 +3058,7 @@ async fn revert_retry_starting(
                     drop(instances);
                     (seq, Some(life), Some(event), detail)
                 }
-                Some(RetryStartupPublication::NotStored { seq, life, detail }) => {
+                Some(RetryStartupPublication::Unacknowledged { seq, life, detail }) => {
                     drop(instances);
                     (seq, Some(life), None, detail)
                 }
@@ -3144,7 +3141,8 @@ async fn revert_retry_starting(
                                 && row.status == Status::Starting
                                 && row.created_at == identity.0
                                 && row.lifecycle_generation == identity.1
-                                && owner.matches_resumed_row(row)
+                                && owner.origin == origin
+                                && owner.matches_retry_row(row)
                         }) else {
                             return Ok(None);
                         };
@@ -5113,7 +5111,14 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[serial_test::serial]
-    async fn resumed_retry_startup_crosses_only_certified_failed_neutral_writes() {
+    async fn resumed_retry_startup_after_a_rejected_predecessor_summary() {
+        assert_resumed_retry_startup_publication("pre-report-summary-failed").await;
+        assert_resumed_retry_startup_publication("pre-report-summary-failed-replacement").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[serial_test::serial]
+    async fn resumed_retry_startup_preserves_replay_after_late_neutral_write_failures() {
         for case in [
             "incompatible-notice-failed",
             "incompatible-summary-failed",
@@ -5158,7 +5163,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[serial_test::serial]
-    async fn resumed_retry_startup_waits_for_a_reserved_notice_before_replay() {
+    async fn resumed_retry_startup_settles_before_an_unqueued_notice_allocates() {
         assert_resumed_retry_startup_publication("notice-reserved").await;
     }
 
@@ -5168,18 +5173,277 @@ mod tests {
         assert_resumed_retry_startup_publication("profile-move").await;
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ErrorRetryAdoption {
+        ReplaceBeforeCommit,
+        ReplaceAfterCommit,
+        ConfirmedMove,
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[serial_test::serial]
+    async fn error_retry_startup_is_rejected_after_canonical_replacement_before_commit() {
+        assert_error_retry_startup_adoption(ErrorRetryAdoption::ReplaceBeforeCommit).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[serial_test::serial]
+    async fn error_retry_startup_cannot_settle_canonical_replacement_after_commit() {
+        assert_error_retry_startup_adoption(ErrorRetryAdoption::ReplaceAfterCommit).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[serial_test::serial]
+    async fn error_retry_startup_settles_in_confirmed_destination_profile() {
+        assert_error_retry_startup_adoption(ErrorRetryAdoption::ConfirmedMove).await;
+    }
+
+    async fn assert_error_retry_startup_adoption(case: ErrorRetryAdoption) {
+        use crate::acp::acp_client::AcpError;
+        use crate::acp::state::StartupCause;
+        use crate::acp::supervisor::{
+            test_support::spawn_request, LaunchAdmission, Launcher, SupervisorError,
+        };
+        use crate::process::worker_registry::ResumeAuthority;
+        use crate::server::session_store::NativeSessionStore;
+        use retry_test_gate::{BlockingGate, RevertGate};
+        use std::time::Duration;
+
+        // The real reservation probes a Unix socket even with no retained worker.
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let deadline = Duration::from_secs(10);
+        let moved = case == ErrorRetryAdoption::ConfirmedMove;
+        let mut row = stopped_structured_instance();
+        row.project_path = temp.path().to_str().unwrap().into();
+        row.tool = "codex".into();
+        row.acp_session_id = Some("retained-conversation".into());
+        row.agent_session_id = row.acp_session_id.clone();
+        row.status = Status::Error;
+        row.source_profile = if moved { "source" } else { "default" }.into();
+        let id = row.id.clone();
+        let mut sentinel = stopped_structured_instance();
+        sentinel.id = "retry-listener-barrier".into();
+        sentinel.source_profile = "default".into();
+        sentinel.status = Status::Idle;
+        let sentinel_id = sentinel.id.clone();
+        const MISSING_CLI: &str = "test Error retry CLI is missing";
+        let launcher: Launcher = Arc::new(|_, _| {
+            Box::pin(async {
+                Err(AcpError::AgentCliMissing {
+                    agent: "codex".into(),
+                    message: MISSING_CLI.into(),
+                })
+            })
+        });
+        let state = test_support::build_test_app_state_with_launcher(
+            vec![row.clone(), sentinel.clone()],
+            launcher,
+        );
+        test_support::seed_native_rows_for_test(&state).await;
+        let (store, ()) = NativeSessionStore::open_for_launch(state.clone(), &row, ())
+            .await
+            .expect("open bound source store");
+        let mut req = spawn_request(&id);
+        req.agent = row.tool.clone();
+        req.tool = row.tool.clone();
+        req.cwd = temp.path().to_path_buf();
+        req.config_path = row.repo_config_path().to_path_buf();
+        req.source_profile = Some(row.source_profile.clone());
+        req.expected_lifecycle_generation = row.lifecycle_generation;
+        req.stored_acp_session_id = row.acp_session_id.clone();
+        req.launch_admission = Some(LaunchAdmission {
+            store,
+            generation: row.lifecycle_generation,
+            namespace: Some(state.profile_namespace.clone()),
+            native_scope: None,
+            establishment: None,
+        });
+        let reservation = state
+            .acp_supervisor
+            .reserve_spawn(&id, req.resume_kind(), ResumeAuthority::Explicit)
+            .await
+            .expect("reserve the Error retry");
+        let epoch = reservation.lease().epoch();
+        let guard = RetryStartingGuard::begin(&state, &id, RetryOrigin::Error, epoch)
+            .await
+            .expect("Error retry owns Starting");
+        let attempt = guard.attempt;
+        let initial_seq = state.acp_supervisor.latest_seq(&id);
+        let (writer, accepted) = BlockingGate::arm(&format!("{id}#accepted"));
+        let (settlement, settling) = RevertGate::arm(&id);
+        // Subscribe now but leave the listener unpolled until canonical adoption.
+        let listener = acp_event_listener(state.clone());
+        let mut raw = state.acp_events_tx.subscribe();
+        let mut changes = state.status_tx.subscribe();
+        let launch = tokio::spawn(guard.launch(req, reservation));
+        tokio::time::timeout(deadline, accepted)
+            .await
+            .expect("startup report reached the writer before commit")
+            .unwrap();
+        assert_eq!(state.acp_supervisor.latest_seq(&id), initial_seq);
+
+        let writer = if case == ErrorRetryAdoption::ReplaceAfterCommit {
+            writer.release();
+            tokio::time::timeout(deadline, settling)
+                .await
+                .expect("receipt reached settlement")
+                .unwrap();
+            assert_eq!(
+                state.acp_event_store.highest_seq(&id).unwrap(),
+                initial_seq + 1
+            );
+            None
+        } else {
+            Some(writer)
+        };
+        assert!(state.acp_control_cache.start_error(&id).is_none());
+        let original_generation = row.lifecycle_generation;
+        let expected_status = match case {
+            ErrorRetryAdoption::ReplaceBeforeCommit => Status::Stopped,
+            ErrorRetryAdoption::ReplaceAfterCommit => Status::Starting,
+            ErrorRetryAdoption::ConfirmedMove => Status::Error,
+        };
+        // Unissued launch cleanup rereads the bound source after the writer resumes.
+        if moved {
+            seed_profile_store("source", Vec::new());
+            seed_profile_store("target", vec![row.clone()]);
+            crate::server::reload::commit_retry_move_for_test(&state, row).await;
+            let rows = state.instances.read().await;
+            let destination = rows.iter().find(|row| row.id == id).unwrap();
+            assert_eq!(destination.source_profile, "target");
+            assert_eq!(destination.status, Status::Starting);
+            let owners = state.retry_starting.lock().unwrap();
+            let owner = &owners[&id];
+            assert!(owner.matches_retry_row(destination));
+            assert_eq!(owner.origin, RetryOrigin::Error);
+            assert_eq!(owner.attempt, attempt);
+            assert_eq!(owner.epoch, Some(epoch));
+            assert_eq!(owner.watermark, initial_seq);
+        } else {
+            row.lifecycle_generation += 1;
+            row.status = expected_status;
+            seed_profile_store("default", vec![row.clone(), sentinel.clone()]);
+            test_support::reload_disk_only_for_test(&state, vec![row, sentinel], Vec::new()).await;
+            assert!(!state.retry_starting.lock().unwrap().contains_key(&id));
+            let rows = state.instances.read().await;
+            assert_eq!(
+                rows.iter().find(|row| row.id == id).unwrap().status,
+                expected_status
+            );
+        }
+        if let Some(writer) = writer {
+            writer.release();
+        }
+        settlement.release();
+        let result = tokio::time::timeout(deadline, launch)
+            .await
+            .expect("launch returns")
+            .expect("launch task");
+        assert!(matches!(
+            result,
+            Err(SupervisorError::Acp(AcpError::AgentCliMissing { agent, message }))
+                if agent == "codex" && message == MISSING_CLI
+        ));
+        drained(&state).await;
+
+        let listener = tokio::spawn(listener);
+        // This later event proves the listener consumed the earlier diagnostic, if any.
+        state.acp_supervisor.publish_launch_error(
+            &sentinel_id,
+            "listener barrier".into(),
+            None,
+            false,
+        );
+        let error_transitions = tokio::time::timeout(deadline, async {
+            let mut errors = 0;
+            loop {
+                let change = changes.recv().await.unwrap();
+                if change.instance_id == id && change.new == Status::Error {
+                    errors += 1;
+                }
+                if change.instance_id == sentinel_id && change.new == Status::Error {
+                    break errors;
+                }
+            }
+        })
+        .await
+        .expect("listener passed the startup diagnostic");
+        listener.abort();
+        _ = listener.await;
+        assert_eq!(error_transitions, usize::from(moved));
+
+        let committed = case != ErrorRetryAdoption::ReplaceBeforeCommit;
+        let frontier = initial_seq + u64::from(committed);
+        assert_eq!(state.acp_supervisor.latest_seq(&id), frontier);
+        assert_eq!(state.acp_event_store.highest_seq(&id).unwrap(), frontier);
+        let replay = state.acp_event_store.replay_from(&id, initial_seq).unwrap();
+        let is_typed = |event: &Event| {
+            matches!(
+                event,
+                Event::AgentStartupError {
+                    cause: Some(StartupCause::AgentCliMissing { agent }),
+                    message,
+                    ..
+                } if agent == "codex" && message.contains(MISSING_CLI)
+            )
+        };
+        assert_eq!(replay.len(), usize::from(committed));
+        if let Some(stored) = replay.first() {
+            assert_eq!(stored.seq, frontier);
+            assert!(is_typed(stored.event.as_ref()));
+        }
+        let mut live =
+            std::iter::from_fn(|| raw.try_recv().ok()).filter(|frame| frame.session_id == id);
+        if committed {
+            let frame = live.next().expect("one live startup diagnostic");
+            assert_eq!(frame.seq, frontier);
+            assert!(is_typed(frame.event.as_ref()));
+        }
+        assert!(live.next().is_none());
+        let rows = state.instances.read().await;
+        let row = rows.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.status, expected_status);
+        assert_eq!(
+            row.lifecycle_generation,
+            original_generation + u64::from(!moved)
+        );
+        assert!(!state.retry_starting.lock().unwrap().contains_key(&id));
+        let cache = state.acp_control_cache.start_error(&id);
+        if moved {
+            assert_eq!(row.source_profile, "target");
+            assert!(cache
+                .expect("startup receipt reached the cache")
+                .message
+                .contains(MISSING_CLI));
+        } else {
+            assert!(
+                cache.is_none(),
+                "replacement has no stale startup diagnostic"
+            );
+        }
+    }
+
     /// Retry startup publication is an attempt-owned diagnostic. A replacement
     /// before commit cannot receive the proposed event. After commit, neither a
     /// delayed listener nor a delayed receipt may fail the replacement.
     async fn assert_resumed_retry_startup_publication(case: &str) {
         use crate::acp::acp_client::{AcpError, IncompatibleAgentError};
-        use crate::acp::state::{PromptHandoffFailure, PromptHandoffOutcome, StartupErrorDetail};
-        use crate::acp::supervisor::{test_support::spawn_request, LaunchAdmission, Launcher};
+        use crate::acp::event_store::ControlKnowledge;
+        use crate::acp::state::{
+            PromptHandoffFailure, PromptHandoffOutcome, StartupCause, StartupErrorDetail,
+        };
+        use crate::acp::supervisor::{
+            test_support::spawn_request, LaunchAdmission, Launcher, SupervisorError,
+        };
         use crate::process::worker_registry::ResumeAuthority;
-        use crate::server::session_store::NativeSessionStore;
+        use crate::server::{peer::ConnectionPeer, session_store::NativeSessionStore};
+        use axum::{body::Body, extract::ConnectInfo, http::Request};
         use retry_test_gate::{BlockingGate, RevertGate};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
+        use tokio::sync::broadcast::error::TryRecvError;
+        use tower::ServiceExt;
 
         // The real ownership probe needs a short control socket path even with a long TMPDIR.
         let temp = tempfile::tempdir_in("/tmp").expect("tempdir");
@@ -5205,6 +5469,22 @@ mod tests {
         let sentinel_id = sentinel.id.clone();
         assert_ne!(id, sentinel_id);
         const INSTALL_COMMAND: &str = "npm install -g @test/codex-acp";
+        const MISSING_CLI: &str = "test codex CLI is missing";
+        const NEXT_RETRY_DIAGNOSTIC: &str = "test next Retry launcher: codex CLI is missing";
+        let summary_before_report = case.starts_with("pre-report-summary-failed");
+        let summary_replacement = case == "pre-report-summary-failed-replacement";
+        let late_neutral_failure = matches!(
+            case,
+            "incompatible-notice-failed"
+                | "incompatible-summary-failed"
+                | "incompatible-handoff-failed"
+        );
+        if summary_before_report || late_neutral_failure {
+            test_support::select_retained_for_test(&mut inst);
+        }
+        if late_neutral_failure {
+            inst.agent_name = Some("codex".into());
+        }
         let incompatible = case.starts_with("incompatible");
         let primary_failed = matches!(
             case,
@@ -5237,12 +5517,22 @@ mod tests {
             assert!(lease
                 .admission()
                 .is_some_and(|admission| admission.native_scope.is_some()));
-            counted.fetch_add(1, Ordering::SeqCst);
-            let error = if incompatible {
+            let previous_launches = counted.fetch_add(1, Ordering::SeqCst);
+            let error = if late_neutral_failure && previous_launches == 1 {
+                AcpError::AgentCliMissing {
+                    agent: "codex".into(),
+                    message: NEXT_RETRY_DIAGNOSTIC.into(),
+                }
+            } else if incompatible {
                 AcpError::IncompatibleAgent(Box::new(IncompatibleAgentError {
                     detail: launcher_detail.clone(),
                     message: launcher_detail.user_message(),
                 }))
+            } else if summary_before_report {
+                AcpError::AgentCliMissing {
+                    agent: "codex".into(),
+                    message: MISSING_CLI.into(),
+                }
             } else {
                 AcpError::Spawn("test Retry preparation diagnostic".into())
             };
@@ -5253,6 +5543,35 @@ mod tests {
             launcher,
         );
         test_support::seed_native_rows_for_test(&state).await;
+        let assert_quota_clear = |phase| {
+            assert!(
+                matches!(
+                    state.acp_event_store.rate_limit_park(&id).unwrap(),
+                    ControlKnowledge::Known(None)
+                ),
+                "{case}: {phase} quota must be known clear"
+            );
+        };
+        let assert_frontiers = |seq| {
+            assert_eq!(
+                state.acp_supervisor.latest_seq(&id),
+                seq,
+                "{case}: live frontier"
+            );
+            assert_eq!(
+                state.acp_event_store.highest_seq(&id).unwrap(),
+                seq,
+                "{case}: durable frontier"
+            );
+        };
+        if summary_before_report {
+            // Establish a nonempty prefix and prove the same producer can write this topic.
+            state
+                .acp_supervisor
+                .publish_conversation_summary(&id, "prior summary".into(), 0);
+            assert_eq!(state.acp_event_store.highest_seq(&id).unwrap(), 1);
+            assert_quota_clear("initial");
+        }
         let (store, ()) = NativeSessionStore::open_for_launch(state.clone(), &inst, ())
             .await
             .expect("open bound source store");
@@ -5310,7 +5629,9 @@ mod tests {
         let initial_seq = state.acp_supervisor.latest_seq(&id);
         // A previous worker's MCP check can finish after the failure was stored.
         let notice_fence = state.acp_supervisor.notice_fence(&id);
-        let gate_at = if matches!(
+        let gate_at = if summary_before_report {
+            "fetch"
+        } else if matches!(
             case,
             "queue" | "notice-queue" | "summary-queue" | "incompatible-handoff-queue"
         ) {
@@ -5331,6 +5652,7 @@ mod tests {
             "{case}: launcher caused the report"
         );
         let mut count_raw = 0;
+        let mut late_frontier = None;
         let original_generation = state
             .instances
             .read()
@@ -5341,6 +5663,62 @@ mod tests {
             .lifecycle_generation;
 
         match case {
+            "pre-report-summary-failed" | "pre-report-summary-failed-replacement" => {
+                // The launch has not returned: #fetch is before retry_history and before
+                // the primary is submitted. Tail replay cannot fix this predecessor.
+                assert_eq!(initial_seq, 1);
+                assert_eq!(state.acp_supervisor.latest_seq(&id), initial_seq);
+                assert_eq!(state.acp_event_store.highest_seq(&id).unwrap(), initial_seq);
+                reject_append("ConversationSummary");
+                let supervisor = Arc::clone(&state.acp_supervisor);
+                let session = id.clone();
+                let summary = tokio::task::spawn_blocking(move || {
+                    supervisor.publish_conversation_summary(
+                        &session,
+                        "rejected predecessor".into(),
+                        initial_seq,
+                    );
+                });
+                tokio::time::timeout(deadline, summary)
+                    .await
+                    .expect("summary receives its writer result before the report")
+                    .expect("summary publisher");
+                assert!(!launch.is_finished(), "the startup report is still gated");
+                assert!(
+                    matches!(
+                        raw.try_recv(),
+                        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                    ),
+                    "{case}: rejected summary must not broadcast"
+                );
+                assert_eq!(
+                    state.acp_event_store.highest_seq(&id).unwrap(),
+                    initial_seq,
+                    "{case}: rejected summary must not move the durable frontier"
+                );
+                assert_eq!(
+                    state.acp_supervisor.latest_seq(&id),
+                    initial_seq,
+                    "{case}: rejected summary must not spend a sequence before the report"
+                );
+                let mut rows = state.instances.write().await;
+                let row = rows.iter_mut().find(|row| row.id == id).unwrap();
+                assert_eq!(row.status, Status::Starting);
+                assert!(state.retry_starting.lock().unwrap().contains_key(&id));
+                if summary_replacement {
+                    // The replacement cannot inherit the old launch's pending selection.
+                    *row = inst.clone();
+                    row.status = Status::Starting;
+                    row.lifecycle_generation = original_generation + 1;
+                    prune_superseded_resumed_retries(&state.retry_starting, &rows);
+                    assert!(!state.retry_starting.lock().unwrap().contains_key(&id));
+                }
+                drop(rows);
+                if summary_replacement {
+                    test_support::seed_native_rows_for_test(&state).await;
+                }
+                gate.release();
+            }
             "incompatible-primary-failed" | "incompatible-primary-failed-replacement" => {
                 let (rollback_gate, settling) = rollback.unwrap();
                 gate.release();
@@ -5417,8 +5795,8 @@ mod tests {
             "notice-accepted" | "notice-queue" | "summary-queue" | "notice-reserved" => {
                 let seq = state.acp_supervisor.latest_seq(&id);
                 let reserved = case == "notice-reserved";
-                // Hold settlement until the notice has a sequence, but keep
-                // the failure writer paused in the other cases.
+                // Keep startup paused in the ordering cases. In the reserved case,
+                // publish startup first, then hold settlement while parking the notice.
                 let mut startup = Some(gate);
                 let rows = if reserved {
                     let rows = state.instances.write().await;
@@ -5476,19 +5854,22 @@ mod tests {
                     startup.release();
                 } else {
                     let startup_seq = seq + 1;
-                    assert_eq!(state.acp_supervisor.latest_seq(&id), startup_seq + 1);
-                    assert!(state
-                        .acp_event_store
-                        .replay_through(&id, startup_seq, startup_seq + 1)
-                        .unwrap()
-                        .is_empty());
-                    let (replay_gate, waiting) = BlockingGate::arm(&format!("{id}#notice_replay"));
+                    assert_frontiers(startup_seq);
+                    // The notice has not reached the writer and owns no sequence.
+                    // Settlement can use its receipt without waiting for the notice.
+                    let mut settled = changes.resubscribe();
                     drop(rows);
-                    tokio::time::timeout(deadline, waiting)
-                        .await
-                        .expect("settlement encounters the unqueued notice")
-                        .expect("replay gate open");
-                    replay_gate.release();
+                    tokio::time::timeout(deadline, async {
+                        loop {
+                            let change = settled.recv().await.expect("status stream open");
+                            if change.instance_id == id && change.new == Status::Error {
+                                break;
+                            }
+                        }
+                    })
+                    .await
+                    .expect("Retry settles while the unqueued notice is paused");
+                    assert_frontiers(startup_seq);
                 }
                 notice_gate.release();
                 assert!(tokio::time::timeout(deadline, publication)
@@ -5564,6 +5945,17 @@ mod tests {
                 .await
                 .expect("writer persists and broadcasts without the rows lock");
                 let startup_seq = state.acp_supervisor.latest_seq(&id);
+                let assert_rejected_neutral = |raw: &mut broadcast::Receiver<_>, seq| {
+                    assert_frontiers(seq);
+                    assert!(
+                        matches!(raw.try_recv(), Err(TryRecvError::Empty)),
+                        "{case}: rejected neutral write must not broadcast"
+                    );
+                };
+                if late_neutral_failure {
+                    assert_frontiers(startup_seq);
+                    assert_quota_clear("before rejection");
+                }
                 match case {
                     "notice" | "notice-replacement" => {
                         assert!(state.acp_supervisor.publish_notice(
@@ -5590,11 +5982,20 @@ mod tests {
                             "MCP change pending",
                             "test",
                         ));
-                        // Cover both an interleaved missing slot and a missing tail.
+                        assert_rejected_neutral(&mut raw, startup_seq);
+                        // A successful summary takes the immediate successor. A
+                        // second failed notice also leaves that new frontier intact.
                         state.acp_supervisor.publish_conversation_summary(
                             &id,
                             "late summary".into(),
                             0,
+                        );
+                        let summary = raw.try_recv().expect("successful summary broadcasts");
+                        assert_eq!(summary.session_id, id);
+                        assert_eq!(summary.seq, startup_seq + 1);
+                        assert!(
+                            matches!(summary.event.as_ref(), Event::ConversationSummary { text, .. }
+                            if text == "late summary")
                         );
                         assert!(!state.acp_supervisor.publish_notice(
                             &notice_fence,
@@ -5603,15 +6004,8 @@ mod tests {
                             "MCP change pending",
                             "test",
                         ));
-                        assert_eq!(state.acp_supervisor.latest_seq(&id), startup_seq + 3);
-                        let tail = state
-                            .acp_event_store
-                            .replay_through(&id, startup_seq, startup_seq + 3)
-                            .unwrap();
-                        assert!(
-                            matches!(tail.as_slice(), [summary] if summary.seq == startup_seq + 2
-                            && matches!(summary.event.as_ref(), Event::ConversationSummary { .. }))
-                        );
+                        assert_rejected_neutral(&mut raw, startup_seq + 1);
+                        late_frontier = Some(startup_seq + 1);
                     }
                     "incompatible-summary-failed" | "incompatible-handoff-failed" => {
                         if case == "incompatible-summary-failed" {
@@ -5633,12 +6027,8 @@ mod tests {
                                 },
                             ));
                         }
-                        assert_eq!(state.acp_supervisor.latest_seq(&id), startup_seq + 1);
-                        assert!(state
-                            .acp_event_store
-                            .replay_through(&id, startup_seq, startup_seq + 1)
-                            .unwrap()
-                            .is_empty());
+                        assert_rejected_neutral(&mut raw, startup_seq);
+                        late_frontier = Some(startup_seq);
                     }
                     "incompatible-unknown-gap" => {
                         reject_append("ThinkingStarted");
@@ -5707,9 +6097,19 @@ mod tests {
             assert!(
                 matches!(
                     launch_error,
-                    crate::acp::supervisor::SupervisorError::Acp(AcpError::IncompatibleAgent(_))
+                    SupervisorError::Acp(AcpError::IncompatibleAgent(_))
                 ),
                 "{case}: {launch_error}"
+            );
+        }
+        if summary_before_report {
+            assert!(
+                matches!(
+                    &launch_error,
+                    SupervisorError::Acp(AcpError::AgentCliMissing { agent, message })
+                        if agent == "codex" && message == MISSING_CLI
+                ),
+                "{case}: original launcher error, got {launch_error}"
             );
         }
         assert_eq!(launches.load(Ordering::SeqCst), 1, "{case}: one launch");
@@ -5739,13 +6139,33 @@ mod tests {
         listener.abort();
         _ = listener.await;
 
+        let is_typed_primary = |event: &Event| {
+            matches!(
+                event,
+                Event::AgentStartupError {
+                    message,
+                    cause: Some(StartupCause::AgentCliMissing { agent }),
+                    scheduled_wake: false,
+                    ..
+                } if agent == "codex" && message.contains(MISSING_CLI)
+            )
+        };
         while let Ok(frame) = raw.try_recv() {
-            if frame.session_id == id
-                && matches!(
-                    frame.event.as_ref(),
-                    crate::acp::Event::AgentStartupError { .. }
-                )
-            {
+            if frame.session_id != id {
+                continue;
+            }
+            if summary_before_report {
+                assert!(
+                    !summary_replacement,
+                    "{case}: replacement must receive no frame"
+                );
+                assert_eq!(frame.seq, initial_seq + 1);
+                assert!(
+                    is_typed_primary(frame.event.as_ref()),
+                    "{case}: expected only the typed startup frame"
+                );
+            }
+            if matches!(frame.event.as_ref(), Event::AgentStartupError { .. }) {
                 count_raw += 1;
             }
         }
@@ -5787,7 +6207,44 @@ mod tests {
             .unwrap()
             .clone();
         let cache = state.acp_control_cache.start_error(&id);
-        if case == "incompatible-primary-failed" {
+        if summary_before_report {
+            let expected = if summary_replacement { 0 } else { 1 };
+            let frontier = initial_seq + expected as u64;
+            assert_eq!(state.acp_supervisor.latest_seq(&id), frontier);
+            assert_eq!(state.acp_event_store.highest_seq(&id).unwrap(), frontier);
+            assert_eq!(count_raw, expected, "{case}: number of live startup frames");
+            assert_eq!(errors, expected, "{case}: number of Error transitions");
+            assert_eq!(
+                persisted.len(),
+                1 + expected,
+                "{case}: no rejected summary in replay"
+            );
+            assert_eq!(persisted[0].seq, initial_seq);
+            assert!(matches!(
+                persisted[0].event.as_ref(),
+                Event::ConversationSummary { text, .. } if text == "prior summary"
+            ));
+            if summary_replacement {
+                assert_eq!(row.lifecycle_generation, original_generation + 1);
+                assert_eq!(row.status, Status::Starting);
+                assert!(
+                    cache.is_none(),
+                    "{case}: no stale error cached for the replacement"
+                );
+            } else {
+                let primary = &persisted[1];
+                assert_eq!(primary.seq, initial_seq + 1);
+                assert!(
+                    is_typed_primary(primary.event.as_ref()),
+                    "{case}: typed primary in replay"
+                );
+                assert_eq!(row.lifecycle_generation, original_generation);
+                assert_eq!(row.status, Status::Error);
+            }
+            assert_quota_clear("warm");
+            state.acp_control_cache.invalidate_fold(&id);
+            assert_quota_clear("cold");
+        } else if case == "incompatible-primary-failed" {
             assert_eq!(row.lifecycle_generation, original_generation);
             assert_eq!(row.status, Status::Error);
             assert_eq!(errors, 1, "{case}");
@@ -5879,6 +6336,98 @@ mod tests {
             unknown_tail,
             "{case}"
         );
+        if let Some(frontier) = late_frontier {
+            let assert_contiguous = |rows: &[crate::acp::event_store::StoredEvent], through| {
+                assert!(
+                    rows.iter().map(|row| row.seq).eq(1..=through),
+                    "{case}: expected contiguous replay through {through}: {rows:?}"
+                );
+            };
+            assert_frontiers(frontier);
+            assert_contiguous(&persisted, frontier);
+            if case == "incompatible-notice-failed" {
+                assert!(matches!(persisted.last().unwrap().event.as_ref(),
+                    Event::ConversationSummary { text, .. } if text == "late summary"));
+            }
+            assert_quota_clear("warm");
+            state.acp_control_cache.invalidate_fold(&id);
+            assert_quota_clear("cold");
+            assert!(state.acp_supervisor.current_lease(&id).is_none(), "{case}");
+            assert!(!state.acp_supervisor.has_unstopped_worker(&id), "{case}");
+            state
+                .acp_event_store
+                .hold_writer()
+                .execute_batch("DROP TRIGGER reject_retry_event")
+                .unwrap();
+
+            let mut request = Request::post(format!("/api/sessions/{id}/acp/spawn"))
+                .header("host", "127.0.0.1")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"agent":"codex"}"#))
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(ConnectionPeer::Tcp(
+                    ([127, 0, 0, 1], 12345).into(),
+                )));
+            let response = tokio::time::timeout(
+                deadline,
+                test_support::build_router_for_test(state.clone()).oneshot(request),
+            )
+            .await
+            .expect("ordinary next Retry settles")
+            .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body = std::str::from_utf8(&body).unwrap();
+            assert_eq!(
+                status,
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "{case}: {body}"
+            );
+            assert_eq!(
+                body,
+                format!("spawn failed: acp client error: {NEXT_RETRY_DIAGNOSTIC}"),
+                "{case}"
+            );
+            assert_eq!(
+                launches.load(Ordering::SeqCst),
+                2,
+                "{case}: next Retry reaches launcher"
+            );
+            drained(&state).await;
+            state.acp_supervisor.flush_events();
+            assert_frontiers(frontier + 1);
+            let replay = state.acp_event_store.replay_from(&id, 0).unwrap();
+            assert_contiguous(&replay, frontier + 1);
+            assert!(
+                matches!(replay.last().unwrap().event.as_ref(),
+                Event::AgentStartupError {
+                    cause: Some(StartupCause::AgentCliMissing { agent }),
+                    message,
+                    ..
+                } if agent == "codex" && message.contains(NEXT_RETRY_DIAGNOSTIC)),
+                "{case}: next Retry persists its own diagnostic"
+            );
+            assert_eq!(
+                state
+                    .instances
+                    .read()
+                    .await
+                    .iter()
+                    .find(|row| row.id == id)
+                    .unwrap()
+                    .status,
+                Status::Error,
+                "{case}: next Retry settles"
+            );
+            assert!(
+                !state.retry_starting.lock().unwrap().contains_key(&id),
+                "{case}"
+            );
+        }
     }
 
     /// A permanent purge that lands while a failed Retry's rollback is between
