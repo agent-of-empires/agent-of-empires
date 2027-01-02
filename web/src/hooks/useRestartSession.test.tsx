@@ -158,9 +158,9 @@ describe("useRestartSession", () => {
     await run((hook) => hook.request("s1"));
     expect(error).not.toHaveBeenCalled();
 
-    vi.mocked(fetch).mockResolvedValueOnce(reply(409, "restart_in_progress: misleading", "spawn_cancelled"));
+    vi.mocked(fetch).mockResolvedValueOnce(reply(409, "An agent restart is in progress.", "spawn_cancelled"));
     await run((hook) => hook.request("s1"));
-    expect(error).toHaveBeenCalledTimes(1);
+    expect(error.mock.calls).toEqual([["A stop request cancelled the agent restart."]]);
   });
 
   it("ignores a second press while a restart runs", async () => {

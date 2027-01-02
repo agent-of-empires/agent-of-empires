@@ -62,11 +62,13 @@ export async function restartAgentWorker(id: string): Promise<{ ok: boolean; mes
   try {
     const res = await postAcp(id, "restart");
     if (res.ok) return { ok: true };
-    if (res.status === 409 && res.headers.get("AoE-Error-Code") === "restart_in_progress") return { ok: true };
+    const conflict = res.status === 409 ? (res.headers.get("AoE-Error-Code") ?? undefined) : undefined;
+    if (conflict === "restart_in_progress") return { ok: true };
     const body = await res.text().catch(() => "");
     const { message } = failureDetail(body);
     const isSentence = /^[A-Z][^]*\.$/.test(body);
-    return { ok: false, message: message !== body || isSentence ? message : recoveryFailure(body) };
+    const readable = conflict !== "spawn_cancelled" && (message !== body || isSentence);
+    return { ok: false, message: readable ? message : recoveryFailure(body, undefined, conflict) };
   } catch {
     return { ok: false, message: unconfirmedRestart };
   }
