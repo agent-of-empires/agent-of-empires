@@ -989,6 +989,13 @@ mod tests {
                     );
                 }
             }
+            // A row's activity line is secondary prose under the open row's fill (`sessionRowChrome.ts`).
+            let open_row = composite(var("--color-surface-700"), var("--color-surface-950"), 0.7);
+            let activity = contrast_ratio(var("--color-text-secondary"), open_row);
+            assert!(
+                activity >= TEXT_CONTRAST_RATIO,
+                "{name}: --color-text-secondary on surface-700/70 over surface-950 is {activity:.2}, below body-text AA"
+            );
             let canvas = var("--color-surface-900");
             let (primary, secondary) = (
                 contrast_ratio(var("--color-text-primary"), canvas),

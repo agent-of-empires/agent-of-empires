@@ -279,7 +279,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
           <div className="flex items-start gap-2">
             {model.isUnread && (
               <span className="flex shrink-0 items-center self-start text-[17px] md:text-body before:content-['\200b']">
-                <Tooltip text={unreadMeaning}>
+                <Tooltip text={unreadMeaning} multiline>
                   <span
                     role="img"
                     aria-label="Unread"
@@ -308,8 +308,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
                     detail={glyphDetail}
                     id={glyphTipId}
                     open={glyphTip !== null && wideViewport}
-                    // A recorded error's first line can be a long path or token.
-                    multiline={errorLine !== null}
+                    multiline={glyphDetail !== undefined}
                     bubbleClassName={errorLine !== null ? "break-words" : ""}
                   >
                     <span
@@ -375,7 +374,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
                     detail={glyphDetail}
                     id={glyphTipId}
                     open={glyphTip !== null && !wideViewport}
-                    multiline={errorLine !== null}
+                    multiline={glyphDetail !== undefined}
                     bubbleClassName={errorLine !== null ? "break-words" : ""}
                   >
                     <span
@@ -403,7 +402,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
                 <span
                   data-testid="sidebar-row-activity"
                   title={model.activity}
-                  className="mt-0.5 block truncate text-[14px] md:text-meta text-text-dim"
+                  className="mt-0.5 block truncate text-meta text-text-secondary"
                 >
                   {model.activity}
                 </span>

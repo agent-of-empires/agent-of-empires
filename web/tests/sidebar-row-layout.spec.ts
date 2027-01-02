@@ -100,6 +100,13 @@ test("narrow keyboard focus anchors the status tooltip to the visible phone glyp
         branch: "main",
         fields: { status: "Waiting" },
       },
+      {
+        id: "build",
+        title: "Build",
+        project_path: "/repo/shop",
+        branch: "aoe-ui-worker",
+        fields: { status: "Running", unread: true },
+      },
     ],
   });
   await page.goto("/");
@@ -116,6 +123,29 @@ test("narrow keyboard focus anchors the status tooltip to the visible phone glyp
   const glyphBox = (await glyph.boundingBox())!;
   const tooltipBox = (await tooltip.boundingBox())!;
   expect(tooltipBox.y).toBeGreaterThanOrEqual(glyphBox.y + glyphBox.height);
+
+  const build = page.getByTestId("sidebar-session-row").filter({ hasText: "Build" });
+  await build.evaluate((el) => (el as HTMLElement).blur());
+  for (let i = 0; i < 80 && !(await build.evaluate((el) => el === document.activeElement)); i++) {
+    await page.keyboard.press("Tab");
+  }
+  await expect(build).toBeFocused();
+  const unreadTooltip = page.getByRole("tooltip");
+  await expect(unreadTooltip).toContainText("Unread: activity you haven't opened yet");
+  await expect(unreadTooltip).toContainText("Press Enter to open");
+  const unreadBox = (await unreadTooltip.boundingBox())!;
+  expect(unreadBox.x).toBeGreaterThanOrEqual(0);
+  expect(unreadBox.x + unreadBox.width).toBeLessThanOrEqual(390);
+  const overflow = await unreadTooltip.evaluate((el) => el.scrollWidth - el.clientWidth);
+  expect(overflow).toBeLessThanOrEqual(1);
+
+  await build.evaluate((el) => (el as HTMLElement).blur());
+  await build.getByTestId("sidebar-unread-dot").hover();
+  const dotTooltip = page.getByRole("tooltip");
+  await expect(dotTooltip).toContainText("Unread: activity you haven't opened yet");
+  const dotBox = (await dotTooltip.boundingBox())!;
+  expect(dotBox.x).toBeGreaterThanOrEqual(0);
+  expect(dotBox.x + dotBox.width).toBeLessThanOrEqual(390);
 });
 
 test("hovering the narrow glyph shows the recorded Error detail", async ({ page }) => {

@@ -397,13 +397,12 @@ impl EventStore {
     /// the session list from its live approval list.
     pub fn latest_activity(&self, session_id: &str) -> Option<String> {
         // Project the two fields in SQL so larger tool payloads are never decoded on this path.
-        let (conn, table) = {
-            let conn = self.reader();
-            let table = self.schema.events_table();
-            (conn, table)
-        };
+        let conn = self.reader();
+        let table = self.schema.events_table();
+        // One read snapshot, so a reset, a tool start and its title all come from the same log.
+        let snapshot = conn.unchecked_transaction().ok()?;
         let one = |sql: &str| {
-            conn.query_row(sql, params![session_id], |row| {
+            snapshot.query_row(sql, params![session_id], |row| {
                 Ok((
                     row.get::<_, i64>(0)? as u64,
                     row.get::<_, Option<String>>(1)?,
@@ -414,7 +413,7 @@ impl EventStore {
             .flatten()
             .and_then(|(seq, title)| title.map(|title| (seq, title)))
         };
-        let reset_seq = conn
+        let reset_seq = snapshot
             .query_row(
                 &format!(
                     "SELECT COALESCE(MAX(seq), 0) FROM {table}
@@ -435,7 +434,7 @@ impl EventStore {
         // start but kept a later update, that update is the best remaining title; it still
         // has to be after the last clear or switch.
         let after = started.as_ref().map_or(reset_seq, |(seq, _)| *seq as i64);
-        let updated = conn
+        let updated = snapshot
             .query_row(
                 &format!(
                     "SELECT seq, json_extract(event_json, '$.ToolCallUpdated.title')
