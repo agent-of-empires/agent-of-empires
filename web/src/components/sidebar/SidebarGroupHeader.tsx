@@ -1,4 +1,5 @@
-import { memo, useId, useRef, useState } from "react";
+import { memo, useEffect, useId, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { Folder } from "lucide-react";
 import { archivableSessions, type SidebarGroup, type SidebarWorkspaceView } from "../../lib/sidebarGroups";
 import { SCRATCH_GROUP_ID } from "../../hooks/useRepoGroups";
@@ -22,6 +23,8 @@ import { StatusGlyph } from "../StatusGlyph";
 import { GROUP_DOT_STATE, MARK_MEANING, meaningText } from "../../lib/sidebarMarks";
 import { useContextMenu } from "../useContextMenu";
 import { useLongPress } from "./useLongPress";
+import { GroupRenameField } from "./GroupRenameField";
+import { renameHandoff } from "./renameHandoff";
 import { FoldChevron, PlusIcon } from "../icons";
 import { COMPACT_COUNT_PILL, DISABLED_ICON_BUTTON } from "./styles";
 import { rowSessionCount, type SessionTest } from "./filterGroups";
@@ -47,10 +50,14 @@ interface Props {
   /** Hides the Group, or unhides it when `hidden`; omitted hides the item. */
   onToggleHidden?: () => void;
   hidden?: boolean;
+  /** Renames the Group to the path given; resolves to the refusal to show, or null. Omitted hides Rename. */
+  onRename?: (path: string) => Promise<string | null>;
   offline: boolean;
   dragHandle?: DragHandleProps;
   /** Id of the element wrapping this Group's rows, for `aria-controls`. */
   rowsId: string;
+  /** The Repository a nested Group header sits under; empty in Groups. */
+  scope?: string;
 }
 
 export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props) {
@@ -63,10 +70,23 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
   const canEditProject =
     !!props.onEditProject &&
     (group.id === SCRATCH_GROUP_ID || (group.capabilities.create === "repo" && !!group.repoPath));
-  const hasMenu = archivableCount > 0 || canPin || canUnpin || canEditProject || !!props.onToggleHidden;
+  const hasMenu =
+    archivableCount > 0 || canPin || canUnpin || canEditProject || !!props.onToggleHidden || !!props.onRename;
   const rowRef = useRef<HTMLDivElement | null>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const openedAtRef = useRef(0);
+  // While renaming, the field stands in for the header button.
+  const [renaming, setRenaming] = useState(false);
+  // Offline or read-only takes Rename away; the header comes back rather than the field.
+  if (renaming && !props.onRename) setRenaming(false);
+  // On each render of the group, so a header already at the new path can take focus as well as one the refresh mounts.
+  const scope = props.scope ?? "";
+  useEffect(() => {
+    const handoff = renameHandoff.current;
+    if (!handoff || handoff.from.isConnected || handoff.path !== group.groupPath || handoff.scope !== scope) return;
+    renameHandoff.current = null;
+    if (!document.activeElement || document.activeElement === document.body) buttonRef.current?.focus();
+  }, [group, scope]);
   const { menu, menuRef, openMenu, closeMenu } = useContextMenu<{ x: number; y: number }>(openedAtRef);
   // iOS Safari fires no contextmenu on a hold, so a hold opens the menu, as on a Session row.
   const longPress = useLongPress(hasMenu, (x, y) => {
@@ -132,11 +152,13 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
           rowRef.current = el;
           dragHandle?.setActivatorNodeRef(el);
         }}
-        {...dragHandle?.listeners}
+        // The name field's presses are its own: dnd-kit starts on mousedown and touchstart, which it doesn't stop.
+        {...(renaming ? undefined : dragHandle?.listeners)}
       >
         {!compact && dot}
         <button
           ref={buttonRef}
+          hidden={renaming}
           onClick={() => !longPress.fired.current && onClick()}
           {...longPress.handlers}
           onKeyDown={(e) => {
@@ -271,7 +293,31 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
             </span>
           )}
         </button>
-        {!compact && (
+        {renaming && props.onRename && group.groupPath && (
+          <GroupRenameField
+            path={group.groupPath}
+            onRename={props.onRename}
+            onSaving={(to) => {
+              if (buttonRef.current) renameHandoff.current = { path: to, scope, from: buttonRef.current };
+            }}
+            onClose={(renamedTo) => {
+              // Focus comes back only from the field, not from wherever the user went while it saved.
+              const active = document.activeElement;
+              const ours = !active || active === document.body || !!rowRef.current?.contains(active);
+              // The slot is shared: another header's pending rename may hold it.
+              const mine = renameHandoff.current?.from === buttonRef.current;
+              if (mine && (!ours || !renamedTo)) renameHandoff.current = null;
+              // Shows the button again before handing it focus back.
+              flushSync(() => setRenaming(false));
+              if (ours) buttonRef.current?.focus();
+            }}
+            onLeave={() => {
+              if (renameHandoff.current?.from === buttonRef.current) renameHandoff.current = null;
+              setRenaming(false);
+            }}
+          />
+        )}
+        {!compact && !renaming && (
           <Tooltip text={offline ? OFFLINE_TITLE : "New session"}>
             <button
               onClick={onNewSession}
@@ -317,6 +363,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
             canPin={canPin}
             canUnpin={canUnpin}
             canEditProject={canEditProject}
+            onStartRename={() => setRenaming(true)}
             close={closeMenu}
             closeToHeader={() => {
               closeMenu();
@@ -341,6 +388,8 @@ function GroupMenuItems({
   canPin,
   canUnpin,
   canEditProject,
+  onRename,
+  onStartRename,
   close,
   closeToHeader,
 }: Props & {
@@ -348,6 +397,7 @@ function GroupMenuItems({
   canPin: boolean;
   canUnpin: boolean;
   canEditProject: boolean;
+  onStartRename: () => void;
   close: () => void;
   /** Close and return focus to the header button, for actions that leave the header in place. */
   closeToHeader: () => void;
@@ -362,6 +412,11 @@ function GroupMenuItems({
     };
   return (
     <>
+      {onRename && (
+        <MenuItem onClick={act(onStartRename, false)} testId="sidebar-group-context-menu-rename">
+          Rename group
+        </MenuItem>
+      )}
       {canPin && (
         <MenuItem
           onClick={act(() => group.repoPath && onPin?.(group.repoPath))}

@@ -43,6 +43,7 @@ import {
 } from "./sidebar/filterGroups";
 import { FlatGroupList, NestedGroupList, type DragOptions, type ListContext } from "./sidebar/GroupLists";
 import { HiddenSection } from "./sidebar/HiddenSection";
+import { settleRenameHandoff } from "./sidebar/renameHandoff";
 import { SessionRow } from "./sidebar/SessionRow";
 import { SidebarSuggestions } from "./sidebar/SidebarSuggestions";
 import { SidebarToolbar } from "./sidebar/SidebarToolbar";
@@ -53,6 +54,13 @@ import { loadFilterBar, saveFilterBar } from "./sidebar/savedFilterBar";
 import { SidebarNav } from "./sidebar/SidebarNav";
 import { PluginPageDrawerRows, PluginPageSidebarRows } from "./plugin/PluginPageButtons";
 import { NewGroupDialog } from "./sidebar/NewGroupDialog";
+import {
+  inProfiles,
+  profilesUnder,
+  renameGroupInProfiles,
+  type GroupFlagMove,
+  type RenameLeft,
+} from "../lib/groupRename";
 import { TrashMenu } from "./sidebar/TrashMenu";
 import { UnusedLine } from "./sidebar/UnusedLine";
 import { useFacetFilter } from "./sidebar/useFacetFilter";
@@ -99,8 +107,10 @@ interface Props {
   onSelect: (workspaceId: string, sessionId: string | null) => void;
   onToggleGroup: (groupId: string) => void;
   onNew: (prefill?: { group?: string; scratch?: boolean }) => void;
-  /** Reads the list now, after New group or the unused line has changed several Sessions. */
+  /** Reads the list now, after New group, Rename or the unused line has changed several Sessions. */
   onRefresh?: () => void;
+  /** Moves a renamed Group's collapsed flags to its new path. */
+  onGroupRenamed?: (from: string, to: string, flags: GroupFlagMove) => void;
   /** Opens the command palette from the sidebar's Search row. */
   onOpenPalette?: () => void;
   /** Phone: the list is a drawer from the left, opened and closed through `open`. */
@@ -153,6 +163,19 @@ interface Props {
     onViewAll: () => void;
     onOpenSession: (sessionId: string) => void;
   };
+}
+
+/** A rename that ended part-way: its Retry button runs it again for `left`, what it didn't confirm, taking `renamed`
+ *  as its own. */
+interface RenameNotice {
+  id: number;
+  text: string;
+  from: string;
+  to: string;
+  left: RenameLeft[];
+  renamed: RenameLeft[];
+  /** Why the last Retry didn't run, shown under the text, which keeps what the rename did. */
+  refusal?: string;
 }
 
 export function WorkspaceSidebar(props: Props) {
@@ -262,6 +285,48 @@ export function WorkspaceSidebar(props: Props) {
     return [...slices, ...sessionWorkspaces(slices)];
   }, [groups, nestedGroups]);
   const triage = useSidebarTriage(triageWorkspaces);
+  const everySession = useMemo(() => triageWorkspaces.flatMap((ws) => ws.sessions), [triageWorkspaces]);
+  const { onRefresh, onGroupRenamed } = props;
+  // A renamed Group the list doesn't show leaves focus to the filter that hid it, or the list's options.
+  useEffect(() => {
+    const at = (testId: string) => panelRef.current?.querySelector<HTMLElement>(`[data-testid="${testId}"]`);
+    settleRenameHandoff(() => at("sidebar-filter-menu") ?? at("sidebar-view-toggle"));
+  }, [everySession, panelRef]);
+  // Each partial rename's result, kept here because the header that started it can go with the refresh. Only that
+  // rename finishing, or Dismiss, removes it.
+  const [renameNotices, setRenameNotices] = useState<RenameNotice[]>([]);
+  const noticeSeq = useRef(0);
+  // With the header gone and nothing focused, focus goes to the notice rather than the page.
+  const noticeDismissRef = useCallback((button: HTMLButtonElement | null) => {
+    if (button && (!document.activeElement || document.activeElement === document.body)) button.focus();
+  }, []);
+  // `retry` is the notice whose remaining profiles this run finishes; it takes the run's result.
+  const runRename = useCallback(
+    async (from: string, to: string, retry?: RenameNotice) => {
+      const clearNew = profilesUnder(everySession, to).length === 0;
+      const out = await renameGroupInProfiles(from, to, retry?.left, retry?.renamed);
+      const { refusal, notice, left, moved } = out;
+      if (moved) onGroupRenamed?.(from, to, { keepOld: notice !== null, clearNew });
+      const renamed = [...(retry?.renamed ?? []), ...out.renamed];
+      setRenameNotices((was) => {
+        if (notice) {
+          const next = { id: retry?.id ?? ++noticeSeq.current, text: notice, from, to, left, renamed };
+          return retry ? was.map((n) => (n.id === retry.id ? next : n)) : [next, ...was];
+        }
+        if (refusal) return retry ? was.map((n) => (n.id === retry.id ? { ...n, refusal } : n)) : was;
+        return retry ? was.filter((n) => n.id !== retry.id) : was;
+      });
+      onRefresh?.();
+      return refusal;
+    },
+    [everySession, onRefresh, onGroupRenamed],
+  );
+  const onRenameGroup = useCallback((from: string, to: string) => runRename(from, to), [runRename]);
+  const [finishing, setFinishing] = useState<number | null>(null);
+  const finishRename = (n: RenameNotice) => {
+    setFinishing(n.id);
+    void runRename(n.from, n.to, n).finally(() => setFinishing(null));
+  };
   // Rows, not workspaces: Groups renders a workspace once per Group, and each row's actions belong to its
   // own session. Filtering keeps the selection, so ranges use `filtered`.
   const [orderedIds, rows] = useMemo(() => {
@@ -331,6 +396,7 @@ export function WorkspaceSidebar(props: Props) {
     onEditProjectSettings: props.onEditProjectSettings,
     onArchiveGroup,
     onHideGroup: triage.groupHiddenToggle,
+    onRenameGroup,
     rowProps: (v: SidebarWorkspaceView) => ({
       rowKey: v.key,
       workspace: v.workspace,
@@ -577,6 +643,42 @@ export function WorkspaceSidebar(props: Props) {
             )}
           </div>
           <div className={`pt-1 ${compact ? "px-[4px]" : "px-2"}`}>
+            {renameNotices.map((n) => (
+              <div
+                key={n.id}
+                role="alert"
+                data-testid="sidebar-rename-notice"
+                className="mb-1 flex items-start gap-1 rounded-md border border-status-error/30 bg-status-error/10 py-1.5 pl-2.5 text-meta text-text-primary"
+              >
+                <div className="min-w-0 flex-1">
+                  <p>{n.text}</p>
+                  {n.refusal && (
+                    <p data-testid="sidebar-rename-notice-refusal" className="text-text-secondary">
+                      {n.refusal}
+                    </p>
+                  )}
+                  {n.left.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={finishing !== null}
+                      onClick={() => finishRename(n)}
+                      className="-ml-1 mt-0.5 max-md:h-11 px-1 rounded font-medium text-text-secondary hover:text-text-primary cursor-pointer disabled:cursor-default disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
+                    >
+                      Retry in {inProfiles(n.left.map((l) => l.profile))}
+                    </button>
+                  )}
+                </div>
+                <button
+                  ref={noticeDismissRef}
+                  type="button"
+                  onClick={() => setRenameNotices((was) => was.filter((m) => m.id !== n.id))}
+                  aria-label="Dismiss"
+                  className="-my-1 size-7 max-md:size-11 shrink-0 inline-flex items-center justify-center rounded-md text-base leading-none text-text-subtle hover:text-text-primary cursor-pointer"
+                >
+                  &times;
+                </button>
+              </div>
+            ))}
             {showUnused && <UnusedLine ids={unusedIds} offline={offline} onRefresh={props.onRefresh} />}
             {isNested ? (
               <NestedGroupList

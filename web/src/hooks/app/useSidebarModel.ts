@@ -39,6 +39,7 @@ import {
 import type { PathOrder } from "../../lib/sidebarGroups";
 import type { ProjectInfo, Workspace } from "../../lib/types";
 import type { SharedRead } from "../useSessions";
+import type { GroupFlagMove } from "../../lib/groupRename";
 import { useNestedSidebarGroups } from "../useNestedSidebarGroups";
 import { isSyntheticGroup, useRepoGroups } from "../useRepoGroups";
 import { useSessionGroups } from "../useSessionGroups";
@@ -258,6 +259,15 @@ export function useSidebarModel({
   );
   const session = useSessionGroups(workspaces, compareWorkspace, comparePaths);
   const nested = useNestedSidebarGroups(repo.groups, compareWorkspace, comparePaths);
+  const { moveGroupCollapsed: moveFlat } = session;
+  const { moveSubgroupCollapsed: moveNested } = nested;
+  const moveGroupCollapsed = useCallback(
+    (from: string, to: string, flags?: GroupFlagMove) => {
+      moveFlat(from, to, flags);
+      moveNested(from, to, flags);
+    },
+    [moveFlat, moveNested],
+  );
 
   // The rendered groups in display order, so drags follow what the user sees.
   const displayGroups = useMemo(
@@ -744,6 +754,7 @@ export function useSidebarModel({
     toggleGroupCollapsed: session.toggleGroupCollapsed,
     nestedGroups: nested.groups,
     toggleSubgroupCollapsed: nested.toggleSubgroupCollapsed,
+    moveGroupCollapsed,
     moveWorkspace,
     moveRepository,
     moveGroupHeader,

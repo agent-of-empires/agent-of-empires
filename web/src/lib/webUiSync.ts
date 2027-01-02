@@ -32,6 +32,12 @@ function flush(): void {
   if (Object.keys(batch).length > 0) void patchWebUiState(batch);
 }
 
+/** Sends the pending writes now, for a change a reload shouldn't lose. */
+export function flushWebUiSync(): void {
+  if (timer) clearTimeout(timer);
+  flush();
+}
+
 function scheduleWrite(key: string, value: string | null): void {
   pending[key] = value;
   if (timer) clearTimeout(timer);
