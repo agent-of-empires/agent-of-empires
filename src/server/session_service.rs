@@ -11286,43 +11286,58 @@ contains = "transcript"
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let text = "expired paste must not reach the pane";
         let inst = terminal_turn_instance("sess-hold-load", "term-hold-load", text);
-        let pane = start_terminal_pane(&inst, READY_AGENT_SCRIPT, false);
+        // Observe body bytes without Enter, and render a bare Enter as ^M.
+        let pane = start_terminal_pane(
+            &inst,
+            r"stty raw -echo && printf 'ask anything\r\n' && exec cat -uv",
+            false,
+        );
         wait_for_pane(&pane, |screen| screen.contains("ask anything"));
+        let pane_id = crate::tmux::test_helpers::only_pane_id(pane.name());
         let service = crate::server::test_support::build_test_app_state(vec![inst.clone()])
             .session_service
             .clone();
         let budget = std::time::Duration::from_secs(3);
         let deadline = std::time::Instant::now() + budget;
-        let (loaded, loaded_rx) = std::sync::mpsc::channel();
-        crate::tmux::test_helpers::on_paste_buffer_loaded(
-            &crate::tmux::test_helpers::only_pane_id(pane.name()),
-            move || {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "load started too late"
-                );
-                std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
-                loaded.send(()).unwrap();
-            },
-        );
-        let key = inst.pending_initial_turn.as_ref().unwrap().key();
+        let (loaded, load_finished) = tokio::sync::oneshot::channel();
+        let (release, held_load) = std::sync::mpsc::channel();
+        crate::tmux::test_helpers::on_paste_buffer_loaded(&pane_id, move || {
+            loaded.send(std::time::Instant::now()).unwrap();
+            held_load
+                .recv_timeout(budget + std::time::Duration::from_secs(2))
+                .expect("release the loaded buffer");
+        });
         let mut hold = Some(HeldTerminalTurn {
             launch_started_at: inst.capture_started_at,
-            turn_key: key,
+            turn_key: inst.pending_initial_turn.as_ref().unwrap().key(),
             deadline,
         });
-        let attempt = service
-            .attempt_terminal_initial_turn(&inst.id, budget, &mut hold)
-            .await;
+        let (attempt, ()) = tokio::join!(
+            service.attempt_terminal_initial_turn(&inst.id, budget, &mut hold),
+            async move {
+                let loaded_at = tokio::time::timeout_at(deadline.into(), load_finished)
+                    .await
+                    .expect("load-buffer must complete before the prompt deadline")
+                    .expect("observe a successful load-buffer");
+                assert!(loaded_at < deadline);
+                tokio::time::sleep_until(deadline.into()).await;
+                assert!(std::time::Instant::now() >= deadline);
+                release.send(()).unwrap();
+            },
+        );
         assert_eq!(attempt, TurnAttempt::Finished);
-        loaded_rx
-            .try_recv()
-            .expect("deadline crossed while loading the paste");
+
+        // The reader must consume the sentinel before the negative assertion. Any earlier
+        // pane write would have reached the same reader first, even without Enter.
+        let sentinel = "input-drain-sentinel";
+        tmux_keys(&pane_id, &["-l", sentinel]);
+        wait_for_pane(&pane, |screen| screen.contains(sentinel));
+        let screen = pane_text(&pane);
+        assert_eq!(screen.trim(), format!("ask anything\n{sentinel}"));
         let error = pending_turn(&service, &inst.id)
             .await
             .and_then(|turn| turn.error);
         assert!(error.is_some_and(|error| error.contains("not free to take the prompt")));
-        assert!(!pane_text(&pane).contains(text));
     }
 
     #[test]

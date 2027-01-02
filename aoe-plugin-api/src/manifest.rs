@@ -2716,8 +2716,16 @@ fn validate_agent_pane_rules(
     const REGEX_SIZE: usize = 1 << 20;
     const LEGACY_REGEX_SIZE: usize = 10 << 20;
 
-    // (where, pattern, size limit if it is a regex)
-    let mut patterns: Vec<(String, &str, Option<usize>)> = Vec::new();
+    #[derive(Clone, Copy)]
+    enum PaneRegex {
+        Plain(usize),
+        BoxPrompt,
+        StatusSuffix,
+        StatusFooter,
+    }
+
+    // (where, pattern, compilation form if it is a regex)
+    let mut patterns: Vec<(String, &str, Option<PaneRegex>)> = Vec::new();
     let mut clauses = 0;
     let mut ids = std::collections::HashSet::new();
     for (j, rule) in pane.iter().enumerate() {
@@ -2794,26 +2802,50 @@ fn validate_agent_pane_rules(
                     .is_none_or(|n| n > 0 && !node.line_regex.is_empty()),
                 format!("{at}.min_lines must be at least 1 and needs line_regex"),
             );
-            for (key, list, limit) in [
+            for (key, list, form) in [
                 ("contains", &node.contains, None),
                 ("contains_any", &node.contains_any, None),
-                ("regex", &node.regex, Some(regex_size)),
-                ("line_regex", &node.line_regex, Some(regex_size)),
+                ("regex", &node.regex, Some(PaneRegex::Plain(regex_size))),
+                (
+                    "line_regex",
+                    &node.line_regex,
+                    Some(PaneRegex::Plain(regex_size)),
+                ),
             ] {
                 for pattern in list.as_slice() {
-                    patterns.push((format!("{at}.{key}"), pattern, limit));
+                    patterns.push((format!("{at}.{key}"), pattern, form));
                 }
             }
         }
     }
     if let Some(input_box) = &detection.input_box {
-        patterns.push((
-            format!("{at}.input_box.prompt"),
-            &input_box.prompt,
-            Some(REGEX_SIZE),
-        ));
+        for (key, pattern, form) in [
+            (
+                "prompt",
+                Some(input_box.prompt.as_str()),
+                PaneRegex::BoxPrompt,
+            ),
+            (
+                "status_suffix",
+                input_box.status_suffix.as_deref(),
+                PaneRegex::StatusSuffix,
+            ),
+            (
+                "status_footer",
+                input_box.status_footer.as_deref(),
+                PaneRegex::StatusFooter,
+            ),
+        ] {
+            if let Some(pattern) = pattern {
+                patterns.push((format!("{at}.input_box.{key}"), pattern, Some(form)));
+            }
+        }
         for chrome in &input_box.chrome {
-            patterns.push((format!("{at}.input_box.chrome"), chrome, Some(REGEX_SIZE)));
+            patterns.push((
+                format!("{at}.input_box.chrome"),
+                chrome,
+                Some(PaneRegex::Plain(REGEX_SIZE)),
+            ));
         }
     }
     check(
@@ -2840,7 +2872,11 @@ fn validate_agent_pane_rules(
             patterns.push((format!("{at}.contains"), pattern, None));
         }
         for pattern in marker.line_regex.as_slice() {
-            patterns.push((format!("{at}.line_regex"), pattern, Some(REGEX_SIZE)));
+            patterns.push((
+                format!("{at}.line_regex"),
+                pattern,
+                Some(PaneRegex::Plain(REGEX_SIZE)),
+            ));
         }
     }
     check(
@@ -2859,33 +2895,43 @@ fn validate_agent_pane_rules(
     {
         return;
     }
-    if let Some(input_box) = &detection.input_box {
-        // The host compiles it wrapped, anchored at the line start.
-        let prompt = format!("^(?:{})", input_box.prompt);
-        check(
-            prompt.len() <= AGENT_PANE_RULE_TEXT_MAX
-                && regex::RegexBuilder::new(&prompt)
-                    .size_limit(REGEX_SIZE)
-                    .build()
-                    .is_ok_and(|prompt| !prompt.is_match("")),
-            format!(
-                "{at}.input_box.prompt must be a regex that does not match an empty line, of at most {AGENT_PANE_RULE_TEXT_MAX} bytes as ^(?:prompt)"
-            ),
-        );
-    }
-    for (at, pattern, regex_size) in patterns {
+    for (at, pattern, form) in patterns {
         let text_ok = !pattern.trim().is_empty() && pattern.chars().all(declaration_character_ok);
-        if let Some(regex_size) = regex_size {
+        if let Some(form) = form {
+            let (size, constraint) = match form {
+                PaneRegex::Plain(size) => (size, ""),
+                PaneRegex::BoxPrompt => (REGEX_SIZE, " that cannot match an empty line"),
+                PaneRegex::StatusSuffix => (REGEX_SIZE, " that cannot match a zero-width suffix"),
+                PaneRegex::StatusFooter => (REGEX_SIZE, ""),
+            };
             check(
-                text_ok
-                    && pattern.len() <= AGENT_PANE_RULE_TEXT_MAX
-                    && regex::RegexBuilder::new(pattern)
-                        .size_limit(regex_size)
-                        .build()
-                        .is_ok(),
+                text_ok && pattern.len() <= AGENT_PANE_RULE_TEXT_MAX && {
+                    // Validate the wrapped pattern the host will actually compile.
+                    let anchored = match form {
+                        PaneRegex::Plain(_) => None,
+                        PaneRegex::BoxPrompt => Some(format!("^(?:{pattern})")),
+                        PaneRegex::StatusSuffix => Some(format!("(?:{pattern})$")),
+                        PaneRegex::StatusFooter => Some(format!(r"\A(?:{pattern})\z")),
+                    };
+                    let compile = |pattern: &str| regex::RegexBuilder::new(pattern).size_limit(size).build();
+                    let compiled = anchored.as_deref().unwrap_or(pattern);
+                    (!matches!(form, PaneRegex::BoxPrompt) || compiled.len() <= AGENT_PANE_RULE_TEXT_MAX)
+                        // Require valid standalone syntax too: an unbalanced pattern could
+                        // take over the wrapper's parentheses and escape an anchor.
+                        && (anchored.is_none() || compile(pattern).is_ok())
+                        && compile(compiled).is_ok_and(|regex| match form {
+                                PaneRegex::BoxPrompt => !regex.is_match(""),
+                                // Same end-of-input contexts as the host's compiler: an empty
+                                // input or the preceding character's word/newline class.
+                                PaneRegex::StatusSuffix => !["", "a", "é", "!", "\n", "\r"]
+                                    .into_iter()
+                                    .any(|sample| regex.find_at(sample, sample.len()).is_some()),
+                                _ => true,
+                            })
+                },
                 format!(
-                    "{at} must be a regex of at most {AGENT_PANE_RULE_TEXT_MAX} bytes that compiles within {} MiB",
-                    regex_size >> 20
+                    "{at} must be a regex{constraint} of at most {AGENT_PANE_RULE_TEXT_MAX} bytes that compiles within {} MiB",
+                    size >> 20
                 ),
             );
         } else {
@@ -4633,6 +4679,99 @@ mod tests {
             let error = rule(76, keys).unwrap_err();
             assert!(error.contains(expected), "{keys}: {error}");
         }
+    }
+
+    #[test]
+    fn declared_pane_status_geometry_is_optional_bounded_and_gated_at_api_76() {
+        let manifest = |version, keys: &str| {
+            PluginManifest::from_toml_str(&format!(
+                r#"{HEAD}{version}
+capabilities = ["session.integration"]
+
+[[agent_integrations]]
+tool = "helper"
+command = "helper"
+provider_versions = [">=1.0.0"]
+[agent_integrations.detection]
+mode = "native_or_pane"
+[[agent_integrations.detection.pane]]
+status = "running"
+contains = "Working"
+[agent_integrations.detection.input_box]
+prompt = '^>'
+{keys}
+"#,
+            ))
+        };
+        let geometry = r"status_suffix = '\[\d+messageshidden\]'
+status_footer = 'mode\nlist'";
+        let error = manifest(75, geometry).unwrap_err().to_string();
+        assert!(
+            error.contains("input_box and markers require api_version >= 76"),
+            "{error}"
+        );
+        for (keys, suffix, footer) in [
+            ("", None, None),
+            (
+                geometry,
+                Some(r"\[\d+messageshidden\]"),
+                Some(r"mode\nlist"),
+            ),
+        ] {
+            let parsed = manifest(76, keys).unwrap();
+            let encoded = serde_json::to_value(&parsed.agent_integrations[0]).unwrap();
+            let input_box = &encoded["detection"]["input_box"];
+            assert_eq!(
+                input_box.get("status_suffix").map(|v| v.as_str().unwrap()),
+                suffix
+            );
+            assert_eq!(
+                input_box.get("status_footer").map(|v| v.as_str().unwrap()),
+                footer
+            );
+        }
+        for key in ["status_suffix", "status_footer"] {
+            for pattern in [
+                "''".to_owned(),
+                "'('".to_owned(),
+                "'a)|b(?:c'".to_owned(), // Valid only if it can consume the wrapper's parentheses.
+                "'(?x)word # hides the wrapper'".to_owned(),
+                r"'\w{100}'".to_owned(),
+                r#""mode\nlist""#.to_owned(), // TOML decodes this to a literal LF.
+                r#""a\u202eb""#.to_owned(),
+                format!("'{}'", "é".repeat(129)),
+            ] {
+                let error = manifest(76, &format!("{key} = {pattern}"))
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains(&format!("input_box.{key} must be a regex")),
+                    "{pattern}: {error}"
+                );
+            }
+        }
+        for suffix in ["(?:hidden)?", r"hidden|\b", r"(?-u:\B)\b"] {
+            let error = manifest(76, &format!("status_suffix = '{suffix}'"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("cannot match a zero-width suffix"),
+                "{error}"
+            );
+        }
+
+        // The pane matcher, prompt, suffix and footer each use one pattern slot.
+        let at_limit = format!(
+            "{geometry}\nchrome = [{}]",
+            "'hint', ".repeat(AGENT_PANE_PATTERNS_MAX - 4)
+        );
+        manifest(76, &at_limit).expect("geometry fits in the pattern budget");
+        let over_limit = format!(
+            "{geometry}\nchrome = [{}]",
+            "'hint', ".repeat(AGENT_PANE_PATTERNS_MAX - 3)
+        );
+        let error = manifest(76, &over_limit).unwrap_err().to_string();
+        assert!(error.contains("must hold at most 128 patterns"), "{error}");
     }
 
     fn object_list_toml(api_version: u32) -> String {

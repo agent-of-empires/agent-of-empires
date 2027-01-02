@@ -190,6 +190,8 @@ pub struct DetectionPlan<'a> {
     profile: &'a str,
     rules_tool: &'a str,
     detector: Option<&'static Detector>,
+    /// An additional detector for a launch owner whose rules configured screens replace.
+    screenless_launch_detector: Option<&'static Detector>,
     /// Reads the mode line even when configured rules decide the status.
     mode_detector: &'static Detector,
     declared_fallback: bool,
@@ -204,6 +206,7 @@ impl<'a> DetectionPlan<'a> {
             profile: "",
             rules_tool: "",
             detector: Some(declared),
+            screenless_launch_detector: None,
             mode_detector: core,
             declared_fallback: false,
             owned: true,
@@ -221,6 +224,7 @@ impl<'a> DetectionPlan<'a> {
             profile,
             rules_tool,
             detector: (!configured).then_some(detector),
+            screenless_launch_detector: None,
             mode_detector: detector,
             declared_fallback: !configured && !super::detect::has_manifest(agent),
             owned: false,
@@ -228,8 +232,9 @@ impl<'a> DetectionPlan<'a> {
     }
 
     /// As [`Self::for_manifest`], except that the declared pane rules of the plugin that
-    /// launched `instance` read its status while that declaration stands (ADR 0008). The mode
-    /// line stays core's.
+    /// launched `instance` read its status while that declaration stands (ADR 0008). Configured
+    /// rules still decide on a readable screen; without one, the declaration can show that the
+    /// agent is running. The mode line stays core's.
     pub fn for_instance(
         instance: &Instance,
         profile: &'a str,
@@ -237,10 +242,14 @@ impl<'a> DetectionPlan<'a> {
         agent: &str,
     ) -> Option<Self> {
         let mut plan = Self::for_manifest(profile, rules_tool, agent)?;
-        if plan.detector.is_some() {
-            if let Some(declared) = declared_owner(instance, agent)
-                .and_then(|owner| super::detect::declared_detector_of(agent, owner))
-            {
+        if let Some(declared) = declared_owner(instance, agent)
+            .and_then(|owner| super::detect::declared_detector_of(agent, owner))
+        {
+            if plan.uses_configured_rules() {
+                if !std::ptr::eq(declared, plan.mode_detector) {
+                    plan.screenless_launch_detector = Some(declared);
+                }
+            } else {
                 plan.detector = Some(declared);
                 plan.declared_fallback = false;
                 plan.owned = true;
@@ -273,8 +282,17 @@ impl<'a> DetectionPlan<'a> {
         )
     }
 
+    fn screenless_detectors(&self) -> impl Iterator<Item = &'static Detector> {
+        self.screenless_launch_detector
+            .into_iter()
+            .chain(std::iter::once(self.mode_detector))
+    }
+
     pub(crate) fn needs_title_after_capture_failure(&self) -> bool {
-        self.uses_configured_rules() && self.mode_detector.capture_policy().fetch_missing_title
+        self.uses_configured_rules()
+            && self
+                .screenless_detectors()
+                .any(|detector| detector.capture_policy().fetch_missing_title)
     }
 
     /// Hook ages at which a manifest rule's verdict can change without a hook write.
@@ -398,8 +416,11 @@ impl<'a> DetectionPlan<'a> {
                             mode: None,
                         };
                     }
-                    let read = self.mode_detector.detect(clean, observation);
-                    if read.status == Some(Status::Running) {
+                    if let Some(read) = self
+                        .screenless_detectors()
+                        .map(|detector| detector.detect("", observation))
+                        .find(|read| read.status == Some(Status::Running))
+                    {
                         return Detection {
                             visible: false,
                             ..read

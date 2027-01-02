@@ -554,6 +554,27 @@ pub fn screen_capture_fails(pane: &str) -> bool {
     true
 }
 
+thread_local! {
+    static FAILED_PANE_CAPTURES: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Within `read`, fail every capture of `pane` on this thread, without affecting its metadata.
+pub fn with_failed_pane_captures<R>(pane: &str, read: impl FnOnce() -> R) -> R {
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = FAILED_PANE_CAPTURES.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(FAILED_PANE_CAPTURES.replace(Some(pane.to_owned())));
+    read()
+}
+
+pub(super) fn pane_capture_fails(pane: &str) -> bool {
+    FAILED_PANE_CAPTURES.with_borrow(|target| target.as_deref() == Some(pane))
+}
+
 static PASTE_BUFFER_LOADED_HOOKS: HookRegistry = std::sync::Mutex::new(Vec::new());
 
 /// Runs once at the end of buffer loading, before admission or a pane write.

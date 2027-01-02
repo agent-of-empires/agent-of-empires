@@ -22,6 +22,9 @@ chrome = [
   '(?i)^[\x{23F5}\x{23F8}].*(?: on|shift\+tab)',
   '(?i)^[\x{2714}\x{2713}](?:.*update.*(?:restart|installed)|.*(?:restart|installed).*update)',
 ]
+status_suffix = '\x{b7}\d+messages?hidden\(/focustoshow\)'
+# Same as the bundled footer, compacted to fit the declaration's text bounds.
+status_footer = '[ \t]*\? for shortcuts(?: · ← for agents)?[ \t]*|[ \t]*[⏵⏸][^\n]*(?:← for agents[^\n]*|(?: on\b|shift\+tab)[^\n]*…[ \t]*)\n[ \t]*● main[ \t]*(?:\n[ \t]*◯ +[^\n]+ · ↓ \d+(?:\.\d+)?[kmg]? tokens[ \t]*)+'
 
 [agent_integrations.detection.markers.login_heading]
 contains = "select login method:"

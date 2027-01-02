@@ -1096,9 +1096,16 @@ pub struct AgentDetectionDeclaration {
 pub struct AgentPaneInputBox {
     /// Regex for the prompt glyph, anchored at the start of a line.
     pub prompt: String,
-    /// Regexes for the lines above the box that `last_non_empty_above_prompt_box` skips.
+    /// Regexes matched against trimmed lines for input-box chrome.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chrome: Vec<String>,
+    /// Trailing status regex matched with ASCII whitespace removed. A nonempty match can
+    /// recover an adjacent status at a live prompt when the suffix wraps onto later rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_suffix: Option<String>,
+    /// Regex for the complete footer below a bordered prompt during suffix recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_footer: Option<String>,
 }
 
 /// The last line that holds every `contains` and matches any `line_regex`.

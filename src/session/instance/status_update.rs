@@ -1324,7 +1324,9 @@ impl Instance {
         let target = pane
             .map(str::to_owned)
             .or_else(|| status_pane(session, None));
-        let title = target.as_deref().and_then(tmux::utils::pane_title_at);
+        let title = target
+            .as_deref()
+            .and_then(|pane| session.pane_title_in_session(pane));
         let observation =
             tmux::Observation::with_title_read(title.as_deref(), hook).without_screen();
         let detection = plan.detect("", &observation);
@@ -1667,20 +1669,19 @@ impl Instance {
         let hook_stamp = captured.as_ref().and(hook_stamp);
         let capture_ok = captured.is_some();
         let (pane_id, pane_content) = captured.unwrap_or_default();
-        // Read a fallback title only when configured screen rules cannot run.
-        let fallback_title =
-            if !capture_ok && title.is_none() && plan.needs_title_after_capture_failure() {
-                target.as_deref().and_then(tmux::utils::pane_title_at)
+        // A failed capture may mean the pane moved. Use only a title still bound to the session.
+        let unread_title =
+            if !capture_ok && (title.is_some() || plan.needs_title_after_capture_failure()) {
+                target
+                    .as_deref()
+                    .and_then(|pane| session.pane_title_in_session(pane))
             } else {
                 None
             };
         // A capture that fell back to another pane has no title of its own.
         let observation = if !capture_ok {
-            tmux::Observation::with_title_read(
-                title.as_deref().or(fallback_title.as_deref()),
-                observed_hook,
-            )
-            .without_screen()
+            tmux::Observation::with_title_read(unread_title.as_deref(), observed_hook)
+                .without_screen()
         } else if target.as_ref() != Some(&pane_id) {
             tmux::Observation::with_title_read(None, observed_hook)
         } else {
@@ -2486,6 +2487,10 @@ contains = "task failed"
     #[test]
     #[serial_test::serial]
     fn configured_rules_keep_independent_running_evidence_on_capture_failure() {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
         const PROFILE: &str = "configured-unread-running";
         let _home = crate::session::test_support::isolate_app_dir();
         let _rules = install_status_rules(
@@ -2497,25 +2502,42 @@ contains = "task failed"
                 regex: None,
             }],
         );
+        let mut base = Instance::new("aoe_test_configured_unread", "/tmp");
+        base.tool = "claude".into();
+        base.runtime = crate::session::View::Terminal;
+        base.source_profile = PROFILE.into();
+        base.status = Status::Waiting;
+        let name = tmux::Session::generate_name(&base.id, &base.title);
+        let _pane_guard = spawn_pane(&name, "exec cat");
+        let pane = tmux::test_helpers::only_pane_id(&name);
         let cache = crate::tmux::SessionCacheGuard::capture();
+        cache.force_present(&[name.as_str()]);
         for (hook, title, rule) in [
             (Some("running"), None, Some(Instance::HOOK_RULE)),
+            (
+                Some("running"),
+                Some("\u{2810} Working"),
+                Some(Instance::HOOK_RULE),
+            ),
             (None, Some("\u{2810} Working"), Some("osc_title_working")),
+            (None, Some("\u{2733} Claude"), Some(CAPTURE_FAILED_RULE)),
             (None, None, Some(CAPTURE_FAILED_RULE)),
         ] {
-            let mut inst = Instance::new("aoe_test_configured_unread", "/tmp");
-            inst.tool = "claude".into();
-            inst.runtime = crate::session::View::Terminal;
-            inst.source_profile = PROFILE.into();
-            inst.status = Status::Waiting;
+            let mut inst = base.clone();
             if let Some(hook) = hook {
                 write_hook_status(&inst.id, hook);
             }
-            let name = tmux::Session::generate_name(&inst.id, &inst.title);
-            cache.force_present(&[name.as_str()]);
+            assert!(tmux::tmux_command()
+                .args(["select-pane", "-t", &pane, "-T", title.unwrap_or("")])
+                .status()
+                .unwrap()
+                .success());
             let mut metadata = agent_pane_metadata("claude", None);
+            metadata.pane_id = pane.clone();
             metadata.pane_title = title.map(str::to_owned);
-            inst.update_status_with_metadata_inner(Some(&metadata), Some(&name));
+            tmux::test_helpers::with_failed_pane_captures(&pane, || {
+                inst.update_status_with_metadata_inner(Some(&metadata), Some(&name));
+            });
             crate::hooks::cleanup_hook_status_dir(&inst.id);
             let expected = if rule == Some(CAPTURE_FAILED_RULE) {
                 Status::Waiting

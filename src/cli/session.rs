@@ -2539,6 +2539,204 @@ mod dead_pane_tests {
         }
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn configured_capture_and_poll_read_the_launch_owners_title_without_a_screen() {
+        use crate::plugin::registry::{LoadedPlugin, ValidationState};
+        use crate::session::{config::StatusRule, LaunchDeclaration, CAPTURE_FAILED_RULE};
+        use crate::tmux::test_helpers::{
+            pane_field, wait_for_pane_text, with_failed_pane_captures,
+        };
+        use crate::tmux::{self, InputLine, TmuxCommandDeadline};
+
+        require_tmux!();
+        const PROFILE: &str = "screenless-launch-title";
+        const SCREEN: &str = "configured screen marker";
+        const RUNNING_TITLE: &str = "Fixture plugin busy";
+        let home = crate::session::test_support::isolate_app_dir();
+        let _profile = tmux::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("claude".into())
+            .or_default()
+            .status_rules = vec![StatusRule {
+            status: crate::agents::HookStatus::Waiting,
+            contains: Some(SCREEN.into()),
+            regex: None,
+        }];
+        tmux::status_rules::install_from_config(PROFILE, &config);
+        let _registry = crate::plugin::install_test_registry(vec![LoadedPlugin {
+            manifest: toml::from_str(
+                r#"
+id = "aoe.screenless-capture"
+name = "Screenless capture"
+version = "1.0.0"
+api_version = 76
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "claude"
+command = "claude-next"
+provider_versions = [">=1.0.0"]
+[agent_integrations.launch]
+[agent_integrations.detection]
+mode = "native_or_pane"
+[[agent_integrations.detection.pane]]
+id = "fixture_title_running"
+status = "running"
+region = "osc_title"
+contains = "Fixture plugin busy"
+[[agent_integrations.detection.pane]]
+status = "waiting"
+region = "osc_title"
+contains = "Fixture plugin waiting"
+"#,
+            )
+            .unwrap(),
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }]);
+        let mut inst = Instance::new("screenless capture", home.path().to_str().unwrap());
+        inst.tool = "claude".into();
+        inst.source_profile = PROFILE.into();
+        inst.status = Status::Idle;
+        inst.launch_declaration = Some(LaunchDeclaration {
+            plugin: "aoe.screenless-capture".into(),
+            command: "claude-next".into(),
+        });
+        let session = inst.tmux_session().unwrap();
+        settle_server();
+        let _guard = TmuxTestSession::from_name(session.name());
+        let launch = format!("printf '%s\\n' '{SCREEN}'; exec cat");
+        let mut args = ["new-session", "-d", "-s", session.name(), &launch]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        tmux::utils::append_pane_base_index_args(&mut args, session.name());
+        let tmux = |args: &[&str]| {
+            let out = tmux::tmux_command().args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        tmux(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        let pane = only_pane_id(session.name());
+        wait_for_pane_text(&pane, SCREEN);
+        let set_title = |target: &str, title: &str| {
+            tmux(&["select-pane", "-t", target, "-T", title]);
+            assert_eq!(pane_field(target, "#{pane_title}"), title);
+        };
+        let cache = tmux::SessionCacheGuard::capture();
+        cache.force_present(&[session.name()]);
+        let mut metadata =
+            tmux::agent_pane_metadata_by_name(session.name(), &TmuxCommandDeadline::new())
+                .unwrap()
+                .unwrap();
+        assert_eq!(metadata.pane_id, pane);
+        // Force polling to fetch the missing title from the real pane after the failed captures.
+        metadata.pane_title = None;
+
+        let check = |case, row: &Instance, want, readable| {
+            let captured = session.capture_pane_with_id(50).unwrap();
+            assert_eq!(captured.is_some(), readable, "{case}: initial CLI capture");
+            let (target, raw) = captured
+                .as_ref()
+                .map_or(("", None), |(id, raw)| (id.as_str(), Some(raw.as_str())));
+            assert_eq!(
+                captured_status(PROFILE, row, &session, raw, 50, target),
+                want,
+                "{case}: CLI"
+            );
+            let mut polled = row.clone();
+            polled.update_status_with_metadata(Some(&metadata), Some(session.name()));
+            assert_eq!(polled.status, want, "{case}: poll");
+        };
+        set_title(&pane, RUNNING_TITLE);
+        check("readable profile rule wins", &inst, Status::Waiting, true);
+        with_failed_pane_captures(&pane, || {
+            check(
+                "only the launch owner's title matches",
+                &inst,
+                Status::Running,
+                false,
+            );
+            assert_eq!(
+                inst.detect_pane_and_input_line_now(PROFILE, &session, &pane),
+                (
+                    Some((None, CAPTURE_FAILED_RULE)),
+                    InputLine::Unreadable,
+                    None
+                ),
+                "a Running display read does not clear an unreadable input check"
+            );
+            let mut other = inst.clone();
+            other.launch_declaration.as_mut().unwrap().command = "claude-previous".into();
+            check(
+                "launch declaration no longer matches",
+                &other,
+                Status::Idle,
+                false,
+            );
+            set_title(&pane, "Fixture plugin waiting");
+            check(
+                "only Running is accepted without the screen",
+                &inst,
+                Status::Idle,
+                false,
+            );
+        });
+
+        let sibling = tmux::test_helpers::split_pane(session.name(), "exec cat");
+        set_title(&sibling, RUNNING_TITLE);
+        tmux(&["select-pane", "-t", &sibling]);
+        set_title(&pane, "Fixture title without status");
+        assert_eq!(pane_field(session.name(), "#{pane_id}"), sibling);
+        assert_eq!(
+            session
+                .live_pane_target_with_deadline(&TmuxCommandDeadline::new())
+                .unwrap(),
+            pane
+        );
+        inst.status = Status::Waiting;
+        with_failed_pane_captures(&pane, || {
+            check(
+                "a sibling's matching title is not evidence",
+                &inst,
+                Status::Waiting,
+                false,
+            );
+        });
+
+        let receiver_name = format!("{}-receiver", session.name());
+        tmux(&["new-session", "-d", "-s", &receiver_name, "exec cat"]);
+        let _receiver = TmuxTestSession::from_name(receiver_name.clone());
+        tmux(&[
+            "break-pane",
+            "-d",
+            "-s",
+            &pane,
+            "-t",
+            &format!("={receiver_name}:"),
+        ]);
+        set_title(&pane, RUNNING_TITLE);
+        set_title(&sibling, "Fixture title without status");
+        with_failed_pane_captures(&sibling, || {
+            check(
+                "stale metadata names a moved pane",
+                &inst,
+                Status::Waiting,
+                false,
+            );
+        });
+    }
+
     /// A dead pane is an error to the status poll and to `session capture`, whatever its last
     /// frame shows; a live one keeps the status that frame gives it.
     #[test]

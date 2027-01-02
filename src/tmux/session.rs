@@ -414,14 +414,36 @@ fn capture_target_command(
     command
 }
 
-/// Capture `pane_id` only while `session_name` still lists it. Membership comes from the
-/// session's own pane list, not the bare id, which resolves through whichever session sharing a
-/// linked window was active last. One tmux call frames its markers with a per-call nonce that
-/// pane output cannot contain, so screen text never reads as a membership result.
 fn capture_pane_in_session(
     pane_id: &str,
     session_name: &str,
     lines: usize,
+) -> std::io::Result<Option<String>> {
+    #[cfg(any(test, debug_assertions))]
+    if super::test_helpers::pane_capture_fails(pane_id) {
+        return Ok(None);
+    }
+    read_pane_in_session(
+        pane_id,
+        session_name,
+        &[
+            "capture-pane",
+            "-t",
+            pane_id,
+            "-p",
+            "-e",
+            "-S",
+            &format!("-{lines}"),
+        ],
+    )
+}
+
+/// Bind a pane read to the session's own pane list, not the bare id: a linked window can
+/// belong to several sessions. Frame the read so its output cannot be mistaken for membership.
+fn read_pane_in_session(
+    pane_id: &str,
+    session_name: &str,
+    read_args: &[&str],
 ) -> std::io::Result<Option<String>> {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let mut command = crate::tmux::tmux_command();
@@ -435,16 +457,10 @@ fn capture_pane_in_session(
         ";",
         "display-message",
         "-p",
-        &format!("{nonce}:capture"),
+        &format!("{nonce}:read"),
         ";",
-        "capture-pane",
-        "-t",
-        pane_id,
-        "-p",
-        "-e",
-        "-S",
-        &format!("-{lines}"),
     ]);
+    command.args(read_args);
     let output = match crate::tmux::TmuxCommandDeadline::new().run(&mut command) {
         Ok(output) => output,
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Ok(None),
@@ -455,13 +471,13 @@ fn capture_pane_in_session(
     };
     // One line per pane per window link. Matched here, not with `list-panes -f`, which needs
     // tmux 3.2.
-    let (listing, capture) = text
-        .split_once(&format!("{nonce}:capture\n"))
+    let (listing, read) = text
+        .split_once(&format!("{nonce}:read\n"))
         .unwrap_or_default();
     let owned = listing
         .lines()
         .any(|line| line.strip_prefix(&nonce).and_then(|l| l.strip_prefix(':')) == Some(pane_id));
-    Ok(owned.then(|| capture.to_owned()))
+    Ok(owned.then(|| read.to_owned()))
 }
 
 impl Session {
@@ -1336,6 +1352,10 @@ impl Session {
         lines: usize,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<Option<String>> {
+        #[cfg(any(test, debug_assertions))]
+        if super::test_helpers::pane_capture_fails(target) {
+            return Ok(None);
+        }
         let mut command = capture_target_command(crate::tmux::tmux_command(), target, lines);
         match deadline.run(&mut command) {
             Ok(output) => Ok(capture_output(output.status.success(), &output.stdout)),
@@ -1351,6 +1371,20 @@ impl Session {
         capture_pane_in_session(pane_id, &self.name, lines)
             .ok()
             .flatten()
+    }
+
+    /// A title read that cannot be attributed to a pane that left this session.
+    pub(crate) fn pane_title_in_session(&self, pane_id: &str) -> Option<String> {
+        let mut title = read_pane_in_session(
+            pane_id,
+            &self.name,
+            &["display-message", "-t", pane_id, "-p", "#{pane_title}"],
+        )
+        .ok()??;
+        if title.ends_with('\n') {
+            title.truncate(title.len() - 1);
+        }
+        Some(title)
     }
 
     /// Wait for any known marker, or for two stable captures when no marker exists.

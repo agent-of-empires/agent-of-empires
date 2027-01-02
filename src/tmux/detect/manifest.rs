@@ -1,7 +1,7 @@
 //! Manifest schema, compilation, and evaluation.
 
 use aoe_plugin_api::agent_integration::{
-    AgentDetectionDeclaration, AgentIntegrationStatus, AgentPaneRuleDeclaration,
+    AgentDetectionDeclaration, AgentIntegrationStatus, AgentPaneInputBox, AgentPaneRuleDeclaration,
 };
 use serde::Deserialize;
 
@@ -129,7 +129,7 @@ struct RawManifest {
     input_line: Option<RawInputLine>,
     /// The agent's input box geometry, for `Region::AboveInputBox` and `Region::PromptBoxBody`.
     #[serde(default)]
-    input_box: Option<RawInputBox>,
+    input_box: Option<AgentPaneInputBox>,
     /// The agent's mode line under its input box, for [`Manifest::mode_label`].
     #[serde(default)]
     mode: Option<RawMode>,
@@ -148,21 +148,6 @@ struct RawMode {
 struct RawInputLine {
     /// Matches the plain text of the row the person types on, from column 0 to where typing starts.
     prompt: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawInputBox {
-    /// Matches the prompt glyph at the start of a line (anchored implicitly); the rest of the line is the typed text.
-    prompt: String,
-    /// Matched against the trimmed line; matching lines are skipped above the box.
-    #[serde(default)]
-    chrome: Vec<String>,
-    /// Optional trailing status suffix, matched with ASCII whitespace removed.
-    /// A match can recover the status from up to four contiguous wrapped rows.
-    status_suffix: Option<String>,
-    /// Optional pattern for the complete footer below a bordered prompt, never above it.
-    status_footer: Option<String>,
 }
 
 /// A compiled matcher: regexes compiled once, substrings pre-lowered.
@@ -909,12 +894,7 @@ impl Manifest {
             markers,
             prompt_marker: Vec::new(),
             input_line: None,
-            input_box: detection.input_box.map(|input_box| RawInputBox {
-                prompt: input_box.prompt,
-                chrome: input_box.chrome,
-                status_suffix: None,
-                status_footer: None,
-            }),
+            input_box: detection.input_box,
             mode: None,
             rules,
         };

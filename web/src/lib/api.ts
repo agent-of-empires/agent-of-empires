@@ -1246,7 +1246,7 @@ export interface PluginAgentIntegration {
   detection?: {
     mode: "native_only" | "native_or_pane";
     pane?: PluginAgentPaneRule[];
-    input_box?: { prompt: string; chrome?: string[] };
+    input_box?: { prompt: string; chrome?: string[]; status_suffix?: string; status_footer?: string };
     markers?: Record<string, { contains?: string | string[]; line_regex?: string | string[]; wrap?: number }>;
   };
   profile?: PluginAgentProfile;

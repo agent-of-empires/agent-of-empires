@@ -187,7 +187,7 @@ describe("agentIntegrationDetails", () => {
               not: [{ any: [{ region: "osc_title", contains: "busy" }] }],
             },
           ],
-          input_box: { prompt: "^>", chrome: ["^hint"] },
+          input_box: { prompt: "^>", chrome: ["^hint"], status_suffix: "hidden", status_footer: "mode\\nlist" },
           markers: { menu: { contains: "pick", wrap: 2 } },
         },
       }),
@@ -210,6 +210,8 @@ describe("agentIntegrationDetails", () => {
       '          contains all of "busy"',
       "pane input box: prompt regex ^>",
       "pane input box skips: regex ^hint",
+      "pane input box status suffix: regex hidden",
+      "pane input box status footer: regex mode\\nlist",
       'pane marker menu: contains all of "pick", joining up to 2 lines',
       "native replies: no",
     ]);

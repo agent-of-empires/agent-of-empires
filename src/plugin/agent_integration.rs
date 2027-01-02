@@ -1840,6 +1840,15 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
                 let chrome = display_command(chrome);
                 lines.push(format!("    pane input box skips: regex {chrome}"));
             }
+            for (label, pattern) in [
+                ("status suffix", &input_box.status_suffix),
+                ("status footer", &input_box.status_footer),
+            ] {
+                if let Some(pattern) = pattern {
+                    let pattern = display_command(pattern);
+                    lines.push(format!("    pane input box {label}: regex {pattern}"));
+                }
+            }
         }
         for (name, marker) in &detection.markers {
             let mut parts = Vec::new();
@@ -3543,7 +3552,7 @@ provider_versions = [">=1.0.0"]
 tool = "helper"
 [detection]
 mode = "native_or_pane"
-input_box = { prompt = "^>", chrome = ["^hint"] }
+input_box = { prompt = "^>", chrome = ["^hint"], status_suffix = "hidden", status_footer = 'mode\nlist' }
 markers = { menu = { contains = "pick", wrap = 2 } }
 [[detection.pane]]
 id = "menu_open"
@@ -3559,7 +3568,7 @@ hook = { status = "idle", max_age_secs = 30 }
             .into_iter()
             .filter(|line| line.starts_with("    ") && line.contains(|c: char| c != ' '))
             .skip_while(|line| !line.contains("pane "))
-            .take(9)
+            .take(11)
             .collect();
         assert_eq!(
             lines,
@@ -3572,6 +3581,8 @@ hook = { status = "idle", max_age_secs = 30 }
                 "      hook says idle, at most 30s old",
                 "    pane input box: prompt regex ^>",
                 "    pane input box skips: regex ^hint",
+                "    pane input box status suffix: regex hidden",
+                r"    pane input box status footer: regex mode\nlist",
                 "    pane marker menu: contains all of \"pick\", joining up to 2 lines",
             ]
         );

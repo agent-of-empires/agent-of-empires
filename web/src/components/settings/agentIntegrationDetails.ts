@@ -279,6 +279,12 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
     for (const chrome of inputBox.chrome ?? []) {
       details.push(`pane input box skips: regex ${displayAgentText(chrome)}`);
     }
+    if (inputBox.status_suffix !== undefined) {
+      details.push(`pane input box status suffix: regex ${displayAgentText(inputBox.status_suffix)}`);
+    }
+    if (inputBox.status_footer !== undefined) {
+      details.push(`pane input box status footer: regex ${displayAgentText(inputBox.status_footer)}`);
+    }
   }
   for (const [name, marker] of Object.entries(agent.detection?.markers ?? {})) {
     const parts: string[] = [];
