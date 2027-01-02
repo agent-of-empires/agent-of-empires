@@ -169,11 +169,15 @@ final class AppModelTests: XCTestCase {
     func testFailedAllowOnAClaimedDeviceRestoresTheClaimAndResumesPolling() async {
         let runner = FakeRunner()
         let statusCalls = LockedCounter()
+        let allowStarted = DispatchSemaphore(value: 0)
+        let allowGate = DispatchSemaphore(value: 0)
         runner.handler = { invocation in
             switch invocation.arguments {
             case ["pair", "create", "--json"]:
                 return CommandResult(stdout: Self.createdCode, stderr: "", exitCode: 0)
             case ["pair", "allow", "first", "--json"]:
+                allowStarted.signal()
+                allowGate.wait()
                 return CommandResult(stdout: "", stderr: "Allow timed out", exitCode: 1)
             case ["pair", "status", "first", "--json"]:
                 switch statusCalls.next() {
@@ -200,6 +204,15 @@ final class AppModelTests: XCTestCase {
             return false
         }
         model.allowPairing()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                allowStarted.wait()
+                continuation.resume()
+            }
+        }
+        model.denyPairing()
+        XCTAssertFalse(runner.invocations.contains { $0.arguments.contains("close") })
+        allowGate.signal()
         await waitUntil { model.pairingNotice != nil }
         XCTAssertEqual(
             model.pairing,
@@ -217,6 +230,113 @@ final class AppModelTests: XCTestCase {
             )
         )
         await waitUntil { model.pairing == .signedIn }
+        XCTAssertEqual(
+            runner.invocations.filter { $0.arguments.contains("allow") }.count,
+            1
+        )
+    }
+
+    func testDismissingAnUnapprovedUnavailableCodeClosesItBeforeMintingAnother() async {
+        let runner = FakeRunner()
+        let statusCalls = LockedCounter()
+        let createCalls = LockedCounter()
+        let closeCalls = LockedCounter()
+        runner.handler = { invocation in
+            switch invocation.arguments {
+            case ["pair", "create", "--json"]:
+                createCalls.next()
+                return CommandResult(stdout: Self.createdCode, stderr: "", exitCode: 0)
+            case ["pair", "status", "first", "--json"]:
+                if statusCalls.next() == 1 {
+                    return CommandResult(stdout: Self.claimedState, stderr: "", exitCode: 0)
+                }
+                return CommandResult(stdout: #"{"state":"open"}"#, stderr: "", exitCode: 0)
+            case ["pair", "allow", "first", "--json"]:
+                return CommandResult(stdout: "", stderr: "Allow failed", exitCode: 1)
+            case ["pair", "close", "first", "--json"]:
+                closeCalls.next()
+                return CommandResult(
+                    stdout: "",
+                    stderr: "Could not close the code.",
+                    exitCode: 1
+                )
+            default:
+                return CommandResult(stdout: "", stderr: "", exitCode: 1)
+            }
+        }
+        let model = AppModel(
+            controller: pairingController(runner),
+            loginItem: FailingLoginItem()
+        )
+        model.startPairing()
+        await waitUntil {
+            if case .claimed = model.pairing { return true }
+            return false
+        }
+        model.allowPairing()
+        await waitUntil {
+            if case .unavailable = model.pairing { return true }
+            return false
+        }
+        model.dismissPairing()
+        await waitUntil {
+            if case .failed = model.pairing { return true }
+            return false
+        }
+        XCTAssertEqual(closeCalls.calls, 1)
+        XCTAssertEqual(createCalls.calls, 1)
+        model.startPairing()
+        await waitUntil {
+            if case .failed = model.pairing { return true }
+            return false
+        }
+        XCTAssertEqual(closeCalls.calls, 2)
+        XCTAssertEqual(createCalls.calls, 1)
+        if case .failed = model.pairing {} else {
+            XCTFail("A new code must not be minted while the previous close is unknown")
+        }
+    }
+
+    func testAllowTimeoutIsReportedAsUnknownWithoutReplayingAllow() async {
+        let runner = FakeRunner()
+        let statusCalls = LockedCounter()
+        let allowCalls = LockedCounter()
+        let closeCalls = LockedCounter()
+        runner.handler = { invocation in
+            switch invocation.arguments {
+            case ["pair", "create", "--json"]:
+                return CommandResult(stdout: Self.createdCode, stderr: "", exitCode: 0)
+            case ["pair", "status", "first", "--json"]:
+                if statusCalls.next() == 1 {
+                    return CommandResult(stdout: Self.claimedState, stderr: "", exitCode: 0)
+                }
+                throw CommandTimeoutError(seconds: 15)
+            case ["pair", "allow", "first", "--json"]:
+                allowCalls.next()
+                throw CommandTimeoutError(seconds: 15)
+            case ["pair", "close", "first", "--json"]:
+                closeCalls.next()
+                return CommandResult(stdout: "", stderr: "", exitCode: 0)
+            default:
+                return CommandResult(stdout: "", stderr: "", exitCode: 1)
+            }
+        }
+        let model = AppModel(
+            controller: pairingController(runner),
+            loginItem: FailingLoginItem()
+        )
+        model.startPairing()
+        await waitUntil {
+            if case .claimed = model.pairing { return true }
+            return false
+        }
+        model.allowPairing()
+        await waitUntil {
+            if case .unconfirmed = model.pairing { return true }
+            return false
+        }
+        XCTAssertEqual(allowCalls.calls, 1)
+        XCTAssertEqual(closeCalls.calls, 0)
     }
 
     func testPersistentStatusFailuresOfferARecheckThatRestoresTheClaim() async {
