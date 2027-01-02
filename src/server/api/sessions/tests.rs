@@ -6433,12 +6433,25 @@ async fn a_sandboxed_fork_copies_a_session_that_still_has_the_conversation() {
         row.mcp_toggles.insert(row.id.clone(), false);
         row
     });
-    let store = crate::session::conversation_carry::fork_source_store(&rows[0]).unwrap();
-    std::fs::remove_dir_all(store.join("projects")).unwrap();
+    let [own_store, full_store] = [&rows[0], &rows[1]]
+        .map(|row| crate::session::conversation_carry::fork_source_store(row).unwrap());
     let state = state_in_work(rows.into()).await;
     let project = tempfile::tempdir().unwrap();
-    let fork = fork_into_profile(&state, project.path(), "test", StatusCode::CREATED).await;
-    assert!(fork.unwrap().mcp_toggles.contains_key("full"));
+    let transcript = own_store.join(format!("projects/p/{FORK_PARENT_ACP_ID}.jsonl"));
+    for left in [Some(""), Some("{\"cut"), None] {
+        match left {
+            Some(body) => std::fs::write(&transcript, body).unwrap(),
+            None => std::fs::remove_dir_all(own_store.join("projects")).unwrap(),
+        }
+        let fork = fork_into_profile(&state, project.path(), "test", StatusCode::CREATED).await;
+        let fork = fork.unwrap();
+        assert!(fork.mcp_toggles.contains_key("full"), "{left:?}");
+        assert_eq!(
+            fork.fork_source_store.as_ref(),
+            Some(&full_store),
+            "{left:?}"
+        );
+    }
 }
 
 /// [`fork_source`] as a Terminal view row whose conversation is recorded in its own sandbox's store.

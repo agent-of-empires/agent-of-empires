@@ -1531,8 +1531,9 @@ pub fn fork_source_store(source: &Instance) -> Result<PathBuf, &'static str> {
     Ok(store)
 }
 
-/// Whether `store`, which [`fork_source_store`] gave for `source`, certainly holds no file for its
-/// ACP conversation. `false` when that can't be told.
+/// Whether `store`, which [`fork_source_store`] gave for `source`, certainly holds nothing a fork
+/// can copy of its ACP conversation: no file, or a newest one without a complete line. `false`
+/// when that can't be told.
 pub fn fork_conversation_missing(source: &Instance, store: &Path) -> bool {
     let (Some(id), Some(layout)) = (
         source.acp_session_id.as_deref(),
@@ -1547,10 +1548,16 @@ pub fn fork_conversation_missing(source: &Instance, store: &Path) -> bool {
     match transcripts_by_id(layout, &root, id) {
         Ok((found, false)) => {
             let (files, unknown) = regular_transcripts(found);
-            files.is_empty() && unknown.is_none()
+            unknown.is_none() && (files.is_empty() || no_complete_line(store, layout, id))
         }
         _ => false,
     }
+}
+
+fn no_complete_line(store: &Path, layout: TranscriptLayout, session_id: &str) -> bool {
+    read_directly(store, layout, session_id)
+        .and_then(|source| complete_lines(source.file, source.len))
+        .is_err_and(|error| matches!(error.downcast_ref(), Some(ForkCopyRefusal::NoCompleteLine)))
 }
 
 /// Put the newest file the agent keeps for `session_id` in `source_store` at the same path in
