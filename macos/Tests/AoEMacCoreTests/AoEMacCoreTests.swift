@@ -127,7 +127,7 @@ final class DaemonStatusParserTests: XCTestCase {
 }
 
 final class DaemonControllerTests: XCTestCase {
-    private let binary = URL(fileURLWithPath: "/Applications/AoE.app/Contents/Resources/bin/aoe")
+    private let binary = URL(fileURLWithPath: "/Applications/AoE.app/Contents/MacOS/aoe")
     private let runningStatus = CommandResult(
         stdout: "Daemon: running (PID 77)\nMode:   local\nURL:    http://127.0.0.1:8080\n",
         stderr: "",
@@ -491,13 +491,13 @@ final class StorageTests: XCTestCase {
             bundleURL: bundle,
             homeDirectory: home,
             pathEnvironment: "/usr/bin",
-            fileExists: { $0 == "/Applications/Agent of Empires.app/Contents/Resources/bin/aoe" },
+            fileExists: { $0 == "/Applications/Agent of Empires.app/Contents/MacOS/aoe" },
             isExecutable: { _ in true },
             isRegularFile: { _ in true }
         )
         XCTAssertEqual(
             bundled?.path,
-            "/Applications/Agent of Empires.app/Contents/Resources/bin/aoe"
+            "/Applications/Agent of Empires.app/Contents/MacOS/aoe"
         )
 
         // A searchable directory named aoe must not shadow a real executable.

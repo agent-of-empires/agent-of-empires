@@ -10,10 +10,11 @@ here="$(cd "$(dirname "$0")/.." && pwd)"
 
 AOE_BINARY="$AOE_BINARY" CODESIGN_IDENTITY="$MACOS_SIGN_IDENTITY" "$here/scripts/build-app.sh" release
 app="$here/build/Agent of Empires.app"
-if [[ ! -x "$app/Contents/Resources/bin/aoe" ]]; then
-  echo "The built app has no bundled aoe binary at Contents/Resources/bin/aoe." >&2
+if [[ ! -x "$app/Contents/MacOS/aoe" ]]; then
+  echo "The built app has no bundled aoe binary at Contents/MacOS/aoe." >&2
   exit 1
 fi
+codesign --verify --strict --verbose=2 "$app/Contents/MacOS/aoe"
 archive="$here/build/Agent-of-Empires-mac.zip"
 rm -f "$archive"
 ditto -c -k --keepParent "$app" "$archive"
