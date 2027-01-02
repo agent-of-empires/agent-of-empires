@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{is_resumable, query_control, query_flushed, resolve_per_profile, AppState};
+use super::{is_resumable, query_control, resolve_per_profile, try_query_flushed, AppState};
 use crate::acp::event_store::ControlKnowledge::Known;
 
 /// The idle threshold is hours; probe it coarsely.
@@ -83,21 +83,15 @@ pub(super) async fn repair_missing_terminal(state: &Arc<AppState>) {
         }
         // A subscriber can see the persisted event while its SDK publication still
         // holds the lease's retirement fence. Observe the settled publication before parking.
-        let probe = query_flushed(
-            &state.acp_supervisor,
-            &state.acp_event_store,
-            &id,
-            "terminal-repair",
-            |store, id| {
-                (
-                    store.terminal_repair_probe(id),
-                    store.has_in_flight_turn(id),
-                    store.has_open_tool_call_in_epoch(id),
-                    !store.unresolved_approval_nonces(id).is_empty()
-                        || !store.unresolved_elicitation_nonces(id).is_empty(),
-                )
-            },
-        )
+        let probe = try_query_flushed(state, &id, "terminal-repair", |store, id| {
+            (
+                store.terminal_repair_probe(id),
+                store.has_in_flight_turn(id),
+                store.has_open_tool_call_in_epoch(id),
+                !store.unresolved_approval_nonces(id).is_empty()
+                    || !store.unresolved_elicitation_nonces(id).is_empty(),
+            )
+        })
         .await;
         let Some((Some(latest), in_flight, open_tool, awaiting_user)) = probe else {
             continue;
@@ -144,13 +138,25 @@ pub(super) async fn repair_missing_terminal(state: &Arc<AppState>) {
                 Err(_) => continue,
             }
         }
+        #[cfg(test)]
+        crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!(
+            "{id}#terminal-repair"
+        ))
+        .await;
         // Conditional on `latest_seq` (not the substantive seq, which ambient
         // events outrun) so anything published since the probe wins.
-        if state.acp_supervisor.publish_stopped_if_seq(
-            &id,
-            "inferred_prompt_complete",
-            latest.latest_seq,
-        ) {
+        if state
+            .acp_supervisor
+            .publish_repaired_stop_if_seq(
+                &id,
+                "inferred_prompt_complete",
+                latest.latest_seq,
+                observed
+                    .as_ref()
+                    .map(|(admissions, lease)| (lease, *admissions)),
+            )
+            .await
+        {
             if let Some(owner) = latest.owner {
                 state.acp_supervisor.end_tracked_turn(&id, owner).await;
             }
@@ -181,30 +187,33 @@ async fn park_limited_agent_turn(
         lease.has_unsettled_admission()
             || lease.admissions() != *admissions
             || supervisor.running_lease(id).as_ref() != Some(lease)
-    }) || !supervisor.publish_repaired_rate_limit_if_seq(id, info, identity, latest_seq)
+    }) || !supervisor
+        .publish_repaired_rate_limit_if_seq(
+            id,
+            info,
+            identity,
+            latest_seq,
+            observed
+                .as_ref()
+                .map(|(admissions, lease)| (lease, *admissions)),
+        )
+        .await
     {
         return;
     }
     use crate::acp::supervisor::SupervisorError;
     // The stop publishes the `rate_limited` terminal itself.
-    let stop = match &observed {
-        Some((admissions, lease)) => {
-            supervisor
-                .shutdown_rate_limited(id, (lease, *admissions), latest_seq + 1)
-                .await
-        }
-        None => Err(SupervisorError::UnknownSession(id.to_string())),
-    };
-    match stop {
-        Ok(()) => {}
-        Err(SupervisorError::UnknownSession(_)) => {
-            supervisor.publish_stopped_if_seq(id, "rate_limited", latest_seq + 1);
-        }
-        // A prompt admitted since owns the turn's terminal.
-        Err(SupervisorError::Superseded(_)) => return,
-        Err(e) => {
-            tracing::warn!(target: "acp.supervisor", session = %id, "terminal-repair: usage-limit stop failed: {e}");
-            return;
+    if let Some((admissions, lease)) = &observed {
+        match supervisor
+            .shutdown_rate_limited(id, (lease, *admissions), latest_seq + 1)
+            .await
+        {
+            Ok(()) => {}
+            Err(SupervisorError::Superseded(_)) => return,
+            Err(e) => {
+                tracing::warn!(target: "acp.supervisor", session = %id, "terminal-repair: usage-limit stop failed: {e}");
+                return;
+            }
         }
     }
     tracing::info!(
@@ -285,17 +294,12 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
         let probe_gate = { IDLE_PROBE_GATE.lock().unwrap().take() };
         #[cfg(test)]
         if let Some((entered, release)) = probe_gate {
-            let _ = entered.send(());
-            let _ = release.await;
+            _ = entered.send(());
+            _ = release.await;
         }
         if !matches!(
-            super::query_flushed(
-                &state.acp_supervisor,
-                &state.acp_event_store,
-                &id,
-                "idle-reap quota hold",
-                |store, id| store.rate_limit_park(id),
-            )
+            try_query_flushed(state, &id, "idle-reap quota hold", |store, id| store
+                .rate_limit_park(id),)
             .await,
             Some(Ok(Known(None)))
         ) {
@@ -308,25 +312,18 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
         let Some(scope) = lease.native_scope().ok().flatten() else {
             continue;
         };
-        // Re-check after queued events reach the store; a failed probe is busy.
-        let probe = super::query_flushed(
-            &state.acp_supervisor,
-            &state.acp_event_store,
-            &id,
-            "idle-reap eligibility",
-            |store, id| {
-                (
-                    store
-                        .last_event_at_for_sessions(&[id.to_owned()])
-                        .remove(id),
-                    store.holds_live_work(id),
-                    store.has_open_tool_call_in_epoch(id),
-                    store.awaits_background_wake(id, process_start_ms(id)) != Some(false)
-                        || !store.unresolved_approval_nonces(id).is_empty()
-                        || !store.unresolved_elicitation_nonces(id).is_empty(),
-                )
-            },
-        )
+        let probe = try_query_flushed(state, &id, "idle-reap eligibility", |store, id| {
+            (
+                store
+                    .last_event_at_for_sessions(&[id.to_owned()])
+                    .remove(id),
+                store.holds_live_work(id),
+                store.has_open_tool_call_in_epoch(id),
+                store.awaits_background_wake(id, process_start_ms(id)) != Some(false)
+                    || !store.unresolved_approval_nonces(id).is_empty()
+                    || !store.unresolved_elicitation_nonces(id).is_empty(),
+            )
+        })
         .await;
         let Some((latest, holds_live_work, open_tool, awaiting_user)) = probe else {
             continue;
@@ -359,8 +356,8 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
         let gate = { IDLE_DECISION_GATE.lock().unwrap().take() };
         #[cfg(test)]
         if let Some((entered, release)) = gate {
-            let _ = entered.send(());
-            let _ = release.await;
+            _ = entered.send(());
+            _ = release.await;
         }
         match state
             .acp_supervisor
@@ -707,6 +704,11 @@ mod tests {
                     })
                     .await
                     .expect("announced child activity reaches the durable view");
+                    live.state
+                        .acp_supervisor
+                        .flush_session_events(&id)
+                        .await
+                        .unwrap();
                     live.make_quota_due();
                     assert_eq!(
                         live.state.acp_event_store.holds_live_work(&id).unwrap(),
@@ -951,15 +953,8 @@ mod tests {
             for case in ["known", "late-handoff", "unknown", "fresh", "waiting", "sql"] {
                 let mut live = managed_idle_session(scope, case).await;
                 let id = live.id().to_owned();
-                live.native.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
-                    "sessionId":live.sid,"update":{"sessionUpdate":"usage_update","used":10,"size":100,
-                        "cost":{"amount":0.1,"currency":"USD"}}
-                }})).await;
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    loop {
-                        if matches!(live.client.next_event().await.unwrap(), Event::UsageUpdated { .. }) { break; }
-                    }
-                }).await.unwrap();
+                send_maintenance_usage(&live).await;
+                await_maintenance_usage(&mut live).await;
                 if case != "fresh" { live.make_quota_due(); }
                 live.state.instances.write().await.iter_mut().find(|row| row.id == id).unwrap().status =
                     if case == "waiting" { crate::session::Status::Waiting } else { crate::session::Status::Running };
@@ -990,6 +985,110 @@ mod tests {
             }
         })).await;
     }
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn pending_sdk_publication_defers_idle_stop() {
+        pending_sdk_publication_defers_maintenance(false).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn pending_sdk_publication_defers_terminal_repair() {
+        pending_sdk_publication_defers_maintenance(true).await;
+    }
+
+    async fn pending_sdk_publication_defers_maintenance(repair: bool) {
+        use super::super::test_fixtures::Tick;
+        use crate::acp::startup_claim::retry_test_gate::RevertGate;
+        use crate::server::managed::with_managed;
+
+        with_managed(|scope| Box::pin(async move {
+                let mut busy = managed_idle_session(scope, "pending-sdk").await;
+                let mut free = managed_idle_session(scope, "independent-maintenance").await;
+                let state = busy.state.clone();
+                let mut tick = Tick { idle_and_terminal_due: true, ..Default::default() };
+                if repair {
+                    crate::session::config::update_config(|config| config.acp.auto_stop_idle_secs = 0).unwrap();
+                    for live in [&mut busy, &mut free] {
+                        send_maintenance_usage(live).await;
+                        await_maintenance_usage(live).await;
+                        live.make_quota_due();
+                        state.instances.write().await.iter_mut().find(|row| row.id == live.id()).unwrap().status =
+                            crate::session::Status::Running;
+                    }
+                }
+                let id = busy.id().to_owned();
+                let before = state.acp_event_store.highest_seq(&id).unwrap();
+                let (gate, entered) = RevertGate::arm(&format!("{id}#sdk-usage"));
+                send_maintenance_usage(&busy).await;
+                tokio::time::timeout(Duration::from_secs(5), entered).await.unwrap().unwrap();
+
+                tokio::time::timeout(Duration::from_secs(5), tick.run_with_rate_limit_pass_due(&state))
+                    .await.expect("one pending SDK item cannot block maintenance for another Session");
+                assert_eq!(state.acp_supervisor.running_lease(&id), Some(busy.client.lease.clone()));
+                assert_eq!(state.acp_event_store.highest_seq(&id).unwrap(), before);
+                let retired_or_repaired = |id, reason| state.acp_event_store.replay_from(id, 0).unwrap().iter()
+                    .filter(|stored| matches!(stored.event.as_ref(), Event::Stopped { reason: got, .. } if got == reason))
+                    .count();
+                let reason = if repair { "inferred_prompt_complete" } else { "idle_auto_stop" };
+                assert_eq!(retired_or_repaired(free.id(), reason), 1);
+                gate.release();
+
+                await_maintenance_usage(&mut busy).await;
+                busy.make_quota_due();
+                if repair {
+                    let (probe, captured) = RevertGate::arm(&format!("{id}#terminal-repair"));
+                    state.instances.write().await.iter_mut().find(|row| row.id == id).unwrap().status =
+                        crate::session::Status::Running;
+                    let mut pass = Box::pin(tick.run_with_rate_limit_pass_due(&state));
+                    tokio::select! {
+                        result = tokio::time::timeout(Duration::from_secs(5), captured) => result.unwrap().unwrap(),
+                        () = &mut pass => panic!("the repair did not reach writer admission"),
+                    }
+                    let (sdk, entered) = RevertGate::arm(&format!("{id}#sdk-usage"));
+                    send_maintenance_usage(&busy).await;
+                    tokio::time::timeout(Duration::from_secs(5), entered).await.unwrap().unwrap();
+                    probe.release();
+                    tokio::time::timeout(Duration::from_secs(5), pass).await.unwrap();
+                    assert_eq!(retired_or_repaired(&id, reason), 0);
+                    sdk.release();
+                    await_maintenance_usage(&mut busy).await;
+                    busy.make_quota_due();
+                    state.instances.write().await.iter_mut().find(|row| row.id == id).unwrap().status =
+                        crate::session::Status::Running;
+                }
+                tick.run_with_rate_limit_pass_due(&state).await;
+                assert_eq!(retired_or_repaired(&id, reason), 1);
+                busy.client.shutdown().await.unwrap();
+                free.client.shutdown().await.unwrap();
+        })).await;
+    }
+
+    async fn send_maintenance_usage(live: &crate::server::test_support::ManagedControlSession) {
+        live.native.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":live.sid,"update":{"sessionUpdate":"usage_update","used":10,"size":100,
+                "cost":{"amount":0.1,"currency":"USD"}}
+        }})).await;
+    }
+
+    async fn await_maintenance_usage(
+        live: &mut crate::server::test_support::ManagedControlSession,
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(
+                live.client.next_event().await.unwrap(),
+                Event::UsageUpdated { .. }
+            ) {}
+            live.state
+                .acp_supervisor
+                .flush_session_events(live.id())
+                .await
+                .unwrap();
+        })
+        .await
+        .expect("the original SDK receipt reaches the journal");
+    }
+
     async fn managed_idle_session(
         scope: &mut crate::server::managed::ManagedScope,
         label: &str,
@@ -1036,6 +1135,11 @@ mod tests {
         request: &serde_json::Value,
     ) {
         live.finish_prompt(request, None).await;
+        live.state
+            .acp_supervisor
+            .flush_session_events(live.id())
+            .await
+            .unwrap();
         live.make_quota_due();
         live.client.lease.test_backdate_idle_baseline(
             (crate::time::Timestamp::now() - crate::time::Duration::hours(1)).as_millis(),
@@ -1134,6 +1238,7 @@ mod tests {
 
                     let state = &live.state;
                     let sup = &state.acp_supervisor;
+                    sup.flush_session_events(&id).await.unwrap();
                     let store = &state.acp_event_store;
                     let claimed = label == "proxy-claimed-quota";
                     if claimed {
@@ -1254,7 +1359,7 @@ mod tests {
                         },
                     );
                     let mut events = state.acp_events_tx.subscribe();
-                    let _ = scope.bind_external_launch(&id, config);
+                    drop(scope.bind_external_launch(&id, config));
                     super::super::test_fixtures::enable_auto_resume(true);
                     live.make_quota_due();
                     // Physical retirement can clear the registry while the exact

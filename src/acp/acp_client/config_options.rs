@@ -199,13 +199,13 @@ pub(super) fn dispatch_set_config_option(
             ),
         };
         for event in events {
-            let _ = sender.send(event).await;
+            _ = sender.send(event).await;
         }
         Ok(())
     };
     if refused {
         tokio::spawn(async move {
-            let _ = publish.await;
+            _ = publish.await;
         });
     } else if let Err(error) = connection.spawn(publish) {
         warn!(target: "acp.protocol", %error, "config response task could not be admitted");
@@ -214,7 +214,7 @@ pub(super) fn dispatch_set_config_option(
 
 fn confirm_mode<T>(confirmed: Option<ModeConfirmation>, result: &OrderedRequestResult<T>) {
     if let Some(confirmed) = confirmed {
-        let _ = confirmed.send(match result {
+        _ = confirmed.send(match result {
             OrderedRequestResult::Correlated(Ok(_)) => Ok(()),
             OrderedRequestResult::Correlated(Err(error)) => {
                 Err(ModeFailure::from_response_error(error))
@@ -254,7 +254,7 @@ pub(super) async fn apply_config_default(
     match request.wait().await {
         OrderedRequestResult::Correlated(Ok(resp)) => {
             if let Some(event) = config_options_event(Some(resp.config_options.clone())) {
-                let _ = sender.send(event).await;
+                _ = sender.send(event).await;
             }
             Ok(resp.config_options)
         }
@@ -445,7 +445,7 @@ pub(super) fn dispatch_set_mode(
     let Some(target) = target else {
         debug!(target: "acp.protocol", "skipping mode switch mode={mode_id}: not advertised");
         if let Some(confirmed) = confirmed {
-            let _ = confirmed.send(Err(ModeFailure::Refused(format!(
+            _ = confirmed.send(Err(ModeFailure::Refused(format!(
                 "mode {mode_id} is not advertised"
             ))));
         }
@@ -523,12 +523,12 @@ pub(super) fn dispatch_set_mode(
                 },
             ),
         };
-        let _ = sender.send(event).await;
+        _ = sender.send(event).await;
         Ok(())
     };
     if refused {
         tokio::spawn(async move {
-            let _ = publish.await;
+            _ = publish.await;
         });
     } else if let Err(error) = connection.spawn(publish) {
         warn!(target: "acp.protocol", %error, "mode response task could not be admitted");

@@ -1,4 +1,4 @@
-//! Migration v094: create the per-turn agent usage tables in `acp_events.db`.
+//! Migration v095: create the per-turn agent usage tables in `acp_events.db`.
 
 use anyhow::{Context, Result};
 use std::path::Path;
@@ -15,7 +15,7 @@ fn migrate_database(path: &Path) -> Result<()> {
     let conn = rusqlite::Connection::open(path)
         .with_context(|| format!("open event store {}", path.display()))?;
     crate::acp::event_store::usage::ensure_schema(&conn).context("create usage tables")?;
-    info!(target: "migrations.v094", "Ensured the agent usage tables");
+    info!(target: "migrations.v095", "Ensured the agent usage tables");
     Ok(())
 }
 

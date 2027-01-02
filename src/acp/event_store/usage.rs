@@ -16,6 +16,15 @@ const USAGE_JOURNALS_TABLE: &str = "acp_usage_journals";
 /// Per-turn rows are kept for one year.
 const USAGE_RETENTION_MS: i64 = 365 * 24 * 3600 * 1000;
 
+/// `(latest recorded_at_ms, input, output, cached_read, cached_write)` sums.
+type SessionUsageTotalsRow = (
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+);
+
 /// Who and where a turn belongs to, captured when the turn is recorded so a
 /// later rename or folder move does not rewrite history.
 #[derive(Debug, Clone, Default)]
@@ -278,6 +287,85 @@ impl EventStore {
         Ok(generation)
     }
 
+    /// Total recorded usage for one session across its retained turns. The
+    /// system-health snapshot falls back to it when a restart has emptied the
+    /// Daemon's live observation cache.
+    pub fn session_usage_totals(&self, session_id: &str) -> rusqlite::Result<Option<AgentUsage>> {
+        let conn = self.reader();
+        let totals: Option<SessionUsageTotalsRow> = conn
+            .query_row(
+                &format!(
+                    "SELECT MAX(recorded_at_ms), SUM(input_tokens), SUM(output_tokens),
+                            SUM(cached_read_tokens), SUM(cached_write_tokens)
+                     FROM {USAGE_TURNS_TABLE} WHERE session_id = ?1"
+                ),
+                params![session_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((Some(as_of), input, output, cached_read, cached_write)) = totals else {
+            return Ok(None);
+        };
+        let cost: Option<(String, f64)> = conn
+            .query_row(
+                &format!(
+                    "SELECT cost_currency, SUM(cost_amount) FROM {USAGE_TURNS_TABLE}
+                     WHERE session_id = ?1 AND cost_currency IS NOT NULL
+                       AND cost_amount IS NOT NULL
+                     GROUP BY cost_currency ORDER BY SUM(cost_amount) DESC LIMIT 1"
+                ),
+                params![session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (model, source): (Option<String>, String) = conn.query_row(
+            &format!(
+                "SELECT model, source FROM {USAGE_TURNS_TABLE}
+                 WHERE session_id = ?1 ORDER BY recorded_at_ms DESC, turn_id DESC LIMIT 1"
+            ),
+            params![session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(Some(AgentUsage {
+            tokens: TokenCounts {
+                input: from_i64(input),
+                output: from_i64(output),
+                cached_read: from_i64(cached_read),
+                cached_write: from_i64(cached_write),
+            },
+            cost: cost.map(|(currency, amount)| UsageCost { amount, currency }),
+            model,
+            as_of,
+            source,
+        }))
+    }
+
+    /// Total reported cost per currency across the retained per-turn rows.
+    pub fn usage_cost_totals(&self, since_ms: i64) -> rusqlite::Result<Vec<UsageCost>> {
+        let conn = self.reader();
+        let mut statement = conn.prepare(&format!(
+            "SELECT cost_currency, SUM(cost_amount) FROM {USAGE_TURNS_TABLE}
+             WHERE recorded_at_ms >= ?1 AND cost_currency IS NOT NULL
+               AND cost_amount IS NOT NULL
+             GROUP BY cost_currency ORDER BY cost_currency"
+        ))?;
+        let rows = statement.query_map(params![since_ms], |row| {
+            Ok(UsageCost {
+                currency: row.get(0)?,
+                amount: row.get(1)?,
+            })
+        })?;
+        rows.collect()
+    }
+
     /// Usage turns recorded at or after `since_ms`, oldest first.
     pub fn usage_turns(&self, since_ms: i64) -> rusqlite::Result<Vec<UsageTurnRecord>> {
         let conn = self.reader();
@@ -503,5 +591,26 @@ mod tests {
         assert_eq!(cached.source, "acme.omp");
         assert_eq!(cached.tokens.input, Some(7));
         crate::process::usage::forget_cached_usage("s-2");
+    }
+
+    #[test]
+    fn session_totals_and_cost_totals_sum_the_recorded_turns() {
+        let (_dir, store) = store();
+        let now = daemon_now_ms();
+        let attribution = UsageAttribution::default();
+        store
+            .record_acp_usage_turn("s-1", 1, &reported(100, 0.5, now), &attribution)
+            .unwrap();
+        store
+            .record_acp_usage_turn("s-1", 2, &reported(150, 0.9, now + 1_000), &attribution)
+            .unwrap();
+        let usage = store.session_usage_totals("s-1").unwrap().unwrap();
+        assert_eq!(usage.tokens.input, Some(150));
+        assert!((usage.cost.unwrap().amount - 0.9).abs() < 1e-9);
+        let totals = store.usage_cost_totals(0).unwrap();
+        assert_eq!(totals.len(), 1);
+        assert!((totals[0].amount - 0.9).abs() < 1e-9);
+        assert!(store.session_usage_totals("missing").unwrap().is_none());
+        crate::process::usage::forget_cached_usage("s-1");
     }
 }

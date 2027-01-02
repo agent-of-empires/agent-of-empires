@@ -122,6 +122,9 @@ pub(super) struct Shared {
     /// The last AoE prompt's text and when it ended (`0` while running), to
     /// drop an echo that trails its `Stopped`.
     pub(super) last_prompt: std::sync::Mutex<(String, i64)>,
+    /// Last context-window reading from a `usage_update`, carried on a
+    /// prompt-end usage report that has no context fields of its own.
+    last_context_usage: std::sync::Mutex<Option<(u64, u64)>>,
     /// Epoch-ms of the last inbound notification, for the resume-idle
     /// watchdog.
     pub(super) last_event_at: AtomicI64,
@@ -233,6 +236,7 @@ impl Shared {
             suppress_history_replay: AtomicBool::new(false),
             seed_user_replay: AtomicBool::new(false),
             last_prompt: Default::default(),
+            last_context_usage: Default::default(),
             last_event_at: AtomicI64::new(now_ms()),
             first_event_after_attach: AtomicBool::new(false),
             prompt_sent_since_attach: AtomicBool::new(false),
@@ -279,6 +283,20 @@ impl Shared {
             turns: state.turns.clone(),
             state,
         }
+    }
+
+    pub(super) fn record_context_usage(&self, used: u64, size: u64) {
+        *self
+            .last_context_usage
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some((used, size));
+    }
+
+    pub(super) fn last_context_usage(&self) -> Option<(u64, u64)> {
+        *self
+            .last_context_usage
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
     }
 
     pub(super) fn native_compacting(&self) -> bool {
@@ -478,9 +496,9 @@ impl Shared {
                         reason: crate::acp::state::IntegrationLostReason::ProxyExited,
                     }
                 };
-                let _ = self.event_tx.send(event).await;
+                _ = self.event_tx.send(event).await;
             } else {
-                let _ = self
+                _ = self
                     .event_tx
                     .send_control_plane_loss(Arc::clone(&self.connection_state), observation)
                     .await;
@@ -508,8 +526,8 @@ impl Shared {
     pub(super) async fn wait_after_cancel_send(&self) {
         let gate = self.state.cancel_after_send.lock().unwrap().take();
         if let Some((entered, release)) = gate {
-            let _ = entered.send(());
-            let _ = release.await;
+            _ = entered.send(());
+            _ = release.await;
         }
     }
 
@@ -536,7 +554,7 @@ impl Shared {
             } else {
                 &sender
             };
-            let _ = sender.send(event).await;
+            _ = sender.send(event).await;
         }
     }
 
@@ -719,7 +737,7 @@ impl Shared {
             {
                 let gate = shared.state.terminal_before_clear.lock().unwrap().take();
                 if let Some((entered, release)) = gate {
-                    let _ = entered.send(());
+                    _ = entered.send(());
                     release
                         .await
                         .expect("release original terminal publication cleanup");
@@ -779,7 +797,7 @@ impl Shared {
                     let sender = self
                         .event_tx
                         .with_autonomous(notification.metadata, notification.constructor_scope);
-                    let _ = sender.send(notification.event).await;
+                    _ = sender.send(notification.event).await;
                 }
             }
             PendingIngress::Update(notification) => {
@@ -795,7 +813,7 @@ impl Shared {
                 let sender = self
                     .event_tx
                     .with_scoped_metadata(metadata, auth.current_scope);
-                let _ = sender
+                _ = sender
                     .send(Event::AuthStatusUpdated {
                         status: Some(auth.status),
                     })
@@ -1162,7 +1180,7 @@ impl Shared {
                         .unwrap()
                         .take()
                     {
-                        let _ = entered.send(());
+                        _ = entered.send(());
                     }
                 }
                 #[cfg(not(test))]
@@ -1173,7 +1191,7 @@ impl Shared {
                     .unwrap()
                     .remove(&(Arc::as_ptr(&self.connection_state) as usize))
                 {
-                    let _ = folded.send(());
+                    _ = folded.send(());
                 }
             }
             let fold = history.as_ref().map(|history| {
@@ -1186,7 +1204,7 @@ impl Shared {
             match fold {
                 Some(CompactionFold::Skip) => return,
                 Some(CompactionFold::Patch(event)) => {
-                    let _ = historical.send(*event).await;
+                    _ = historical.send(*event).await;
                     return;
                 }
                 _ => {}
@@ -1210,7 +1228,7 @@ impl Shared {
                 _ => None,
             };
             if let Some((id, in_flight)) = tool_activity {
-                let _ = super::command_loop::current_effect_wait(
+                _ = super::command_loop::current_effect_wait(
                     current_scope.as_deref(),
                     true,
                     &self.connection_state,
@@ -1353,6 +1371,9 @@ impl Shared {
                 &notification.update,
             )
         });
+        if let SessionUpdate::UsageUpdate(usage) = &notification.update {
+            self.record_context_usage(usage.used, usage.size);
+        }
         let mut mapped = map_update_to_events(
             notification.update,
             self.profile,
@@ -1470,7 +1491,7 @@ impl Shared {
             if let Event::BackgroundTaskStarted { task_id, .. } = &event {
                 if !matches!(self.bg_transcript_source, TranscriptSource::Host) {
                     if !suppress_replay {
-                        let _ = sender.send(unseen_task_end(task_id)).await;
+                        _ = sender.send(unseen_task_end(task_id)).await;
                     }
                     continue;
                 }
@@ -1581,7 +1602,7 @@ impl Shared {
                 },
                 Some(Arc::clone(scope)),
             );
-            let _ = sender
+            _ = sender
                 .send(Event::TurnStarted {
                     generation: identity.generation,
                     ordinal: identity.ordinal,
@@ -1830,7 +1851,7 @@ impl Shared {
         {
             return;
         }
-        let _ = super::command_loop::current_effect_wait(
+        _ = super::command_loop::current_effect_wait(
             Some(scope),
             true,
             &self.connection_state,
@@ -2142,7 +2163,7 @@ impl Shared {
             if let Event::BackgroundTaskStarted { task_id, .. } = &event {
                 if !matches!(self.bg_transcript_source, TranscriptSource::Host) {
                     if !suppressing {
-                        let _ = self.event_tx.send(unseen_task_end(task_id)).await;
+                        _ = self.event_tx.send(unseen_task_end(task_id)).await;
                     }
                     continue;
                 }

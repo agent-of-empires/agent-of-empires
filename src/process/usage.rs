@@ -159,8 +159,17 @@ pub struct MetaUsage {
 /// `_meta.quota.model_usage` (keyed by model or a list of entries) and an
 /// `_meta.aoe.usage` object. Unknown keys and shapes are ignored.
 pub fn parse_meta_usage(meta: &serde_json::Map<String, serde_json::Value>) -> MetaUsage {
-    let quota = meta.get("quota").and_then(|q| q.get("model_usage"));
-    if let Some(usage) = quota.and_then(model_usage_from_value) {
+    let quota = meta.get("quota");
+    if let Some(usage) = quota
+        .and_then(|q| q.get("model_usage"))
+        .and_then(model_usage_from_value)
+    {
+        return usage;
+    }
+    if let Some(usage) = quota
+        .and_then(|q| q.get("token_count"))
+        .and_then(|v| usage_from_object(v, None))
+    {
         return usage;
     }
     if let Some(usage) = meta
@@ -203,7 +212,7 @@ fn model_usage_from_value(value: &serde_json::Value) -> Option<MetaUsage> {
 }
 
 fn usage_from_object(value: &serde_json::Value, model: Option<String>) -> Option<MetaUsage> {
-    let tokens = usage_from_tokens_only(value)?;
+    let tokens = usage_from_tokens_only(value.get("token_count").unwrap_or(value))?;
     let model = model.or_else(|| string_field(value, &["model", "model_name", "modelId"]));
     Some(MetaUsage {
         tokens: Some(tokens),
@@ -232,6 +241,7 @@ fn usage_from_tokens_only(value: &serde_json::Value) -> Option<TokenCounts> {
                 "cachedWriteTokens",
                 "cache_creation_input_tokens",
                 "cacheWriteTokens",
+                "cacheWriteInputTokens",
             ],
         ),
     };
@@ -244,8 +254,22 @@ pub fn tokens_from_acp_usage(value: &serde_json::Value) -> Option<TokenCounts> {
     let tokens = TokenCounts {
         input: u64_field(value, &["inputTokens", "input_tokens"]),
         output: u64_field(value, &["outputTokens", "output_tokens"]),
-        cached_read: u64_field(value, &["cachedReadTokens", "cached_read_tokens"]),
-        cached_write: u64_field(value, &["cachedWriteTokens", "cached_write_tokens"]),
+        cached_read: u64_field(
+            value,
+            &[
+                "cachedReadTokens",
+                "cached_read_tokens",
+                "cachedInputTokens",
+            ],
+        ),
+        cached_write: u64_field(
+            value,
+            &[
+                "cachedWriteTokens",
+                "cached_write_tokens",
+                "cacheWriteInputTokens",
+            ],
+        ),
     };
     (!tokens.is_empty()).then_some(tokens)
 }
@@ -704,6 +728,40 @@ mod tests {
         let by_day = aggregate_usage(&turns, UsageGroupBy::Day, Some(day));
         assert_eq!(by_day.rows.len(), 1);
         assert_eq!(by_day.rows[0].turns, 2);
+    }
+
+    #[test]
+    fn codex_quota_token_count_and_model_usage_are_normalized() {
+        let token_count = serde_json::json!({
+            "totalTokens": 2500,
+            "inputTokens": 1500,
+            "cachedInputTokens": 500,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 450,
+            "reasoningOutputTokens": 50
+        });
+        let meta = serde_json::json!({
+            "quota": {
+                "token_count": token_count,
+                "model_usage": [{"model": "model-id", "token_count": token_count}]
+            }
+        });
+        let parsed = parse_meta_usage(meta.as_object().unwrap());
+        assert_eq!(parsed.model.as_deref(), Some("model-id"));
+        assert_eq!(
+            parsed.tokens,
+            Some(TokenCounts {
+                input: Some(1500),
+                output: Some(450),
+                cached_read: Some(500),
+                cached_write: Some(0),
+            })
+        );
+        let plain = serde_json::json!({"quota": {"token_count": token_count}});
+        assert_eq!(
+            parse_meta_usage(plain.as_object().unwrap()).tokens,
+            parsed.tokens
+        );
     }
 
     #[test]

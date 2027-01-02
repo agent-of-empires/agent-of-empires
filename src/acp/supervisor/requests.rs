@@ -57,7 +57,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     let result = std::future::Future::poll(notified.as_mut(), cx);
                     if result.is_pending() && !reported {
                         reported = true;
-                        let _ = self.worker_waits.send(session_id.to_owned());
+                        _ = self.worker_waits.send(session_id.to_owned());
                     }
                     result
                 })
@@ -548,7 +548,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             (None, true) => yolo_mode_id,
             (None, false) => None,
         };
-        let _ = tokio::time::timeout_at(
+        _ = tokio::time::timeout_at(
             outer_deadline,
             apply_mode(client, session_id, mode_id, "conversation reset"),
         )
@@ -849,7 +849,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             match submitted {
                 Ok(outcome) => {
                     original_client.discard_unassigned_prompts();
-                    let _ = self.drop_carried_prompts(session_id, lease.as_ref(), false, |_| {});
+                    _ = self.drop_carried_prompts(session_id, lease.as_ref(), false, |_| {});
                     if matches!(outcome, ForceStopOutcome::Active)
                         || lock_recover(&self.lifecycle).current_lease(session_id) != lease
                         || original_client.turns().current().is_some()

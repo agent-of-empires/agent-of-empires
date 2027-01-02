@@ -130,6 +130,7 @@ Invariants worth knowing before touching this code:
 - **Native-session admission.** Only lifecycle results select native identity; notification and callback metadata never do. Unrelated updates are ignored and unrelated session callbacks are rejected before any transcript, permission, filesystem, or terminal effect. While identity is pending, retained notifications are bounded by the runner's detach-queue ceiling, so a reattach admits the whole flushed backlog and an overflow fails the connection rather than publishing a partial replay. Stored history is never rewritten by the guard.
 - **Launch authority.** Preparation pins the native profile, title, lifecycle generation and provider under owned namespace, submission and instance exclusion. Startup is reserved before those preparation guards are released; hooks and readiness never run while holding them. Blocking admission owns its namespace guard through native checkpoints, including caller cancellation.
 - **Producer-owned cancellation.** Spawn records exact process identity before awaiting readiness; attach captures original identity and scope at admission. Cancellation wakes connection and handshake work. Abort closes the captured control socket and bounds task join; the supervisor retains physical retirement.
+- **Replay completion.** The SDK must consume the exact closing marker, and forwarding must confirm that marker. Either may finish first.
 - **Borrowed attachment.** Before installation, timeout or waiter drop releases only the attempted connection and reservation. Retry preserves the original runner and turn. Explicit stop claims the captured original before waking its handshake. A captured stop may displace an uninstalled observer, never an installed replacement.
 - **Exact scope retirement.** Scoped runners persist their exact transient unit alongside PID and generation; unscoped and unresolved ownership are distinct. Explicit stop waits for only the captured unit to stop and become empty before settling. Rejected or timed-out scope retirement keeps its lease and retry debt, even after the leader exits. A SID wildcard never authorizes ACP retirement or recovered purge cleanup.
 - **Callback parity and replay accounting.** Session-scoped filesystem, terminal, and permission callbacks wait for that announcement with either named or positional parameters, while request-scoped elicitation stays independent of session authority. Pending replay charges each original control frame, its four-byte prefix included, against the runner's 4096-frame / 128 MiB budget; typed re-serialization can expand native JSON and is not a substitute.
@@ -183,7 +184,9 @@ a conversation. Unconfirmed establishment fences prompt delivery. `SessionCleare
 the original Fresh result, committed projection, replay boundary and connection
 admission agree. `SessionCleared` carries the confirmed display boundary; it is
 not deletion of retained history. A caller can still see an unknown outcome if
-confirmation arrives after its deadline.
+confirmation arrives after its deadline. A successful Fresh result waits for
+the same Original physical exclusion before local adoption, even after the
+caller deadline. Contention never reissues New.
 
 The existing terminal claim records the failed outcome of its owned main turn.
 Ambiguous later output, thinking or accounting cannot mint a second main-turn

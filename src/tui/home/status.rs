@@ -67,7 +67,9 @@ impl HomeView {
         if (self.show_diagnostics || self.system_health_open || tip_candidate)
             && !self.pending_metrics_refresh
         {
-            self.metrics_poller.request_refresh(instances);
+            let include_usage = self.show_diagnostics || self.system_health_open;
+            self.metrics_poller
+                .request_refresh(instances, include_usage);
             self.pending_metrics_refresh = true;
         }
     }
@@ -1510,7 +1512,8 @@ impl HomeView {
                         }
                         ReorderOutcome::AtEdge => {}
                         ReorderOutcome::Stale => {
-                            let _ = self.refresh_after_stale_move();
+                            // Refresh is local and reports the stale move itself.
+                            _ = self.refresh_after_stale_move();
                         }
                     },
                     NamespaceOutcome::ArchivedUnused(outcome) => self.unused_archived(outcome),

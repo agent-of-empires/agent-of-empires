@@ -47,7 +47,7 @@ async fn remote_home_accepts_old_daemon_rows_and_keeps_structured_title_order() 
             get(|| async { Json(serde_json::json!({ "entries": [], "notifications": [] })) }),
         );
     let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        _ = axum::serve(listener, app).await;
     });
 
     let mut harness = TuiTestHarness::new("remote_home_old_daemon");

@@ -173,8 +173,8 @@ pub type TestTailerGate = (
 pub(crate) async fn wait_for_test_phase(gate: &Mutex<Option<TestTailerGate>>) {
     let gate = gate.lock().unwrap().take();
     if let Some((ready, release)) = gate {
-        let _ = ready.send(());
-        let _ = release.await;
+        _ = ready.send(());
+        _ = release.await;
     }
 }
 
@@ -303,7 +303,7 @@ impl ActiveAgents {
         #[cfg(debug_assertions)]
         if busy {
             if let Some(observed) = self.test_registry_busy.lock().unwrap().take() {
-                let _ = observed.send(());
+                _ = observed.send(());
             }
         }
         busy
@@ -432,7 +432,7 @@ pub async fn spawn_tailer(
         Ok(Some(tracking)) => tracking,
         Ok(None) | Err(_) => {
             if let Some(event) = start_event {
-                let _ = event_tx
+                _ = event_tx
                     .with_metadata(crate::acp::event_sender::EventMetadata::history())
                     .send(event)
                     .await;
@@ -486,7 +486,7 @@ pub(crate) async fn spawn_progress_tailer(
         Ok(Some(tracking)) => tracking,
         Ok(None) | Err(_) => {
             if let Some(event) = start_event {
-                let _ = parent.publish_resource(&event_tx, event, None).await;
+                _ = parent.publish_resource(&event_tx, event, None).await;
             }
             return None;
         }
@@ -578,7 +578,7 @@ async fn run_progress_tailer(
             if snap.parsed_any {
                 if let Some(tx) = event_tx.upgrade() {
                     let tx = tracking.owner.authority.progress_sender(&tx);
-                    let _ = tracking
+                    _ = tracking
                         .send(
                             &tx,
                             progress(agent_id, BackgroundAgentStatus::Running, &snap),
@@ -679,7 +679,7 @@ async fn run_tailer(
     while !exists {
         if waited >= WAIT_FILE_FOR {
             let (status, warning) = missing_transcript_outcome(start);
-            let _ = tracking
+            _ = tracking
                 .send(
                     &event_tx,
                     completed(agent_id, status, Vec::new(), None, Some(warning.into())),
@@ -739,7 +739,7 @@ async fn run_tailer(
 
         if snap.done {
             let warning = format_warning(&snap);
-            let _ = tracking
+            _ = tracking
                 .send(
                     &event_tx,
                     completed(
@@ -757,7 +757,7 @@ async fn run_tailer(
         let idle = std::time::Duration::try_from(now - last_growth).unwrap_or(Duration::ZERO);
         if idle >= ABORT_AFTER {
             let (status, result, warning) = infer_idle_outcome(&snap);
-            let _ = tracking
+            _ = tracking
                 .send(
                     &event_tx,
                     completed(agent_id, status, snapshot_tools(&snap), result, warning),

@@ -11,7 +11,7 @@ use crate::acp::state::{
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema::{
     CompactionId, CompactionStatus, ContentBlock, MessageId, NoticeSeverity, PlanEntry,
-    PlanUpdateContent, SessionId, SessionUpdate, TextContent, ToolCallStatus,
+    PlanUpdateContent, PromptResponse, SessionId, SessionUpdate, TextContent, ToolCallStatus,
 };
 use tracing::{debug, info};
 
@@ -615,6 +615,37 @@ fn output_redacted(
     completed: bool,
 ) -> bool {
     completed && aoe_meta::envelope_of(meta).is_some_and(|e| e.output_redacted == Some(true))
+}
+
+/// Map a `PromptResponse`'s end-of-turn usage into an AoE usage event.
+/// Standard typed `usage` wins over vendor `_meta.quota.token_count`, and the
+/// model comes from the normalized `_meta` parse. `used`/`size` keep the last
+/// context-window reading because the response carries only token totals.
+pub(super) fn prompt_end_usage_event(
+    response: &PromptResponse,
+    context: Option<(u64, u64)>,
+) -> Option<Event> {
+    let meta = response
+        .meta
+        .as_ref()
+        .map(crate::process::usage::parse_meta_usage)
+        .unwrap_or_default();
+    let typed = response.usage.as_ref().and_then(|usage| {
+        serde_json::to_value(usage)
+            .ok()
+            .and_then(|value| crate::process::usage::tokens_from_acp_usage(&value))
+    });
+    let tokens = typed.or(meta.tokens)?;
+    let (used, size) = context.unwrap_or((0, 0));
+    Some(Event::UsageUpdated {
+        usage: SessionUsage {
+            used,
+            size,
+            cost: None,
+            tokens: Some(tokens),
+            model: meta.model,
+        },
+    })
 }
 
 /// Unmapped variants pass through as `RawAgentUpdate`. `profile` gates the
@@ -2370,5 +2401,110 @@ mod tests {
             }
         ));
         assert!(lifecycle_events(&envelope(json!({"v": 4, "key": "k"}))).is_empty());
+    }
+
+    /// Two consecutive pinned Codex ACP end-turn responses carry cumulative
+    /// totals; the second turn records only the difference.
+    #[test]
+    fn prompt_end_usage_records_standard_and_vendor_tokens_as_cumulative_deltas() {
+        use crate::process::usage::{delta_from_baseline, ReportedUsage, UsageBaseline};
+        let pinned = serde_json::json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "totalTokens": 2500,
+                "inputTokens": 1500,
+                "cachedReadTokens": 500,
+                "cachedWriteTokens": 0,
+                "outputTokens": 450,
+                "thoughtTokens": 50
+            },
+            "_meta": {
+                "quota": {
+                    "token_count": {
+                        "totalTokens": 2500,
+                        "inputTokens": 1500,
+                        "cachedInputTokens": 500,
+                        "cacheWriteInputTokens": 0,
+                        "outputTokens": 450,
+                        "reasoningOutputTokens": 50
+                    },
+                    "model_usage": [
+                        {"model": "model-id", "token_count": {
+                            "totalTokens": 2500,
+                            "inputTokens": 1500,
+                            "cachedInputTokens": 500,
+                            "cacheWriteInputTokens": 0,
+                            "outputTokens": 450,
+                            "reasoningOutputTokens": 50
+                        }}
+                    ]
+                }
+            }
+        });
+        let tokens_of =
+            |response: &PromptResponse| match prompt_end_usage_event(response, Some((10, 100))) {
+                Some(Event::UsageUpdated { usage }) => {
+                    assert_eq!((usage.used, usage.size), (10, 100));
+                    assert_eq!(usage.model.as_deref(), Some("model-id"));
+                    usage.tokens.unwrap()
+                }
+                other => panic!("expected usage event, got {other:?}"),
+            };
+        let first: PromptResponse = serde_json::from_value(pinned.clone()).unwrap();
+        let first_tokens = tokens_of(&first);
+        assert_eq!(first_tokens.input, Some(1500));
+        assert_eq!(first_tokens.output, Some(450));
+        assert_eq!(first_tokens.cached_read, Some(500));
+        assert_eq!(first_tokens.cached_write, Some(0));
+
+        let doubled = serde_json::json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "totalTokens": 5000,
+                "inputTokens": 3000,
+                "cachedReadTokens": 1000,
+                "cachedWriteTokens": 0,
+                "outputTokens": 900,
+                "thoughtTokens": 100
+            },
+            "_meta": {"quota": {"model_usage": [
+                {"model": "model-id", "token_count": {
+                    "totalTokens": 5000, "inputTokens": 3000,
+                    "cachedInputTokens": 1000, "cacheWriteInputTokens": 0,
+                    "outputTokens": 900, "reasoningOutputTokens": 100
+                }}
+            ]}}
+        });
+        let second: PromptResponse = serde_json::from_value(doubled).unwrap();
+        let second_tokens = tokens_of(&second);
+        let baseline = UsageBaseline::from_reported(&ReportedUsage {
+            tokens: first_tokens,
+            ..ReportedUsage::default()
+        });
+        let delta = delta_from_baseline(
+            &baseline,
+            &ReportedUsage {
+                tokens: second_tokens,
+                ..ReportedUsage::default()
+            },
+        );
+        assert_eq!(delta.tokens.input, Some(1500));
+        assert_eq!(delta.tokens.output, Some(450));
+        assert_eq!(delta.tokens.cached_read, Some(500));
+        assert_eq!(delta.tokens.cached_write, Some(0));
+
+        // Without typed usage, the vendor quota token_count still records.
+        let vendor_only = serde_json::json!({
+            "stopReason": "end_turn",
+            "_meta": {"quota": {"token_count": {
+                "inputTokens": 12, "outputTokens": 3
+            }}}
+        });
+        let response: PromptResponse = serde_json::from_value(vendor_only).unwrap();
+        let Some(Event::UsageUpdated { usage }) = prompt_end_usage_event(&response, None) else {
+            panic!("expected fallback usage event");
+        };
+        assert_eq!(usage.tokens.unwrap().input, Some(12));
+        assert_eq!((usage.used, usage.size), (0, 0));
     }
 }

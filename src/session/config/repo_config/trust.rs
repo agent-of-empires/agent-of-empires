@@ -155,7 +155,7 @@ impl ProjectMcpRefresh {
         if self.reviewed_hash.as_ref() == Some(&hash) {
             return Ok(());
         }
-        let _ = crate::session::storage::locked_update(
+        _ = crate::session::storage::locked_update(
             &trusted_repos_path()?,
             |content| toml::from_str(content).context("Failed to parse trusted_repos.toml"),
             |trusted: &TrustedRepos| Ok(toml::to_string_pretty(trusted)?),

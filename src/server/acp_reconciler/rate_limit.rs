@@ -896,7 +896,11 @@ async fn reap_rate_limit_resumes_at(
         let id = row.id.clone();
         let has_queued_prompts = !row.queued_prompts.is_empty();
         if state.session_service.sandbox_login.is_held(&id)
-            || state.session_service.waits_on_missing_container(&id).await != Some(false)
+            || state
+                .session_service
+                .try_waits_on_missing_container(&id)
+                .await
+                != Some(false)
             || crate::process::worker_registry::stop_requested(&id)
         {
             continue;
@@ -904,14 +908,12 @@ async fn reap_rate_limit_resumes_at(
         let skip = |reason: &str| {
             tracing::trace!(target: "acp.supervisor", session = %id, "rate-limit auto-resume: skipped, {reason}");
         };
-        if !matches!(
-            state
-                .session_service
-                .prompt_native_unavailability(&id)
-                .await,
-            Ok(None)
-        ) {
-            skip("native ownership is unavailable");
+        if !state
+            .session_service
+            .native_unblocked_for_maintenance(&id)
+            .await
+        {
+            skip("native ownership is unavailable or unconfirmed");
             continue;
         }
         let workerless = !state.acp_supervisor.is_running(&id).await;
@@ -1488,10 +1490,23 @@ mod tests {
                         "automatic" => {
                             enable_auto_resume(true);
                             let mut attempted = HashSet::new();
-                            let releases =
-                                reap_rate_limit_resumes(state, &mut attempted, &HashSet::new())
-                                    .await;
-                            assert!(matches!(releases.get(&id), Some(ParkRelease::QuotaTask)));
+                            let parked = HashSet::new();
+                            let mut ticks = tokio::time::interval(Duration::from_millis(10));
+                            let release = tokio::time::timeout(Duration::from_secs(5), async {
+                                loop {
+                                    ticks.tick().await;
+                                    // A single reaper pass may defer while Native observation is busy.
+                                    if let Some(release) =
+                                        reap_rate_limit_resumes(state, &mut attempted, &parked)
+                                            .await
+                                            .remove(&id)
+                                    {
+                                        break release;
+                                    }
+                                }
+                            })
+                            .await;
+                            assert!(matches!(release, Ok(ParkRelease::QuotaTask)));
                             settle_delivery(state, &id).await;
                             enable_auto_resume(false);
                         }
@@ -1533,7 +1548,7 @@ mod tests {
                                         }
                                     }
                                 });
-                            let _ = scope.bind_external_launch(&id, config);
+                            drop(scope.bind_external_launch(&id, config));
                             let response = crate::server::api::restart_acp(
                                 State(state.clone()),
                                 Path(id.clone()),

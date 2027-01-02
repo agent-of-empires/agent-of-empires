@@ -456,19 +456,19 @@ mod tests {
                         .and_then(|()| fs::remove_file(&a))
                         .and_then(|()| fs::rename(&a_real, &a));
                     if cycle.is_ok() {
-                        let _ = cycle_tx.send(());
+                        _ = cycle_tx.send(());
                         continue;
                     }
                     // A writer may have recreated `a` mid-cycle: drop any stray
                     // symlink or writer-made dir so `a_real` moves back.
                     if a.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
-                        let _ = fs::remove_file(&a);
+                        _ = fs::remove_file(&a);
                     }
                     if a_real.exists() {
-                        let _ = fs::remove_dir_all(&a);
-                        let _ = fs::rename(&a_real, &a);
+                        _ = fs::remove_dir_all(&a);
+                        _ = fs::rename(&a_real, &a);
                     }
-                    let _ = fs::create_dir(&a);
+                    _ = fs::create_dir(&a);
                 }
             });
             let deadline = Instant::now() + Duration::from_secs(30);
@@ -481,8 +481,8 @@ mod tests {
                 while cycle_rx.try_recv().is_ok() {
                     cycles += 1;
                 }
-                let _ = handle_write(&policy, "s", &root.join("a/f.txt"), "pwn");
-                let _ = handle_write(&policy, "s", &root.join("a/d/f.txt"), "pwn");
+                _ = handle_write(&policy, "s", &root.join("a/f.txt"), "pwn");
+                _ = handle_write(&policy, "s", &root.join("a/d/f.txt"), "pwn");
             }
             done.store(true, Ordering::SeqCst);
         });
@@ -522,7 +522,7 @@ mod tests {
         struct Restore(PathBuf);
         impl Drop for Restore {
             fn drop(&mut self) {
-                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+                _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
             }
         }
 
