@@ -334,6 +334,9 @@ export function TopBar({
               aria-label={`${activeSession.title} actions`}
               aria-haspopup="menu"
               disabled={!onOpenSessionMenu}
+              onKeyDown={(e) => {
+                if (e.repeat && e.key === "Enter") e.preventDefault();
+              }}
               onClick={(e) => {
                 const r = e.currentTarget.getBoundingClientRect();
                 onOpenSessionMenu?.(r.left + r.width / 2, r.bottom, e.currentTarget);
