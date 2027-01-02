@@ -166,7 +166,7 @@ mod config_options {
                                 .await
                                 .expect("actual managed publication")
                             {
-                                Event::ConfigOptionsUpdated { options }
+                                Event::ConfigOptionsUpdated { options, .. }
                                     if case == "config"
                                         && options.iter().any(|option| {
                                             option.id == "test-option"

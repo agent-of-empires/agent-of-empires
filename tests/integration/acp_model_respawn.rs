@@ -150,7 +150,7 @@ async fn await_config_option(client: &mut ManagedClient, id: &str, value: &str) 
                 .await
                 .expect("actual live option response")
             {
-                Event::ConfigOptionsUpdated { options }
+                Event::ConfigOptionsUpdated { options, .. }
                     if options
                         .iter()
                         .any(|option| option.id == id && option.current_value == value) =>
@@ -331,7 +331,7 @@ async fn reset_reapplies_the_live_model_pick() {
                         .await
                         .expect("live model switch publication")
                     {
-                        Event::ConfigOptionsUpdated { options }
+                        Event::ConfigOptionsUpdated { options, .. }
                             if options.iter().any(|option| {
                                 option.id == "model" && option.current_value == "opus"
                             }) =>
@@ -415,7 +415,7 @@ async fn second_reset_keeps_a_toggle_turned_off_after_the_first() {
                     let mut value = None;
                     loop {
                         match client.next_event().await.expect("reset remains observable") {
-                            Event::ConfigOptionsUpdated { options } => {
+                            Event::ConfigOptionsUpdated { options, .. } => {
                                 value = options
                                     .into_iter()
                                     .find(|option| option.id == "ultracode")
@@ -456,7 +456,7 @@ async fn second_reset_keeps_a_toggle_turned_off_after_the_first() {
                         continue;
                     }
                     match frame.event.as_ref() {
-                        Event::ConfigOptionsUpdated { options }
+                        Event::ConfigOptionsUpdated { options, .. }
                             if options.iter().any(|option| {
                                 option.id == "ultracode" && option.current_value == "off"
                             }) =>

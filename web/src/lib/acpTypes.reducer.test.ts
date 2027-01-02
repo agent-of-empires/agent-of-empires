@@ -140,6 +140,9 @@ describe("applyReducedState (Tier 1.2)", () => {
     expect(shown(state)).toEqual([]);
     // Also when the events come again before the daemon's state.
     let replayed = reducer(state, { kind: "reset" });
+    // An old list can name the value that was refused after it.
+    const options = [{ id: "model", name: "Model", category: "model", current_value: "new", options: [] }];
+    replayed = ev(replayed, 0, { ConfigOptionsUpdated: { options } });
     replayed = ev(replayed, 1, { ConfigOptionSwitchFailed: refused("model", "new") });
     replayed = ev(replayed, 2, { ConfigOptionSwitchFailed: refused("effort", "high") });
     expect(shown(replayed)).toEqual([]);

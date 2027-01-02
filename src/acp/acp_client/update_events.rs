@@ -1041,7 +1041,10 @@ pub(super) fn map_update_to_events(
                 count = options.len(),
                 "received ConfigOptionUpdate from agent"
             );
-            vec![Event::ConfigOptionsUpdated { options }]
+            vec![Event::ConfigOptionsUpdated {
+                options,
+                staged: None,
+            }]
         }
         SessionUpdate::Notice(notice) => {
             let severity = notice_severity_str(&notice.severity);

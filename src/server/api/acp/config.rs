@@ -256,7 +256,8 @@ async fn show_pick(state: &Arc<AppState>, id: &str, config_id: &str, value: &str
                 description: None,
             });
         }
-        let event = Event::ConfigOptionsUpdated { options };
+        let staged = Some(config_id.to_string());
+        let event = Event::ConfigOptionsUpdated { options, staged };
         if let Some(stored) = supervisor.try_publish_if_seq(id, &event, seq) {
             // No worker sent it, so a Retry that was refused before can still be taken up.
             let owners = state.retry_starting.lock();
@@ -270,31 +271,47 @@ async fn show_pick(state: &Arc<AppState>, id: &str, config_id: &str, value: &str
     false
 }
 
+/// The refusal for an effort that isn't one of the known ones, if any are known.
+fn unknown_effort(known: &[String], value: &str) -> Option<Response> {
+    let refused = !known.is_empty() && !known.iter().any(|effort| effort == value);
+    refused.then(|| {
+        super::super::api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_effort",
+            format!(
+                "unknown effort {value:?}; expected one of: {}",
+                known.join(", ")
+            ),
+        )
+    })
+}
+
 /// Store a model or effort for the session's next worker and show it. The
 /// caller holds the instance lock.
 async fn keep_for_next_worker(
     state: &Arc<AppState>,
     id: &str,
     selector: PersistedSelector,
-    req: &SetConfigOptionRequest,
+    config_id: &str,
+    value: &str,
 ) -> Response {
     // A start reads a blank one as no pick.
-    if req.value.is_empty() {
+    if value.is_empty() {
         let text = "This choice is empty, so a start can't use it. It wasn't saved. Pick another.";
         return (StatusCode::BAD_REQUEST, text).into_response();
     }
     if selector == PersistedSelector::Model {
         // No agent could be started with it.
-        if req.value.contains('\0') {
+        if value.contains('\0') {
             let text = "This model's name has a character that can't be used. Your choice \
                         wasn't saved. Pick another model.";
             return (StatusCode::BAD_REQUEST, text).into_response();
         }
-        if let Some(refused) = pinned_model_refusal(state, id, &req.value).await {
+        if let Some(refused) = pinned_model_refusal(state, id, value).await {
             return refused;
         }
     }
-    if let Err(e) = persist_selector(state, id, selector, &req.value, true).await {
+    if let Err(e) = persist_selector(state, id, selector, value, true).await {
         tracing::error!(
             target: "http.api.acp",
             session = %id,
@@ -307,7 +324,7 @@ async fn keep_for_next_worker(
         )
             .into_response();
     }
-    if !show_pick(state, id, &req.config_id, &req.value).await {
+    if !show_pick(state, id, config_id, value).await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Your choice is saved for the next start, but AoE couldn't show it here yet.",
@@ -317,8 +334,8 @@ async fn keep_for_next_worker(
     tracing::info!(
         target: "acp.protocol",
         session = %id,
-        config_id = %req.config_id,
-        value = %req.value,
+        config_id,
+        value,
         "config option kept for the next worker"
     );
     StatusCode::ACCEPTED.into_response()
@@ -338,7 +355,7 @@ pub async fn acp_set_config_option(
     if let Some(resp) = cityhall_block(&state) {
         return resp;
     }
-    let Json(mut req) = match req {
+    let Json(req) = match req {
         Ok(j) => j,
         Err(rej) => return rej.into_response(),
     };
@@ -376,30 +393,18 @@ pub async fn acp_set_config_option(
             None => None,
         }
     };
-    let kept = selector.filter(|selector| *selector != PersistedSelector::Mode);
-    if kept.is_some() {
-        // A start trims the stored pick too.
-        req.value = req.value.trim().to_string();
-    }
     // The adapter rejects a bad effort only after the pick is stored, so an
     // unknown value must not get that far. No cached choices means accept.
+    let mut efforts = Vec::new();
     if selector == Some(PersistedSelector::ThoughtLevel) {
         let offered = option.into_iter().flat_map(|opt| opt.options);
-        let mut choices: Vec<String> = offered.map(|choice| choice.value).collect();
-        if choices.is_empty() {
+        efforts = offered.map(|choice| choice.value).collect();
+        if efforts.is_empty() {
             let agent = catalog_agent(&state, &id).await.unwrap_or_default();
-            choices = crate::acp::option_catalog::thought_level_choices(&agent);
+            efforts = crate::acp::option_catalog::thought_level_choices(&agent);
         }
-        if !choices.is_empty() && !choices.contains(&req.value) {
-            return super::super::api_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_effort",
-                format!(
-                    "unknown effort {:?}; expected one of: {}",
-                    req.value,
-                    choices.join(", ")
-                ),
-            );
+        if let Some(refused) = unknown_effort(&efforts, &req.value) {
+            return refused;
         }
     }
     let send = || {
@@ -413,11 +418,17 @@ pub async fn acp_set_config_option(
     };
     let mut sent = send().await;
     let no_worker = matches!(sent, Err(SupervisorError::UnknownSession(_)));
+    let kept = selector.filter(|selector| *selector != PersistedSelector::Mode);
     if let (Some(selector), true) = (kept, no_worker) {
         // A start reads the stored picks under this lock.
         let guard = state.instance_lock(&id).await.lock_owned().await;
         if next_worker_takes_picks(&state, &id).await {
-            return keep_for_next_worker(&state, &id, selector, &req).await;
+            // A start trims the stored pick.
+            let value = req.value.trim();
+            if let Some(refused) = unknown_effort(&efforts, value) {
+                return refused;
+            }
+            return keep_for_next_worker(&state, &id, selector, &req.config_id, value).await;
         }
         drop(guard);
         sent = send().await;
@@ -708,7 +719,7 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 loop {
                     let event = replacement.next_event().await.expect("actual retry response");
-                    if matches!(event, crate::acp::Event::ConfigOptionsUpdated { options }
+                    if matches!(event, crate::acp::Event::ConfigOptionsUpdated { options, .. }
                         if options.iter().any(|option|
                             option.id == "model" && option.current_value == "new-model"))
                     {
@@ -757,7 +768,10 @@ mod tests {
         let id = inst.id.clone();
         let state = support::build_native_test_app_state(vec![inst]).await;
         if !own.is_empty() {
-            let event = Event::ConfigOptionsUpdated { options: own };
+            let event = Event::ConfigOptionsUpdated {
+                options: own,
+                staged: None,
+            };
             assert!(state.acp_supervisor.publish_if_seq(&id, &event, 0));
         }
         state
@@ -839,7 +853,13 @@ mod tests {
         for value in ["a\0b", "  "] {
             assert_eq!(pick(&state, "model", value).await, StatusCode::BAD_REQUEST);
         }
+        let mut frames = state.acp_events_tx.subscribe();
         assert_eq!(pick(&state, "model", " other ").await, StatusCode::ACCEPTED);
+        // It confirms no other option, whose refusal stays open.
+        let shown = frames.try_recv().unwrap().event;
+        let staged = matches!(shown.as_ref(),
+            Event::ConfigOptionsUpdated { staged: Some(id), .. } if id == "model");
+        assert!(staged, "{shown:?}");
         let row = support::load_instances_from_disk_for_test("default").remove(0);
         assert_eq!(row.agent_model.as_deref(), Some("other"));
         // The refused Retry can still be taken up after the pick.
@@ -925,39 +945,52 @@ mod tests {
         assert_eq!(state.acp_supervisor.settled_seq(&row.id), Some(2));
     }
 
-    /// Only an option the catalog files under `model_config` is stored for
-    /// respawn.
+    /// Of the options that are neither model, effort nor mode, only one that the
+    /// catalog files under `model_config` is stored for respawn. A running
+    /// worker gets and keeps the exact value it advertised, spaces included.
     #[tokio::test]
     #[serial_test::serial]
-    async fn model_config_pick_is_stored_for_respawn() {
+    async fn a_live_pick_is_sent_exactly_and_stored_for_respawn() {
         crate::server::managed::with_managed(|scope| Box::pin(async move {
             let options = serde_json::json!([
                 {"id":"fast","name":"Fast","category":"model_config","type":"select",
                     "currentValue":"off","options":[{"value":"off","name":"Off"},{"value":"on","name":"On"}]},
                 {"id":"other","name":"Other","category":"misc","type":"select",
-                    "currentValue":"off","options":[{"value":"off","name":"Off"},{"value":"on","name":"On"}]}
+                    "currentValue":"off","options":[{"value":"off","name":"Off"},{"value":"on","name":"On"}]},
+                {"id":"model","name":"Model","category":"model","type":"select",
+                    "currentValue":"old","options":[{"value":"old","name":"Old"},{"value":"new ","name":"New"}]},
+                {"id":"effort","name":"Effort","category":"thought_level","type":"select",
+                    "currentValue":"low","options":[{"value":"low","name":"Low"},{"value":" high","name":"High"}]}
             ]);
-            let session = crate::server::test_support::managed_control_session(
+            let mut session = crate::server::test_support::managed_control_session(
                 scope, "sticky-model-config", "claude", Some(options),
             ).await;
             let id = session.id().to_owned();
             let state = session.state.clone();
-            for config_id in ["other", "fast"] {
+            let picks = [("other", "on"), ("fast", "on"), ("model", "new "), ("effort", " high")];
+            for (config_id, value) in picks {
                 let resp = acp_set_config_option(
                     State(state.clone()),
                     Path(id.clone()),
                     Ok(Json(SetConfigOptionRequest {
                         config_id: config_id.to_string(),
-                        value: "on".to_string(),
+                        value: value.to_string(),
                         request_nonce: None,
                     })),
                 ).await.into_response();
                 assert_eq!(resp.status(), StatusCode::ACCEPTED, "{config_id}");
             }
-            let stored = state.instances.read().await.iter()
-                .find(|row| row.id == id).unwrap().acp_model_config.clone();
-            assert_eq!(stored.into_iter().collect::<Vec<_>>(),
+            let row = find_instance(&state, &id).await.unwrap();
+            assert_eq!(row.acp_model_config.into_iter().collect::<Vec<_>>(),
                 vec![("fast".to_string(), "on".to_string())]);
+            assert_eq!(row.agent_model.as_deref(), Some("new "));
+            assert_eq!(row.acp_effort.as_deref(), Some(" high"));
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let confirmed = |options: &[ConfigOptionDescriptor]| picks.iter().all(|(id, value)|
+                    options.iter().any(|opt| opt.id == *id && opt.current_value == *value));
+                while !matches!(session.client.next_event().await.expect("the worker's answer"),
+                    Event::ConfigOptionsUpdated { options, .. } if confirmed(&options)) {}
+            }).await.expect("the worker took the exact values");
         })).await;
     }
 

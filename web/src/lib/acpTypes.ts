@@ -165,6 +165,11 @@ export function joinFailures([newest, ...earlier]: ConfigOptionSwitchFailure[]):
   return newest ? { ...newest, earlier } : null;
 }
 
+/** Names one refusal in `dismissedFailures`: the same one after another try has another event. */
+export function failureKey({ configId, value, seq }: Pick<ConfigOptionSwitchFailure, "configId" | "value" | "seq">) {
+  return JSON.stringify([seq, configId, value]);
+}
+
 /** Mirrors `ConfigOptionSwitchFailure::is_about`: "effort" also stands for an effort option of unknown id. */
 function isAbout(failure: ConfigOptionSwitchFailure, option: ConfigOptionDescriptor): boolean {
   return option.id === failure.configId || (failure.configId === "effort" && option.category === "thought_level");
@@ -172,16 +177,17 @@ function isAbout(failure: ConfigOptionSwitchFailure, option: ConfigOptionDescrip
 
 /** The daemon's failures, each with what this browser knows about it. */
 function adoptFailures(
-  local: ConfigOptionSwitchFailure | null,
+  { configOptionSwitchFailed, dismissedFailures }: AcpState,
   reported: ReducedState["config_option_switch_failed"],
 ): ConfigOptionSwitchFailure | null {
-  const known = openFailures(local);
+  const known = new Map(openFailures(configOptionSwitchFailed).map((f) => [failureKey(f), f]));
   const now = new Date().toISOString();
   const wire = reported ? [reported, ...(reported.earlier ?? [])] : [];
   return joinFailures(
     wire.map(({ config_id: configId, value, reason, seq }) => {
-      const same = known.find((f) => f.configId === configId && f.value === value && f.seq === seq);
-      return { configId, value, reason, seq, at: same?.at ?? now, dismissed: same?.dismissed };
+      const key = failureKey({ configId, value, seq });
+      const at = known.get(key)?.at ?? now;
+      return { configId, value, reason, seq, at, dismissed: dismissedFailures.includes(key) };
     }),
   );
 }
@@ -555,7 +561,8 @@ export type AcpEvent =
   | { CurrentModeChanged: { current_mode_id: string } }
   | { ModeSwitchFailed: { mode_id: string; reason: string } }
   | { AvailableCommandsUpdated: { commands: AvailableCommand[] } }
-  | { ConfigOptionsUpdated: { options: ConfigOptionDescriptor[] } }
+  /** `staged`: the daemon set only this option, for the next worker. No agent confirmed any. */
+  | { ConfigOptionsUpdated: { options: ConfigOptionDescriptor[]; staged?: string } }
   | {
       ConfigOptionSwitchFailed: {
         config_id: string;
@@ -1015,6 +1022,8 @@ export interface AcpState {
   } | null;
   configOptions: ConfigOptionDescriptor[];
   configOptionSwitchFailed: ConfigOptionSwitchFailure | null;
+  /** `failureKey` of each refusal whose notice was dismissed, also when a replay closes and reopens it. */
+  dismissedFailures: string[];
   /** A config option click awaiting the next snapshot; the picker keeps showing the confirmed value. */
   pendingConfigOption: { configId: string; value: string } | null;
   /** The adapter finished streaming but never sent `PromptResponse`; the runner is respawning. */
@@ -1625,6 +1634,7 @@ export function emptyAcpState(): AcpState {
     lastAgentSwitch: null,
     configOptions: [],
     configOptionSwitchFailed: null,
+    dismissedFailures: [],
     pendingConfigOption: null,
     sessionNotices: [],
     dismissedNoticeIds: [],
@@ -2004,7 +2014,7 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     return next;
   }
   if ("ConfigOptionsUpdated" in event) {
-    const options = event.ConfigOptionsUpdated.options;
+    const { options, staged } = event.ConfigOptionsUpdated;
     // A model change moves the context window, so relearn it.
     const priorModel = next.configOptions.find((o) => o.category === "model")?.current_value;
     const nextModel = options.find((o) => o.category === "model")?.current_value;
@@ -2017,7 +2027,13 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     // A failed value that is now current closes its own failure only.
     next.configOptionSwitchFailed = joinFailures(
       openFailures(next.configOptionSwitchFailed).filter(
-        (failure) => !options.some((opt) => isAbout(failure, opt) && opt.current_value === failure.value),
+        (failure) =>
+          !options.some(
+            (opt) =>
+              (staged === undefined || staged === opt.id) &&
+              isAbout(failure, opt) &&
+              opt.current_value === failure.value,
+          ),
       ),
     );
     return next;
@@ -2027,12 +2043,10 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     const option = next.configOptions.find((opt) => opt.id === configId);
     const known = openFailures(next.configOptionSwitchFailed);
     const others = known.filter((failure) => failure.configId !== configId && !(option && isAbout(failure, option)));
+    const failure = { configId, value, reason, seq: frame.seq, at: new Date().toISOString() };
     // A replay must not show a dismissed one again.
-    const same = known.find((f) => f.configId === configId && f.value === value && f.seq === frame.seq);
-    next.configOptionSwitchFailed = joinFailures([
-      same ?? { configId, value, reason, seq: frame.seq, at: new Date().toISOString() },
-      ...others,
-    ]);
+    const dismissed = next.dismissedFailures.includes(failureKey(failure));
+    next.configOptionSwitchFailed = joinFailures([{ ...failure, dismissed }, ...others]);
     next.pendingConfigOption = null;
     return next;
   }
@@ -2642,7 +2656,7 @@ export function applyReducedState(
     currentModeId: reduced.current_mode_id,
     configOptions: reduced.config_options ?? state.configOptions,
     configOptionSwitchFailed: snapshotIsNewer
-      ? adoptFailures(state.configOptionSwitchFailed, reduced.config_option_switch_failed)
+      ? adoptFailures(state, reduced.config_option_switch_failed)
       : state.configOptionSwitchFailed,
     authStatus: reduced.auth_status ?? null,
     // A false frame cannot suppress a prompt whose POST is still unacknowledged.
@@ -2932,6 +2946,7 @@ export function normaliseTurnState(
     usageBaseline?: { cost: number } | null;
     configOptions?: ConfigOptionDescriptor[];
     configOptionSwitchFailed?: ConfigOptionSwitchFailure | null;
+    dismissedFailures?: string[];
     pendingConfigOption?: { configId: string; value: string } | null;
     compactionReminderDismissed?: SessionUsage | null;
     sessionNotices?: SessionNotice[];
@@ -3002,6 +3017,7 @@ export function normaliseTurnState(
     usageBaseline,
     configOptions,
     configOptionSwitchFailed,
+    dismissedFailures: state.dismissedFailures ?? [],
     pendingConfigOption,
     compactionReminderDismissed,
     sessionNotices,

@@ -102,8 +102,9 @@ describe("applyEvent control state", () => {
   const refused = (config_id: string): AcpEvent => ({
     ConfigOptionSwitchFailed: { config_id, value: "new", reason: "not offered" },
   });
-  const picked = (model: string, effort: string): AcpEvent => ({
+  const picked = (model: string, effort: string, staged?: string): AcpEvent => ({
     ConfigOptionsUpdated: {
+      staged,
       options: Object.entries({ model, effort }).map(([id, current_value]) => ({
         id,
         name: id,
@@ -344,6 +345,11 @@ describe("applyEvent control state", () => {
     [
       "a refused effort that lands later leaves the refused model open",
       [refused("model"), refused("effort"), picked("old", "new")],
+      { configOptionSwitchFailed: expect.objectContaining({ configId: "model" }) },
+    ],
+    [
+      "a pick while stopped leaves the other option's refusal open",
+      [refused("model"), refused("effort"), picked("new", "new", "effort")],
       { configOptionSwitchFailed: expect.objectContaining({ configId: "model" }) },
     ],
     [

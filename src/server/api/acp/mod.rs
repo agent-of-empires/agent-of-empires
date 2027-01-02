@@ -559,7 +559,7 @@ mod tests {
                                 .next_event()
                                 .await
                                 .expect("original selector response");
-                            if matches!(event, Event::ConfigOptionsUpdated { options }
+                            if matches!(event, Event::ConfigOptionsUpdated { options, .. }
                             if options.iter().any(|option|
                                 option.id == "model" && option.current_value == "new-model"))
                             {

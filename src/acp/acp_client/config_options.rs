@@ -31,6 +31,7 @@ use std::sync::Arc;
 pub(super) fn config_options_event(raw: Option<Vec<SessionConfigOption>>) -> Option<Event> {
     raw.map(|raw| Event::ConfigOptionsUpdated {
         options: raw.into_iter().filter_map(map_acp_config_option).collect(),
+        staged: None,
     })
 }
 

@@ -637,7 +637,7 @@ async fn correlated_config_result_survives_eof_while_public_queue_is_full() {
             let config = events
     .iter()
     .position(
-        |event| matches!(event, Event::ConfigOptionsUpdated { options } if options.is_empty()),
+        |event| matches!(event, Event::ConfigOptionsUpdated { options, .. } if options.is_empty()),
     )
     .expect("completed native configuration outcome survives SDK closure");
             let unavailable = events
@@ -2132,7 +2132,7 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
                         }
                         while !matches!(
                             client.next_event().await.expect("the update"),
-                            Event::ConfigOptionsUpdated { options } if !options.is_empty()
+                            Event::ConfigOptionsUpdated { options, .. } if !options.is_empty()
                         ) {}
                     };
                     let waited = tokio::time::timeout(Duration::from_secs(10), arrived).await;
@@ -2148,7 +2148,7 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
                         Event::ConfigOptionSwitchFailed {
                             config_id, reason, ..
                         } => _ = notices.insert(config_id, reason),
-                        Event::ConfigOptionsUpdated { options } => published = Some(options),
+                        Event::ConfigOptionsUpdated { options, .. } => published = Some(options),
                         Event::Stopped { .. } => break,
                         _ => {}
                     }
@@ -2237,7 +2237,7 @@ async fn default_mode_reaches_the_live_mode_option_only_when_configured() {
                     .expect("fake agent must receive the prompt");
                 let mut last_mode = None;
                 while let Ok(event) = fake.event_rx.try_recv() {
-                    if let Event::ConfigOptionsUpdated { options } = event {
+                    if let Event::ConfigOptionsUpdated { options, .. } = event {
                         last_mode = options
                             .iter()
                             .find(|o| o.id == "mode")

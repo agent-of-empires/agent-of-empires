@@ -2239,6 +2239,9 @@ pub enum Event {
     },
     ConfigOptionsUpdated {
         options: Vec<ConfigOptionDescriptor>,
+        /// The daemon set only this option, for the next worker. No agent confirmed any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        staged: Option<String>,
     },
     ConfigOptionSwitchFailed {
         config_id: String,
@@ -3141,12 +3144,15 @@ impl AcpState {
             Event::AvailableCommandsUpdated { commands } => {
                 self.available_commands = commands.clone()
             }
-            Event::ConfigOptionsUpdated { options } => {
+            Event::ConfigOptionsUpdated { options, staged } => {
                 // A failed value that is now current closes its own failure only.
+                let set = |opt: &ConfigOptionDescriptor| {
+                    staged.as_ref().is_none_or(|staged| *staged == opt.id)
+                };
                 let open = |f: &ConfigOptionSwitchFailure| {
                     !options
                         .iter()
-                        .any(|opt| f.is_about(opt) && opt.current_value == f.value)
+                        .any(|opt| set(opt) && f.is_about(opt) && opt.current_value == f.value)
                 };
                 let failed = self.config_option_switch_failed.take();
                 let mut left = failed.into_iter().flat_map(|f| f.into_open()).filter(open);
@@ -6021,6 +6027,10 @@ mod tests {
     }
 
     fn config_options(model: &str) -> Event {
+        options_staging(model, None)
+    }
+
+    fn options_staging(model: &str, staged: Option<&str>) -> Event {
         let choice = |value: &str| ConfigOptionChoice {
             value: value.into(),
             name: value.to_uppercase(),
@@ -6045,6 +6055,7 @@ mod tests {
                     options: vec![choice("default"), choice("high")],
                 },
             ],
+            staged: staged.map(Into::into),
         }
     }
 
@@ -6094,16 +6105,21 @@ mod tests {
         };
         // A model with no effort setting had no id for it to report.
         let renamed = |model| {
-            let Event::ConfigOptionsUpdated { mut options } = config_options(model) else {
+            let mut renamed = config_options(model);
+            let Event::ConfigOptionsUpdated { options, .. } = &mut renamed else {
                 unreachable!()
             };
             options[1].id = "reasoning_effort".into();
-            Event::ConfigOptionsUpdated { options }
+            renamed
         };
+        // A pick while stopped repeats the other option, which no agent took.
+        let staged = |id| options_staging("claude-sonnet-4-6", Some(id));
         for (options, open) in [
             (config_options("claude-opus-4-7"), Some("model")),
             (renamed("claude-opus-4-7"), Some("model")),
             (config_options("claude-sonnet-4-6"), None),
+            (staged("effort"), Some("model")),
+            (staged("model"), Some("effort")),
         ] {
             let s = applied([failed(), effort_failed.clone(), options]);
             let shown = s.config_option_switch_failed.map(|f| f.config_id);
