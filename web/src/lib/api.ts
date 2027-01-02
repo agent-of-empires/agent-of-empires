@@ -5065,7 +5065,11 @@ function startResult(status: number, text: string): StartResult {
       (needs_mcp_trust !== undefined && typeof needs_mcp_trust !== "boolean") ||
       (mcp_summaries !== undefined && !isStringList(mcp_summaries))
     ) {
-      return { kind: "error", error: "The server returned an invalid hooks review." };
+      return {
+        kind: "error",
+        error:
+          "The Session did not start because the approval review was invalid. Try starting the suggestion again to request a new review.",
+      };
     }
     return {
       kind: code,

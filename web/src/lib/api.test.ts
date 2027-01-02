@@ -1795,7 +1795,8 @@ describe("createSession", () => {
       });
       expect(await api.startSuggestion("acme.sugg", "i1")).toEqual({
         kind: "error",
-        error: "The server returned an invalid hooks review.",
+        error:
+          "The Session did not start because the approval review was invalid. Try starting the suggestion again to request a new review.",
       });
     });
 
@@ -1819,7 +1820,11 @@ describe("createSession", () => {
         "409 hooks_need_trust with malformed fingerprint",
         409,
         { error: "hooks_need_trust", commands: { on_create: ["npm ci"] }, review_fingerprint: "fp" },
-        { kind: "error", error: "The server returned an invalid hooks review." },
+        {
+          kind: "error",
+          error:
+            "The Session did not start because the approval review was invalid. Try starting the suggestion again to request a new review.",
+        },
       ],
       [
         "422 start_failed",
