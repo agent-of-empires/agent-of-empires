@@ -59,6 +59,9 @@ pub(super) struct IngressUpdate {
     pub(super) child_route: Option<(SessionId, ChildRoute)>,
     #[serde(skip)]
     pub(super) current_scope: Option<Arc<NativeRequestContext>>,
+    /// Root admission does not require current prompt scope.
+    #[serde(skip)]
+    pub(super) routed_to_root: bool,
     /// Post-result metadata retains its original Pending authority, not Applied session permission.
     #[serde(skip)]
     pub(super) metadata_scope: Option<Arc<crate::acp::establishment::NativeConstructorObservation>>,
@@ -68,6 +71,12 @@ pub(super) struct IngressUpdate {
     pub(super) history: Option<Arc<OriginalIngressHistory>>,
     #[serde(skip)]
     pub(super) suppress_replay: bool,
+}
+
+impl IngressUpdate {
+    fn select_root(&mut self, selected: Option<&SessionId>, source_admitted: bool) {
+        self.routed_to_root = source_admitted && selected == Some(&self.notification.session_id);
+    }
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -250,6 +259,7 @@ impl SessionIngressNotification {
                 original_source: None,
                 child_route: None,
                 current_scope: None,
+                routed_to_root: false,
                 metadata_scope: None,
                 resource_start: None,
                 history: None,
@@ -1676,9 +1686,10 @@ impl SessionIngress {
                     }
                     None => unmanaged,
                 };
-                let routed = source_admitted
-                    && (Some(&update.notification.session_id) == id.as_ref()
-                        || children
+                update.select_root(id.as_ref(), source_admitted);
+                let routed = update.routed_to_root
+                    || (source_admitted
+                        && children
                             .get(&update.notification.session_id)
                             .is_some_and(|route| {
                                 route.source
@@ -2031,9 +2042,10 @@ impl SessionIngress {
             }
             None => unmanaged,
         };
-        let routed = source_admitted
-            && (state.current.as_ref() == Some(&notification.notification.session_id)
-                || state
+        notification.select_root(state.current.as_ref(), source_admitted);
+        let routed = notification.routed_to_root
+            || (source_admitted
+                && state
                     .children
                     .get(&notification.notification.session_id)
                     .is_some_and(|route| {
@@ -2616,6 +2628,22 @@ mod tests {
         )
         .unwrap()
         .0
+    }
+
+    #[test]
+    fn root_admission_requires_selected_session_and_admitted_source_not_prompt_scope() {
+        let mut update = notif("root");
+        let root = SessionId::from("root");
+        let other = SessionId::from("other");
+        for (selected, source_admitted, expected) in [
+            (Some(&root), true, true),
+            (Some(&other), true, false),
+            (Some(&root), false, false),
+            (None, true, false),
+        ] {
+            update.select_root(selected, source_admitted);
+            assert_eq!(update.routed_to_root, expected);
+        }
     }
 
     #[test]

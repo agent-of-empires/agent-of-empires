@@ -1011,8 +1011,20 @@ impl DaemonControlClient {
         }
     }
 
-    /// Obtain the runner's committed identity without touching agent session state.
-    pub(super) async fn resume_session(&self) -> Result<String, agent_client_protocol::Error> {
+    /// Obtain the runner's committed identity and wakeup-only lease ids without
+    /// touching agent session state.
+    pub(super) async fn resume_session(
+        &self,
+    ) -> Result<
+        (
+            String,
+            Vec<String>,
+            Option<
+                crate::acp::aoe_meta::ordering::OrderSnapshot<control_protocol::LeaseObservation>,
+            >,
+        ),
+        agent_client_protocol::Error,
+    > {
         // Capture admission authority before requesting the immutable cached result.
         let expected = self
             .expected_attempt()
@@ -1030,12 +1042,14 @@ impl DaemonControlClient {
             Some(ControlBody::SessionReady {
                 acp_session_id,
                 receipt,
+                wakeup_leases,
+                wakeup_lease_order,
                 ..
             }) if receipt.attempt.id == expected
                 && receipt.owner == self.peer_identity
                 && native_stores_match(&receipt.store, &store) =>
             {
-                Ok(acp_session_id)
+                Ok((acp_session_id, wakeup_leases, wakeup_lease_order))
             }
             Some(ControlBody::EstablishmentFailed { error, receipt, .. })
                 if receipt.attempt.id == expected

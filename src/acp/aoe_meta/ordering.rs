@@ -2,6 +2,30 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
+use sha2::{Digest, Sha256};
+
+pub(crate) type OrderKey = [u8; 32];
+
+pub(crate) fn order_key(key: &str) -> OrderKey {
+    Sha256::digest(key.as_bytes()).into()
+}
+
+/// The session's deduplication history and held frames, without its adapter count.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OrderSnapshot<T> {
+    pub(crate) seen: Vec<OrderKey>,
+    pub(crate) pending: Vec<(u64, T)>,
+}
+
+impl<T> Default for OrderSnapshot<T> {
+    fn default() -> Self {
+        Self {
+            seen: Vec::new(),
+            pending: Vec::new(),
+        }
+    }
+}
+
 /// Remembered idempotency keys per session.
 pub const MAX_SEEN_KEYS: usize = 4096;
 
@@ -24,8 +48,8 @@ pub struct Arrival<'a> {
 #[derive(Debug)]
 pub struct ArrivalOrder<T> {
     adapter_frames: u64,
-    seen: HashSet<String>,
-    seen_order: VecDeque<String>,
+    seen: HashSet<OrderKey>,
+    seen_order: VecDeque<OrderKey>,
     held: BTreeMap<u64, Vec<T>>,
     held_len: usize,
 }
@@ -43,6 +67,33 @@ impl<T> Default for ArrivalOrder<T> {
 }
 
 impl<T> ArrivalOrder<T> {
+    /// Captures the remembered keys in eviction order and projects held frames
+    /// in release order (anchor first, then arrival order within that anchor).
+    pub(crate) fn snapshot<U>(&self, mut project: impl FnMut(&T) -> Option<U>) -> OrderSnapshot<U> {
+        OrderSnapshot {
+            seen: self.seen_order.iter().copied().collect(),
+            pending: self
+                .held
+                .iter()
+                .flat_map(|(&anchor, items)| items.iter().map(move |item| (anchor, item)))
+                .filter_map(|(anchor, item)| project(item).map(|item| (anchor, item)))
+                .collect(),
+        }
+    }
+
+    /// Restores session state without changing the attachment's adapter count.
+    pub(crate) fn restore<U>(&mut self, snapshot: OrderSnapshot<U>, mut map: impl FnMut(U) -> T) {
+        self.session_reset();
+        let skip = snapshot.seen.len().saturating_sub(MAX_SEEN_KEYS);
+        for key in snapshot.seen.into_iter().skip(skip) {
+            self.remember(key);
+        }
+        for (anchor, item) in snapshot.pending.into_iter().take(MAX_HELD) {
+            self.held.entry(anchor).or_default().push(map(item));
+            self.held_len += 1;
+        }
+    }
+
     /// A new native session starts a fresh key space, and frames held for the
     /// old one must not reach it. The adapter frame count is unchanged: the
     /// adapter process is the same.
@@ -84,8 +135,21 @@ impl<T> ArrivalOrder<T> {
     /// followed by every held frame its number releases. A duplicate adapter
     /// frame still takes its number; a duplicate anchored frame takes none.
     pub fn arrive(&mut self, arrival: Arrival<'_>, item: T) -> Result<Vec<T>, HoldOverflow> {
-        let duplicate = arrival.key.is_some_and(|key| !self.remember(key));
-        match arrival.after_adapter_sequence {
+        self.arrive_keyed(
+            arrival.key.map(order_key),
+            arrival.after_adapter_sequence,
+            item,
+        )
+    }
+
+    pub(crate) fn arrive_keyed(
+        &mut self,
+        key: Option<OrderKey>,
+        after_adapter_sequence: Option<u64>,
+        item: T,
+    ) -> Result<Vec<T>, HoldOverflow> {
+        let duplicate = key.is_some_and(|key| !self.remember(key));
+        match after_adapter_sequence {
             Some(_) if duplicate => Ok(Vec::new()),
             Some(anchor) if anchor > self.adapter_frames => {
                 if self.held_len >= MAX_HELD {
@@ -129,11 +193,11 @@ impl<T> ArrivalOrder<T> {
     }
 
     /// `false` for a key already seen.
-    fn remember(&mut self, key: &str) -> bool {
-        if !self.seen.insert(key.to_string()) {
+    fn remember(&mut self, key: OrderKey) -> bool {
+        if !self.seen.insert(key) {
             return false;
         }
-        self.seen_order.push_back(key.to_string());
+        self.seen_order.push_back(key);
         if self.seen_order.len() > MAX_SEEN_KEYS {
             if let Some(oldest) = self.seen_order.pop_front() {
                 self.seen.remove(&oldest);
@@ -222,6 +286,26 @@ mod tests {
         assert_eq!(o.arrive(plain(), "f4").unwrap(), ["f4"]);
         assert_eq!(o.arrive(after("n", 3), "n").unwrap(), ["n"], "count kept");
         assert!(!o.held_full());
+    }
+
+    #[test]
+    fn snapshot_preserves_dedup_and_pending_release() {
+        let mut original = ArrivalOrder::default();
+        original.arrive(keyed("adapter"), "f1").unwrap();
+        original.arrive(after("one", 3), "t1").unwrap();
+        original.arrive(after("filtered", 3), "omit").unwrap();
+        original.arrive(after("two", 3), "t2").unwrap();
+
+        let snapshot = original.snapshot(|&item| (item != "omit").then_some(item));
+        let mut restored = ArrivalOrder::default();
+        restored.count_frame();
+        restored.count_frame();
+        restored.restore(snapshot, std::convert::identity);
+        assert_eq!(
+            restored.arrive(keyed("adapter"), "dup").unwrap(),
+            ["t1", "t2"]
+        );
+        assert!(restored.arrive(after("one", 3), "dup").unwrap().is_empty());
     }
 
     #[test]

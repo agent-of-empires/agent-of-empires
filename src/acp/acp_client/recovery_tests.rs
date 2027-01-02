@@ -112,6 +112,7 @@ impl Runner {
             control_output: Some(control_tx),
             ..Default::default()
         });
+        let mut opened = false;
         let (config, native) =
             scope.native_peer(directory.path().into(), "codex", "codex", move |request| {
                 seen.send(request.clone()).unwrap();
@@ -119,6 +120,11 @@ impl Runner {
                     "initialize" => Some(json!({
                         "jsonrpc":"2.0", "id":request["id"],
                         "result":{"protocolVersion":1,"agentCapabilities":{}}
+                    })),
+                    // A Clear is refused: reaching it is what some tests observe.
+                    "session/new" if std::mem::replace(&mut opened, true) => Some(json!({
+                        "jsonrpc":"2.0", "id":request["id"],
+                        "error":{"code":-32603,"message":"no second conversation"}
                     })),
                     "session/new" => Some(json!({
                         "jsonrpc":"2.0", "id":request["id"],
@@ -420,6 +426,52 @@ impl Runner {
             .await;
     }
 
+    async fn wakeup_update(&self, text: &str, aoe: Value) {
+        self.update(json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": text},
+            "_meta": {"aoe": aoe}
+        }))
+        .await;
+    }
+
+    async fn await_chunk(&mut self, start: usize, expected: &str) {
+        self.event_since(
+            start,
+            |event| matches!(event, Event::AgentMessageChunk { text, .. } if text == expected),
+        )
+        .await;
+    }
+
+    /// A lease frame the daemon also publishes, so the test can await it.
+    async fn lease(&self, id: &str, op: &str, wakeup: bool) {
+        let mut aoe = json!({
+            "v": 4, "key": format!("{id}-{op}"),
+            "lease": {"id": id, "kind": "task", "op": op, "ttl_ms": 3_600_000}
+        });
+        if wakeup {
+            aoe["wakeup"] = json!({"at": "2030-01-01T00:00:00Z"});
+        }
+        self.wakeup_update(&format!("{id} {op}"), aoe).await;
+    }
+
+    /// Sends a lease frame and waits for the daemon to publish it.
+    async fn leased(&mut self, id: &str, op: &str, wakeup: bool) {
+        let start = self.events.len();
+        let sent = format!("{id} {op}");
+        self.lease(id, op, wakeup).await;
+        self.await_chunk(start, &sent).await;
+    }
+
+    async fn clear_conversation(&mut self) {
+        let deadline = Instant::now() + BOUND;
+        let proposal = self.client.prepare_reset(deadline).await;
+        let actual = self.actual();
+        bounded(actual.reset_session("/clear", proposal, deadline, deadline))
+            .await
+            .unwrap();
+    }
+
     async fn call(&mut self, method: &str, mut params: Value) -> Value {
         self.callback += 1;
         let id = format!("recovery-callback-{}", self.callback);
@@ -681,6 +733,112 @@ async fn terminal_callbacks_wait_for_original_registry_authority() {
                 Instant::now() + BOUND,
             ))
             .await;
+            runner.shutdown().await;
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_wakeup_only_lease_stays_one_after_control_recovery() {
+    with_managed(|scope| {
+        Box::pin(async move {
+            let mut runner = Runner::new(scope).await;
+            runner.leased("wake", "acquire", true).await;
+            let old = runner.close_control().await;
+            // The runner may be the only one to see this one acquired.
+            runner.lease("gap", "acquire", true).await;
+            runner.recover(&old).await;
+            runner.leased("wake", "renew", false).await;
+            runner.leased("gap", "renew", false).await;
+            // An open prompt's text takes no lease, and this one is not in the
+            // runner's reply either, so only the frame itself can mark it.
+            let start = runner.events.len();
+            let prompt = runner.start("go").await;
+            runner.leased("late", "acquire", true).await;
+            runner.reply(&prompt, "end_turn").await;
+            runner.stopped_since(start, "prompt_complete").await;
+            runner.leased("late", "renew", false).await;
+            runner.leased("work", "acquire", false).await;
+            runner.clear_conversation().await;
+            assert_eq!(
+                runner.native.requests(),
+                ["initialize", "session/new", "session/prompt"],
+                "a lease for other work refuses the reset before the agent"
+            );
+            runner.leased("work", "release", false).await;
+            runner.clear_conversation().await;
+            assert_eq!(
+                runner.native.requests(),
+                ["initialize", "session/new", "session/prompt", "session/new"],
+                "the renewed wakeup leases hold no reset"
+            );
+            runner.shutdown().await;
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn reattachment_keeps_pending_wakeup_order_and_release_dedup_for_clear() {
+    with_managed(|scope| {
+        Box::pin(async move {
+            let mut runner = Runner::new(scope).await;
+            let acquire = json!({"v":4, "key":"acquire", "after_adapter_sequence":3,
+                "lease":{"id":"wake", "kind":"task", "op":"acquire", "ttl_ms":60000},
+                "wakeup":{"at":"2030-01-01T00:00:00Z"}});
+            let release = json!({"v":4, "key":"release",
+                "lease":{"id":"wake", "kind":"task", "op":"release"}});
+            runner.wakeup_update("deferred acquire", acquire).await;
+            runner.wakeup_update("release", release.clone()).await;
+            runner
+                .wakeup_update("before reattach", json!({"v":4, "key":"before"}))
+                .await;
+            runner.await_chunk(0, "before reattach").await;
+            let old = runner.close_control().await;
+            runner.recover(&old).await;
+            runner
+                .wakeup_update("anchor", json!({"v":4, "key":"anchor"}))
+                .await;
+            runner.wakeup_update("duplicate release", release).await;
+            runner.leased("wake", "renew", false).await;
+            runner.clear_conversation().await;
+            assert_eq!(
+                runner.native.requests(),
+                ["initialize", "session/new", "session/new"]
+            );
+            runner.shutdown().await;
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn late_long_wakeup_renewal_allows_clear() {
+    with_managed(|scope| {
+        Box::pin(async move {
+            let mut runner = Runner::new(scope).await;
+            let id = "w".repeat(129);
+            runner
+                .wakeup_update(
+                    "short wakeup",
+                    json!({"v":4, "key":"long-acquire",
+                "lease":{"id":id, "kind":"task", "op":"acquire", "ttl_ms":1},
+                "wakeup":{"at":"2030-01-01T00:00:00Z"}}),
+                )
+                .await;
+            runner.await_chunk(0, "short wakeup").await;
+            // Publication is after lease admission; only the one-ms TTL must elapse.
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            runner.leased(&id, "renew", false).await;
+            runner.clear_conversation().await;
+            assert_eq!(
+                runner.native.requests(),
+                ["initialize", "session/new", "session/new"]
+            );
             runner.shutdown().await;
         })
     })

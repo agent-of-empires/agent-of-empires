@@ -476,7 +476,12 @@ impl Session {
                 .unwrap_or_else(|_| Err(acp_internal_error("runner resume timed out".into()))),
             None => control.resume_session().await,
         }
-        .map(SessionId::from);
+        .map(|(id, wakeup_leases, wakeup_lease_order)| {
+            self.shared
+                .aoe
+                .restore_wakeup_state(wakeup_leases, wakeup_lease_order);
+            SessionId::from(id)
+        });
         if let Ok(id) = &result {
             if !stored.is_empty() && stored != id.0.as_ref() {
                 control.projection.lost();
