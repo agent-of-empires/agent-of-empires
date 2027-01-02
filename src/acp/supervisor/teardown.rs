@@ -1701,14 +1701,35 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     pub async fn has_native_save_evidence(&self, lease: &Lease) -> bool {
-        let client = self
-            .workers
+        self.leased_client(lease)
+            .await
+            .is_some_and(|client| client.has_native_save_evidence())
+    }
+
+    /// Without evidence, asks the sandbox so that a later idle pass has an answer.
+    pub async fn begin_idle_stop(
+        &self,
+        lease: &Lease,
+        activity_seq: u64,
+        reply_id: Option<&str>,
+    ) -> bool {
+        let Some(client) = self.leased_client(lease).await else {
+            return false;
+        };
+        let saved = client.begin_idle_stop(activity_seq);
+        if !saved {
+            client.check_sandbox_save(activity_seq, reply_id);
+        }
+        saved
+    }
+
+    async fn leased_client(&self, lease: &Lease) -> Option<Arc<AcpClient>> {
+        self.workers
             .lock()
             .await
             .get(lease.session_id())
             .filter(|handle| &handle.lease == lease)
-            .map(|handle| Arc::clone(&handle.client));
-        client.is_some_and(|client| client.has_native_save_evidence())
+            .map(|handle| Arc::clone(&handle.client))
     }
 
     /// Retire an observed idle worker for MCP reload without changing its saved Native choice.
@@ -2489,7 +2510,10 @@ impl<S: BroadcastSink> Supervisor<S> {
                                     .is_some_and(|record| owner.owns_record(record))
                             })
                             && !handle.client.has_pending_decisions()
-                            && handle.client.has_native_save_evidence()
+                            && match fence.dormancy_stamp.and(fence.activity_seq) {
+                                Some(seq) => handle.client.has_idle_save_evidence(seq),
+                                None => handle.client.has_native_save_evidence(),
+                            }
                     }))
                 || (requires_saved
                     && (observed.has_unsettled_admission()
