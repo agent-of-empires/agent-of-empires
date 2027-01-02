@@ -104,7 +104,10 @@ impl HostApiState {
         &self,
         rpc: std::sync::Arc<dyn crate::plugin::suggestions_rpc::SuggestionsRpc>,
     ) {
-        let _ = self.suggestions_rpc.set(rpc);
+        assert!(
+            self.suggestions_rpc.set(rpc).is_ok(),
+            "suggestions RPC is installed once"
+        );
     }
 
     pub(crate) fn suggestions_rpc(
@@ -158,7 +161,8 @@ impl HostApiState {
     /// Wakes the sweep for the criterion whose switch was just turned on, so it
     /// starts what it can before the next publish.
     pub(crate) fn wake_auto_start(&self, provider_id: String, criterion: String) {
-        let _ = self.auto_start_wakes.send((provider_id, criterion));
+        // A stopped sweep has no subscriber to wake.
+        _ = self.auto_start_wakes.send((provider_id, criterion));
     }
 
     pub(crate) fn auto_start_wakes(&self) -> tokio::sync::broadcast::Receiver<(String, String)> {

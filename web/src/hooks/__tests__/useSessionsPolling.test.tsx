@@ -494,6 +494,40 @@ describe("useSessions polling", () => {
     expect(result.current.error).toBe(true);
     expect(isServerDown()).toBe(true);
   });
+  describe("connectivity independently of canonical admission", () => {
+    it.each(["boot", "previous"])(
+      "clears offline on a valid stale %s response without regressing state",
+      async (staleEpoch) => {
+        vi.mocked(fetchSessions)
+          .mockResolvedValueOnce(envelope(["A", "B"], 10n, "previous"))
+          .mockResolvedValue(envelope(["A", "B"]));
+        const { result } = renderHook(() => useSessions());
+        await settle();
+        await settle(GAP);
+        act(() =>
+          result.current.applySessionMutation({
+            session: { ...result.current.sessions[1]!, branch: "green" },
+            cursor: cursor(12n),
+          }),
+        );
+        vi.mocked(fetchSessions).mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+        await settle(GAP);
+        expect(result.current.error).toBe(true);
+        expect(isServerDown()).toBe(true);
+        vi.mocked(fetchSessions).mockResolvedValueOnce(
+          envelope(["B", "A"], staleEpoch === "boot" ? 11n : 99n, staleEpoch),
+        );
+        await settle(GAP);
+        expect(result.current.error).toBe(false);
+        expect(isServerDown()).toBe(false);
+        expect(result.current.recoveryCurrentIds).toEqual([]);
+        expect(ids(result)).toEqual(["A", "B"]);
+        expect(result.current.workspaceOrdering).toEqual(["A", "B"]);
+        expect(result.current.observedById).toEqual({ A: cursor(10n), B: cursor(12n) });
+        expect(result.current.sessions[1]!.branch).toBe("green");
+      },
+    );
+  });
 
   it("clears a stale auth lockout when a connectivity failure marks the Daemon down", async () => {
     setAuthLockout({ message: "Too many failed attempts. Try again in 60 seconds.", retryAfterSecs: 60 });
@@ -695,5 +729,17 @@ describe("canonical session receipts", () => {
     expect(result.current.observedById.A).toEqual(cursor(2n, "new"));
     act(() => result.current.applySession({ ...result.current.sessions[0]!, branch: "green" }));
     expect(result.current.observedById.A).toBeUndefined();
+    // The metadata answer invalidates the public observation, not the ordering floor.
+    act(() =>
+      result.current.applySessionMutation({
+        session: { ...result.current.sessions[0]!, branch: "stale" },
+        cursor: cursor(1n, "new"),
+      }),
+    );
+    expect(result.current.sessions[0]?.branch).toBe("green");
+    expect(result.current.observedById.A).toBeUndefined();
+    vi.mocked(fetchSessions).mockResolvedValueOnce(envelope(["A"], 2n, "new"));
+    await settle(GAP);
+    expect(result.current.observedById.A).toEqual(cursor(2n, "new"));
   });
 });

@@ -121,12 +121,12 @@ impl ReadSocket {
     async fn close(&mut self) {
         match self {
             ReadSocket::Web(socket) => {
-                let _ = socket.send(Message::Close(None)).await;
+                _ = socket.send(Message::Close(None)).await;
             }
             #[cfg(test)]
             ReadSocket::Unix(socket) => {
-                let _ = socket.send(tungstenite::Message::Close(None)).await;
-                let _ = socket.close(None).await;
+                _ = socket.send(tungstenite::Message::Close(None)).await;
+                _ = socket.close(None).await;
             }
         }
     }
@@ -142,6 +142,18 @@ async fn run_read(
         return;
     };
     let runtime = &RUNTIME;
+    let recovery = match state
+        .session_service
+        .recovery_snapshots(!state.read_only && !state.cityhall_mode)
+        .await
+    {
+        Ok(recovery) => recovery,
+        Err(error) => {
+            tracing::warn!(target: "runtime.ws", %error, "recovery observation unavailable");
+            socket.close().await;
+            return;
+        }
+    };
     let (sessions, cache, observed_at) = {
         let instances = state.instances.read().await;
         let cache = state
@@ -153,7 +165,20 @@ async fn run_read(
             instances
                 .iter()
                 .chain(cache.alias_only_instances.iter())
-                .map(session_read),
+                .map(|inst| {
+                    let mut row = session_read(inst);
+                    if let Some(snapshot) = recovery
+                        .get(&inst.id)
+                        .filter(|snapshot| snapshot.matches(inst))
+                    {
+                        row.recovery = snapshot.recovery.clone();
+                        if let Some(recovery) = &row.recovery {
+                            row.last_error = Some(recovery.diagnostic.clone());
+                            row.last_error_evidence = recovery.evidence;
+                        }
+                    }
+                    row
+                }),
         );
         let metadata = super::reload::RuntimeReadCache {
             inventory: cache.inventory.clone(),
@@ -415,6 +440,8 @@ pub(crate) fn session_read(inst: &Instance) -> SessionRead {
         last_accessed_at: timestamp(row.last_accessed_at),
         idle_entered_at: timestamp(row.idle_entered_at),
         last_error: row.last_error.map(str::to_string),
+        last_error_evidence: row.last_error_evidence,
+        recovery: row.recovery.clone(),
         archived_at: timestamp(row.archived_at),
         ignored_at: timestamp(row.ignored_at),
         trashed_at: timestamp(row.trashed_at),
@@ -1094,7 +1121,10 @@ mod tests {
     async fn native_session_ids(state: &Arc<AppState>) -> Vec<String> {
         let response = super::super::api::list_sessions(
             axum::extract::State(state.clone()),
-            axum::extract::Query(crate::daemon::ListSessionsQuery { state: None }),
+            axum::extract::Query(crate::daemon::ListSessionsQuery {
+                state: None,
+                profile: None,
+            }),
             axum::http::HeaderMap::new(),
         )
         .await;

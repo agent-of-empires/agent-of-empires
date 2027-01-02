@@ -18,9 +18,10 @@ import { isPluginPaneId, type PluginPane } from "../lib/pluginPanes";
 import type { RepoBase, RichDiffFile, SessionResponse } from "../lib/types";
 import { structuredCandidates } from "../lib/sessionSurface";
 import type { useDiffComments } from "../hooks/useDiffComments";
+import type { SessionStopAttempt } from "../hooks/useSessions";
 import type { WebSettings } from "../hooks/useWebSettings";
 import type { FileRef } from "../lib/fileRef";
-import type { ServerAbout, SessionMutation } from "../lib/api";
+import type { RuntimeCursor, ServerAbout, SessionMutation } from "../lib/api";
 import type { Surface } from "../lib/sessionSurface";
 import { autoResumeSettingsHref } from "../lib/autoResumeSettingsHref";
 import { agentDefaultsHref } from "../lib/agentModelDefault";
@@ -47,6 +48,7 @@ interface Props {
   /** Applies a session the Daemon returned for an answer given in the view. */
   onSessionMutation?: (mutation: SessionMutation) => void;
   readOnly: boolean;
+  recoveryCurrentIds?: readonly string[];
   view: RightPanelView;
   pluginPanes: PluginPane[];
   onBackToAgent: () => void;
@@ -73,6 +75,11 @@ interface Props {
   activeSessionId: string | null;
   missingCreating?: boolean;
   sessions: SessionResponse[];
+  /** Durable Stop observations from useSessions, not the optimistic sidebar status. */
+  stoppedById?: Readonly<Record<string, boolean | undefined>>;
+  observedById?: Readonly<Record<string, RuntimeCursor | undefined>>;
+  runtimeEpoch?: string | null;
+  stopAttemptsById?: Readonly<Record<string, SessionStopAttempt | undefined>>;
   webSettings: Pick<
     WebSettings,
     "persistentTerminals" | "maxPersistentTerminals" | "persistentStructuredViews" | "maxPersistentStructuredViews"
@@ -118,6 +125,7 @@ export function MobileMainPane({
   onRestoreTrashed,
   onSessionMutation,
   readOnly,
+  recoveryCurrentIds,
   view,
   pluginPanes,
   onBackToAgent,
@@ -137,6 +145,10 @@ export function MobileMainPane({
   activeSessionId,
   missingCreating,
   sessions,
+  stoppedById,
+  observedById,
+  runtimeEpoch,
+  stopAttemptsById,
   webSettings,
   selectedFilePath,
   selectedFileExternal,
@@ -222,7 +234,11 @@ export function MobileMainPane({
                   tool={session.tool}
                   acpAgent={session.acp_agent ?? null}
                   startedBefore={hasStartedBefore(session)}
-                  sessionStopped={session.status === "Stopped"}
+                  sessionStopped={stoppedById?.[session.id]}
+                  sessionGeneration={session.lifecycle_generation}
+                  sessionCursor={observedById?.[session.id]}
+                  sessionRuntimeEpoch={runtimeEpoch}
+                  sessionStopAttempt={stopAttemptsById?.[session.id]}
                   acpProvider={session.acp_provider ?? null}
                   agentProfile={session.agent_profile}
                   onStartSession={onStartSession && (() => onStartSession(session.id))}
@@ -251,6 +267,7 @@ export function MobileMainPane({
               <TerminalSessionStack
                 readOnly={readOnly}
                 onDeleteCreating={onDeleteSession}
+                recoveryCurrentIds={recoveryCurrentIds}
                 active={view === "agent"}
                 activeSessionId={activeSessionId!}
                 missingCreating={missingCreating}

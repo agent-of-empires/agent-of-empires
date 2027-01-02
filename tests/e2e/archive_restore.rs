@@ -15,7 +15,7 @@ fn read_sessions_json(h: &TuiTestHarness) -> serde_json::Value {
 
 /// Best-effort cleanup so failures don't leak into the next `#[parallel]` test.
 fn kill_tmux(sock: &std::path::Path, name: &str) {
-    let _ = Command::new("tmux")
+    _ = Command::new("tmux")
         .arg("-S")
         .arg(sock)
         .args(["kill-session", "-t", name])

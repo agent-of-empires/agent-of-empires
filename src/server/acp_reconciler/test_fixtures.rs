@@ -63,6 +63,7 @@ pub(super) struct Tick {
     pub(super) parked: HashSet<String>,
     pub(super) resume_deferred: HashMap<String, super::ResumeDeferral>,
     pub(super) stop_notified: HashSet<String>,
+    pub(super) idle_and_terminal_due: bool,
 }
 
 impl Tick {
@@ -82,7 +83,7 @@ impl Tick {
         state: &Arc<AppState>,
         rate_limit: Option<Instant>,
     ) {
-        let now = Some(Instant::now());
+        let now = (!self.idle_and_terminal_due).then(Instant::now);
         let mut cadence = ReapCadence {
             idle: now,
             rate_limit,
@@ -109,6 +110,10 @@ fn count_startup_errors(state: &AppState, id: &str, filter: impl Fn(&str) -> boo
         .into_iter()
         .filter(|stored| matches!(stored.event.as_ref(), Event::AgentStartupError { message, .. } if filter(message)))
         .count()
+}
+
+pub(super) fn startup_errors_matching(state: &AppState, id: &str, text: &str) -> usize {
+    count_startup_errors(state, id, |message| message.contains(text))
 }
 
 pub(super) fn startup_errors(state: &AppState, id: &str) -> usize {

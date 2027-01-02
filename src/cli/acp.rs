@@ -679,7 +679,7 @@ fn launches(
             let mut spec = row.spec.clone();
             if let Some(command_override) = &command_override {
                 // A malformed command leaves the spec as it is; the session reports it.
-                let _ = apply_agent_command_override(name, true, command_override, &mut spec);
+                _ = apply_agent_command_override(name, true, command_override, &mut spec);
             }
             (spec, !exported.is_empty())
         })

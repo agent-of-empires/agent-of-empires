@@ -114,7 +114,7 @@ impl Drop for ScopeGuard {
             _ => {}
         }
         if let Some(mut child) = self.launcher.take() {
-            let _ = child.wait();
+            _ = child.wait();
         }
     }
 }

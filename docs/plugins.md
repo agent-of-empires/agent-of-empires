@@ -289,6 +289,10 @@ remains disabled and does not need repair.
 `aoe plugin list` and `aoe plugin info <id>` show each plugin's validation (`builtin`, `featured`, `community`, `local`, or `dev`) and whether it is granted.
 
 `aoe plugin outdated` and the dashboard's update check only report a release this
-build can install. A newer upstream release is not an update when the featured
-index does not pin its version and source-tree hash, so a reserved-namespace
-plugin is never advertised an update that `aoe plugin update` then refuses.
+build can install. When a reserved-namespace featured plugin tracks releases
+with no explicit `@ref` and the latest upstream release is not pinned in this
+build, both the update check and `aoe plugin update` fall back to the newest
+published pinned release above the installed version, still verifying its
+version and source-tree hash before installing. When the installed version is
+already at or above the newest published pinned release, the unpinned newer
+release is not advertised as an update.

@@ -105,6 +105,7 @@ mod v090_drop_event_sequence_index;
 mod v091_mcp_drift_stores;
 mod v092_reconcile_acp;
 mod v093_instance_runtime;
+mod v094_handoff_native_history;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -139,7 +140,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 93;
+const CURRENT_VERSION: u32 = 94;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -431,6 +432,11 @@ const MIGRATIONS: &[Migration] = &[
     (91, "mcp_drift_stores", v091_mcp_drift_stores::run),
     (92, "reconcile_acp", v092_reconcile_acp::run),
     (93, "instance_runtime", v093_instance_runtime::run),
+    (
+        94,
+        "handoff_native_history",
+        v094_handoff_native_history::run,
+    ),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
@@ -704,9 +710,11 @@ fn run_explicit_recovery(
         }
     };
     crate::daemon::serve_lock::with_inactive_serve_state(transaction, Some(serve), |_| {
-        recovery::reconcile_repaired_components()?;
-        // Not in the helper: registered v046 calls it, and an upgrade must reach v060 in order.
+        // Check for ambiguous keys before other recovery steps can rewrite the session files.
+        // Keep this out of the helper: registered v046 must reach v060 in order.
         v060_terminal_handoff_outcome::run()?;
+        v094_handoff_native_history::run()?;
+        recovery::reconcile_repaired_components()?;
         v069_shared_custom_order::recover()?;
         v070_favorite_to_pin::recover()?;
         v081_cursor_agent_command::recover()
