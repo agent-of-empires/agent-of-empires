@@ -100,37 +100,32 @@ pub fn claude_transcript_lookup_in_store(
     agent_cwd: &str,
     session_id: &str,
 ) -> Option<bool> {
-    use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
-    if claude_transcript_lookup_in(store, agent_cwd, session_id) == Some(true) {
-        return Some(true);
-    }
-    let projects = match std::fs::read_dir(store.join("projects")) {
-        Ok(projects) => projects,
-        Err(error) => return (error.kind() == NotFound).then_some(false),
-    };
-    let launch_folder = store
-        .join("projects")
-        .join(super::store::encode_claude_project_path(agent_cwd));
-    let leaf = format!("{session_id}.jsonl");
-    let mut unreadable = false;
-    for project in projects {
-        let Ok(project) = project else {
-            unreadable = true;
-            continue;
-        };
-        match std::fs::metadata(project.path().join(&leaf)) {
-            Ok(metadata) if metadata.is_file() => return Some(true),
-            Ok(_) => {}
-            Err(error) => {
-                unreadable |= match error.kind() {
-                    NotFound | NotADirectory => false,
-                    PermissionDenied => project.path() == launch_folder,
-                    _ => true,
-                }
-            }
-        }
-    }
-    (!unreadable).then_some(false)
+    claude_transcript_lookup(store, agent_cwd, session_id, false)
+}
+
+/// A newly selected store may not have been created yet.
+pub(crate) fn claude_transcript_lookup_in_configured_store(
+    store: &Path,
+    agent_cwd: &str,
+    session_id: &str,
+) -> Option<bool> {
+    claude_transcript_lookup(store, agent_cwd, session_id, true)
+}
+
+fn claude_transcript_lookup(
+    store: &Path,
+    agent_cwd: &str,
+    session_id: &str,
+    missing_root_is_absent: bool,
+) -> Option<bool> {
+    let layout = super::store::transcript_layout("claude")?;
+    super::store::transcript_lookup_across_projects(
+        layout,
+        store,
+        agent_cwd,
+        session_id,
+        missing_root_is_absent,
+    )
 }
 
 #[cfg(test)]
@@ -145,6 +140,21 @@ mod tests {
     fn transcript_lookup_reads_only_not_found_as_absent() {
         let store = tempfile::tempdir().unwrap();
         let sid = "11111111-2222-4333-8444-555555555555";
+        let lookup = || claude_transcript_lookup_in_store(store.path(), "/present", sid);
+        assert_eq!(lookup(), Some(false));
+        let missing_root = store.path().join("missing");
+        assert_eq!(
+            claude_transcript_lookup_in_store(&missing_root, "/present", sid),
+            None
+        );
+        assert_eq!(
+            claude_transcript_lookup_in_configured_store(&missing_root, "/present", sid),
+            Some(false)
+        );
+        let projects = store.path().join("projects");
+        std::os::unix::fs::symlink(&missing_root, &projects).unwrap();
+        assert_eq!(lookup(), None);
+        std::fs::remove_file(&projects).unwrap();
         let dir = |cwd: &str| {
             store
                 .path()

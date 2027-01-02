@@ -17,7 +17,11 @@ impl HomeView {
                 use tokio::sync::oneshot::error::TryRecvError;
                 match receipt.try_recv() {
                     Err(TryRecvError::Empty) => return true,
-                    Ok(Err(CommandFailure::Rejected(_) | CommandFailure::CreateHookFailed(_))) => {
+                    Ok(Err(
+                        CommandFailure::Rejected(_)
+                        | CommandFailure::RejectedWithReason(_)
+                        | CommandFailure::CreateHookFailed(_),
+                    )) => {
                         if let Some(mut previous) = previous.take() {
                             if let Some(mut current) =
                                 self.pending_paste_for_structured_view.remove(id)
