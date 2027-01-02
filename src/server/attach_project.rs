@@ -251,6 +251,14 @@ pub(crate) async fn attach_project(
                     original_path,
                 )
                 .await;
+                // The linked-store check refuses before writing an attach intent.
+                if error.is::<crate::session::SandboxStoreLinked>() {
+                    return Err(if warnings.is_empty() {
+                        AttachError::SandboxPolicy(error)
+                    } else {
+                        unconfirmed(id, &error)
+                    });
+                }
                 if strict
                     && warnings.is_empty()
                     && (error.is::<AttachRolledBack>()

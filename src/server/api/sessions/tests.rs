@@ -11057,6 +11057,187 @@ async fn attach_receipt_preserves_added_repo_metadata_and_complete_peer_publicat
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn strict_attach_reports_late_linked_store_only_after_confirmed_recovery(
+) -> anyhow::Result<()> {
+    use crate::server::test_support as support;
+    use crate::session::attach_project::{plan, ExistingBranch};
+    use crate::session::environment::shell_escape_script_word;
+    use crate::session::test_support::{
+        failing_container_runtime, fake_sandbox_pin, isolate_app_dir_at, sandbox_fixture,
+        write_script,
+    };
+    use crate::session::{ContainerRuntimeName, View};
+    use std::{fs, path::Path as FsPath};
+    use tower::ServiceExt;
+
+    for lose_profile in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let home = root.join("home");
+        let _home = isolate_app_dir_at(&home);
+        let (_runtime, calls) = failing_container_runtime(&root);
+        crate::session::update_config(|config| {
+            config.sandbox.container_runtime = ContainerRuntimeName::Docker;
+            config.sandbox.volume_ignores = vec!["cache".into()];
+        })?;
+        let old = root.join("primary");
+        let added = root.join("frontend");
+        for path in [&old, &added] {
+            let repo = git2::Repository::init(path)?;
+            crate::git::test_support::commit(&repo, Some("HEAD"), &[], &[], None);
+        }
+        let old_head = git2::Repository::open(&old)?.head()?.target().unwrap();
+        let target = added.join("cache");
+        fs::create_dir(&target)?;
+        let link = home.join(".claude");
+        assert_eq!(
+            fs::symlink_metadata(&link).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound,
+        );
+
+        let mut row = Instance::new("late-attach", old.to_str().unwrap());
+        row.source_profile = "default".into();
+        row.status = Status::Stopped;
+        row.runtime = View::Structured;
+        row.tool = "claude".into();
+        let id = row.id.clone();
+        let container = crate::containers::DockerContainer::generate_name(&id);
+        let mut sandbox = sandbox_fixture();
+        sandbox.container_name = container.clone();
+        sandbox.container_id = Some("retained-container".into());
+        row.sandbox_info = Some(sandbox);
+        let (pin, _) = fake_sandbox_pin(&root, "retained-container", 1, "");
+        let pin_program = pin.runtime.program.clone();
+        row.sandbox_pin = Some(pin);
+        let planned = plan(&row, "default", &added, ExistingBranch::Refuse)?;
+        let workspace = planned.workspace_dir().to_path_buf();
+        support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let storage = Storage::open_unwatched("default")?;
+        let profile_dir = storage.sessions_path().parent().unwrap();
+        let displaced = root.join("displaced-profile");
+        let quote = |path: &FsPath| shell_escape_script_word(path.to_str().unwrap());
+        let log = format!("set -eu\nprintf '%s\\n' \"$*\" >> {}", quote(&calls));
+
+        // Only successful removal of the current-runtime container introduces the link, after
+        // the HTTP attach has passed its original preflight.
+        let old_container = root.join("container-exists");
+        fs::write(&old_container, "stopped")?;
+        let remove = format!("rm -f -v {container}");
+        let inspect_ambient = format!("container inspect {container}");
+        write_script(
+            &root.join("runtime-bin/docker"),
+            &format!(
+                "{log}\ncase \"$#:$*\" in\n\
+                 '4:{remove}') rm {marker}; ln -s {target} {link} ;;\n\
+                 '3:{inspect_ambient}') test ! -e {marker}; echo 'Error: No such container' >&2; exit 1 ;;\n\
+                 *) exit 2 ;;\n\
+                 esac",
+                marker = quote(&old_container),
+                target = quote(&target),
+                link = quote(&link),
+            ),
+        );
+        // The projected cache mask requires inspection of the saved runtime, which still has an
+        // unmasked writable bind. Reaching that inspection proves the late check got past both
+        // attach preparation and mount inventory. Only then can we take away the recovery store.
+        let displace = if lose_profile {
+            format!(
+                "if test -d {profile}; then mv {profile} {displaced}; fi",
+                profile = quote(profile_dir),
+                displaced = quote(&displaced),
+            )
+        } else {
+            String::new()
+        };
+        let inspect_pin = "container inspect retained-container";
+        let inspected = serde_json::json!([{
+            "Id": "retained-container",
+            "State": { "Running": false },
+            "Mounts": [{"Type": "bind", "Source": added, "Destination": "/frontend", "RW": true}]
+        }]);
+        write_script(
+            &pin_program,
+            &format!(
+                "{log}\ntest \"$#:$*\" = '3:{inspect_pin}'\n{displace}\nprintf '%s\\n' {}",
+                shell_escape_script_word(&inspected.to_string()),
+            ),
+        );
+
+        let state = support::build_test_app_state_with_policy(
+            vec![row],
+            vec!["localhost".into()],
+            Vec::new(),
+            None,
+        );
+        support::refresh_canonical_metadata_for_test(&state).await;
+        let response = support::build_router_for_test(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/sessions/{id}/projects"))
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .extension(axum::extract::ConnectInfo(
+                        crate::server::peer::ConnectionPeer::UnixOwner {
+                            uid: nix::unistd::geteuid().as_raw(),
+                        },
+                    ))
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "project": added,
+                            "expected_profile": "default",
+                            "attach_existing_branch": false,
+                        })
+                        .to_string(),
+                    ))?,
+            )
+            .await?;
+
+        assert!(!old_container.exists());
+        assert_eq!(fs::read_link(&link)?, target);
+        // Docker uses unformatted inspect for both the existence probe and the mount read.
+        assert_eq!(
+            fs::read_to_string(&calls)?,
+            format!("{remove}\n{inspect_pin}\n{inspect_pin}\n{inspect_ambient}\n"),
+        );
+        let stored = if lose_profile {
+            assert_response_status(
+                response,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "lost recovery profile",
+            )
+            .await;
+            assert!(!profile_dir.exists());
+            serde_json::from_slice(&fs::read(
+                displaced.join(storage.sessions_path().file_name().unwrap()),
+            )?)?
+        } else {
+            let response =
+                assert_response_status(response, StatusCode::CONFLICT, "late store link").await;
+            assert_eq!(
+                response.headers()[crate::daemon::ERROR_CODE_HEADER],
+                "sandbox_store_linked"
+            );
+            storage.load()?
+        };
+        let stored = stored.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(stored.project_path, old.to_str().unwrap());
+        assert!(stored.workspace_info.is_none());
+        assert!(stored.pending_attach_move.is_none());
+        assert!(stored.sandbox_info.as_ref().unwrap().container_id.is_none());
+        assert!(!workspace.exists());
+        assert!(!crate::git::GitWorktree::new(added)?.branch_exists("late-attach")?);
+        assert_eq!(
+            git2::Repository::open(&old)?.head()?.target(),
+            Some(old_head)
+        );
+    }
+    Ok(())
+}
+
 // --- persist_session_update (the persist-first contract from #1589) ---
 //
 // The session-mutation PATCH handlers route every write through this helper and
