@@ -1881,7 +1881,17 @@ function AppContent({
     confirm: confirmRestart,
     cancel: cancelRestart,
   } = useRestartSession(sessions);
-  const handleRestartSession = canRestartAgent ? requestRestart : undefined;
+  // The palette opens over other confirmations, and two open at once would share Escape and Enter.
+  const replaceDialogWithRestart = useCallback(
+    (id: string) => {
+      cancelStop();
+      setDeletingSessions([]);
+      setSwitchViewTarget(null);
+      requestRestart(id);
+    },
+    [cancelStop, requestRestart],
+  );
+  const handleRestartSession = canRestartAgent ? replaceDialogWithRestart : undefined;
 
   const handleConfirmSwitchView = useCallback(async () => {
     if (!switchViewTarget) return;
