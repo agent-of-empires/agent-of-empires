@@ -68,16 +68,17 @@ pub async fn acp_files(
 }
 
 const MAX_IGNORE_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Controls which filesystem sources may be opened for sandbox-controlled Git
-/// ignore inputs (`.gitignore`, `.git/info/exclude`, local `.git/config` and
-/// local `core.excludesFile`). Owner-controlled host Git config is read
-/// separately.
+/// inputs (`.git` discovery files, `.gitignore`, `info/exclude`, local
+/// `config`, local `core.excludesFile` and the index). Owner-controlled host
+/// Git config is read separately.
 enum IgnoreSourcePolicy {
     /// Unsandboxed session: any regular host file may be read.
     Host,
-    /// Sandboxed session: sandbox-controlled ignore files may only be opened
-    /// when their resolved target stays beneath one of the Session's verified
+    /// Sandboxed session: sandbox-controlled files may only be opened when
+    /// their resolved target stays beneath one of the Session's verified
     /// bind-mount host roots.
     Sandboxed { authorized_roots: Vec<PathBuf> },
 }
@@ -111,37 +112,34 @@ impl IgnoreSourcePolicy {
         Self::Sandboxed { authorized_roots }
     }
 
-    fn read_authorized_file(&self, path: &std::path::Path) -> Option<String> {
+    /// Whether a canonical directory may be searched or used as Git metadata.
+    fn allows_dir(&self, canon: &std::path::Path) -> bool {
         match self {
-            Self::Host => read_regular_file_capped(path, MAX_IGNORE_FILE_BYTES),
+            Self::Host => true,
+            Self::Sandboxed { authorized_roots } => {
+                authorized_roots.iter().any(|root| canon.starts_with(root))
+            }
+        }
+    }
+
+    fn read_authorized_bytes(&self, path: &std::path::Path, cap: u64) -> Option<Vec<u8>> {
+        let file = match self {
+            Self::Host => open_regular_file_nonblock(path)?,
             Self::Sandboxed { authorized_roots } => {
                 let canon = std::fs::canonicalize(path).ok()?;
                 let auth_root = authorized_roots
                     .iter()
                     .filter(|root| canon.starts_with(root))
                     .max_by_key(|root| root.components().count())?;
-                read_confined_regular_file(auth_root, &canon, MAX_IGNORE_FILE_BYTES)
+                open_confined_regular_file(auth_root, &canon)?
             }
-        }
+        };
+        read_capped(file, cap)
     }
 
-    fn is_authorized_regular_file(&self, path: &std::path::Path) -> bool {
-        match self {
-            Self::Host => open_regular_file_nonblock(path).is_some(),
-            Self::Sandboxed { authorized_roots } => {
-                let Ok(canon) = std::fs::canonicalize(path) else {
-                    return false;
-                };
-                let Some(auth_root) = authorized_roots
-                    .iter()
-                    .filter(|root| canon.starts_with(root))
-                    .max_by_key(|root| root.components().count())
-                else {
-                    return false;
-                };
-                open_confined_regular_file(auth_root, &canon).is_some()
-            }
-        }
+    fn read_authorized_file(&self, path: &std::path::Path) -> Option<String> {
+        self.read_authorized_bytes(path, MAX_IGNORE_FILE_BYTES)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
     }
 }
 
@@ -160,21 +158,20 @@ fn open_regular_file_nonblock(path: &std::path::Path) -> Option<std::fs::File> {
     Some(file)
 }
 
-fn read_regular_file_capped(path: &std::path::Path, cap: u64) -> Option<String> {
+fn read_capped(file: std::fs::File, cap: u64) -> Option<Vec<u8>> {
     use std::io::Read;
-    let file = open_regular_file_nonblock(path)?;
     let mut bytes = Vec::new();
     file.take(cap + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > cap {
         return None;
     }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    Some(bytes)
 }
 
 fn open_confined_regular_file(
     auth_root: &std::path::Path,
     canon: &std::path::Path,
-) -> Option<cap_std::fs::File> {
+) -> Option<std::fs::File> {
     use cap_std::ambient_authority;
     #[cfg(unix)]
     use cap_std::fs::OpenOptionsExt;
@@ -205,22 +202,7 @@ fn open_confined_regular_file(
     if !file.metadata().ok()?.is_file() {
         return None;
     }
-    Some(file)
-}
-
-fn read_confined_regular_file(
-    auth_root: &std::path::Path,
-    canon: &std::path::Path,
-    cap: u64,
-) -> Option<String> {
-    use std::io::Read;
-    let file = open_confined_regular_file(auth_root, canon)?;
-    let mut bytes = Vec::new();
-    file.take(cap + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > cap {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    Some(file.into_std())
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {
@@ -232,59 +214,75 @@ fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-/// Extract `[core] excludesFile` from raw `.git/config` text without letting
-/// libgit2 follow `[include]` directives or block on special files.
-fn parse_local_excludes_file(config_text: &str) -> Option<PathBuf> {
-    let mut in_core = false;
-    let mut found = None;
-    for raw_line in config_text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix('[') {
-            if let Some(header) = rest.split(']').next() {
-                in_core = header.trim().eq_ignore_ascii_case("core");
+/// The `[core]` keys the picker needs from the repository's own config.
+#[derive(Default)]
+struct LocalGitConfig {
+    excludes_file: Option<PathBuf>,
+    ignore_case: bool,
+}
+
+impl LocalGitConfig {
+    /// Parses raw config text, so `[include]` directives are never followed.
+    fn parse(config_text: &str) -> Self {
+        let mut out = Self::default();
+        let mut in_core = false;
+        for raw_line in config_text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
             }
-            continue;
-        }
-        if !in_core {
-            continue;
-        }
-        let Some((key, val)) = line.split_once('=') else {
-            continue;
-        };
-        if !key.trim().eq_ignore_ascii_case("excludesfile") {
-            continue;
-        }
-        let val = val.trim();
-        let parsed = if let Some(inner) = val.strip_prefix('"') {
-            let mut out = String::new();
-            let mut chars = inner.chars();
-            while let Some(c) = chars.next() {
-                match c {
-                    '\\' => {
-                        if let Some(next) = chars.next() {
-                            out.push(next);
-                        }
-                    }
-                    '"' => break,
-                    _ => out.push(c),
+            if let Some(rest) = line.strip_prefix('[') {
+                if let Some(header) = rest.split(']').next() {
+                    in_core = header.trim().eq_ignore_ascii_case("core");
                 }
+                continue;
             }
-            out
-        } else {
-            val.split(['#', ';'])
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_string()
-        };
-        if !parsed.is_empty() {
-            found = Some(expand_tilde(&parsed));
+            if !in_core {
+                continue;
+            }
+            let (key, val) = match line.split_once('=') {
+                Some((key, val)) => (key.trim(), Some(parse_config_value(val))),
+                None => (line.split([' ', '\t', '#', ';']).next().unwrap_or(""), None),
+            };
+            if key.eq_ignore_ascii_case("excludesfile") {
+                if let Some(val) = val.filter(|v| !v.is_empty()) {
+                    out.excludes_file = Some(expand_tilde(&val));
+                }
+            } else if key.eq_ignore_ascii_case("ignorecase") {
+                // A key with no value is true in Git config.
+                out.ignore_case = val.is_none_or(|v| {
+                    matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1")
+                });
+            }
         }
+        out
     }
-    found
+}
+
+fn parse_config_value(raw: &str) -> String {
+    let val = raw.trim();
+    if let Some(inner) = val.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                }
+                '"' => break,
+                _ => out.push(c),
+            }
+        }
+        out
+    } else {
+        val.split(['#', ';'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    }
 }
 
 /// Owner-controlled global excludes path, read strictly from host Git config
@@ -299,6 +297,108 @@ fn owner_excludes_file() -> Option<PathBuf> {
         return Some(PathBuf::from(xdg).join("git").join("ignore"));
     }
     dirs::home_dir().map(|h| h.join(".config").join("git").join("ignore"))
+}
+
+/// Where a repository's worktree and metadata live, found without libgit2 so
+/// that no sandbox-controlled config is opened before the policy applies.
+struct GitLayout {
+    workdir: PathBuf,
+    git_dir: PathBuf,
+    common_dir: PathBuf,
+}
+
+impl GitLayout {
+    /// Walks up from the canonical `root` as `git rev-parse` does, reading
+    /// `.git` files and `commondir` through `policy`.
+    fn discover(canon_root: &std::path::Path, policy: &IgnoreSourcePolicy) -> Option<Self> {
+        for dir in canon_root.ancestors() {
+            if !policy.allows_dir(dir) {
+                return None;
+            }
+            let dot_git = dir.join(".git");
+            let Ok(meta) = std::fs::metadata(&dot_git) else {
+                continue;
+            };
+            let git_dir = if meta.is_dir() {
+                std::fs::canonicalize(&dot_git).ok()?
+            } else if meta.is_file() {
+                let text = policy.read_authorized_file(&dot_git)?;
+                let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+                std::fs::canonicalize(dir.join(target)).ok()?
+            } else {
+                return None;
+            };
+            if !policy.allows_dir(&git_dir) {
+                return None;
+            }
+            if !git_dir.join("HEAD").exists() {
+                continue;
+            }
+            let common_dir = match policy.read_authorized_file(&git_dir.join("commondir")) {
+                Some(text) => std::fs::canonicalize(git_dir.join(text.trim())).ok()?,
+                None => git_dir.clone(),
+            };
+            if !policy.allows_dir(&common_dir) {
+                return None;
+            }
+            return Some(Self {
+                workdir: dir.to_path_buf(),
+                git_dir,
+                common_dir,
+            });
+        }
+        None
+    }
+}
+
+type TrackedPaths = (
+    std::collections::HashSet<PathBuf>,
+    std::collections::HashSet<PathBuf>,
+);
+
+/// Tracked files and their parent directories. `None` means an index exists
+/// but cannot be read, so the caller lists without Git filtering rather than
+/// hide tracked files.
+fn load_tracked_paths(
+    policy: &IgnoreSourcePolicy,
+    index_path: &std::path::Path,
+) -> Option<TrackedPaths> {
+    let mut tracked_files = std::collections::HashSet::new();
+    let mut tracked_dirs = std::collections::HashSet::new();
+    if let Err(e) = std::fs::symlink_metadata(index_path) {
+        return (e.kind() == std::io::ErrorKind::NotFound).then_some((tracked_files, tracked_dirs));
+    }
+    // libgit2 opens the index by path, so a sandboxed index is copied from
+    // the confined descriptor to a private file first.
+    let mut private_copy = None;
+    let index_file = match policy {
+        IgnoreSourcePolicy::Host => {
+            open_regular_file_nonblock(index_path)?;
+            index_path
+        }
+        IgnoreSourcePolicy::Sandboxed { .. } => {
+            use std::io::Write;
+            let bytes = policy.read_authorized_bytes(index_path, MAX_INDEX_BYTES)?;
+            let mut tmp = tempfile::NamedTempFile::new().ok()?;
+            tmp.write_all(&bytes).ok()?;
+            private_copy.insert(tmp).path()
+        }
+    };
+    let index = git2::Index::open(index_file).ok()?;
+    for entry in index.iter() {
+        if let Ok(path_str) = std::str::from_utf8(&entry.path) {
+            let path = PathBuf::from(path_str);
+            let mut parent = path.parent();
+            while let Some(dir) = parent {
+                if dir.as_os_str().is_empty() || !tracked_dirs.insert(dir.to_path_buf()) {
+                    break;
+                }
+                parent = dir.parent();
+            }
+            tracked_files.insert(path);
+        }
+    }
+    Some((tracked_files, tracked_dirs))
 }
 
 struct IgnoreRule {
@@ -326,15 +426,23 @@ fn trim_trailing_unescaped_spaces(line: &str) -> &str {
     &line[..end]
 }
 
-fn glob_to_regex(pattern: &str) -> Option<regex::Regex> {
+const POSIX_CLASSES: &[&str] = &[
+    "alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space",
+    "upper", "xdigit",
+];
+
+/// Translates a gitignore glob with Git's wildmatch rules. `None` means Git
+/// can never match it (an unclosed `[` or an unknown `[:class:]`).
+fn glob_to_regex(pattern: &str, ignore_case: bool) -> Option<regex::Regex> {
     let chars: Vec<char> = pattern.chars().collect();
-    let mut re = String::with_capacity(pattern.len() * 2 + 2);
+    let n = chars.len();
+    let mut re = String::with_capacity(n * 2 + 2);
     re.push('^');
     let mut i = 0;
-    while i < chars.len() {
+    while i < n {
         match chars[i] {
             '\\' => {
-                if i + 1 < chars.len() {
+                if i + 1 < n {
                     i += 1;
                     re.push_str(&regex::escape(&chars[i].to_string()));
                 } else {
@@ -342,75 +450,104 @@ fn glob_to_regex(pattern: &str) -> Option<regex::Regex> {
                 }
             }
             '*' => {
-                if i + 1 < chars.len() && chars[i + 1] == '*' {
-                    let at_start = i == 0;
-                    let after_slash = i > 0 && chars[i - 1] == '/';
-                    let followed_by_slash = i + 2 < chars.len() && chars[i + 2] == '/';
-                    if (at_start || after_slash) && followed_by_slash {
-                        re.push_str("(?:.+/)?");
-                        i += 2;
-                    } else {
-                        re.push_str(".*");
-                        i += 1;
-                    }
+                let mut end = i;
+                while end < n && chars[end] == '*' {
+                    end += 1;
+                }
+                let starts_component = i == 0 || chars[i - 1] == '/';
+                // Only a whole `**` component crosses directories.
+                if end - i >= 2 && starts_component && end < n && chars[end] == '/' {
+                    re.push_str("(?:.+/)?");
+                    i = end;
+                } else if end - i >= 2 && starts_component && end == n {
+                    re.push_str(".*");
+                    i = end - 1;
                 } else {
                     re.push_str("[^/]*");
+                    i = end - 1;
                 }
             }
             '?' => re.push_str("[^/]"),
             '[' => {
-                let start = i;
-                let mut j = i + 1;
-                let negated = j < chars.len() && (chars[j] == '!' || chars[j] == '^');
-                if negated {
-                    j += 1;
-                }
-                if j < chars.len() && chars[j] == ']' {
-                    j += 1;
-                }
-                while j < chars.len() && chars[j] != ']' {
-                    if chars[j] == '\\' && j + 1 < chars.len() {
-                        j += 2;
-                    } else {
-                        j += 1;
-                    }
-                }
-                if j < chars.len() {
-                    re.push('[');
-                    let mut k = start + 1;
-                    if negated {
-                        re.push('^');
-                        re.push('/');
-                        k += 1;
-                    }
-                    while k < j {
-                        let c = chars[k];
-                        if c == '\\' && k + 1 < j {
-                            k += 1;
-                            re.push_str(&regex::escape(&chars[k].to_string()));
-                        } else if c == '[' || c == '\\' {
-                            re.push('\\');
-                            re.push(c);
-                        } else {
-                            re.push(c);
-                        }
-                        k += 1;
-                    }
-                    re.push(']');
-                    i = j;
-                } else {
-                    re.push_str("\\[");
-                }
+                let (class, close) = bracket_to_regex(&chars, i)?;
+                re.push_str(&class);
+                i = close;
             }
             c => re.push_str(&regex::escape(&c.to_string())),
         }
         i += 1;
     }
     re.push('$');
-    regex::Regex::new(&re).ok()
+    regex::RegexBuilder::new(&re)
+        .case_insensitive(ignore_case)
+        .build()
+        .ok()
 }
 
-fn parse_ignore_rules(contents: &str) -> Vec<IgnoreRule> {
+/// Translates the bracket expression opening at `start`, returning the regex
+/// class and the index of its closing `]`. Each character is scanned once.
+fn bracket_to_regex(chars: &[char], start: usize) -> Option<(String, usize)> {
+    let mut j = start + 1;
+    let negated = matches!(chars.get(j), Some('!' | '^'));
+    if negated {
+        j += 1;
+    }
+    let mut set = String::new();
+    let mut first = true;
+    loop {
+        let c = *chars.get(j)?;
+        if c == ']' && !first {
+            break;
+        }
+        first = false;
+        let lo = if c == '\\' {
+            j += 1;
+            *chars.get(j)?
+        } else if c == '[' && chars.get(j + 1) == Some(&':') {
+            let name_start = j + 2;
+            let close = name_start + chars.get(name_start..)?.iter().position(|&c| c == ']')?;
+            if close > name_start && chars[close - 1] == ':' {
+                let name: String = chars[name_start..close - 1].iter().collect();
+                if !POSIX_CLASSES.contains(&name.as_str()) {
+                    return None;
+                }
+                set.push_str(&format!("[:{name}:]"));
+                j = close + 1;
+                continue;
+            }
+            '['
+        } else {
+            c
+        };
+        if chars.get(j + 1) == Some(&'-') && chars.get(j + 2).is_some_and(|&c| c != ']') {
+            j += 2;
+            let hi = if chars[j] == '\\' {
+                j += 1;
+                *chars.get(j)?
+            } else {
+                chars[j]
+            };
+            // Git matches nothing for a reversed range.
+            if lo <= hi {
+                set.push_str(&regex::escape(&lo.to_string()));
+                set.push('-');
+                set.push_str(&regex::escape(&hi.to_string()));
+            }
+        } else {
+            set.push_str(&regex::escape(&lo.to_string()));
+        }
+        j += 1;
+    }
+    // A bracket expression never matches `/` in a path.
+    let class = if negated {
+        format!("[^/{set}]")
+    } else {
+        format!("[[{set}]&&[^/]]")
+    };
+    Some((class, j))
+}
+
+fn parse_ignore_rules(contents: &str, ignore_case: bool) -> Vec<IgnoreRule> {
     let mut rules = Vec::new();
     for raw_line in contents.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
@@ -438,7 +575,7 @@ fn parse_ignore_rules(contents: &str) -> Vec<IgnoreRule> {
         if pat.is_empty() {
             continue;
         }
-        if let Some(regex) = glob_to_regex(pat) {
+        if let Some(regex) = glob_to_regex(pat, ignore_case) {
             rules.push(IgnoreRule {
                 regex,
                 negated,
@@ -471,6 +608,7 @@ struct GitIgnore<'a> {
     workdir: PathBuf,
     root_prefix: PathBuf,
     policy: &'a IgnoreSourcePolicy,
+    ignore_case: bool,
     global_rules: Vec<IgnoreRule>,
     dir_rules: std::collections::HashMap<PathBuf, Vec<IgnoreRule>>,
     tracked_files: std::collections::HashSet<PathBuf>,
@@ -483,88 +621,63 @@ impl<'a> GitIgnore<'a> {
         policy: &'a IgnoreSourcePolicy,
         owner_excludes_override: Option<Option<&std::path::Path>>,
     ) -> Option<Self> {
-        let repo = git2::Repository::discover(root).ok()?;
-        let workdir = repo.workdir()?;
-        let canon_workdir = std::fs::canonicalize(workdir).ok()?;
         let canon_root = std::fs::canonicalize(root).ok()?;
-        let root_prefix = canon_root.strip_prefix(&canon_workdir).ok()?.to_path_buf();
+        let layout = GitLayout::discover(&canon_root, policy)?;
+        let root_prefix = canon_root.strip_prefix(&layout.workdir).ok()?.to_path_buf();
 
-        let local_config_path = repo.commondir().join("config");
-        let local_excludes = policy
-            .read_authorized_file(&local_config_path)
-            .and_then(|text| parse_local_excludes_file(&text));
+        let local_config = policy
+            .read_authorized_file(&layout.common_dir.join("config"))
+            .map(|text| LocalGitConfig::parse(&text))
+            .unwrap_or_default();
+        let ignore_case = local_config.ignore_case;
 
         let mut global_rules = Vec::new();
         let owner_excludes = match owner_excludes_override {
             Some(override_path) => override_path.map(PathBuf::from),
             None => owner_excludes_file(),
         };
+        let read_owner_excludes = || {
+            owner_excludes
+                .as_deref()
+                .and_then(|p| IgnoreSourcePolicy::Host.read_authorized_file(p))
+        };
 
         // Keep owner-controlled host excludes separate from sandbox-controlled
         // local excludes: an unauthorized local setting is skipped rather than
         // disabling the repository's `.gitignore` rules.
-        let excludes_contents = match local_excludes {
+        let excludes_contents = match local_config.excludes_file {
             Some(local_path) => {
                 let resolved = if local_path.is_absolute() {
                     local_path
                 } else {
-                    canon_workdir.join(local_path)
+                    layout.workdir.join(local_path)
                 };
                 match policy {
-                    IgnoreSourcePolicy::Host => {
-                        read_regular_file_capped(&resolved, MAX_IGNORE_FILE_BYTES)
-                    }
-                    IgnoreSourcePolicy::Sandboxed { .. } => {
-                        match policy.read_authorized_file(&resolved) {
-                            Some(contents) => Some(contents),
-                            None => owner_excludes
-                                .as_deref()
-                                .and_then(|p| read_regular_file_capped(p, MAX_IGNORE_FILE_BYTES)),
-                        }
-                    }
+                    IgnoreSourcePolicy::Host => policy.read_authorized_file(&resolved),
+                    IgnoreSourcePolicy::Sandboxed { .. } => policy
+                        .read_authorized_file(&resolved)
+                        .or_else(read_owner_excludes),
                 }
             }
-            None => owner_excludes
-                .as_deref()
-                .and_then(|p| read_regular_file_capped(p, MAX_IGNORE_FILE_BYTES)),
+            None => read_owner_excludes(),
         };
         if let Some(contents) = excludes_contents {
-            global_rules.extend(parse_ignore_rules(&contents));
+            global_rules.extend(parse_ignore_rules(&contents, ignore_case));
         }
 
-        let info_exclude_path = repo.commondir().join("info").join("exclude");
+        let info_exclude_path = layout.common_dir.join("info").join("exclude");
         if let Some(contents) = policy.read_authorized_file(&info_exclude_path) {
-            global_rules.extend(parse_ignore_rules(&contents));
+            global_rules.extend(parse_ignore_rules(&contents, ignore_case));
         }
 
-        let mut tracked_files = std::collections::HashSet::new();
-        let mut tracked_dirs = std::collections::HashSet::new();
-        let index_path = repo.path().join("index");
-        if policy.is_authorized_regular_file(&index_path) {
-            if let Ok(index) = repo.index() {
-                for entry in index.iter() {
-                    if let Ok(path_str) = std::str::from_utf8(&entry.path) {
-                        let path = PathBuf::from(path_str);
-                        let mut parent = path.parent();
-                        while let Some(dir) = parent {
-                            if dir.as_os_str().is_empty() {
-                                break;
-                            }
-                            if !tracked_dirs.insert(dir.to_path_buf()) {
-                                break;
-                            }
-                            parent = dir.parent();
-                        }
-                        tracked_files.insert(path);
-                    }
-                }
-            }
-        }
+        let (tracked_files, tracked_dirs) =
+            load_tracked_paths(policy, &layout.git_dir.join("index"))?;
 
         let mut gi = Self {
-            workdir: canon_workdir,
+            workdir: layout.workdir,
             root_prefix,
             policy,
+            ignore_case,
             global_rules,
             dir_rules: std::collections::HashMap::new(),
             tracked_files,
@@ -597,11 +710,17 @@ impl<'a> GitIgnore<'a> {
         } else {
             self.workdir.join(repo_dir).join(".gitignore")
         };
-        let rules = self
-            .policy
-            .read_authorized_file(&gitignore_path)
-            .map(|contents| parse_ignore_rules(&contents))
-            .unwrap_or_default();
+        // Git does not follow a symlinked `.gitignore` in the worktree.
+        let is_symlink = std::fs::symlink_metadata(&gitignore_path)
+            .is_ok_and(|meta| meta.file_type().is_symlink());
+        let rules = if is_symlink {
+            Vec::new()
+        } else {
+            self.policy
+                .read_authorized_file(&gitignore_path)
+                .map(|contents| parse_ignore_rules(&contents, self.ignore_case))
+                .unwrap_or_default()
+        };
         self.dir_rules.insert(repo_dir.to_path_buf(), rules);
     }
 
@@ -1610,32 +1729,66 @@ mod tests {
             authorized_roots: vec![std::fs::canonicalize(repo_root).unwrap()],
         };
 
-        // Symlinked .gitignore escaping authorized mounts is not read.
-        std::os::unix::fs::symlink(&secret_ignore, repo_root.join(".gitignore")).unwrap();
-        let (files, _) =
-            list_files_with_policy(repo_root, 10, &sandbox_policy, Some(None)).unwrap();
-        assert_eq!(files, vec!["keep.rs".to_string()]);
-        std::fs::remove_file(repo_root.join(".gitignore")).unwrap();
+        // Git never follows a worktree .gitignore symlink, in or out of the mounts.
+        std::fs::write(repo_root.join("rules.txt"), "keep.rs\n").unwrap();
+        let in_tree = vec!["keep.rs".to_string(), "rules.txt".to_string()];
+        for target in [secret_ignore.as_path(), std::path::Path::new("rules.txt")] {
+            std::os::unix::fs::symlink(target, repo_root.join(".gitignore")).unwrap();
+            for policy in [&sandbox_policy, &IgnoreSourcePolicy::Host] {
+                let (files, _) = list_files_with_policy(repo_root, 10, policy, Some(None)).unwrap();
+                assert_eq!(files, in_tree);
+            }
+            std::fs::remove_file(repo_root.join(".gitignore")).unwrap();
+        }
 
         // Symlinked .git/info/exclude escaping authorized mounts is not read.
         let info_exclude = repo_root.join(".git").join("info").join("exclude");
-        let _ = std::fs::remove_file(&info_exclude);
+        match std::fs::remove_file(&info_exclude) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            result => result.unwrap(),
+        }
         std::fs::create_dir_all(info_exclude.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&secret_ignore, &info_exclude).unwrap();
         let (files, _) =
             list_files_with_policy(repo_root, 10, &sandbox_policy, Some(None)).unwrap();
-        assert_eq!(files, vec!["keep.rs".to_string()]);
+        assert_eq!(files, in_tree);
         std::fs::remove_file(&info_exclude).unwrap();
 
-        // FIFO ignore files must not block listing.
-        nix::unistd::mkfifo(&repo_root.join(".gitignore"), nix::sys::stat::Mode::S_IRWXU).unwrap();
-        nix::unistd::mkfifo(&info_exclude, nix::sys::stat::Mode::S_IRWXU).unwrap();
-        let (files, _) =
-            list_files_with_policy(repo_root, 10, &sandbox_policy, Some(None)).unwrap();
-        assert_eq!(files, vec!["keep.rs".to_string()]);
-        let (host_files, _) =
-            list_files_with_policy(repo_root, 10, &IgnoreSourcePolicy::Host, Some(None)).unwrap();
-        assert_eq!(host_files, vec!["keep.rs".to_string()]);
+        // FIFO Git config and ignore files must not block listing, and the
+        // config is read only after the policy applies.
+        let config = repo_root.join(".git").join("config");
+        std::fs::remove_file(&config).unwrap();
+        for fifo in [&config, &repo_root.join(".gitignore"), &info_exclude] {
+            nix::unistd::mkfifo(fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        }
+        for policy in [&sandbox_policy, &IgnoreSourcePolicy::Host] {
+            let (files, _) = list_files_with_policy(repo_root, 10, policy, Some(None)).unwrap();
+            assert_eq!(files, in_tree);
+        }
+    }
+
+    #[test]
+    fn ignore_globs_follow_git_wildmatch() {
+        // (pattern, core.ignorecase, path, matches)
+        let cases = [
+            ("*.[[:digit:]]", false, "trace.1", true),
+            ("*.[[:digit:]]", false, "trace.x", false),
+            ("[[:bogus:]]", false, "a", false),
+            ("a[", false, "a[", false),
+            ("a**b", false, "a/x/b", false),
+            ("a**b", false, "axxb", true),
+            ("a/**/b", false, "a/x/y/b", true),
+            ("*.log", false, "A.LOG", false),
+            ("*.log", true, "A.LOG", true),
+            ("[a-c]", false, "b", true),
+            ("[!a]", false, "/", false),
+        ];
+        for (pattern, ignore_case, path, matches) in cases {
+            let hit = glob_to_regex(pattern, ignore_case).is_some_and(|re| re.is_match(path));
+            assert_eq!(hit, matches, "{pattern} against {path}");
+        }
+        let config = LocalGitConfig::parse("[core]\n\tignorecase = true\n");
+        assert!(config.ignore_case);
     }
 
     #[tokio::test]
