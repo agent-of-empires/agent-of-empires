@@ -86,6 +86,7 @@ type WorkerState = "absent" | "resuming" | "running" | "stopping";
 
 interface Props {
   sessionId: string;
+  readOnly?: boolean;
   /** False for a retained view that is hidden or covered: no keyboard reservation. */
   active?: boolean;
   /** False for a non-selected retained view: no chime. Stays true while the stack is covered. */
@@ -308,7 +309,8 @@ function AcpChrome({
       : null;
   const notRunning = feedOnly ? null : notRunningCopy(state, agentName(state.agent ?? acpAgent));
   // Neither can start until restored or unarchived, so nothing here may send (#4116).
-  const readOnly = !!view.trashedAt || !!view.archivedAt;
+  const readOnly = !!view.readOnly || !!view.trashedAt || !!view.archivedAt;
+  const recovery = state.recovery ?? state.recoveryNotice;
   const nativeReady = status === "open" && nativeInputAvailable(state);
   const canDecide = (nonce: string) =>
     !readOnly && !view.serverReadOnly && status === "open" && canDecideRequest(state, nonce);
@@ -343,7 +345,8 @@ function AcpChrome({
         ? composerBlockedReason(containerGoneRemedy(!!view.canRestartAgent, view.recreateContainer.block))
         : null,
     readOnly: !!view.serverReadOnly,
-    conversationUnresolved: state.establishmentRevision !== null && !nativeReady && !state.promptWakeEligible,
+    conversationUnresolved:
+      !nativeReady && (recovery !== null || (state.establishmentRevision !== null && !state.promptWakeEligible)),
     serverDown,
     // The app's Daemon-down banner speaks for every Session while it shows.
     offline: !serverDown && connectionRetriesExhausted(ctx),
@@ -440,6 +443,14 @@ function AcpChrome({
           canRestart={!!view.canRestartAgent}
           onRestarted={ctx.markRestartStarted}
           onRestartFailed={ctx.markRestartFailed}
+          readOnly={readOnly || !!view.serverReadOnly || feedOnly}
+          recoveryCurrent={status === "open" && !state.lagged && state.recoverySnapshotSeq !== null}
+          onAttach={scrollToBottom}
+          onRecoveryRestarted={ctx.manualReconnect}
+          onRetryOperation={() => {
+            if (!ctx.beginOperationRetry()) return;
+            setComposerCollapsed(false);
+          }}
         />
         {view.initialPromptError && (
           <div className={`${TRANSCRIPT_COLUMN} px-4 py-2`}>
@@ -622,7 +633,7 @@ function AcpChrome({
               })}
 
               {start.state === "failed" && start.error && <StartFailedLine error={start.error} />}
-              {session.card === "adapter" && state.incompatibleAgent && (
+              {session.card === "adapter" && !recovery && state.incompatibleAgent && (
                 <AdapterCard
                   detail={state.incompatibleAgent}
                   sessionId={sessionId}
@@ -633,7 +644,7 @@ function AcpChrome({
                   onLeaveWithFocus={focusAfterLeaving}
                 />
               )}
-              {session.card === "container-gone" && state.startupError && (
+              {session.card === "container-gone" && !recovery && state.startupError && (
                 <ContainerGoneCard
                   sessionId={sessionId}
                   message={state.startupError}
@@ -652,7 +663,7 @@ function AcpChrome({
                   onInView={setOfflineCardInView}
                 />
               )}
-              {session.card === "stopped" && (
+              {session.card === "stopped" && !recovery && (
                 <StoppedCard
                   start={start}
                   agent={agentName(state.agent ?? acpAgent)}
@@ -867,7 +878,7 @@ function ComposerDock({
           onDismiss={ctx.dismissPrimer}
         />
 
-        {canSubmit && !clearPaused && (
+        {canSubmit && !clearPaused && !ctx.operationRetryActive && (
           <CompactionReminderBanner
             state={state}
             onCompact={() => ctx.sendPrompt("/compact")}
@@ -898,6 +909,23 @@ function ComposerDock({
         />
       )}
 
+      {ctx.operationRetryActive && (
+        <div
+          data-testid="operation-retry-composition"
+          className="flex items-center justify-between gap-2 border-t border-surface-700 px-4 py-2 text-xs text-text-secondary"
+        >
+          <span>New input for this operation retry. Cancel discards this unsent draft.</span>
+          <button
+            type="button"
+            data-testid="operation-retry-cancel"
+            className="shrink-0 rounded border border-surface-600 px-2 py-1 text-text-primary hover:bg-surface-800"
+            onClick={ctx.cancelOperationRetry}
+          >
+            Cancel retry
+          </button>
+        </div>
+      )}
+
       <CollapsibleRegion id={`conversation-composer-${sessionId}`} collapsed={collapsible && collapsed}>
         <Composer
           active={view.active !== false}
@@ -922,7 +950,7 @@ function ComposerDock({
             agentName: agentName(signInAgent),
             sandboxed: !!view.isSandboxed,
             onOpenTerminal: view.onOpenTerminal,
-            canRestart: !!view.canRestartAgent,
+            canRestart: !!view.canRestartAgent && !state.recovery && !state.recoveryNotice,
             unansweredPromptId: unansweredPromptId(state),
           }}
           availableCommands={state.availableCommands}
@@ -937,7 +965,7 @@ function ComposerDock({
           stopTurn={ctx.stopTurn}
           canSubmit={canSubmit}
           turnActive={state.turnActive}
-          enqueuePrompt={ctx.sendPrompt}
+          enqueuePrompt={ctx.submitComposition}
           queueClearState={ctx.queueClearState}
           resumeAfterClear={ctx.resumeAfterClear}
           promptCapabilities={state.promptCapabilities}
@@ -945,6 +973,9 @@ function ComposerDock({
           composerFieldRef={ctx.composerFieldRef}
           setPendingAttachments={ctx.setPendingAttachments}
           clearSentAttachments={ctx.clearSentAttachments}
+          operationRetryActive={ctx.operationRetryActive}
+          compositionControlRef={ctx.compositionControlRef}
+          attachmentReadGenerationRef={ctx.attachmentReadGenerationRef}
           primerPrefill={primerPrefill}
           queuedPrompts={state.queuedPrompts}
           editQueuedPrompt={ctx.editQueuedPrompt}

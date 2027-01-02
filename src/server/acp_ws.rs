@@ -1075,6 +1075,7 @@ struct ConnectionFolds<'a> {
 struct ColdFieldCache {
     hashes: std::collections::HashMap<&'static str, u64>,
     native: Option<crate::acp::state::NativeAvailabilityProjection>,
+    recovery: Option<Option<crate::session::SessionRecovery>>,
     establishment_revision: Option<crate::acp::establishment::EstablishmentRevision>,
     rate_limit_park: Option<&'static str>,
     original_decision_nonces: Vec<crate::acp::approvals::Nonce>,
@@ -1176,11 +1177,28 @@ async fn send_native_state(
             return false;
         }
     };
+    let recovery = match current_recovery_projection(
+        owner,
+        session_id,
+        reduced,
+        &original,
+        native,
+        !owner.read_only && !owner.cityhall_mode,
+    )
+    .await
+    {
+        Ok(recovery) => recovery,
+        Err(error) => {
+            warn!(target: "acp.ws", %error, "read recovery projection");
+            return false;
+        }
+    };
     if only_if_changed
         && cold.native == Some(native)
         && cold.establishment_revision == establishment_revision
         && cold.rate_limit_park == park
         && cold.original_decision_nonces == original.nonces
+        && cold.recovery.as_ref() == Some(&recovery)
     {
         return true;
     }
@@ -1195,9 +1213,38 @@ async fn send_native_state(
             establishment_revision,
             rate_limit_park: park,
             original: &original,
+            recovery,
         },
     )
     .await
+}
+
+async fn current_recovery_projection(
+    owner: &AppState,
+    session_id: &str,
+    reduced: &AcpState,
+    original: &crate::acp::control_cache::OriginalDecisions,
+    native: crate::acp::state::NativeAvailabilityProjection,
+    mutations: bool,
+) -> anyhow::Result<Option<crate::session::SessionRecovery>> {
+    let row = owner
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|row| row.id == session_id)
+        .cloned();
+    match row {
+        Some(row) => {
+            let mut history = reduced.clone();
+            history.turn_active |= !original.nonces.is_empty();
+            owner
+                .session_service
+                .recovery_projection(&row, Some(history), native, mutations)
+                .await
+        }
+        None => Ok(None),
+    }
 }
 
 fn projected_rate_limit_park(
@@ -1222,6 +1269,7 @@ struct LiveControlProjection<'a> {
     establishment_revision: Option<crate::acp::establishment::EstablishmentRevision>,
     rate_limit_park: Option<&'static str>,
     original: &'a crate::acp::control_cache::OriginalDecisions,
+    recovery: Option<crate::session::SessionRecovery>,
 }
 
 async fn send_projected_reduced_state(
@@ -1252,6 +1300,7 @@ fn reduced_state_payload(
         establishment_revision,
         rate_limit_park,
         original,
+        recovery,
     } = projection;
     let mut state = match serde_json::to_value(reduced) {
         Ok(v) => v,
@@ -1271,6 +1320,7 @@ fn reduced_state_payload(
     state["prepared_retry"] = serde_json::json!(native.prepared_retry);
     state["retry_same"] = serde_json::json!(native.retry_same);
     state["rate_limit_park"] = serde_json::json!(rate_limit_park);
+    state["recovery"] = serde_json::json!(recovery);
     let channel_loss = native
         .unavailable
         .is_some_and(|unavailable| unavailable.source.is_channel_loss());
@@ -1317,6 +1367,7 @@ fn reduced_state_payload(
     cold.native = Some(native);
     cold.establishment_revision = establishment_revision;
     cold.rate_limit_park = rate_limit_park;
+    cold.recovery = Some(recovery);
     let seq = seq.max(cold.snapshot_seq).max(reduced.last_seq);
     cold.snapshot_seq = seq;
     let unchanged = cold.strip_unchanged(&mut state);
@@ -2299,6 +2350,7 @@ mod tests {
                                     establishment_revision,
                                     rate_limit_park: None,
                                     original: &original,
+                                    recovery: None,
                                 },
                             )
                             .await
@@ -2469,13 +2521,11 @@ mod tests {
                     .await;
                     let state = live.state.clone();
                     let id = live.id().to_owned();
-                    let setup_submission = tokio::time::timeout(
-                        Duration::from_secs(10),
-                        state.session_service.prompt_submission(&id),
-                    )
-                    .await
-                    .expect("actual creation releases prompt admission before lock contention");
-                    drop(setup_submission);
+                    // Launch finalization publishes after releasing prompt admission.
+                    // Join that work so only observation can hold the guards under test.
+                    tokio::time::timeout(Duration::from_secs(10), state.runtime.work.drain())
+                        .await
+                        .expect("launch publication completes before lock contention");
                     let row = state
                         .instances
                         .read()
@@ -5133,6 +5183,7 @@ mod tests {
                 establishment_revision: None,
                 rate_limit_park: Some("none"),
                 original: &Default::default(),
+                recovery: None,
             },
         )
         .unwrap()
@@ -6526,6 +6577,7 @@ mod tests {
                     establishment_revision: None,
                     rate_limit_park: None,
                     original: &original,
+                    recovery: None,
                 },
             )
             .unwrap()

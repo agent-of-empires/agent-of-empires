@@ -42,6 +42,21 @@ pub trait BroadcastSink: Send + Sync + 'static {
         ))
     }
 
+    /// Keep a summary on the history whose producer order it acquired.
+    fn queue_summary_in_life(
+        &self,
+        session_id: &str,
+        counter: Arc<super::SeqCounter>,
+        event: Event,
+    ) -> Persisted {
+        Persisted(Receipt::Ready(counter.allocate_if_live().map(|seq| {
+            (
+                seq,
+                self.publish_persisted(session_id, seq, &AcpEventData::from_host(event)),
+            )
+        })))
+    }
+
     /// Store the prompt and its attachments in the same publication order.
     fn queue_prompt(
         &self,
@@ -119,6 +134,25 @@ pub trait BroadcastSink: Send + Sync + 'static {
             seq,
             self.publish_persisted(session_id, seq, &AcpEventData::from_host(event)),
         ))))
+    }
+    /// A Retry failure is history. The caller holding the exact row and
+    /// receipt commits the status and start-error cache, not the listener.
+    fn queue_retry_startup(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: Event,
+        counter: Arc<super::SeqCounter>,
+        claim: crate::acp::startup_claim::StartupErrorClaim,
+    ) -> Persisted {
+        let stored = claim.id == session_id
+            && claim.delivery_owner().is_some_and(|_owner| {
+                !counter.retired.load(std::sync::atomic::Ordering::Acquire)
+                    && counter.last.load(std::sync::atomic::Ordering::Acquire) == seq
+            });
+        let stored =
+            stored && self.publish_persisted(session_id, seq, &AcpEventData::from_history(event));
+        Persisted(Receipt::Ready(Some((seq, stored))))
     }
     /// Erase durable session projections without resetting the publication counter.
     fn clear_session_events(
@@ -351,6 +385,12 @@ struct ClearJournal {
 
 enum Job {
     Publish(Box<Publication>),
+    Summary {
+        session_id: String,
+        counter: Arc<super::SeqCounter>,
+        data: Box<AcpEventData>,
+        done: std::sync::mpsc::SyncSender<Option<(u64, bool)>>,
+    },
     Worker(WorkerPublication),
     Clear(ClearJournal),
     Flush(std::sync::mpsc::SyncSender<()>),
@@ -365,6 +405,7 @@ enum Job {
         seq: u64,
         event: Box<AcpEventData>,
         counter: Arc<super::SeqCounter>,
+        claim: Option<crate::acp::startup_claim::StartupErrorClaim>,
         done: std::sync::mpsc::SyncSender<Option<(u64, bool)>>,
     },
     #[cfg(any(test, debug_assertions))]
@@ -392,6 +433,7 @@ impl ChannelSink {
                     // The job moves into the guarded call, so keep what names its gap.
                     let publication = match &job {
                         Job::Publish(p) => Some(p.session_id.clone()),
+                        Job::Summary { session_id, .. } => Some(session_id.clone()),
                         _ => None,
                     };
                     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.run(job)))
@@ -700,6 +742,22 @@ impl BroadcastSink for ChannelSink {
         blocking_io(|| wait.recv()).unwrap_or_else(|_| Err(anyhow::anyhow!("event writer stopped")))
     }
 
+    fn queue_summary_in_life(
+        &self,
+        session_id: &str,
+        counter: Arc<super::SeqCounter>,
+        event: Event,
+    ) -> Persisted {
+        let (done, wait) = std::sync::mpsc::sync_channel(1);
+        self.submit(Job::Summary {
+            session_id: session_id.to_owned(),
+            counter,
+            data: Box::new(AcpEventData::from_host(event)),
+            done,
+        });
+        Persisted(Receipt::Pending(wait))
+    }
+
     fn queue_persisted_in_life(
         &self,
         session_id: &str,
@@ -713,10 +771,32 @@ impl BroadcastSink for ChannelSink {
             seq,
             event: Box::new(AcpEventData::from_host(event)),
             counter,
+            claim: None,
             done,
         });
         Persisted(Receipt::Pending(wait))
     }
+
+    fn queue_retry_startup(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: Event,
+        counter: Arc<super::SeqCounter>,
+        claim: crate::acp::startup_claim::StartupErrorClaim,
+    ) -> Persisted {
+        let (done, wait) = std::sync::mpsc::sync_channel(1);
+        self.submit(Job::Startup {
+            session_id: session_id.to_owned(),
+            seq,
+            event: Box::new(AcpEventData::from_history(event)),
+            counter,
+            claim: Some(claim),
+            done,
+        });
+        Persisted(Receipt::Pending(wait))
+    }
+
     fn clear_session_events(
         &self,
         session_id: &str,
@@ -952,6 +1032,32 @@ impl Persister {
                 });
                 _ = persisted.send(outcome);
             }
+            Job::Summary {
+                session_id,
+                counter,
+                data,
+                done,
+            } => {
+                // Allocate in writer order. Release the sequence lock before
+                // fencing the store against an inline purge or journal clear.
+                let outcome = counter.allocate_if_live().and_then(|seq| {
+                    let retired = lock_retired(&self.retired_lives);
+                    if counter.retired.load(std::sync::atomic::Ordering::Acquire)
+                        || retired
+                            .get(&session_id)
+                            .is_some_and(|&last| counter.life <= last)
+                    {
+                        return None;
+                    }
+                    let result = self.publish_tagged(&session_id, seq, &data, None, None, None);
+                    drop(retired);
+                    if result.1 && result.0 < seq {
+                        counter.rollback(seq);
+                    }
+                    Some(result)
+                });
+                _ = done.send(outcome);
+            }
             Job::Worker(publication) => publication.run(),
             Job::Clear(clear) => {
                 let ClearJournal {
@@ -999,6 +1105,7 @@ impl Persister {
                 seq,
                 event,
                 counter,
+                claim,
                 done,
             } => {
                 let retired = lock_retired(&self.retired_lives);
@@ -1015,8 +1122,27 @@ impl Persister {
                     crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
                         "{session_id}#accepted"
                     ));
-                    self.publish_tagged(&session_id, seq, &event, None, None, None)
-                        .1
+                    let publish = || {
+                        self.publish_tagged(&session_id, seq, &event, None, None, None)
+                            .1
+                    };
+                    if let Some(claim) = claim {
+                        // Only the original attempt may record a queued failure.
+                        // Recheck the atomics here; locking counter.next in the
+                        // writer would deadlock a submitter on a full queue.
+                        // Linearize the decision to record history here. The owner
+                        // lock must be gone before the store or control cache:
+                        // a frontier reader acquires these locks the other way.
+                        let current = claim.id == session_id
+                            && claim.delivery_owner().is_some_and(|_owner| {
+                                !counter.retired.load(std::sync::atomic::Ordering::Acquire)
+                                    && counter.last.load(std::sync::atomic::Ordering::Acquire)
+                                        == seq
+                            });
+                        current && publish()
+                    } else {
+                        publish()
+                    }
                 };
                 drop(retired);
                 _ = done.send(Some((seq, stored)));
