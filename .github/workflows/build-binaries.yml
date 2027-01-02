@@ -297,6 +297,44 @@ jobs:
           rm -rf "$RUNNER_TEMP/release-home"
           find "$GITHUB_WORKSPACE" -mindepth 1 -delete
 
+  upgrade:
+    name: Install and upgrade packaged binary
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      # Use the gate's installer and harness even when rebuilding an old tag.
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .workflow-tools
+          sparse-checkout: |
+            .github/scripts
+            scripts/install.sh
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: aoe-linux-amd64
+          path: dist
+      - name: Install smoke dependencies
+        run: sudo apt-get update && sudo apt-get install -y tmux
+      - name: Check install and upgrade paths
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          VERSION="${VERSION:-$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "([^"]*)"/\1/')}"
+          channel=stable
+          case "$VERSION" in *-nightly.*) channel=nightly ;; esac
+          python3 .workflow-tools/.github/scripts/smoke-upgrade.py \
+            --installer .workflow-tools/scripts/install.sh \
+            --tarball dist/aoe-linux-amd64.tar.gz --version "$VERSION" --channel "$channel"
+
   # No other job runs the minified page in a browser: tests.yml builds it
   # unminified, for coverage. Playwright cannot run in the manylinux container.
   dashboard:

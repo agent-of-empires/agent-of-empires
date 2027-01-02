@@ -42,6 +42,7 @@
               root = ./.;
               fileset = pkgs.lib.fileset.unions [
                 (craneLib.fileset.commonCargoSources ./.)
+                ./.github/workflows/build-binaries.yml
                 ./acp-worker/adapters
                 ./acp-worker/test-shim/shim.mjs
                 ./assets

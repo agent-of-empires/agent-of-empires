@@ -56,6 +56,12 @@ jobs:
           set -euo pipefail
           python3 scripts/check-no-nul-in-source.py --self-test
           python3 scripts/check-no-nul-in-source.py
+      - name: Check installer shell syntax and quoting
+        run: |
+          bash -n scripts/install.sh
+          command -v shellcheck >/dev/null 2>&1 ||
+            { sudo apt-get update && sudo apt-get install -y shellcheck; }
+          shellcheck scripts/install.sh
       # Self-tests for scripts other workflows rely on.
       - run: node --test .github/scripts/cancel-obsolete-queue-runs.test.cjs .github/scripts/macos-gate.test.cjs .github/scripts/macos-runner.test.cjs .github/scripts/macos-turn.test.cjs .github/scripts/change-gate.test.cjs .github/scripts/self-merge-guard.test.cjs .github/scripts/removed-tests.test.cjs
       - run: scripts/verify-shared-target.sh --self-test

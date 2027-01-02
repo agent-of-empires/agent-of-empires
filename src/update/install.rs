@@ -889,6 +889,48 @@ mod tests {
     }
 
     #[test]
+    fn release_matrix_names_match_update_platforms() {
+        let workflow: serde_json::Value = serde_saphyr::from_str_with_options(
+            include_str!("../../.github/workflows/build-binaries.yml"),
+            crate::yaml::options(),
+        )
+        .expect("build-binaries.yml must be valid YAML");
+        let rows = workflow["jobs"]["build"]["strategy"]["matrix"]["include"]
+            .as_array()
+            .expect("release build matrix must have include entries");
+        let mut published = std::collections::BTreeSet::new();
+        for row in rows {
+            let target = row["target"]
+                .as_str()
+                .expect("matrix row must have a target");
+            let name = row["name"].as_str().expect("matrix row must have a name");
+            let mut parts = target.split('-');
+            let arch = parts.next().unwrap();
+            let target_os = parts.nth(1).expect("target must include an OS");
+            let os = match target_os {
+                "darwin" => "macos",
+                other => other,
+            };
+            let platform = platform_string_for(os, arch)
+                .unwrap_or_else(|error| panic!("unsupported release target {target}: {error}"));
+            assert_eq!(name, format!("aoe-{platform}"), "release target {target}");
+            assert!(
+                published.insert(name.to_owned()),
+                "duplicate release asset {name}"
+            );
+        }
+        let supported = ["linux", "macos"]
+            .into_iter()
+            .flat_map(|os| ["x86_64", "aarch64"].map(move |arch| (os, arch)))
+            .map(|(os, arch)| format!("aoe-{}", platform_string_for(os, arch).unwrap()))
+            .collect();
+        assert_eq!(
+            published, supported,
+            "release matrix must cover supported platforms"
+        );
+    }
+
+    #[test]
     fn classify_path_prefix_maps_install_locations() {
         let home = home();
         let nix = |_: &Path| InstallMethod::Nix;
