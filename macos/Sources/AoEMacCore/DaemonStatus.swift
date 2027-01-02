@@ -15,6 +15,8 @@ public struct DaemonURL: Equatable, Sendable {
 public struct DaemonStatus: Equatable, Sendable {
     public var running: Bool
     public var pid: Int?
+    /// Opaque token for one process incarnation of the Daemon; a PID alone can be reused.
+    public var identity: String?
     public var mode: String?
     public var urls: [DaemonURL]
     public var logPath: String?
@@ -25,6 +27,7 @@ public struct DaemonStatus: Equatable, Sendable {
     public init(
         running: Bool,
         pid: Int? = nil,
+        identity: String? = nil,
         mode: String? = nil,
         urls: [DaemonURL] = [],
         logPath: String? = nil,
@@ -33,6 +36,7 @@ public struct DaemonStatus: Equatable, Sendable {
     ) {
         self.running = running
         self.pid = pid
+        self.identity = identity
         self.mode = mode
         self.urls = urls
         self.logPath = logPath
@@ -79,6 +83,8 @@ public enum DaemonStatusParser {
                 status.known = true
             } else if isNotRunning(line) {
                 status = .stopped
+            } else if let value = value(after: "Identity:", in: line), !value.isEmpty {
+                status.identity = value
             } else if let value = value(after: "Mode:", in: line), !value.isEmpty {
                 status.mode = value
             } else if let value = value(after: "URL:", in: line), !value.isEmpty {

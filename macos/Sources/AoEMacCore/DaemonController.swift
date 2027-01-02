@@ -257,6 +257,7 @@ public enum DaemonControllerError: Error, LocalizedError {
     case restartFailed(detail: String)
     case daemonChanged
     case statusUnavailable(detail: String)
+    case launchedButStatusUnavailable(detail: String, pid: Int, identity: String?)
     case cliTooOld
     case commandFailed(program: String, detail: String)
 
@@ -280,6 +281,8 @@ public enum DaemonControllerError: Error, LocalizedError {
             return detail.isEmpty
                 ? "Could not read whether the Daemon is running."
                 : "Could not read whether the Daemon is running. \(detail)"
+        case .launchedButStatusUnavailable:
+            return "The Daemon started, but its status could not be read. The app will check again shortly."
         case .cliTooOld:
             return "This aoe program is older than the app and cannot start or restart a Daemon for it. Update aoe, or start the Daemon with `aoe serve`."
         case .commandFailed(let program, let detail):
@@ -312,6 +315,7 @@ public enum DaemonLaunch {
 private struct LaunchReport: Decodable {
     let outcome: String
     let pid: Int?
+    let identity: String?
 }
 
 /// The result of starting or attaching: whether this call started the Daemon.
@@ -319,11 +323,18 @@ public struct DaemonStart: Equatable, Sendable {
     public let status: DaemonStatus
     public let ownedByApp: Bool
     public let launchedPid: Int?
+    public let launchedIdentity: String?
 
-    public init(status: DaemonStatus, ownedByApp: Bool, launchedPid: Int? = nil) {
+    public init(
+        status: DaemonStatus,
+        ownedByApp: Bool,
+        launchedPid: Int? = nil,
+        launchedIdentity: String? = nil
+    ) {
         self.status = status
         self.ownedByApp = ownedByApp
         self.launchedPid = launchedPid
+        self.launchedIdentity = launchedIdentity
     }
 }
 
@@ -409,34 +420,63 @@ public final class DaemonController: @unchecked Sendable {
         guard result.exitCode == 0 else {
             throw DaemonControllerError.startFailed(detail: Self.detail(result))
         }
-        let started = try status()
-        guard started.running else {
-            throw DaemonControllerError.startFailed(detail: Self.detail(result))
-        }
-        guard
-            let data = try? Data(contentsOf: reportURL),
-            let report = try? JSONDecoder().decode(LaunchReport.self, from: data)
-        else {
+        guard let report = Self.readReport(at: reportURL) else {
             throw DaemonControllerError.startFailed(
                 detail: "The aoe command did not report whether it started the Daemon."
             )
         }
         switch report.outcome {
         case "started":
-            let pid = report.pid ?? started.pid
-            guard let pid, started.pid == nil || started.pid == pid else {
+            guard let pid = report.pid, let identity = report.identity, !identity.isEmpty else {
+                throw DaemonControllerError.startFailed(
+                    detail: "The aoe command did not report which Daemon it started."
+                )
+            }
+            let started: DaemonStatus
+            do {
+                started = try status()
+            } catch {
+                throw DaemonControllerError.launchedButStatusUnavailable(
+                    detail: error.localizedDescription,
+                    pid: pid,
+                    identity: identity
+                )
+            }
+            guard started.running else {
+                throw DaemonControllerError.startFailed(detail: Self.detail(result))
+            }
+            guard started.pid == pid, started.identity == identity else {
                 throw DaemonControllerError.startFailed(
                     detail: "The running Daemon does not match the reported launch."
                 )
             }
-            return DaemonStart(status: started, ownedByApp: true, launchedPid: pid)
+            return DaemonStart(
+                status: started,
+                ownedByApp: true,
+                launchedPid: pid,
+                launchedIdentity: identity
+            )
         case "attached":
+            let started = try status()
+            guard started.running else {
+                throw DaemonControllerError.startFailed(detail: Self.detail(result))
+            }
             return DaemonStart(status: started, ownedByApp: false, launchedPid: nil)
         default:
             throw DaemonControllerError.startFailed(
                 detail: "The aoe command reported an unknown launch outcome."
             )
         }
+    }
+
+    private static func readReport(at url: URL) -> LaunchReport? {
+        guard
+            let data = try? Data(contentsOf: url),
+            let report = try? JSONDecoder().decode(LaunchReport.self, from: data)
+        else {
+            return nil
+        }
+        return report
     }
 
     /// True when every live session in every profile reports a quiet runtime
@@ -449,7 +489,7 @@ public final class DaemonController: @unchecked Sendable {
 
     /// Stops the local Daemon. With `expectedPid`, refuses when the running
     /// Daemon is a different process than the one the app started.
-    public func stop(expectedPid: Int? = nil) throws {
+    public func stop(expectedPid: Int? = nil, expectedIdentity: String? = nil) throws {
         try startLock.withLock {
             let current = try status()
             guard current.running else { return }
@@ -467,6 +507,9 @@ public final class DaemonController: @unchecked Sendable {
             var arguments = ["serve", "--stop"]
             if let expectedPid {
                 arguments.append(contentsOf: ["--expected-pid", String(expectedPid)])
+            }
+            if let expectedIdentity {
+                arguments.append(contentsOf: ["--expected-instance", expectedIdentity])
             }
             let result = try run(arguments, stdin: nil)
             guard result.exitCode == 0 else {
@@ -488,7 +531,8 @@ public final class DaemonController: @unchecked Sendable {
               let data = result.stdout.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               object["launch_report"] as? Bool == true,
-              object["expected_pid"] as? Bool == true
+              object["expected_pid"] as? Bool == true,
+              object["daemon_identity"] as? Bool == true
         else {
             return false
         }
@@ -520,15 +564,24 @@ public final class DaemonController: @unchecked Sendable {
     /// Restarts a running Daemon with its recorded launch options, or starts
     /// one when none is running. With `expectedPid`, refuses a different
     /// running Daemon. An attachment reports `ownedByApp: false`.
-    public func restart(tailnet: Bool, expectedPid: Int? = nil) throws -> DaemonStart {
-        try restart(tailnetProbe: { tailnet }, expectedPid: expectedPid)
+    public func restart(
+        tailnet: Bool,
+        expectedPid: Int? = nil,
+        expectedIdentity: String? = nil
+    ) throws -> DaemonStart {
+        try restart(
+            tailnetProbe: { tailnet },
+            expectedPid: expectedPid,
+            expectedIdentity: expectedIdentity
+        )
     }
 
     /// Like `restart(tailnet:expectedPid:)`, but the tailnet probe runs only
     /// when no Daemon is running and this call must launch one.
     public func restart(
         tailnetProbe: @escaping @Sendable () -> Bool,
-        expectedPid: Int? = nil
+        expectedPid: Int? = nil,
+        expectedIdentity: String? = nil
     ) throws -> DaemonStart {
         let current = try status()
         guard current.running else {
@@ -540,6 +593,9 @@ public final class DaemonController: @unchecked Sendable {
         if current.pid != expectedPid {
             throw DaemonControllerError.daemonChanged
         }
+        if let expectedIdentity, current.identity != expectedIdentity {
+            throw DaemonControllerError.daemonChanged
+        }
         guard supportsLifecycleControl() else {
             throw DaemonControllerError.cliTooOld
         }
@@ -547,10 +603,13 @@ public final class DaemonController: @unchecked Sendable {
             .appendingPathComponent("aoe-restart-\(UUID().uuidString).json")
         try? FileManager.default.removeItem(at: reportURL)
         defer { try? FileManager.default.removeItem(at: reportURL) }
-        let arguments = [
+        var arguments = [
             "serve", "--restart", "--expected-pid", String(expectedPid),
             "--launch-report", reportURL.path,
         ]
+        if let expectedIdentity {
+            arguments.append(contentsOf: ["--expected-instance", expectedIdentity])
+        }
         let result = try run(arguments, stdin: nil)
         guard result.exitCode == 0 else {
             let detail = Self.detail(result)
@@ -559,24 +618,39 @@ public final class DaemonController: @unchecked Sendable {
             }
             throw DaemonControllerError.restartFailed(detail: detail)
         }
-        let restarted = try status()
-        guard restarted.running else {
-            throw DaemonControllerError.restartFailed(detail: Self.detail(result))
-        }
         guard
-            let data = try? Data(contentsOf: reportURL),
-            let report = try? JSONDecoder().decode(LaunchReport.self, from: data),
+            let report = Self.readReport(at: reportURL),
             report.outcome == "started",
-            let launchedPid = report.pid
+            let launchedPid = report.pid,
+            let launchedIdentity = report.identity,
+            !launchedIdentity.isEmpty
         else {
             throw DaemonControllerError.restartFailed(
                 detail: "The aoe command did not report which Daemon it restarted."
             )
         }
-        guard restarted.pid == launchedPid else {
+        let restarted: DaemonStatus
+        do {
+            restarted = try status()
+        } catch {
+            throw DaemonControllerError.launchedButStatusUnavailable(
+                detail: error.localizedDescription,
+                pid: launchedPid,
+                identity: launchedIdentity
+            )
+        }
+        guard restarted.running else {
+            throw DaemonControllerError.restartFailed(detail: Self.detail(result))
+        }
+        guard restarted.pid == launchedPid, restarted.identity == launchedIdentity else {
             throw DaemonControllerError.daemonChanged
         }
-        return DaemonStart(status: restarted, ownedByApp: true, launchedPid: launchedPid)
+        return DaemonStart(
+            status: restarted,
+            ownedByApp: true,
+            launchedPid: launchedPid,
+            launchedIdentity: launchedIdentity
+        )
     }
 
     private func run(_ arguments: [String], stdin: String?) throws -> CommandResult {

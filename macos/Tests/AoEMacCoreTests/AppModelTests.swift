@@ -52,7 +52,7 @@ final class AppModelTests: XCTestCase {
                 return CommandResult(stdout: "", stderr: "Daemon: not running\n", exitCode: 1)
             }
             return CommandResult(
-                stdout: "Daemon: running (PID 77)\nMode:   local\nURL:    http://127.0.0.1:8080\n",
+                stdout: "Daemon: running (PID 77)\nIdentity: identity-77\nMode:   local\nURL:    http://127.0.0.1:8080\n",
                 stderr: "",
                 exitCode: 0
             )
@@ -249,6 +249,205 @@ final class AppModelTests: XCTestCase {
             if case .claimed = model.pairing { return true }
             return false
         }
+    }
+
+    private func statusHandler(
+        runner: FakeRunner,
+        statusCalls: LockedCounter,
+        first: CommandResult,
+        later: CommandResult
+    ) {
+        runner.handler = { invocation in
+            switch invocation.arguments {
+            case ["serve", "--status"]:
+                return statusCalls.next() == 1 ? first : later
+            case ["--version"]:
+                return CommandResult(stdout: "aoe 1.32.0\n", stderr: "", exitCode: 0)
+            case ["list", "--json", "--all", "--state=live"]:
+                return CommandResult(stdout: "[]", stderr: "", exitCode: 0)
+            default:
+                return CommandResult(stdout: "", stderr: "", exitCode: 0)
+            }
+        }
+    }
+
+    func testMarkerSaveFailureKeepsVerifiedOwnershipInMemory() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aoe-marker-fail-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let blocker = root.appendingPathComponent("not-a-directory")
+        try Data("x".utf8).write(to: blocker)
+        let markerURL = blocker.appendingPathComponent("daemon.json")
+
+        let runner = FakeRunner()
+        let statusCalls = LockedCounter()
+        statusHandler(
+            runner: runner,
+            statusCalls: statusCalls,
+            first: CommandResult(stdout: "", stderr: "Daemon: not running", exitCode: 1),
+            later: CommandResult(
+                stdout: "Daemon: running (PID 77)\nIdentity: identity-77\nMode: local\n",
+                stderr: "",
+                exitCode: 0
+            )
+        )
+        let model = AppModel(
+            controller: pairingController(runner),
+            loginItem: FailingLoginItem(),
+            markerURL: markerURL
+        )
+        model.startDaemon()
+        await waitUntil { !model.busy && model.daemonOwnedByApp && model.ownershipNotice != nil }
+        XCTAssertNil(model.message)
+        model.refresh()
+        await waitUntil { !model.busy && model.status.pid == 77 }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertTrue(model.daemonOwnedByApp)
+        XCTAssertNotNil(model.ownershipNotice)
+    }
+
+    func testPendingLaunchRecoversOwnershipOnlyWhenStatusIdentityMatches() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aoe-pending-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let markerURL = root.appendingPathComponent("daemon.json")
+        let runner = FakeRunner()
+        let statusCalls = LockedCounter()
+        let running = CommandResult(
+            stdout: "Daemon: running (PID 77)\nIdentity: identity-77\nMode: local\n",
+            stderr: "",
+            exitCode: 0
+        )
+        runner.handler = { invocation in
+            switch invocation.arguments {
+            case ["serve", "--status"]:
+                switch statusCalls.next() {
+                case 1:
+                    return CommandResult(stdout: "", stderr: "Daemon: not running", exitCode: 1)
+                case 2:
+                    return CommandResult(stdout: "", stderr: "Daemon unavailable", exitCode: 1)
+                default:
+                    return running
+                }
+            case ["--version"]:
+                return CommandResult(stdout: "aoe 1.32.0\n", stderr: "", exitCode: 0)
+            default:
+                return CommandResult(stdout: "", stderr: "", exitCode: 0)
+            }
+        }
+        let model = AppModel(
+            controller: pairingController(runner),
+            loginItem: FailingLoginItem(),
+            markerURL: markerURL
+        )
+        model.startDaemon()
+        await waitUntil { !model.busy && model.message != nil }
+        XCTAssertFalse(model.daemonOwnedByApp)
+        XCTAssertNil(DaemonMarker.load(from: markerURL))
+        model.refresh()
+        await waitUntil { model.daemonOwnedByApp }
+        XCTAssertEqual(DaemonMarker.load(from: markerURL)?.identity, "identity-77")
+        XCTAssertNil(model.message)
+    }
+
+    func testRecycledPidDoesNotGrantOwnership() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aoe-recycled-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let markerURL = root.appendingPathComponent("daemon.json")
+        try DaemonMarker.save(
+            OwnedDaemon(pid: 77, version: "1.32.0", identity: "old-incarnation", build: "old"),
+            to: markerURL
+        )
+        let runner = FakeRunner()
+        let statusCalls = LockedCounter()
+        statusHandler(
+            runner: runner,
+            statusCalls: statusCalls,
+            first: CommandResult(
+                stdout: "Daemon: running (PID 77)\nIdentity: new-incarnation\nMode: local\n",
+                stderr: "",
+                exitCode: 0
+            ),
+            later: CommandResult(
+                stdout: "Daemon: running (PID 77)\nIdentity: new-incarnation\nMode: local\n",
+                stderr: "",
+                exitCode: 0
+            )
+        )
+        let model = AppModel(
+            controller: pairingController(runner),
+            loginItem: FailingLoginItem(),
+            markerURL: markerURL
+        )
+        model.refresh()
+        await waitUntil { model.status.pid == 77 }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertFalse(model.daemonOwnedByApp)
+        XCTAssertFalse(model.upgradePending)
+    }
+
+    func testChangedBuildWaitsForIdleThenRestartsOwnedDaemon() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aoe-upgrade-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let binary = root.appendingPathComponent("aoe")
+        try Data("new build".utf8).write(to: binary)
+        let build = try XCTUnwrap(BinaryInstaller.fingerprint(of: binary))
+        let markerURL = root.appendingPathComponent("daemon.json")
+        try DaemonMarker.save(
+            OwnedDaemon(pid: 77, version: "1.32.0", identity: "identity-77", build: "old-build"),
+            to: markerURL
+        )
+        let running = CommandResult(
+            stdout: "Daemon: running (PID 77)\nIdentity: identity-77\nMode: local\n",
+            stderr: "",
+            exitCode: 0
+        )
+        let runner = FakeRunner()
+        let listCalls = LockedCounter()
+        runner.handler = { invocation in
+            switch invocation.arguments {
+            case ["serve", "--status"]:
+                return running
+            case ["--version"]:
+                return CommandResult(stdout: "aoe 1.32.0\n", stderr: "", exitCode: 0)
+            case ["list", "--json", "--all", "--state=live"]:
+                let status = listCalls.next() == 1 ? "running" : "idle"
+                return CommandResult(
+                    stdout: "[{\"title\":\"one\",\"state\":\"live\",\"status\":\"\(status)\"}]",
+                    stderr: "",
+                    exitCode: 0
+                )
+            default:
+                return CommandResult(stdout: "", stderr: "", exitCode: 0)
+            }
+        }
+        let controller = DaemonController(
+            binary: binary,
+            vault: PassphraseVault(store: InMemorySecretStore()),
+            runner: runner
+        )
+        let model = AppModel(
+            controller: controller,
+            loginItem: FailingLoginItem(),
+            markerURL: markerURL
+        )
+        model.refresh()
+        await waitUntil { model.daemonOwnedByApp && model.upgradePending && !model.busy }
+        XCTAssertFalse(runner.invocations.contains { $0.arguments.contains("--restart") })
+        model.refresh()
+        await waitUntil { !model.upgradePending && !model.busy && model.status.running }
+        XCTAssertTrue(runner.invocations.contains {
+            $0.arguments.contains("--restart")
+                && $0.arguments.contains("--expected-instance")
+                && $0.arguments.contains("--expected-pid")
+        })
+        XCTAssertEqual(DaemonMarker.load(from: markerURL)?.build, build)
     }
 
     private func waitUntil(_ predicate: @escaping @MainActor () -> Bool) async {

@@ -168,6 +168,16 @@ struct ContentView: View {
                     .foregroundStyle(.orange)
                     .textSelection(.enabled)
             }
+            if let installNotice = model.installNotice {
+                Text(installNotice)
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
+            }
+            if let ownershipNotice = model.ownershipNotice {
+                Text(ownershipNotice)
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
+            }
         }
     }
 

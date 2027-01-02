@@ -33,8 +33,13 @@ final class BinaryUpgradeTests: XCTestCase {
             .appendingPathComponent("aoe-marker-test-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let url = root.appendingPathComponent("daemon.json")
-        let marker = OwnedDaemon(pid: 4242, version: "1.32.0")
-        DaemonMarker.save(marker, to: url)
+        let marker = OwnedDaemon(
+            pid: 4242,
+            version: "1.32.0",
+            identity: "identity-4242",
+            build: "build-1"
+        )
+        try DaemonMarker.save(marker, to: url)
         XCTAssertEqual(DaemonMarker.load(from: url), marker)
         DaemonMarker.clear(at: url)
         XCTAssertNil(DaemonMarker.load(from: url))
@@ -62,7 +67,7 @@ final class BinaryUpgradeTests: XCTestCase {
     func testStartOrAttachReportsOwnershipAndIdleUsesTheSessionList() throws {
         let binary = URL(fileURLWithPath: "/Applications/AoE.app/Contents/Resources/bin/aoe")
         let running = CommandResult(
-            stdout: "Daemon: running (PID 77)\nMode:   local\nURL:    http://127.0.0.1:8080\n",
+            stdout: "Daemon: running (PID 77)\nIdentity: identity-77\nMode:   local\nURL:    http://127.0.0.1:8080\n",
             stderr: "",
             exitCode: 0
         )
@@ -125,7 +130,7 @@ final class BinaryUpgradeTests: XCTestCase {
     func testAnOlderCliAttachesButRefusesAnOwnedStartOrRestart() throws {
         let binary = URL(fileURLWithPath: "/usr/local/bin/aoe")
         let running = CommandResult(
-            stdout: "Daemon: running (PID 77)\nMode:   local\nURL:    http://127.0.0.1:8080\n",
+            stdout: "Daemon: running (PID 77)\nIdentity: identity-77\nMode:   local\nURL:    http://127.0.0.1:8080\n",
             stderr: "",
             exitCode: 0
         )

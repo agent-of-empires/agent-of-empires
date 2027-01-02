@@ -265,6 +265,8 @@ pub struct ServeArgs {
     /// Internal: refuse `--stop` or `--restart` for a Daemon with another PID.
     #[arg(long = "expected-pid", value_name = "PID", hide = true)]
     pub expected_pid: Option<u32>,
+    #[arg(long = "expected-instance", value_name = "TOKEN", hide = true)]
+    pub expected_instance: Option<String>,
 
     /// Internal: print the lifecycle control flags this build supports as JSON and exit.
     #[arg(long, hide = true)]
@@ -339,7 +341,7 @@ impl ServeArgs {
     }
 
     fn is_control(&self) -> bool {
-        self.stop || self.status || self.restart || self.rollback
+        self.stop || self.status || self.restart || self.rollback || self.lifecycle_capabilities
     }
 
     fn hosts_daemon(&self, supervisor: Option<&'static str>) -> bool {
@@ -932,6 +934,7 @@ fn to_serve_args(launch: &ServeLaunch, passphrase: Option<String>) -> ServeArgs 
         attach_if_running: false,
         launch_report: None,
         expected_pid: None,
+        expected_instance: None,
         lifecycle_capabilities: false,
         read_acquisition: false,
         restart: false,
@@ -1340,10 +1343,10 @@ fn remove_serve_file(path: &std::path::Path) -> Result<()> {
 
 /// The control flags a lifecycle manager needs. Older CLIs reject the probe
 /// with an unknown-argument error, so callers can refuse before they launch.
-fn print_lifecycle_capabilities() -> Result<()> {
+pub fn print_lifecycle_capabilities() -> Result<()> {
     println!(
         "{}",
-        serde_json::json!({"launch_report": true, "expected_pid": true})
+        serde_json::json!({"launch_report": true, "expected_pid": true, "daemon_identity": true})
     );
     Ok(())
 }
@@ -1552,11 +1555,18 @@ pub async fn run_control(args: &ServeArgs) -> Option<Result<()>> {
     if args.lifecycle_capabilities {
         Some(print_lifecycle_capabilities())
     } else if args.stop {
-        Some(stop_daemon_with(args.expected_pid).await)
+        Some(stop_daemon_with(args.expected_pid, args.expected_instance.as_deref()).await)
     } else if args.status {
         Some(print_status().await)
     } else if args.restart {
-        Some(restart_daemon_with(args.expected_pid, args.launch_report.as_deref()).await)
+        Some(
+            restart_daemon_with(
+                args.expected_pid,
+                args.expected_instance.as_deref(),
+                args.launch_report.as_deref(),
+            )
+            .await,
+        )
     } else if args.rollback {
         Some(rollback_daemon().await)
     } else {
@@ -1825,7 +1835,7 @@ fn requests_web_start(cli: &crate::cli::Cli) -> bool {
     let Some(crate::cli::Commands::Serve(args)) = &cli.command else {
         return false;
     };
-    !(args.core_only || args.stop || args.status || args.restart || args.rollback)
+    !(args.core_only || args.is_control())
 }
 
 #[cfg(test)]
@@ -2379,7 +2389,11 @@ async fn start_daemon(
     }
 
     if let Some(path) = args.launch_report.as_deref() {
-        write_launch_report(path, "started", pid)?;
+        if let Err(error) = write_launch_report(path, "started", pid) {
+            // Do not leave a running Daemon the caller cannot verify it owns.
+            stop_unready_daemon(&mut child).await;
+            return Err(error);
+        }
     }
     if announce {
         // The Daemon's own notice went to its log.
@@ -2390,7 +2404,8 @@ async fn start_daemon(
 }
 
 fn write_launch_report(path: &std::path::Path, outcome: &str, pid: u32) -> Result<()> {
-    let body = serde_json::json!({ "outcome": outcome, "pid": pid });
+    let identity = crate::process::process_birth_token(pid)?;
+    let body = serde_json::json!({ "outcome": outcome, "pid": pid, "identity": identity });
     std::fs::write(path, body.to_string())
         .with_context(|| format!("Could not write launch report to {}", path.display()))
 }
@@ -2556,15 +2571,25 @@ async fn migrate_managed_launch_reporting(
 /// Replay the managed launch with the current executable, retaining it before stop.
 #[tracing::instrument(target = "serve.lifecycle", skip_all)]
 pub async fn restart_daemon() -> Result<()> {
-    restart_daemon_with(None, None).await
+    restart_daemon_with(None, None, None).await
 }
 
 async fn restart_daemon_with(
     expected_pid: Option<u32>,
+    expected_identity: Option<&str>,
     launch_report: Option<&std::path::Path>,
 ) -> Result<()> {
     let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
-    replay_managed_launch(transaction, None, true, None, expected_pid, launch_report).await?;
+    replay_managed_launch(
+        transaction,
+        None,
+        true,
+        None,
+        expected_pid,
+        expected_identity,
+        launch_report,
+    )
+    .await?;
     Ok(())
 }
 
@@ -2587,6 +2612,7 @@ async fn restart_daemon_with_receipt_expected(
         announce,
         None,
         expected_pid,
+        None,
         None,
     )
     .await
@@ -2621,7 +2647,7 @@ async fn restart_daemon_if_current(
     if current != Some(expected) {
         return Ok(TuiRestart::DaemonChanged);
     }
-    replay_managed_launch(transaction, None, false, Some(progress), None, None).await?;
+    replay_managed_launch(transaction, None, false, Some(progress), None, None, None).await?;
     Ok(TuiRestart::Restarted)
 }
 
@@ -2650,6 +2676,7 @@ async fn replay_managed_launch(
     announce: bool,
     progress: Option<crate::migrations::progress::Reporter>,
     expected_pid: Option<u32>,
+    expected_identity: Option<&str>,
     launch_report: Option<&std::path::Path>,
 ) -> Result<ServeLaunch> {
     let Some(pid) = tokio::task::spawn_blocking(daemon_pid).await? else {
@@ -2661,6 +2688,14 @@ async fn replay_managed_launch(
     if let Some(expected) = expected_pid {
         anyhow::ensure!(
             pid == expected,
+            "A different Daemon is running now (PID {pid}). Refresh, then try again."
+        );
+    }
+    if let Some(expected) = expected_identity {
+        let current =
+            tokio::task::spawn_blocking(move || crate::process::process_birth_token(pid)).await??;
+        anyhow::ensure!(
+            current.as_deref() == Some(expected),
             "A different Daemon is running now (PID {pid}). Refresh, then try again."
         );
     }
@@ -3475,7 +3510,7 @@ impl TuiControlLease {
     }
 
     async fn restart(self, args: ServeArgs) -> Result<ServeLaunch> {
-        replay_managed_launch(self.transaction, Some(args), false, None, None, None).await
+        replay_managed_launch(self.transaction, Some(args), false, None, None, None, None).await
     }
 }
 
@@ -3619,10 +3654,13 @@ fn bail_foreign_pid(pid: i32) -> Result<()> {
 
 #[tracing::instrument(target = "serve.shutdown", skip_all)]
 pub(crate) async fn stop_daemon() -> Result<()> {
-    stop_daemon_with(None).await
+    stop_daemon_with(None, None).await
 }
 
-async fn stop_daemon_with(expected_pid: Option<u32>) -> Result<()> {
+async fn stop_daemon_with(
+    expected_pid: Option<u32>,
+    expected_identity: Option<&str>,
+) -> Result<()> {
     let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
     match crate::cli::service::service_installed() {
         Ok(true) => bail!(
@@ -3636,7 +3674,14 @@ async fn stop_daemon_with(expected_pid: Option<u32>) -> Result<()> {
             );
         }
     }
-    stop_daemon_locked_with(&transaction, AfterStop::Nothing, true, expected_pid).await
+    stop_daemon_locked_with(
+        &transaction,
+        AfterStop::Nothing,
+        true,
+        expected_pid,
+        expected_identity,
+    )
+    .await
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3701,7 +3746,7 @@ async fn stop_daemon_locked(
     next: AfterStop,
     announce: bool,
 ) -> Result<()> {
-    stop_daemon_locked_with(transaction, next, announce, None).await
+    stop_daemon_locked_with(transaction, next, announce, None, None).await
 }
 
 async fn stop_daemon_locked_with(
@@ -3709,6 +3754,7 @@ async fn stop_daemon_locked_with(
     next: AfterStop,
     announce: bool,
     expected_pid: Option<u32>,
+    expected_identity: Option<&str>,
 ) -> Result<()> {
     let path = pid_file_path()?;
 
@@ -3728,6 +3774,13 @@ async fn stop_daemon_locked_with(
     if let Some(expected) = expected_pid {
         anyhow::ensure!(
             pid == expected as i32,
+            "A different Daemon is running now (PID {pid}). Refresh, then try again."
+        );
+    }
+    if let Some(expected) = expected_identity {
+        let current = crate::process::process_birth_token(pid as u32)?;
+        anyhow::ensure!(
+            current.as_deref() == Some(expected),
             "A different Daemon is running now (PID {pid}). Refresh, then try again."
         );
     }
@@ -3875,6 +3928,9 @@ fn print_local_status() -> Result<()> {
     let log_path = stdio_redirect_path().ok();
 
     println!("Daemon: running (PID {})", pid);
+    if let Ok(Some(identity)) = crate::process::process_birth_token(pid) {
+        println!("Identity: {identity}");
+    }
     println!("Mode:   {}", mode);
     if let Some(primary) = urls.first() {
         println!("URL:    {}", primary.url);
