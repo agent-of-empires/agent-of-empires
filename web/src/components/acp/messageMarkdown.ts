@@ -5,12 +5,15 @@ import type { ToolOutputBlock } from "../../lib/acpTypes";
 import { diffPair } from "../../lib/diffPair";
 import { pickDiffs } from "../../lib/diffPreview";
 import { unifiedDiff } from "../../lib/unifiedDiff";
-import { SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME } from "./activityMessages";
+import { MESSAGE_MEDIA_NAME, SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME } from "./activityMessages";
 
 /** The fields of an assistant-ui message part this reads; other part types are skipped. */
 export interface MessagePart {
   type: string;
   text?: string;
+  /** Which data part this is, and its payload. */
+  name?: string;
+  data?: unknown;
   toolName?: string;
   argsText?: string;
   result?: unknown;
@@ -130,6 +133,8 @@ export function messageToMarkdown(parts: readonly MessagePart[], { includeTools 
     if (part.type === "text") {
       const text = tidy(part.text ?? "");
       if (text) blocks.push(text);
+    } else if (part.type === "data" && part.name === MESSAGE_MEDIA_NAME) {
+      blocks.push(...(part.data as ToolOutputBlock[]).map(mediaBlock));
     } else if (includeTools && part.type === "tool-call") {
       blocks.push(...flattenToolCalls(part).map(toolBlock));
     }

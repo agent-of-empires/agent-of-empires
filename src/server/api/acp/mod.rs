@@ -53,6 +53,7 @@ pub(crate) use view::{
     publish_startup_error_with_cause_if_current, recover_pending_terminal_handoffs,
     HandoffRecovery,
 };
+pub(crate) use worker::restart_session_recovery;
 pub use worker::{
     get_option_catalog, list_acp_agents, list_acp_launches, restart_acp, shutdown_acp, spawn_acp,
     stop_acp_worker, switch_acp_agent, switch_acp_provider,
@@ -542,7 +543,7 @@ mod tests {
 
         with_managed(|scope| {
             Box::pin(async move {
-                let session = support::managed_control_session(
+                let mut session = support::managed_control_session(
                     scope,
                     "late-selector-failure",
                     "claude",
@@ -556,32 +557,37 @@ mod tests {
                     .set_config_option(&id, "model", "new-model", false, None)
                     .await
                     .unwrap();
-                tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                    while !session
-                        .native
-                        .requests()
-                        .iter()
-                        .any(|method| method == "session/set_config_option")
-                    {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .expect("the original Native receives the selector before replacement");
                 let delayed_cleanup =
                     tokio::time::timeout(std::time::Duration::from_secs(10), async {
                         loop {
+                            let event = session
+                                .client
+                                .next_event()
+                                .await
+                                .expect("original selector response");
+                            if matches!(event, Event::ConfigOptionsUpdated { options }
+                            if options.iter().any(|option|
+                                option.id == "model" && option.current_value == "new-model"))
+                            {
+                                break;
+                            }
+                        }
+                        // Selector publication can reach the observer before releasing registry custody.
+                        loop {
                             match state.acp_supervisor.capture_retirement(&id) {
-                                Err(crate::acp::supervisor::SupervisorError::RegistryBusy) => {
-                                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                                Ok(target) => break target,
+                                Err(SupervisorError::RegistryBusy) => {
+                                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
                                 }
-                                result => break result,
+                                Err(error) => panic!("capturing original retirement: {error}"),
                             }
                         }
                     })
                     .await
-                    .expect("original worker registry becomes available")
-                    .unwrap();
+                    .expect(
+                        "the original Native confirms the selector and releases registry custody",
+                    );
+                assert_eq!(delayed_cleanup.lease.as_ref(), Some(&original_lease));
                 let sid = session.sid.clone();
                 let expected_sid = sid.clone();
                 let row = find_instance(&state, &id).await.unwrap();
