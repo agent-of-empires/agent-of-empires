@@ -1341,6 +1341,8 @@ pub enum TerminalStartOutcome {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RestartSessionBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<crate::SessionRecoveryRequest>,
     pub size: Option<TerminalSize>,
     /// Require a Terminal session in this source profile without moving it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2770,6 +2772,9 @@ pub struct SessionResponse {
     /// lifecycle transition. This does not report current start eligibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_resume: Option<ContextResumeAvailability>,
+    /// Ephemeral shared diagnostic and current, source-qualified recovery admission.
+    #[serde(default)]
+    pub recovery: Option<crate::SessionRecovery>,
     /// Live structured view worker lifecycle. `absent` for tmux sessions or
     /// structured view sessions whose worker has not been spawned/attached
     /// yet; `resuming` while the reconciler is mid-spawn or mid-attach;
@@ -3113,6 +3118,8 @@ pub struct AgentExtensionDecision {
 pub struct ListSessionsQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<SessionScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
 }
 
 #[cfg(test)]

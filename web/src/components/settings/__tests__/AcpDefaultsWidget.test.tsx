@@ -67,6 +67,16 @@ const OPENCODE_ENTRY = {
       ],
     },
     {
+      id: "mode",
+      name: "Mode",
+      category: "mode",
+      current_value: "",
+      options: [
+        { value: "default", name: "Default" },
+        { value: "plan", name: "Plan" },
+      ],
+    },
+    {
       id: "thought_level",
       name: "Thinking",
       category: "thought_level",
@@ -101,6 +111,44 @@ it("renders a model dropdown from the catalog, saves the selection, and prunes a
   expect(save).toHaveBeenCalledWith({ opencode: { model: "anthropic/opus" } });
   fireEvent.change(select, { target: { value: "" } });
   expect(save).toHaveBeenLastCalledWith({});
+});
+
+it.each([
+  ["Default mode", "mode", "plan"],
+  ["Default thinking", "effort", "high"],
+] as const)("saves %s without replacing sibling defaults", async (label, key, selection) => {
+  const save = vi.fn();
+  const defaults = {
+    model: "openai/gpt-5.5",
+    mode: "default",
+    effort: "low",
+    effort_by_model: { "anthropic/opus": "high" },
+  };
+  const sibling = { model: "other-model", mode: "other-mode" };
+  render(
+    <AcpDefaultsWidget descriptor={DESCRIPTOR} row={ROW} value={{ opencode: defaults, other: sibling }} save={save} />,
+  );
+  fireEvent.change(await controlByLabel<HTMLSelectElement>(label, "select"), { target: { value: selection } });
+  expect(save).toHaveBeenCalledWith({ opencode: { ...defaults, [key]: selection }, other: sibling });
+});
+
+it("removes one per-model override without discarding other overrides or defaults", async () => {
+  const save = vi.fn();
+  const defaults = {
+    model: "openai/gpt-5.5",
+    mode: "plan",
+    effort: "low",
+    effort_by_model: { "openai/gpt-5.5": "high", "anthropic/opus": "low" },
+  };
+  const sibling = { effort_by_model: { "other-model": "high" } };
+  render(
+    <AcpDefaultsWidget descriptor={DESCRIPTOR} row={ROW} value={{ opencode: defaults, other: sibling }} save={save} />,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Remove override for openai/gpt-5.5" }));
+  expect(save).toHaveBeenCalledWith({
+    opencode: { ...defaults, effort_by_model: { "anthropic/opus": "low" } },
+    other: sibling,
+  });
 });
 
 it("adds a per-model thinking override from catalog models", async () => {
