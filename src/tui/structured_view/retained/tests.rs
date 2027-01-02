@@ -191,6 +191,46 @@ fn retained_handoff_labels_agree_in_viewport_and_copy() {
 }
 
 #[test]
+fn retained_agent_image_renders_placeholder_without_binary_payload() {
+    let message = |text: &str, id: &str| Event::AgentMessageChunk {
+        text: text.into(),
+        message_id: Some(id.into()),
+    };
+    let (context, projection, invocations) = project([
+        message("before", "m"),
+        Event::AgentMessageImage {
+            mime_type: "image/png".into(),
+            data: Some("BINARY-HIDDEN".into()),
+            uri: None,
+            message_id: Some("m".into()),
+        },
+        message("after", "m"),
+    ]);
+    let document = context
+        .store
+        .with_transaction(|_| {
+            document(
+                &context,
+                &projection,
+                &invocations,
+                &Theme::default(),
+                None,
+                None,
+                || true,
+            )
+        })
+        .unwrap();
+    let mut copied = Vec::new();
+    window::copy_all(&document, &mut copied, || true).unwrap();
+    let copied = String::from_utf8(copied).unwrap();
+    let before = copied.find("before").expect("before text");
+    let image = copied.find("[image image/png]").expect("image placeholder");
+    let after = copied.find("after").expect("after text");
+    assert!(before < image && image < after, "{copied}");
+    assert!(!copied.contains("BINARY-HIDDEN"));
+}
+
+#[test]
 fn retained_media_keeps_text_fallback_without_exposing_binary_payloads() {
     let image = ToolOutputBlock::Image {
         mime_type: "image/png".into(),

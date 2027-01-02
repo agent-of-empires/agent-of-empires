@@ -92,17 +92,41 @@ pub(super) fn document<'a>(
                     }
                     end += 1;
                 }
-                let text = if end == index + 1 {
-                    row.text
-                } else {
-                    let mut writer = context.spool.writer();
-                    for position in index..end {
-                        context
-                            .spool
-                            .copy_to(rows.read(row_at(position))?.text, &mut writer)?;
+                let mut writer = context.spool.writer();
+                let mut nonempty = false;
+                let mut newline = false;
+                for position in index..end {
+                    let current = rows.read(row_at(position))?;
+                    if current.text.len > 0 {
+                        context.spool.copy_to(current.text, &mut writer)?;
+                        nonempty = true;
+                        newline = ends_with_newline(context, current.text)?;
                     }
-                    writer.finish()?
-                };
+                    if current.kind == Kind::Message {
+                        for block in context.items(current.output)? {
+                            let block = block?;
+                            let kind = context
+                                .property(block, "kind")?
+                                .ok_or_else(|| invalid("output kind missing"))?;
+                            let kind = context.text(kind)?;
+                            if context.text_is(kind, "image")? {
+                                let mime = context
+                                    .property(block, "mime_type")?
+                                    .ok_or_else(|| invalid("output mime type missing"))?;
+                                let mime = context.text(mime)?;
+                                if nonempty && !newline {
+                                    writer.write_all(b"\n")?;
+                                }
+                                writer.write_all(b"[image ")?;
+                                context.spool.copy_to(mime, &mut writer)?;
+                                writer.write_all(b"]\n")?;
+                                nonempty = true;
+                                newline = true;
+                            }
+                        }
+                    }
+                }
+                let text = writer.finish()?;
                 if row.kind == Kind::Message {
                     markdown(context, &mut document, text, theme)?;
                 } else {
@@ -570,6 +594,17 @@ fn check(current: &impl Fn() -> bool) -> io::Result<()> {
             "retained document superseded",
         ))
     }
+}
+fn ends_with_newline(context: &Context, text: TextRef) -> io::Result<bool> {
+    if text.len == 0 {
+        return Ok(false);
+    }
+    let source = context.spool.view(text)?;
+    let mut byte = [0u8; 1];
+    if source.read_at(text.len - 1, &mut byte)? != 1 {
+        return Err(invalid("retained message text disappeared"));
+    }
+    Ok(byte[0] == b'\n')
 }
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)

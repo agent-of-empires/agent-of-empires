@@ -52,7 +52,8 @@ pub struct TranscriptRow<
     /// Full tool payload on `tool_start` rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<Tool>,
-    /// Structured completion payload on `tool_complete` / `tool_error` rows.
+    /// Structured completion payload on `tool_complete` / `tool_error` rows, or the
+    /// image of a `message` row, whose `text` is then empty.
     #[serde(default, skip_serializing_if = "payload_is_empty")]
     pub output: Output,
     /// Attachment metadata on a `user_prompt` row; bytes are fetched lazily.
@@ -398,6 +399,21 @@ const PLACEHOLDER_TOOL_NAME: &str = "tool call";
 ///
 /// Unknown legacy positions and earlier clear markers remain barriers. Repeated
 /// projection is idempotent, including histories containing multiple clears.
+impl TranscriptRow {
+    /// Append a `message` row to its message's text, an image as a placeholder line.
+    pub fn push_message_text(&self, out: &mut String) {
+        out.push_str(&self.text);
+        for block in &self.output {
+            if let ToolOutputBlock::Image { mime_type, .. } = block {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&format!("[image {mime_type}]\n"));
+            }
+        }
+    }
+}
+
 pub fn project_transcript_clear_boundaries(rows: &mut [TranscriptRow]) {
     for index in 0..rows.len() {
         if rows[index].kind != TranscriptRowKind::SessionCleared {
@@ -1963,7 +1979,17 @@ native_subject:None,
         let a = Some("m-a");
         let b = Some("m-b");
         // (events, message_start per message row, whether the rows share one group)
-        let cases: [(Vec<Event>, Vec<bool>, bool); 7] = [
+        let cases: [(Vec<Event>, Vec<bool>, bool); 8] = [
+            // An image joins the message it is part of.
+            (
+                vec![
+                    chunk("x", a),
+                    crate::acp::state::test_support::image(a),
+                    chunk("y", a),
+                ],
+                vec![false, false, false],
+                true,
+            ),
             (
                 vec![chunk("one mes", a), chunk("sage", a)],
                 vec![false, false],
@@ -2015,6 +2041,15 @@ native_subject:None,
             let groups: HashSet<_> = messages.iter().map(|r| &r.group_id).collect();
             assert_eq!(groups.len() == 1, one_group, "{label}");
         }
+        let m = fold([crate::acp::state::test_support::image(a)]);
+        assert_eq!(
+            m.rows()[0].output,
+            [ToolOutputBlock::Image {
+                mime_type: "image/png".into(),
+                data: Some("aGk=".into()),
+                uri: None,
+            }]
+        );
     }
 
     #[test]

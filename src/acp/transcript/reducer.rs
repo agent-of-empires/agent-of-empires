@@ -270,7 +270,10 @@ impl<B: Backend> Core<B> {
         if matches!(event, View::PromptHandoffFailed { .. }) {
             return;
         }
-        if !matches!(event, View::AgentMessageChunk { .. }) {
+        if !matches!(
+            event,
+            View::AgentMessageChunk { .. } | View::AgentMessageImage { .. }
+        ) {
             self.open_message_group = None;
         }
         if !matches!(event, View::AgentThoughtChunk { .. }) {
@@ -334,6 +337,7 @@ impl<B: Backend> Core<B> {
                         .is_none_or(|(_, tool)| matches!(&*tool, ToolLifecycle::Buffered(_)));
             }
             View::AgentMessageChunk { .. }
+            | View::AgentMessageImage { .. }
             | View::AgentThoughtChunk { .. }
             | View::ConversationCompacted
             | View::SessionContextReset { .. }
@@ -390,6 +394,11 @@ impl<B: Backend> Core<B> {
                 self.elicitation_tool_ids.remove(tool_call_id)?;
             }
             View::AgentMessageChunk { text, message_id } => {
+                self.message_chunk(text, message_id)?;
+            }
+            View::AgentMessageImage {
+                text, message_id, ..
+            } => {
                 self.message_chunk(text, message_id)?;
             }
             View::AgentThoughtChunk { text, message_id } => {
@@ -468,6 +477,28 @@ impl<B: Backend> Core<B> {
                     self.backend.retain(text)?,
                 );
                 row.message_start = message_start;
+                self.append_one(row)
+            }
+            View::AgentMessageImage {
+                text,
+                mime_type,
+                data,
+                uri,
+                message_id,
+            } => {
+                let (group, message_start) = self.message_chunk(text, message_id)?;
+                self.turn_has_output = true;
+                let id = self
+                    .backend
+                    .text(&[Part::Literal("msg-"), Part::Number(seq)])?;
+                let mut row = self.row(
+                    id,
+                    group,
+                    TranscriptRowKind::Message,
+                    self.backend.retain(text)?,
+                );
+                row.message_start = message_start;
+                row.output = self.backend.image_output(mime_type, data, uri)?;
                 self.append_one(row)
             }
             View::AgentThoughtChunk { text, message_id } => {

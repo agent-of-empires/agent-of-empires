@@ -202,6 +202,12 @@ pub trait Backend: Sized + 'static {
     fn retain_diffs<'a>(&self, value: Self::DiffsInput<'a>) -> Result<Self::Diffs, Self::Error>;
     fn retain_output<'a>(&self, value: Self::OutputInput<'a>) -> Result<Self::Output, Self::Error>;
     fn text_output<'a>(&self, value: Self::Input<'a>) -> Result<Self::Output, Self::Error>;
+    fn image_output<'a>(
+        &self,
+        mime_type: Self::Input<'a>,
+        data: Option<Self::Input<'a>>,
+        uri: Option<Self::Input<'a>>,
+    ) -> Result<Self::Output, Self::Error>;
     fn retain_attachments<'a>(
         &self,
         value: Self::AttachmentsInput<'a>,
@@ -502,6 +508,18 @@ impl Backend for Memory {
     fn text_output(&self, value: &str) -> Result<Vec<ToolOutputBlock>, Infallible> {
         Ok(vec![ToolOutputBlock::Text {
             text: value.to_owned(),
+        }])
+    }
+    fn image_output(
+        &self,
+        mime_type: &str,
+        data: Option<&str>,
+        uri: Option<&str>,
+    ) -> Result<Vec<ToolOutputBlock>, Infallible> {
+        Ok(vec![ToolOutputBlock::Image {
+            mime_type: mime_type.to_owned(),
+            data: data.map(str::to_owned),
+            uri: uri.map(str::to_owned),
         }])
     }
     fn retain_prompt_ids(&self, value: &[String]) -> Result<Vec<String>, Infallible> {

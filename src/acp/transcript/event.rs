@@ -19,6 +19,7 @@ macro_rules! event_view {
 
 event_view! { 'a, B;
     AgentMessageChunk { text: B::Input<'a>, message_id: Option<B::Input<'a>> },
+    AgentMessageImage { text: B::Input<'a>, mime_type: B::Input<'a>, data: Option<B::Input<'a>>, uri: Option<B::Input<'a>>, message_id: Option<B::Input<'a>> },
     AgentThoughtChunk { text: B::Input<'a>, message_id: Option<B::Input<'a>> },
     UserPromptSent { text: B::Input<'a>, attachments: B::AttachmentsInput<'a>, prompt_id: Option<B::Input<'a>>, merged_prompt_ids: B::PromptIdsInput<'a>, synthesized: bool, imported: bool, origin_plugin: Option<B::Input<'a>>, origin_session: Option<B::Input<'a>> },
     PromptHandoffFailed { row_id: B::Input<'a>, failure: PromptHandoffFailure<B::Input<'a>> },
@@ -208,6 +209,18 @@ pub(crate) fn memory(event: &Event) -> View<'_, Memory> {
     match event {
         Event::AgentMessageChunk { text, message_id } => View::AgentMessageChunk {
             text,
+            message_id: message_id.as_deref(),
+        },
+        Event::AgentMessageImage {
+            mime_type,
+            data,
+            uri,
+            message_id,
+        } => View::AgentMessageImage {
+            text: "",
+            mime_type,
+            data: data.as_deref(),
+            uri: uri.as_deref(),
             message_id: message_id.as_deref(),
         },
         Event::AgentThoughtChunk { text, message_id } => View::AgentThoughtChunk {

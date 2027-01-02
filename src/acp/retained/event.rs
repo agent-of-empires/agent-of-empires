@@ -144,6 +144,16 @@ impl Context {
                 View::AgentThoughtChunk { text, message_id }
             });
         }
+        if is("AgentMessageImage")? {
+            let object = object()?;
+            return Ok(View::AgentMessageImage {
+                text: self.empty,
+                mime_type: object.text("mime_type")?,
+                data: object.optional_text("data")?,
+                uri: object.optional_text("uri")?,
+                message_id: object.optional_text("message_id")?,
+            });
+        }
         if is("ToolCallStarted")? {
             let value = object()?.required("tool_call")?;
             let tool = Object::new(self, value)?;

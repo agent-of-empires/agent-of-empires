@@ -71,6 +71,14 @@ impl Context {
     pub fn text(&self, value: ValueRef) -> io::Result<TextRef> {
         self.arena.text(&self.store, value)
     }
+    fn text_value(&self, value: TextRef) -> io::Result<String> {
+        let source = self.spool.view(value)?;
+        let mut bytes = vec![0u8; usize::try_from(value.len).map_err(io::Error::other)?];
+        if !bytes.is_empty() && source.read_at(0, &mut bytes)? != bytes.len() {
+            return Err(invalid("retained text disappeared"));
+        }
+        String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
     pub fn property(&self, value: ValueRef, name: &str) -> io::Result<Option<ValueRef>> {
         self.arena.property(&self.store, &self.spool, value, name)
     }
@@ -419,16 +427,35 @@ impl Backend for Disk {
         self.0.check_list(value)
     }
     fn text_output(&self, value: TextRef) -> io::Result<List> {
-        let source = self.0.spool.view(value)?;
-        let mut bytes = vec![0u8; usize::try_from(value.len).map_err(io::Error::other)?];
-        if !bytes.is_empty() && source.read_at(0, &mut bytes)? != bytes.len() {
-            return Err(invalid("retained text disappeared"));
-        }
-        let text = String::from_utf8(bytes)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let text = self.0.text_value(value)?;
         let json = serde_json::to_vec(&vec![crate::acp::state::ToolOutputBlock::Text { text }])
             .map_err(io::Error::other)?;
         let json = self.0.spool.append(&json)?;
+        let value = self.0.parse(json)?;
+        self.0.list(value)
+    }
+    fn image_output(
+        &self,
+        mime_type: TextRef,
+        data: Option<TextRef>,
+        uri: Option<TextRef>,
+    ) -> io::Result<List> {
+        let mut writer = self.0.spool.writer();
+        writer.write_all(b"[{\"kind\":\"image\",\"mime_type\":")?;
+        let mime_type = self.0.text_value(mime_type)?;
+        serde_json::to_writer(&mut writer, &mime_type).map_err(io::Error::other)?;
+        if let Some(data) = data {
+            writer.write_all(b",\"data\":\"")?;
+            self.0.spool.copy_to(data, &mut writer)?;
+            writer.write_all(b"\"")?;
+        }
+        if let Some(uri) = uri {
+            let uri = self.0.text_value(uri)?;
+            writer.write_all(b",\"uri\":")?;
+            serde_json::to_writer(&mut writer, &uri).map_err(io::Error::other)?;
+        }
+        writer.write_all(b"}]")?;
+        let json = writer.finish()?;
         let value = self.0.parse(json)?;
         self.0.list(value)
     }
