@@ -69,7 +69,12 @@ fn fresh_recovery_preserves_new_input_and_restores_old_input_only_on_rejection()
         SessionRecoveryReason, SessionRecoveryRequest,
     };
 
-    for accepted in [false, true] {
+    for (accepted, coded, lost) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
         let mut env = create_test_env_empty();
         let id = structured_row(&mut env, Status::Error);
         env.view.select_session_by_id(&id);
@@ -107,7 +112,10 @@ fn fresh_recovery_preserves_new_input_and_restores_old_input_only_on_rejection()
         env.view
             .operation_retry_drafts
             .insert(id.clone(), "old Retry draft".into());
-        let mut respond = env.view.session_feed.restart_driver_for_test();
+        let mut respond =
+            (!coded && !lost).then(|| env.view.session_feed.restart_driver_for_test());
+        let mut capture =
+            (coded || lost).then(|| env.view.session_feed.capture_request_driver_for_test());
         env.view
             .restart_selected_recovery(SessionRecoveryRequest {
                 action: SessionRecoveryAction::Fresh,
@@ -138,7 +146,28 @@ fn fresh_recovery_preserves_new_input_and_restores_old_input_only_on_rejection()
         } else {
             Err("definitively refused".into())
         };
-        assert!(respond(response).is_some());
+        if let Some(respond) = respond.as_mut() {
+            assert!(respond(response).is_some());
+        } else {
+            let request = capture.as_mut().unwrap()().unwrap();
+            assert_eq!(request.id, id);
+            assert!(matches!(
+                &request.request,
+                crate::tui::session_feed::SessionRequest::Mutation(
+                    crate::daemon::SessionMutation::Restart(_)
+                )
+            ));
+            if coded {
+                request.fail_client(crate::daemon::DaemonClientError::Status {
+                    status: reqwest::StatusCode::CONFLICT,
+                    code: Some(crate::daemon::ApiErrorCode::LifecycleLocked),
+                    body: "restart refused".into(),
+                    truncated: false,
+                });
+            } else {
+                drop(request);
+            }
+        }
         env.view
             .session_feed
             .publish_for_test(SessionFeedResult::Snapshot(snapshot));
@@ -154,12 +183,16 @@ fn fresh_recovery_preserves_new_input_and_restores_old_input_only_on_rejection()
             .iter()
             .map(|prompt| prompt.text.as_str())
             .collect();
-        if accepted {
+        if accepted || lost {
             assert!(!env.view.operation_retry_drafts.contains_key(&id));
             assert_eq!(completed, ["new submission"]);
             assert_eq!(draft.text, "new draft");
         } else {
-            assert_eq!(env.view.operation_retry_drafts[&id], "old Retry draft");
+            assert_eq!(
+                env.view.operation_retry_drafts.get(&id).map(String::as_str),
+                Some("old Retry draft"),
+                "definite refusal (coded={coded}) must preserve the previous Retry draft"
+            );
             assert_eq!(completed, ["previous submission", "new submission"]);
             assert_eq!(draft.text, "previous draft\nnew draft");
         }
