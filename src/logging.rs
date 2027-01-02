@@ -761,12 +761,14 @@ impl SizeRotatingWriter {
         Ok((file, file_inode(&meta)))
     }
 
-    fn emit_line(&mut self, mut line: &[u8]) -> std::io::Result<()> {
-        let mut outcome = self.replay_held();
-        if matches!(outcome, Ok(Rotation::Settled)) {
-            outcome = self.append(&mut line);
+    fn emit_line(&mut self, line: &[u8]) -> std::io::Result<()> {
+        let (outcome, started) = match self.replay_held() {
+            Ok(Rotation::Settled) => self.append_keeping_rest(line),
+            unsettled => (unsettled, false),
+        };
+        if !started {
+            self.hold(line);
         }
-        self.hold(line);
         outcome.map(|_| ())
     }
 
@@ -801,13 +803,23 @@ impl SizeRotatingWriter {
             "{} log lines dropped while the log could not be written\n",
             self.dropped_lines
         );
-        let mut unwritten = notice.as_bytes();
-        let outcome = self.append(&mut unwritten);
-        if unwritten.len() < notice.len() {
+        let (outcome, started) = self.append_keeping_rest(notice.as_bytes());
+        if started {
             self.dropped_lines = 0;
-            self.hold(unwritten);
         }
         outcome
+    }
+
+    /// For use when nothing is held. Also says whether any of `line` reached the file; its
+    /// rest is then kept whatever its size, because the file needs the end of that line.
+    fn append_keeping_rest(&mut self, line: &[u8]) -> (std::io::Result<Rotation>, bool) {
+        let mut unwritten = line;
+        let outcome = self.append(&mut unwritten);
+        let started = unwritten.len() < line.len();
+        if started {
+            self.held = unwritten.to_vec();
+        }
+        (outcome, started)
     }
 
     /// Leaves in `line` the bytes that did not reach the file.
@@ -1457,13 +1469,11 @@ mod tests {
     #[test]
     fn rotation_writer_finishes_a_half_written_line_without_repeating_it() {
         use std::io::Read;
-        for held_first in [true, false] {
+        for (held_first, length) in [(true, MAX_HELD_BYTES), (false, 2 * MAX_HELD_BYTES)] {
             let tmp = tempfile::tempdir().unwrap();
             let (path, mut writer, _lock) = writer_with_a_full_log_and_a_stuck_lock(tmp.path());
-            let line = (0..MAX_HELD_BYTES / 8)
-                .map(|n| format!("{n:07} "))
-                .collect::<String>()
-                .replace("0131071 ", "0131071\n");
+            let mut line: String = (1..length / 8).map(|n| format!("{n:07} ")).collect();
+            line += "the end\n";
             if held_first {
                 writer.write_all(line.as_bytes()).unwrap();
             }
