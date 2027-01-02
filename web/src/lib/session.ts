@@ -52,7 +52,7 @@ export function getStatusDotClass(
   session: Pick<SessionResponse, "status" | "idle_entered_at" | "dormant">,
   windowMs: number = IDLE_DECAY_WINDOW_MS,
 ): string {
-  // A dormant worker gets its own dim-amber dot; a deliberate Stop is never dormant.
+  // A dormant worker gets its own dim-amber dot.
   if (session.dormant) {
     return "bg-status-dormant";
   }

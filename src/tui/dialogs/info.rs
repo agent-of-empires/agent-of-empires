@@ -206,27 +206,28 @@ impl InfoDialog {
 /// count is exact for sizing and scroll math; leading whitespace
 /// (stack-trace indentation) is preserved.
 pub(super) fn wrap_to_width(message: &str, width: usize) -> Vec<String> {
-    use unicode_width::UnicodeWidthChar;
+    use crate::tui::components::rendered_width;
+    use unicode_segmentation::UnicodeSegmentation;
     let width = width.max(1);
     let mut rows = Vec::new();
     for line in message.lines() {
         let mut row = String::new();
         let mut row_w = 0usize;
-        for ch in line.chars() {
-            let w = ch.width().unwrap_or(0);
+        for letter in line.graphemes(true) {
+            let w = rendered_width(letter);
             if row_w + w > width && !row.is_empty() {
                 // Prefer a word boundary; carry the partial word over.
                 if let Some(pos) = row.rfind(' ') {
                     let carry = row.split_off(pos + 1);
                     rows.push(std::mem::take(&mut row));
-                    row_w = carry.chars().filter_map(|c| c.width()).sum();
+                    row_w = rendered_width(&carry);
                     row = carry;
                 } else {
                     rows.push(std::mem::take(&mut row));
                     row_w = 0;
                 }
             }
-            row.push(ch);
+            row.push_str(letter);
             row_w += w;
         }
         rows.push(row);
