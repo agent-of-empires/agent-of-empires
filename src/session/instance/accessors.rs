@@ -58,10 +58,28 @@ pub(super) fn hook_publisher_allowed(agent: &crate::agents::AgentDef, words: &[S
 }
 
 impl Instance {
+    pub fn has_default_title(&self) -> bool {
+        match (self.is_structured(), self.default_title) {
+            (true, Some(default)) => default,
+            _ => crate::session::civilizations::is_default_civ_name(&self.title),
+        }
+    }
+
+    pub fn set_manual_title(&mut self, title: &str) {
+        if self.title != title {
+            title.clone_into(&mut self.title);
+            if self.is_structured() {
+                self.default_title = Some(false);
+                self.last_auto_title = None;
+            }
+        }
+    }
+
     pub fn new(title: &str, project_path: &str) -> Self {
         Self {
             id: generate_id(),
             title: title.to_string(),
+            default_title: None,
             terminal_scopes: Some(Vec::new()),
             last_auto_title: None,
             first_launch_names_agent: false,

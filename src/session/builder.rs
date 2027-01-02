@@ -1097,6 +1097,9 @@ pub fn plan_instance(
     if let Some(id) = params.session_id.clone() {
         instance.id = id;
     }
+    if params.titled_by_prompt || params.title_typed {
+        instance.default_title = Some(params.titled_by_prompt);
+    }
     instance.first_launch_names_agent = params.title_typed;
     if params.scratch {
         let dir = super::scratch::scratch_path(&instance.id)?;
