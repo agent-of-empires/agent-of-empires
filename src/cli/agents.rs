@@ -375,7 +375,6 @@ fn detect(args: &DetectArgs) -> Result<bool> {
     Ok(detection.is_some())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,7 +412,10 @@ command = "opencode"
         assert_eq!(opencode.sign_in_argv, ["opencode", "auth", "login"]);
         assert_eq!(
             opencode.credential_paths,
-            [".local/share/opencode/auth.json", ".config/opencode/auth.json"]
+            [
+                ".local/share/opencode/auth.json",
+                ".config/opencode/auth.json"
+            ]
         );
     }
 }

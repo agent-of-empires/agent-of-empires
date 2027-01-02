@@ -71,7 +71,6 @@ final class AppModelTests: XCTestCase {
         XCTAssertNotNil(model.message)
     }
 
-
     func testReplacingAnAcceptedPairingConfirmsSignedIn() async throws {
         let binary = URL(fileURLWithPath: "/Applications/AoE.app/Contents/MacOS/aoe")
         let runner = FakeRunner()
