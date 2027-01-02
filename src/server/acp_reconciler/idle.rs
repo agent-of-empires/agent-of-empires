@@ -144,7 +144,8 @@ pub(super) async fn repair_missing_terminal(state: &Arc<AppState>) {
         ))
         .await;
         // Conditional on `latest_seq` (not the substantive seq, which ambient
-        // events outrun) so anything published since the probe wins.
+        // events outrun) so anything published since the probe wins. A turn
+        // the live idle tick can still park on a kept window stays open (#8162).
         if state
             .acp_supervisor
             .publish_repaired_stop_if_seq(
@@ -154,12 +155,10 @@ pub(super) async fn repair_missing_terminal(state: &Arc<AppState>) {
                 observed
                     .as_ref()
                     .map(|(admissions, lease)| (lease, *admissions)),
+                latest.owner,
             )
             .await
         {
-            if let Some(owner) = latest.owner {
-                state.acp_supervisor.end_tracked_turn(&id, owner).await;
-            }
             tracing::info!(
                 target: "acp.supervisor",
                 session = %id,

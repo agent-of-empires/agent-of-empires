@@ -15,8 +15,9 @@ use crate::acp::acp_client::lifecycle::{
 };
 use crate::acp::acp_client::rate_limit::{
     captured_rate_limit_reset, classify_rate_limit_error, clear_captured_rejections,
-    primitive_rate_limit_update, record_primitive_rate_limit, record_rate_limit_report,
-    take_rate_limit_from_captured_rejection, turn_error_limit, AgentTurnText, CapturedWindows,
+    latest_future_reset, primitive_rate_limit_update, record_primitive_rate_limit,
+    record_rate_limit_report, take_rate_limit_from_captured_rejection, turn_error_limit,
+    AgentTurnText, CapturedWindows,
 };
 use crate::acp::acp_client::session_identity::{IngressUpdate, PendingIngress, SessionIngress};
 use crate::acp::acp_client::session_sandbox::SessionSandbox;
@@ -101,7 +102,7 @@ const UNOWNED_WINDOW_MS: i64 = 60_000;
 /// Windows whose receipt time is remembered, as their names are agent text.
 const MAX_WINDOW_TIMES: usize = 64;
 
-pub(super) struct Shared {
+pub(in crate::acp::acp_client) struct Shared {
     pub(super) event_tx: EventSender,
     pub(super) state: Arc<SessionState>,
     pub(super) connection_state: Arc<super::ConnectionState>,
@@ -642,6 +643,71 @@ impl Shared {
         {
             self.start_turn(received_ms).await;
         }
+    }
+
+    /// Terminal repair's `publish` for an agent-initiated turn this
+    /// connection's idle tick has not ended. Declines while that tick can
+    /// still park the turn on a kept rejected window. Once published, ends
+    /// `owner` and its between-prompt tracking with no notification folded in
+    /// between.
+    ///
+    /// Runs on the event writer, which must never wait, so every lock is only
+    /// tried and a contended one declines until the next pass. Taken in the
+    /// order publication, between-prompt state, Native idle signals, rate-limit
+    /// captures; `publish` then takes the Supervisor lifecycle and sequence
+    /// slot. The captures stay held through `publish`, so a rejection cannot
+    /// land between the check and the terminal.
+    pub(in crate::acp::acp_client) fn try_repair_turn(
+        &self,
+        owner: Option<TurnIdentity>,
+        publish: impl FnOnce() -> bool,
+    ) -> bool {
+        let Ok(_publication) = self.state.publication.try_lock() else {
+            return false;
+        };
+        let Some(tracking) = self.between_prompt.try_hold_for_repair() else {
+            return false;
+        };
+        let native = self.control.is_some();
+        let native_idle = if native {
+            match self.native_idle.try_lock() {
+                Ok(idle) => Some(idle),
+                Err(_) => return false,
+            }
+        } else {
+            None
+        };
+        let captures = match &native_idle {
+            Some(idle) => idle.rate_limit.try_lock(),
+            None => self.rate_limit_rejections.try_lock(),
+        };
+        let Ok(captures) = captures else {
+            return false;
+        };
+        // The same gates as `between_prompt_idle_tick`, which parks on a kept
+        // window once any lease besides wakeups ends.
+        let tick_can_park = tracking.active()
+            && match &native_idle {
+                Some(idle) => {
+                    !self.ingress.autonomous_negotiated()
+                        && idle.scope.is_some()
+                        && !self.prompt_in_flight.load(Ordering::Acquire)
+                        && !self.adopted_turn_active.load(Ordering::Acquire)
+                }
+                None => true,
+            };
+        if tick_can_park
+            && latest_future_reset(captures.iter(), crate::time::Timestamp::now()).is_some()
+        {
+            return false;
+        }
+        if !publish() {
+            return false;
+        }
+        if owner.is_some_and(|owner| self.turns.end(Some(owner))) {
+            tracking.reset();
+        }
+        true
     }
 
     pub(super) fn observe_turn_text(&self, event: &Event) {
@@ -2540,6 +2606,84 @@ mod tests {
     use super::*;
     use crate::acp::aoe_meta::Handled;
     use agent_client_protocol::v1::schema::{ContentChunk, TextContent};
+
+    /// #8162: terminal repair leaves a turn to an idle tick that can still park
+    /// it on a kept window, and otherwise closes the turn and its tracking.
+    #[test]
+    fn terminal_repair_yields_only_to_an_idle_tick_that_can_park() {
+        let now = now_ms();
+        let undated = || (String::from("five_hour"), None);
+        let expired = || (String::from("five_hour"), Some(now / 1000 - 60));
+        // A connection whose agent-initiated turn ended two minutes ago.
+        let connection = |signal_at: Option<i64>, window: Option<(String, Option<i64>)>| {
+            let (shared, events) = echo_shared(false);
+            let owner = shared.turns.begin();
+            if let Some(at) = signal_at {
+                let usage = LifecycleSignal::TerminalUsage;
+                assert!(shared.between_prompt.observe(
+                    Some(&usage),
+                    None,
+                    at,
+                    false,
+                    &shared.terminal_claim
+                ));
+            }
+            shared.rate_limit_rejections.lock().unwrap().extend(window);
+            (shared, events, owner)
+        };
+        let old = Some(now - 120_000);
+
+        for (case, signal_at, window, repairs) in [
+            ("armed with an undated window", old, Some(undated()), false),
+            ("armed with an expired window", old, Some(expired()), true),
+            ("armed with no window", old, None, true),
+            // A reattached connection has no armed watchdog to park the turn.
+            (
+                "reattached with an undated window",
+                None,
+                Some(undated()),
+                true,
+            ),
+        ] {
+            let (shared, _events, owner) = connection(signal_at, window);
+            let mut published = false;
+            let repaired = shared.try_repair_turn(Some(owner), || {
+                published = true;
+                true
+            });
+            assert_eq!((repaired, published), (repairs, repairs), "{case}");
+            assert_eq!(shared.turns.current().is_none(), repairs, "{case}");
+            if signal_at.is_some() {
+                assert_eq!(shared.between_prompt.is_active(), !repairs, "{case}");
+            }
+        }
+
+        // A newer turn keeps its tracking.
+        let (shared, _events, stale) = connection(old, None);
+        let newer = shared.turns.begin();
+        assert!(shared.try_repair_turn(Some(stale), || true));
+        assert_eq!(shared.turns.current(), Some(newer));
+        assert!(shared.between_prompt.is_active());
+
+        // A held lock declines at once instead of waiting, so the event writer
+        // this runs on can never join a lock cycle.
+        let (shared, _events, owner) = connection(old, None);
+        {
+            let _captures = shared.rate_limit_rejections.lock().unwrap();
+            assert!(!shared.try_repair_turn(Some(owner), || unreachable!()));
+        }
+        {
+            let _publication = shared.state.publication.try_lock().unwrap();
+            assert!(!shared.try_repair_turn(Some(owner), || unreachable!()));
+        }
+        assert!(!shared.try_repair_turn(Some(owner), || false));
+        assert_eq!(
+            shared.turns.current(),
+            Some(owner),
+            "a failed publish ends nothing"
+        );
+        assert!(shared.try_repair_turn(Some(owner), || true));
+    }
 
     fn decoded(notification: SessionNotification) -> IngressUpdate {
         crate::acp::acp_client::session_identity::SessionIngressNotification::decode_update(

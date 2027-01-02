@@ -49,7 +49,7 @@ use agent_client_protocol::v1::schema::{
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{Agent, ByteStreams, Client};
-use notifications::Shared;
+pub(in crate::acp::acp_client) use notifications::Shared;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -1033,6 +1033,11 @@ pub(super) async fn run_connection_task<W, R>(
     shared.carried_prompts = carried_prompts;
     shared.logged_subagents = std::sync::Mutex::new(logged_subagents);
     let shared = Arc::new(shared);
+    *shared
+        .state
+        .live_connection
+        .lock()
+        .expect("live connection mutex poisoned") = Arc::downgrade(&shared);
     #[cfg(any(test, debug_assertions))]
     if let Some(observer) = tracking_observer {
         _ = observer.send(super::test_helpers::TrackingObservation {

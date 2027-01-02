@@ -134,6 +134,22 @@ impl TrackerState {
     }
 }
 
+/// Holds the between-prompt state while a terminal repair decides and
+/// publishes, so no notification folds into the turn in between.
+pub(super) struct RepairHold<'a>(std::sync::MutexGuard<'a, TrackerState>);
+
+impl RepairHold<'_> {
+    pub(super) fn active(&self) -> bool {
+        self.0.active
+    }
+
+    /// Ends the repaired turn's tracking. Background agents keep their
+    /// entries until their tailers finish, so reset stays refused meanwhile.
+    pub(super) fn reset(mut self) {
+        self.0.reset();
+    }
+}
+
 /// Between-prompt turn state, shared by the notification handler and the
 /// command loop's idle tick.
 #[derive(Debug, Default)]
@@ -256,6 +272,12 @@ impl BetweenPromptTracker {
         } else {
             state.reset();
         }
+    }
+
+    /// The state lock for a terminal repair, only tried so the event writer
+    /// never waits. `None` while contended.
+    pub(super) fn try_hold_for_repair(&self) -> Option<RepairHold<'_>> {
+        self.state.try_lock().ok().map(RepairHold)
     }
 
     /// When the idle watchdog should fire, clear all tracking (so a stale wake
