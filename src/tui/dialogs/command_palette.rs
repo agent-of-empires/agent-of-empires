@@ -14,12 +14,13 @@ use ratatui::widgets::*;
 use tokio::task::JoinSet;
 use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
-use unicode_width::UnicodeWidthStr;
 
 use super::DialogResult;
 use crate::daemon::{PluginSearchResult, PluginSearchResults, Tone};
 use crate::time::Timestamp;
-use crate::tui::components::set_prefixed_input_cursor_position;
+use crate::tui::components::{
+    rendered_width, set_prefixed_input_cursor_position, truncate_to_width,
+};
 use crate::tui::home::bindings::{self, ActionId};
 use crate::tui::message_time::{self, MessageClock};
 use crate::tui::plugin_ui::tone_style;
@@ -671,9 +672,10 @@ impl CommandPaletteDialog {
                         title, plugin_id, ..
                     } = &self.pages[page];
                     let from = format!(" · {plugin_id}");
-                    let room = width.saturating_sub(from.width()).max(width / 4);
-                    let title = truncate_with_ellipsis(title, room);
-                    let from = truncate_with_ellipsis(&from, width.saturating_sub(title.width()));
+                    let room = width.saturating_sub(rendered_width(&from)).max(width / 4);
+                    let title = truncate_to_width(title, room);
+                    let from =
+                        truncate_to_width(&from, width.saturating_sub(rendered_width(&title)));
                     let (mut line, _) = heading(&title);
                     line.push_span(Span::styled(from, Style::default().fg(theme.dimmed)));
                     lines.push((line, None));
@@ -719,7 +721,7 @@ impl CommandPaletteDialog {
         }
         for (page, answer) in self.pages.iter().zip(&self.answers) {
             if matches!(answer, Answer::Failed) {
-                let title = truncate_with_ellipsis(&page.title, 24);
+                let title = truncate_to_width(&page.title, 24);
                 let text = format!("No answer from {title}. Change the text to ask again.");
                 let rows = super::info::wrap_to_width(&text, width.saturating_sub(2));
                 notes.extend(rows.into_iter().map(note));
@@ -771,14 +773,21 @@ impl CommandPaletteDialog {
         let (title, right) = match &cmd.state {
             Some(state) => {
                 let name = cmd.title.strip_prefix(JUMP_TO_SESSION);
-                let name = name.filter(|_| width < NARROW_COLS).unwrap_or(&cmd.title);
+                let name = name.unwrap_or(&cmd.title);
+                let jump = if width < NARROW_COLS {
+                    ""
+                } else {
+                    JUMP_TO_SESSION
+                };
                 let mut text = self.with_age(Some(state.text), state.at);
                 // The mark before the title and the gap after it take two columns each.
-                if name.width() + text.width() + 4 > width {
+                if rendered_width(&format!("{jump}{name}{text}")) + 4 > width {
                     text = state.text.into();
                 }
+                let mut title = vec![Span::styled(jump, style)];
+                title.extend(marked(name, self.query(), style));
                 (
-                    marked(name, self.query(), style),
+                    title,
                     Span::styled(text, Style::default().fg(state.color(theme))),
                 )
             }
@@ -858,22 +867,31 @@ fn spread(
     mut right: Span<'static>,
     width: usize,
 ) -> Line<'static> {
-    let left_width: usize = left.iter().map(Span::width).sum();
-    right.content = truncate_with_ellipsis(&right.content, width / 2).into();
+    let left_width: usize = left.iter().map(|span| rendered_width(&span.content)).sum();
+    right.content = truncate_to_width(&right.content, width / 2).into();
     let gap = if right.content.is_empty() { 0 } else { 2 };
-    let mut room = width.saturating_sub(left_width + right.width() + gap);
+    let room = width.saturating_sub(left_width + rendered_width(&right.content) + gap);
+    let whole: String = text.iter().map(|span| &*span.content).collect();
+    let shown = truncate_to_width(&whole, room);
+    // The bytes of `whole` that stay; what follows in `shown` is the "…".
+    let mut kept = if shown == whole {
+        whole.len()
+    } else {
+        shown.rfind('…').unwrap_or(0)
+    };
+    let dots = shown[kept..].to_owned();
     let mut spans = left;
     for span in text {
-        let cut = truncate_with_ellipsis(&span.content, room);
-        let is_cut = *span.content != cut;
-        room = room.saturating_sub(cut.width());
-        spans.push(Span::styled(cut, span.style));
-        if is_cut {
-            room = 0;
+        let end = span.content.len().min(kept);
+        kept -= end;
+        spans.push(Span::styled(span.content[..end].to_owned(), span.style));
+        if end < span.content.len() {
+            spans.push(Span::styled(dots, span.style));
             break;
         }
     }
-    spans.push(Span::raw(" ".repeat(room + gap)));
+    let spare = room.saturating_sub(rendered_width(&shown));
+    spans.push(Span::raw(" ".repeat(spare + gap)));
     spans.push(right);
     Line::from(spans)
 }
@@ -938,30 +956,6 @@ fn marked(text: &str, query: &str, style: Style) -> Vec<Span<'static>> {
     spans.push(Span::styled(text[end(done)..].to_owned(), style));
     spans.retain(|span| !span.content.is_empty());
     spans
-}
-
-/// Truncate to `max_cols` terminal columns, appending "…" if cut. Counts
-/// Unicode display width and cuts only on char boundaries.
-fn truncate_with_ellipsis(s: &str, max_cols: usize) -> String {
-    if max_cols == 0 {
-        return String::new();
-    }
-    if s.width() <= max_cols {
-        return s.to_string();
-    }
-    // Reserve a cell for the ellipsis, then walk char by char within budget.
-    let budget = max_cols - 1;
-    let mut used = 0usize;
-    let mut cut_byte = 0usize;
-    for (i, ch) in s.char_indices() {
-        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + w > budget {
-            break;
-        }
-        used += w;
-        cut_byte = i + ch.len_utf8();
-    }
-    format!("{}…", &s[..cut_byte])
 }
 
 /// Stable sort by group then insertion order, for the no-query layout.
@@ -1116,6 +1110,30 @@ mod tests {
             let marked = marked(&format!("{cafe}, CACHE"), "cafe cache", Style::default());
             let marked: Vec<&str> = marked.iter().map(|span| &*span.content).collect();
             assert_eq!(marked, [cafe, ", ", "CACHE"]);
+        }
+    }
+
+    #[test]
+    fn a_cut_title_shows_it_and_keeps_what_follows_at_the_edge() {
+        use crate::tui::dialogs::test_render;
+
+        // The cut falls between two spans, or into a wide character. The last title is Arabic: a
+        // lam and an alef count as one cell together, but each is drawn in its own.
+        for (parts, row) in [
+            (["abcd", "ef"], "abc…  Idle"),
+            (["ab日", "本"], "ab…   Idle"),
+            (["ab", "cd"], "abcd  Idle"),
+            (
+                ["\u{633}\u{644}", "\u{627}\u{645}"],
+                "\u{633}\u{644}\u{627}\u{645}  Idle",
+            ),
+        ] {
+            let text = parts.map(Span::raw).to_vec();
+            let line = spread(Vec::new(), text, Span::raw("Idle"), 10);
+            let drawn = test_render::draw(10, 1, |frame, _| {
+                frame.render_widget(Paragraph::new(line), frame.area())
+            });
+            assert_eq!(test_render::text(&drawn), row);
         }
     }
 

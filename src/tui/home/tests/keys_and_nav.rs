@@ -851,10 +851,17 @@ fn a_sessions_palette_row_ends_with_its_state_and_is_found_by_it() {
             inst.title = title.into();
             inst.status = status;
             inst.idle_entered_at = (status == Status::Idle).then_some(hours_ago);
+            // Its agent went to sleep after the failure.
+            inst.idle_dormant_since = (status == Status::Error).then_some(hours_ago);
         });
     }
     let theme = crate::tui::styles::load_theme("empire");
-    for (query, width, found) in [("cache", 100, 4), ("cache", 46, 4), ("waiting", 100, 1)] {
+    for (query, width, found) in [
+        ("cache", 100, 4),
+        ("cache", 46, 4),
+        ("jump", 100, 4),
+        ("waiting", 100, 1),
+    ] {
         env.view.command_palette = None;
         let open = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
         env.view.handle_key(open, None);
@@ -881,5 +888,9 @@ fn a_sessions_palette_row_ends_with_its_state_and_is_found_by_it() {
             assert_eq!(is_marked, query == "cache");
         }
         assert_eq!(screen[find(&screen, "Waiting")].fg, theme.waiting);
+        if width == 100 {
+            let jump = screen[find(&screen, "Jump to session")].modifier;
+            assert!(!jump.contains(ratatui::style::Modifier::UNDERLINED));
+        }
     }
 }

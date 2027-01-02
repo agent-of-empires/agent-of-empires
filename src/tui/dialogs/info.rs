@@ -206,27 +206,30 @@ impl InfoDialog {
 /// count is exact for sizing and scroll math; leading whitespace
 /// (stack-trace indentation) is preserved.
 pub(super) fn wrap_to_width(message: &str, width: usize) -> Vec<String> {
-    use unicode_width::UnicodeWidthChar;
+    use crate::tui::components::rendered_width;
+    use unicode_segmentation::UnicodeSegmentation;
     let width = width.max(1);
     let mut rows = Vec::new();
     for line in message.lines() {
         let mut row = String::new();
         let mut row_w = 0usize;
-        for ch in line.chars() {
-            let w = ch.width().unwrap_or(0);
+        for letter in line.graphemes(true) {
+            let w = rendered_width(letter);
             if row_w + w > width && !row.is_empty() {
                 // Prefer a word boundary; carry the partial word over.
-                if let Some(pos) = row.rfind(' ') {
-                    let carry = row.split_off(pos + 1);
-                    rows.push(std::mem::take(&mut row));
-                    row_w = carry.chars().filter_map(|c| c.width()).sum();
-                    row = carry;
-                } else {
+                let carry = match row.rfind(' ') {
+                    Some(pos) => row.split_off(pos + 1),
+                    None => String::new(),
+                };
+                rows.push(std::mem::replace(&mut row, carry));
+                row_w = rendered_width(&row);
+                // Behind the carried word there can be too little room as well.
+                if row_w + w > width && !row.is_empty() {
                     rows.push(std::mem::take(&mut row));
                     row_w = 0;
                 }
             }
-            row.push(ch);
+            row.push_str(letter);
             row_w += w;
         }
         rows.push(row);
@@ -269,6 +272,19 @@ mod tests {
             for word in ["Daemon", "restart", "tmux."] {
                 assert!(screen.contains(word), "{}: {word}", dialog.title());
             }
+        }
+    }
+
+    /// The word moves to the next row, which then has one cell left for a letter of two.
+    #[test]
+    fn a_wide_letter_that_no_longer_fits_behind_a_carried_word_is_shown() {
+        for (word, width) in [("a".to_owned(), 4), ("a".repeat(43), 46)] {
+            let word = format!("{word}👩\u{200d}💻");
+            let message = format!(" {word}界");
+            assert_eq!(wrap_to_width(&message, width), [" ", &word, "界"]);
+            // Its text is 46 cells wide.
+            let mut dialog = InfoDialog::new("Live send failed", &message);
+            assert!(screen(&mut dialog, 80, 24).contains('界'));
         }
     }
 
