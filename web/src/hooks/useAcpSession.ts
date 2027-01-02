@@ -963,7 +963,7 @@ export function useAcpSession(
   const [buffer] = useState(() => createActionBuffer(apply));
   const { dispatch } = buffer;
   useLayoutEffect(() => {
-    buffer.observeServerTurn(state.serverTurnActive);
+    buffer.observeCommit(state);
   }, [buffer, state]);
   // Retry settlement dispatches during render; do not drain the socket buffer there.
   useRetryStop(

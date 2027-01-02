@@ -1,5 +1,8 @@
 // The startup line of a new Structured view Session, and a running Session that must not show it.
 
+import type { Page } from "@playwright/test";
+import { emptyAcpState } from "../src/lib/acpTypes";
+import { currentControlSnapshot } from "./helpers/acpControlSnapshot";
 import { test, expect } from "./helpers/mockedTest";
 import { agentMessageChunk, mockAcpSession, openStructuredSession, stopped } from "./helpers/acpMock";
 
@@ -27,7 +30,90 @@ test("Send now stops the turn opened by a raw thought before the next snapshot o
   expect(mock.promptBodies).toEqual([]);
 });
 
-async function openStarting(page: import("@playwright/test").Page) {
+test("a snapshot rejected behind queued replay cannot defer native readiness", async ({ page }) => {
+  const at = "2026-01-01T00:00:00Z";
+  const seq = 5;
+  const stale = currentControlSnapshot(emptyAcpState(), { ready: true }, seq - 1);
+  await page.clock.install();
+  await page.addInitScript(
+    ({ stale, seq, at }) => {
+      let deliver: (data: unknown) => void;
+      window.WebSocket = class extends WebSocket {
+        constructor(url: string | URL, protocols?: string | string[]) {
+          super(url, protocols);
+          if (String(url).includes("/acp/ws?")) {
+            deliver = (data) => this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(data) }));
+          }
+        }
+      };
+      window.addEventListener("acp-fixture-message", (event) => deliver((event as CustomEvent<unknown>).detail));
+      const readJson = Response.prototype.json;
+      Response.prototype.json = async function (this: Response) {
+        const data = await readJson.call(this);
+        if (this.headers.get("x-acp-fixture") === "queue-stale-with-replay") {
+          Object.defineProperty(data, "lost", {
+            get() {
+              // fetchForward reads lost and dispatches the replay page in one continuation. Deliver the stale
+              // snapshot in its microtask checkpoint, before React commits the page and updates lastSeqRef.
+              queueMicrotask(() => {
+                deliver(stale);
+                deliver({
+                  kind: "transcript_delta",
+                  seq,
+                  delta: { Append: { id: "waiting-chunk", kind: "message", text: "waiting chunk", at } },
+                });
+                deliver({ ...stale, seq });
+              });
+              return false;
+            },
+          });
+        }
+        return data;
+      };
+    },
+    { stale, seq, at },
+  );
+  const mock = await mockAcpSession(page, {
+    title: "replay-control-snapshot",
+    initialEvents: [{ UserPromptSent: { text: "earlier turn" } }, stopped()],
+  });
+  let recovering = false;
+  const queueRefresh = Promise.withResolvers<void>();
+  await page.route("**/api/sessions/*/queue", async (route) => {
+    // Queue hydration would flush buffered socket actions and mask the regression.
+    if (recovering) await queueRefresh.promise;
+    await route.fulfill({ json: [{ id: "queued", seq: 1, text: "follow up", created_at: at }] });
+  });
+  await openStructuredSession(page, mock);
+  const send = page.getByTestId("queued-send-now");
+  await expect(send).toBeEnabled();
+  await page.route(/\/acp\/replay(\?|$)/, (route) => {
+    const rows = new URL(route.request().url()).searchParams.get("view") === "rows";
+    return route.fulfill({
+      headers: rows ? {} : { "x-acp-fixture": "queue-stale-with-replay" },
+      json: {
+        frames: rows ? [] : [{ session_id: mock.sessionId, seq, event: agentMessageChunk("replay reached five") }],
+        rows: rows ? [{ id: "replayed-five", seq, kind: "message", text: "replay reached five", at }] : [],
+        highest_seq: seq,
+        lost: false,
+      },
+    });
+  });
+
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
+  recovering = true;
+  try {
+    await page.evaluate(() => {
+      dispatchEvent(new CustomEvent("acp-fixture-message", { detail: { kind: "lagged", skipped: 3 } }));
+    });
+    await expect(page.getByText("replay reached five")).toBeVisible();
+    await expect(send, "the valid snapshot must enable Send now without advancing the clock").toBeEnabled();
+  } finally {
+    queueRefresh.resolve();
+  }
+});
+
+async function openStarting(page: Page) {
   const mock = await mockAcpSession(page, { title: "story-starting", workerStarting: true });
   await openStructuredSession(page, mock);
   const line = page.getByTestId("startup-wait-line");

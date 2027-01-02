@@ -2,7 +2,7 @@
 
 import type { Dispatch } from "react";
 import { isChunkRow } from "../../lib/acpTypes";
-import type { Action } from "./reducer";
+import { acceptedControlSnapshot, type AcpReducerState, type Action } from "./reducer";
 
 /** `requestAnimationFrame` does not run in a hidden page. */
 export const FLUSH_FALLBACK_MS = 100;
@@ -12,8 +12,7 @@ export interface ActionBuffer {
   dispatch: Dispatch<Action>;
   /** Buffers text-only updates. Action availability changes flush earlier updates and apply immediately. */
   receive: Dispatch<Action>;
-  /** Only a committed active turn makes a raw thought safe to batch. */
-  observeServerTurn: (active: boolean) => void;
+  observeCommit: (state: AcpReducerState) => void;
   flush: () => void;
   drop: () => void;
 }
@@ -36,8 +35,8 @@ export function createActionBuffer(apply: Dispatch<Action>): ActionBuffer {
   let pending: Action[] = [];
   let frame = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  // The last snapshot's key, while nothing but chunks has been applied since.
-  let snapshotKey: string | null = null;
+  let snapshot: { key: string; receipt: symbol } | null = null;
+  let acceptedReceipt: symbol | undefined;
   let serverTurnActive = false;
   const cancel = () => {
     cancelAnimationFrame(frame);
@@ -51,7 +50,7 @@ export function createActionBuffer(apply: Dispatch<Action>): ActionBuffer {
     apply({ kind: "batch", actions });
   };
   const dispatch = (action: Action) => {
-    snapshotKey = null;
+    snapshot = null;
     // An earlier immediate update could end the turn before React commits it.
     serverTurnActive = false;
     flush();
@@ -60,20 +59,23 @@ export function createActionBuffer(apply: Dispatch<Action>): ActionBuffer {
   return {
     drop: () => {
       cancel();
-      snapshotKey = null;
+      snapshot = null;
       serverTurnActive = false;
     },
-    observeServerTurn: (active) => {
-      serverTurnActive = active;
+    observeCommit: (state) => {
+      serverTurnActive = state.serverTurnActive;
+      acceptedReceipt = state[acceptedControlSnapshot];
     },
     flush,
     dispatch,
     receive: (action: Action) => {
       if (action.kind === "reduced_state") {
         const key = controlKey(action);
-        if (key !== snapshotKey || pending.length === 0) {
-          dispatch(action);
-          snapshotKey = key;
+        if (!snapshot || snapshot.receipt !== acceptedReceipt || snapshot.key !== key || pending.length === 0) {
+          // Replay may already be queued ahead of this snapshot. Only the reducer can acknowledge it.
+          const receipt = Symbol();
+          dispatch({ ...action, receipt });
+          snapshot = { key, receipt };
           return;
         }
         if (!action.state.turn_active) serverTurnActive = false;

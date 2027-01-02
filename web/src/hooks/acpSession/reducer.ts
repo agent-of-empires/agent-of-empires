@@ -36,6 +36,10 @@ import {
 } from "../../lib/acpTypes";
 import type { ServerQueuedPrompt } from "../../lib/api";
 
+// A client-only receipt: it never enters persisted Session state.
+export const acceptedControlSnapshot = Symbol("acceptedControlSnapshot");
+export type AcpReducerState = AcpState & { [acceptedControlSnapshot]?: symbol };
+
 export type Action =
   | { kind: "frame"; frame: AcpFrame }
   | {
@@ -43,6 +47,7 @@ export type Action =
       state: ReducedState;
       unchanged: string[];
       seq?: number;
+      receipt?: symbol;
     }
   | { kind: "native_authority_pending" }
   | {
@@ -383,7 +388,7 @@ function applyBatch(state: AcpState, actions: readonly Action[]): AcpState {
   return rows.length === 0 ? next : withServerRows(next, mergeServerRows(next.activity, rows));
 }
 
-export function reducer(state: AcpState, action: Action): AcpState {
+export function reducer(state: AcpReducerState, action: Action): AcpReducerState {
   switch (action.kind) {
     case "batch":
       return applyBatch(state, action.actions);
@@ -392,8 +397,11 @@ export function reducer(state: AcpState, action: Action): AcpState {
       const next = applyEvent(state, action.frame);
       return failed.length > 0 ? labelFailedHandoffs(next, failed) : next;
     }
-    case "reduced_state":
-      return applyReducedState(state, action.state, action.unchanged, action.seq);
+    case "reduced_state": {
+      const next: AcpReducerState = applyReducedState(state, action.state, action.unchanged, action.seq);
+      if (next !== state && action.receipt !== undefined) next[acceptedControlSnapshot] = action.receipt;
+      return next;
+    }
     case "native_authority_pending":
       return revokeNativeAuthority(state);
     case "frames": {
