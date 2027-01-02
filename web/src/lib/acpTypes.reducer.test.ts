@@ -138,6 +138,12 @@ describe("applyReducedState (Tier 1.2)", () => {
     state = applyReducedState(reducer(state, { kind: "reset" }), both, [], 3);
     state = ev(state, 3, { ConfigOptionSwitchFailed: refused("model", "new") });
     expect(shown(state)).toEqual([]);
+    // Also when the events come again before the daemon's state.
+    let replayed = reducer(state, { kind: "reset" });
+    replayed = ev(replayed, 1, { ConfigOptionSwitchFailed: refused("model", "new") });
+    replayed = ev(replayed, 2, { ConfigOptionSwitchFailed: refused("effort", "high") });
+    expect(shown(replayed)).toEqual([]);
+    expect(shown(applyReducedState(replayed, both, [], 3))).toEqual([]);
     // The same refusal after another try is a new one.
     const again = reducedState({ config_option_switch_failed: { ...failed, seq: 4 } });
     expect(shown(applyReducedState(state, again, [], 4))).toEqual(["effort"]);

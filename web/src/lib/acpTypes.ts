@@ -2025,11 +2025,12 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
   if ("ConfigOptionSwitchFailed" in event) {
     const { config_id: configId, value, reason } = event.ConfigOptionSwitchFailed;
     const option = next.configOptions.find((opt) => opt.id === configId);
-    const others = openFailures(next.configOptionSwitchFailed).filter(
-      (failure) => failure.configId !== configId && !(option && isAbout(failure, option)),
-    );
+    const known = openFailures(next.configOptionSwitchFailed);
+    const others = known.filter((failure) => failure.configId !== configId && !(option && isAbout(failure, option)));
+    // A replay must not show a dismissed one again.
+    const same = known.find((f) => f.configId === configId && f.value === value && f.seq === frame.seq);
     next.configOptionSwitchFailed = joinFailures([
-      { configId, value, reason, seq: frame.seq, at: new Date().toISOString() },
+      same ?? { configId, value, reason, seq: frame.seq, at: new Date().toISOString() },
       ...others,
     ]);
     next.pendingConfigOption = null;
