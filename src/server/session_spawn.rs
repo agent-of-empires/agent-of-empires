@@ -116,6 +116,7 @@ pub(crate) struct StructuredSessionSpec {
     pub import_binding: Option<crate::session::ConversationBinding>,
     pub fork_seed: Option<crate::session::ForkSeed>,
     pub mcp_toggles: crate::session::mcp::mcp_toggle::McpToggles,
+    pub mcp_tool_toggles: crate::session::mcp::tool_policy::McpToolToggles,
     pub fork_workspace: Option<crate::session::WorkspaceInfo>,
     /// Id the new Session takes, when the caller named it before creating.
     pub session_id: Option<String>,
@@ -305,6 +306,7 @@ pub(crate) async fn spawn_structured_session(
             import_binding,
             fork_seed,
             mcp_toggles,
+            mcp_tool_toggles,
             fork_workspace,
             session_id,
             progress,
@@ -462,6 +464,7 @@ pub(crate) async fn spawn_structured_session(
         instance.plugin_create_idempotency = plugin_create_idempotency;
         instance.suggestion = suggestion;
         instance.mcp_toggles = mcp_toggles;
+        instance.mcp_tool_toggles = mcp_tool_toggles;
         instance.pending_initial_turn =
             pending_initial_turn.map(|turn| crate::session::PendingInitialTurn {
                 text: turn.text,
@@ -1942,6 +1945,7 @@ mod tests {
                 fork_seed: None,
                 mcp_access: None,
                 mcp_toggles: Default::default(),
+                mcp_tool_toggles: Default::default(),
                 fork_workspace: None,
                 session_id: None,
                 progress: Some(progress.clone()),
@@ -2114,6 +2118,7 @@ mod tests {
                 import_binding: None,
                 fork_seed: None,
                 mcp_toggles: Default::default(),
+                mcp_tool_toggles: Default::default(),
                 fork_workspace: None,
                 progress: None,
                 requested: None,
@@ -2406,6 +2411,7 @@ mod tests {
                 import_binding: None,
                 fork_seed: None,
                 mcp_toggles: Default::default(),
+                mcp_tool_toggles: Default::default(),
                 fork_workspace: None,
                 session_id: None,
                 progress: Some(Arc::clone(&progress)),

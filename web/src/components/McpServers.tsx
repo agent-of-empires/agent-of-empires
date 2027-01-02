@@ -17,6 +17,7 @@ import {
   type McpGlobalEntry,
   type McpToggleList,
   type McpToggleRow,
+  type McpToggleSwitch,
 } from "../lib/api";
 import {
   BACKDROP,
@@ -34,7 +35,8 @@ import { McpServerForm } from "./McpServerForm";
 import { SettingsGroup } from "./settings/SettingsGroup";
 import { McpToggleChoices, McpToggleNotices, McpToggleState, McpUnlistedToggles } from "./McpToggles";
 import { McpLoginState } from "./McpLogin";
-import { useMcpToggles } from "../hooks/useMcpToggles";
+import { McpToolSwitches } from "./McpToolSwitches";
+import { mcpServersChanged, useMcpToggles } from "../hooks/useMcpToggles";
 import { loginFor, showsLoginState } from "../lib/mcpLogin";
 
 const GLOBAL_SCOPE = { layer: "global" } as const;
@@ -300,10 +302,10 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
     ownListRef.current = ownList;
   }, [ownList]);
 
-  const onToggle = async (key: string, enabled: boolean | null) => {
+  const onToggle = async (key: string, enabled: boolean | null, which?: McpToggleSwitch) => {
     const pending = { key, waitingForServers: false, prevOwnList: ownListRef.current };
     refocus.current = pending;
-    await toggles.pick(key, enabled);
+    await toggles.pick(key, enabled, which);
     if (refocus.current === pending) {
       pending.prevOwnList = ownListRef.current;
       pending.waitingForServers = true;
@@ -356,6 +358,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
       setNotice(null);
     }
     await load();
+    mcpServersChanged();
   };
 
   const onResolve = async (winner: "aoe" | "native") => {
@@ -389,6 +392,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
     setFormError(null);
     setNotice(null);
     await load();
+    mcpServersChanged();
   };
 
   const onDelete = async (name: string) => {
@@ -398,6 +402,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
     setBusy(false);
     setNotice(result.ok ? null : (result.error ?? `Could not delete "${name}".`));
     await load();
+    mcpServersChanged();
   };
 
   if (data === null || error) {
@@ -456,6 +461,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
         )}
 
         <McpToggleNotices toggles={toggles} />
+        {!readOnly && <McpToolSwitches serverKey="" scope={GLOBAL_SCOPE} />}
 
         {globalLocked && own.failed && (
           <PanelMessage tone="error" role="alert" testId="mcp-own-toggles-failed" className="px-1 mb-2">
@@ -522,6 +528,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
                   }
                   onDelete={owned ? () => onDelete(s.name) : undefined}
                 >
+                  {toggle && !readOnly && <McpToolSwitches serverKey={toggle.key} scope={GLOBAL_SCOPE} />}
                   {showsLoginState(s) && (
                     <McpLoginState
                       server={s}

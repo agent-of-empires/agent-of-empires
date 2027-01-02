@@ -800,10 +800,10 @@ command = "agy-next"
         }
         let base = "http://127.0.0.1:4321";
         let docs = plugin_http(&ep.secret, base, "acme.a", "docs", "acme_a__docs");
-        let fs = plugin_http(&ep.secret, base, "acme.a", "fs", "fs");
+        let fs = plugin_http(&ep.secret, base, "acme.a", "fs~", "fs");
         for request in seen.iter() {
             let text = request.to_string();
-            for name in ["docs", "fs"] {
+            for name in ["docs", "fs~"] {
                 let credential = ep.secret.plugin_server_credential_for("acme.a", name, "s");
                 assert!(!text.contains(&credential), "{text}");
             }
@@ -815,7 +815,7 @@ command = "agy-next"
                 served_by: served_by(&[("acme_a__docs", "acme.a"), ("fs", "acme.a")]),
                 credentials: vec![
                     plugin_cred(&ep.secret, "acme.a", "docs", "acme_a__docs"),
-                    plugin_cred(&ep.secret, "acme.a", "fs", "fs"),
+                    plugin_cred(&ep.secret, "acme.a", "fs~", "fs"),
                 ],
             }
         );

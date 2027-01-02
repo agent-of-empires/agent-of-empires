@@ -12,6 +12,7 @@ use axum::{
 
 use super::principal::Principal;
 use super::AppState;
+use crate::plugin::mcp_serve::parse_segment;
 use crate::session::mcp::mcp_auth::McpAuthKeyId;
 
 /// Build a Set-Cookie header value with optional Secure flag for HTTPS tunnels.
@@ -422,6 +423,8 @@ pub struct ScopedMcpCaller;
 pub struct AuthenticatedPluginCaller {
     pub plugin: String,
     pub server: String,
+    /// The entry is keyed by the bare server name, not under the plugin's prefix.
+    pub bare: bool,
     pub session: Option<String>,
 }
 
@@ -521,15 +524,17 @@ fn plugin_credential_claim(
     state: &AppState,
     request: &Request,
 ) -> Option<AuthenticatedPluginCaller> {
-    let (plugin, server) = plugin_endpoint(request.uri().path())?;
+    let (plugin, segment) = plugin_endpoint(request.uri().path())?;
     let secret = state.mcp_session_secret.as_ref()?;
     let session = request.headers().get(SESSION_HEADER)?.to_str().ok()?;
     let presented = bearer_token(request)?;
+    let (server, bare) = parse_segment(segment);
     secret
-        .verify_plugin_server(plugin, server, session, presented)
+        .verify_plugin_server(plugin, segment, session, presented)
         .then(|| AuthenticatedPluginCaller {
             plugin: plugin.to_string(),
             server: server.to_string(),
+            bare,
             session: Some(session.to_string()),
         })
 }
@@ -602,10 +607,12 @@ pub(super) async fn attach_socket_caller(
 /// The caller for a plugin endpoint request that authenticated by any means other than the
 /// derived credential (daemon-wide bearer, login session, or an open gate): no session.
 fn daemon_plugin_caller(path: &str) -> Option<AuthenticatedPluginCaller> {
-    let (plugin, server) = plugin_endpoint(path)?;
+    let (plugin, segment) = plugin_endpoint(path)?;
+    let (server, bare) = parse_segment(segment);
     Some(AuthenticatedPluginCaller {
         plugin: plugin.to_string(),
         server: server.to_string(),
+        bare,
         session: None,
     })
 }

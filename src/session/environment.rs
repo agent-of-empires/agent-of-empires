@@ -9,7 +9,7 @@ use crate::containers::container_interface::EnvEntry;
 use crate::daemon::live::LiveOwnerKind;
 
 /// Process essentials shared by host agent launchers.
-pub(crate) const HOST_BASE_ENV_KEYS: &[&str] = &[
+pub const HOST_BASE_ENV_KEYS: &[&str] = &[
     "PATH",
     "HOME",
     "XDG_CONFIG_HOME",
@@ -224,10 +224,10 @@ fn passthrough_denyreason(key: &str) -> Option<&'static str> {
 ///
 /// Which vars qualify depends on `session.inherit_host_environment`: off (the
 /// default) forwards only the desktop/session vars a graphical login sets, on
-/// forwards everything [`passthrough_denyreason`] permits.
+/// forwards everything `passthrough_denyreason` permits.
 ///
 /// `profile` selects the config layer, so a profile override wins over global.
-pub(crate) fn inherited_host_env(profile: &str) -> Vec<(String, String)> {
+pub fn inherited_host_env(profile: &str) -> Vec<(String, String)> {
     inherited_host_env_in(profile, LiveOwnerKind::Tui)
 }
 

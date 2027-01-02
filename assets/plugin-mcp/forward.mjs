@@ -1,12 +1,13 @@
 // Bridges a stdio MCP client to one AoE MCP endpoint over the daemon's unix socket.
 // Usage: node forward.mjs <socket> <plugin id> <server>
 //        node forward.mjs <socket> --oauth <key id>
+//        node forward.mjs --direct     (AOE_MCP_DIRECT_URL, AOE_MCP_DIRECT_NAME_<n>, AOE_MCP_DIRECT_VALUE_<n>)
 // Env: AOE_PLUGIN_MCP_TOKEN (the derived credential), AOE_PLUGIN_MCP_SESSION (the session id),
 // AOE_PLUGIN_MCP_HEADERS (optional JSON object of the server's own X- headers).
 // Stdout carries only JSON-RPC lines; the credential is never printed.
 import http from "node:http";
+import https from "node:https";
 import { randomUUID } from "node:crypto";
-import readline from "node:readline";
 import { StringDecoder } from "node:string_decoder";
 
 const [socketPath, first, second] = process.argv.slice(2);
@@ -16,15 +17,58 @@ const EXTRA_NAME = /^x-[a-z0-9_-]+$/;
 const EXTRA_VALUE = /^[\x20-\x7e\t]*$/;
 const extra = extraHeaders(process.env.AOE_PLUGIN_MCP_HEADERS);
 const oauth = first === "--oauth";
+const direct = socketPath === "--direct" ? new URL(process.env.AOE_MCP_DIRECT_URL) : undefined;
+const directHeaders = Object.fromEntries(
+  Object.entries(process.env)
+    .filter(([name]) => direct && name.startsWith("AOE_MCP_DIRECT_NAME_"))
+    .map(([name, header]) => [header.slice(0, -1), process.env[name.replace("NAME", "VALUE")] ?? ""]),
+);
 const endpoint = oauth ? `/mcp/oauth/${second}` : `/mcp/plugins/${first}/${second}`;
 // The socket router accepts only this Host.
 const HOST = "aoe-plugin-mcp.invalid";
+
+// Where direct mode posts; a same-origin 308 moves it for good.
+let target = direct;
+// Where one request goes next, if at all; `hops` counts its redirects.
+function redirected(response, sentTo, hops) {
+  if (!direct || hops >= MAX_REDIRECTS || ![307, 308].includes(response.statusCode)) {
+    return undefined;
+  }
+  let next;
+  try {
+    next = new URL(response.headers.location ?? "", sentTo);
+  } catch {
+    return undefined;
+  }
+  if (next.origin !== direct.origin || next.href === sentTo.href) {
+    return undefined;
+  }
+  // After a temporary hop, a permanent one only speaks for that hop.
+  if (response.statusCode === 308 && sentTo === target) {
+    target = next;
+  }
+  return next;
+}
+
+const transport = () => (direct.protocol === "https:" ? https : http);
+
+function post(url, headers, options, onResponse) {
+  if (direct) {
+    return transport().request(url, { ...options, method: "POST", headers }, onResponse);
+  }
+  return http.request({ ...options, socketPath, path: endpoint, method: "POST", headers }, onResponse);
+}
 // Idle limit for one forwarded call, above the daemon's 600 s ceiling; any received bytes reset it.
 const TIMEOUT_MS = 610_000;
+const MAX_REDIRECTS = 5;
 // Bound on replaying initialize and notifications/initialized after the upstream lost the session.
 const REPLAY_TIMEOUT_MS = 10_000;
 const STREAM_IDLE_MS = 1_800_000;
 const EXIT_GRACE_MS = 2_000;
+const END_SESSION_MS = 1_000;
+const RECONNECT_MS = 1_000;
+const MAX_RECONNECT_MS = 30_000;
+const STREAM_OPEN_MS = 10_000;
 const STREAM_LINGER_MS = 500;
 // Calls forwarded at once. A slot is held until the reply is flushed to stdout, so a slow
 // reader holds back new calls instead of buffering replies without limit. Calls beyond it wait
@@ -66,13 +110,53 @@ let active = 0;
 let recovering = 0;
 let recovery;
 const heldDuringRecovery = [];
+// A direct server may refuse requests that overtake `notifications/initialized`.
+let opening = false;
 let initializeMessage;
 let initializedMessage;
 
 process.stdout.on("error", () => process.exit(0));
 
+// A schema may hold numbers JavaScript would rewrite, so they cross the parse as marked strings.
+const TOKEN = /"[^"\\]*(?:\\.[^"\\]*)*"|-?\d[\d.eE+-]*/g;
+const MARK = `aoe-number-${randomUUID()}-`;
+// Only a valid JSON number, so a malformed one still fails to parse.
+const NUMBER = /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/;
+const HELD = new RegExp(`"${MARK}(-?\\d[\\d.eE+-]*)"`, "g");
+
+function exact(text) {
+  return JSON.parse(
+    text.replace(TOKEN, (token) =>
+      NUMBER.test(token) && String(Number(token)) !== token ? `"${MARK}${token}"` : token,
+    ),
+  );
+}
+
+const serialize = (message) => JSON.stringify(message).replace(HELD, "$1");
+
+// One key for every spelling of a number, so `1` finds `1.0`; a string id never equals it.
+function idKey(id) {
+  const marked = typeof id === "string" && id.startsWith(MARK);
+  if (!marked && typeof id !== "number") {
+    return typeof id === "string" ? `s${id}` : id;
+  }
+  const token = marked ? id.slice(MARK.length) : String(id);
+  const [, sign, whole, fraction = "", exponent = "0"] = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(token) ?? [];
+  const digits = `${whole}${fraction}`.replace(/^0+/, "");
+  let end = digits.length;
+  while (digits[end - 1] === "0") {
+    end -= 1;
+  }
+  if (end === 0) {
+    return "n0";
+  }
+  const scale = BigInt(exponent) - BigInt(fraction.length) + BigInt(digits.length - end);
+  return `n${sign}${digits.slice(0, end)}e${scale}`;
+}
+
 function write(message, flushed) {
-  return process.stdout.write(`${JSON.stringify(message)}\n`, flushed);
+  const line = serialize(message);
+  return process.stdout.write(`${line}\n`, flushed);
 }
 
 const held = new Set();
@@ -92,7 +176,126 @@ function hold(response) {
 // `process.exit` can drop stdout bytes still buffered in a pipe; the empty write's callback
 // runs only after everything written before it has been flushed.
 function exitAfterFlush() {
-  process.stdout.write("", () => process.exit(0));
+  endSession(() => process.stdout.write("", () => process.exit(0)));
+}
+
+let ending = false;
+
+// Tells a direct server its session is over; it may refuse, or take too long to say.
+function endSession(done) {
+  if (!direct || mcpSession === undefined || ending) {
+    if (!ending) {
+      done();
+    }
+    return;
+  }
+  ending = true;
+  setTimeout(done, END_SESSION_MS);
+  const headers = { ...directHeaders, "mcp-session-id": mcpSession };
+  if (negotiated !== undefined) {
+    headers["mcp-protocol-version"] = negotiated;
+  }
+  const send = (url, hops) => {
+    const request = transport().request(url, { method: "DELETE", headers }, (response) => {
+      response.resume();
+      const next = redirected(response, url, hops);
+      if (next) {
+        send(next, hops + 1);
+      } else {
+        response.on("end", done);
+      }
+    });
+    request.on("error", done);
+    request.end();
+  };
+  send(target, 0);
+}
+
+let listener;
+
+// Before 2026-07-28 a server pushes notifications on a GET stream of its own, if it has one.
+function listen(url = target, hops = 0, lastEvent = undefined, backoff = RECONNECT_MS) {
+  if (!direct || (negotiated !== undefined && negotiated >= STANDARD_HEADERS)) {
+    return;
+  }
+  listener?.destroy();
+  const session = mcpSession;
+  const headers = { ...directHeaders, accept: "text/event-stream" };
+  if (session !== undefined) {
+    headers["mcp-session-id"] = session;
+  }
+  if (negotiated !== undefined && VERSION_SHAPE.test(negotiated)) {
+    headers["mcp-protocol-version"] = negotiated;
+  }
+  if (lastEvent !== undefined && SESSION_ID_SHAPE.test(lastEvent)) {
+    headers["last-event-id"] = lastEvent;
+  }
+  const again = (delay, nextBackoff) => {
+    setTimeout(() => {
+      if (listener === request && mcpSession === session && !ending) {
+        listen(target, 0, lastEvent, nextBackoff);
+      }
+    }, delay).unref();
+  };
+  const retryFailed = () => again(backoff, Math.min(backoff * 2, MAX_RECONNECT_MS));
+  const request = transport().request(url, { method: "GET", headers }, (response) => {
+    const next = redirected(response, url, hops);
+    if (next) {
+      request.destroy();
+      listen(next, hops + 1, lastEvent, backoff);
+      return;
+    }
+    const stream = (response.headers["content-type"] ?? "").includes("text/event-stream");
+    if (response.statusCode !== 200 || !stream) {
+      response.resume();
+      if (response.statusCode >= 500 || response.statusCode === 429) {
+        retryFailed();
+      }
+      return;
+    }
+    const decoder = new StringDecoder("utf8");
+    const normalize = newlines();
+    let buffered = "";
+    let retry = RECONNECT_MS;
+    response.on("data", (chunk) => {
+      const events = (buffered + normalize(decoder.write(chunk))).split("\n\n");
+      buffered = events.pop();
+      for (const event of events) {
+        lastEvent = /^id: ?(.*)$/m.exec(event)?.[1] ?? lastEvent;
+        retry = Math.max(RECONNECT_MS, Number(/^retry: ?(\d+)$/m.exec(event)?.[1] ?? retry));
+        // Replies belong to the POST that asked, so only the server's own messages pass.
+        for (const value of parsed(eventData(event))) {
+          if (isJsonRpc(value) && typeof value.method === "string" && !write(value)) {
+            hold(response);
+          }
+        }
+      }
+      if (Buffer.byteLength(buffered) > MAX_BUFFERED) {
+        request.destroy();
+      }
+    });
+    response.on("error", () => {});
+    response.on("close", () => again(retry));
+  });
+  listener = request;
+  // A server that never sends headers would otherwise hold the stream for good.
+  const unanswered = setTimeout(() => request.destroy(new Error("no response")), STREAM_OPEN_MS).unref();
+  request.on("response", () => clearTimeout(unanswered));
+  request.on("close", () => clearTimeout(unanswered));
+  request.on("error", retryFailed);
+  request.end();
+}
+
+// Ends lines as SSE does, with CRLF, LF or a lone CR, however the chunks split them.
+function newlines() {
+  let afterCr = false;
+  return (text) => {
+    const rest = afterCr && text.startsWith("\n") ? text.slice(1) : text;
+    if (text.length > 0) {
+      afterCr = text.endsWith("\r");
+    }
+    return rest.replace(/\r\n?/g, "\n");
+  };
 }
 
 function isRequest(message) {
@@ -145,10 +348,7 @@ function extraHeaders(raw) {
 
 function headersFor(message, body) {
   const headers = {
-    ...extra,
-    host: HOST,
-    authorization: `Bearer ${token}`,
-    "x-aoe-session": session,
+    ...(direct ? directHeaders : { ...extra, host: HOST, authorization: `Bearer ${token}`, "x-aoe-session": session }),
     accept: "application/json, text/event-stream",
     "content-type": "application/json",
     "content-length": Buffer.byteLength(body),
@@ -184,7 +384,7 @@ function isJsonRpc(value) {
 
 function parsed(text) {
   try {
-    const value = JSON.parse(text);
+    const value = exact(text);
     return Array.isArray(value) ? value : [value];
   } catch {
     return [];
@@ -221,14 +421,15 @@ function idle() {
   return pending === 0 && queue.length === 0 && recovering === 0;
 }
 
-function replay(message) {
+// `deadline` bounds one replay across its redirects.
+function replay(message, url = target, hops = 0, deadline = Date.now() + REPLAY_TIMEOUT_MS) {
   return new Promise((settle) => {
     let timer;
     const resolve = (value) => {
       clearTimeout(timer);
       settle(value);
     };
-    const body = JSON.stringify(message);
+    const body = serialize(message);
     let headers;
     try {
       headers = headersFor(message, body);
@@ -237,9 +438,18 @@ function replay(message) {
       return;
     }
     const marker = typeof message.id === "string" ? message.id : undefined;
-    const request = http.request(
-      { socketPath, path: endpoint, method: "POST", headers },
+    const request = post(
+      url,
+      headers,
+      {},
       (response) => {
+        const next = redirected(response, url, hops);
+        if (next) {
+          response.resume();
+          resolve(replay(message, next, hops + 1, deadline));
+          request.destroy();
+          return;
+        }
         const assigned = response.headers["mcp-session-id"];
         const result = {
           status: response.statusCode,
@@ -271,7 +481,7 @@ function replay(message) {
     timer = setTimeout(() => {
       resolve(undefined);
       request.destroy();
-    }, REPLAY_TIMEOUT_MS);
+    }, Math.max(0, deadline - Date.now()));
     request.end(body);
   });
 }
@@ -293,6 +503,7 @@ async function reinitialize() {
       mcpSession = stale;
       return false;
     }
+    listen();
   }
   return true;
 }
@@ -306,12 +517,25 @@ function recover(stale) {
   }
   recovery = reinitialize().finally(() => {
     recovery = undefined;
-    for (const { message, line } of heldDuringRecovery.splice(0)) {
-      dispatch(message, line);
-    }
+    releaseHeld();
     pump();
   });
   return recovery;
+}
+
+function releaseHeld() {
+  for (const { message, line } of heldDuringRecovery.splice(0)) {
+    dispatch(message, line);
+  }
+}
+
+function opened(message) {
+  if (opening && message.method === "notifications/initialized") {
+    opening = false;
+    if (recovery === undefined) {
+      releaseHeld();
+    }
+  }
 }
 
 function afterRecovery() {
@@ -340,12 +564,13 @@ function isControl(message) {
   return !isRequest(message) || message.method === "initialize" || message.method === "ping";
 }
 
-function forward(message, body, counted, retried = false, keepsSlot = false) {
+function forward(message, body, counted, retried = false, keepsSlot = false, hops = 0, url = target) {
   let headers;
   try {
     headers = headersFor(message, body);
   } catch {
     fail(message, -32600, "Invalid protocol version or method.");
+    opened(message);
     if (keepsSlot) {
       active -= 1;
       afterRecovery();
@@ -366,14 +591,27 @@ function forward(message, body, counted, retried = false, keepsSlot = false) {
         active -= 1;
       }
       if (isRequest(message)) {
-        inFlight.delete(message.id);
+        inFlight.delete(idKey(message.id));
       }
+      opened(message);
       settle();
     }
   };
-  const request = http.request(
-    { socketPath, path: endpoint, method: "POST", headers, timeout: TIMEOUT_MS },
+  const request = post(
+    url,
+    headers,
+    { timeout: TIMEOUT_MS },
     (response) => {
+      const next = redirected(response, url, hops);
+      if (next) {
+        answered = true;
+        settled = true;
+        response.resume();
+        request.destroy();
+        pending -= 1;
+        forward(message, body, counted, retried, counted, hops + 1, next);
+        return;
+      }
       const sent = headers["mcp-session-id"];
       const sessionGone = response.statusCode === 404 && sent !== undefined;
       if (sessionGone && !retried && message.method !== "initialize" && initializeMessage !== undefined) {
@@ -384,14 +622,15 @@ function forward(message, body, counted, retried = false, keepsSlot = false) {
         recovering += 1;
         const tracked = { cancelled: false };
         if (isRequest(message)) {
-          inFlight.delete(message.id);
-          recoveringIds.set(message.id, tracked);
+          inFlight.delete(idKey(message.id));
+          recoveringIds.set(idKey(message.id), tracked);
         }
         recover(sent).then((reopened) => {
-          if (isRequest(message) && recoveringIds.get(message.id) === tracked) {
-            recoveringIds.delete(message.id);
+          if (isRequest(message) && recoveringIds.get(idKey(message.id)) === tracked) {
+            recoveringIds.delete(idKey(message.id));
           }
           const release = () => {
+            opened(message);
             if (counted) {
               active -= 1;
             }
@@ -420,11 +659,15 @@ function forward(message, body, counted, retried = false, keepsSlot = false) {
       ) {
         mcpSession = assigned;
       }
+      if (message.method === "notifications/initialized" && response.statusCode < 300) {
+        listen();
+      }
       const stream = (response.headers["content-type"] ?? "").includes("text/event-stream");
       if (oauth && stream) {
         request.setTimeout(STREAM_IDLE_MS);
       }
       const decoder = new StringDecoder("utf8");
+      const normalize = newlines();
       let buffered = "";
       let bufferedBytes = 0;
       let written = 0;
@@ -435,7 +678,7 @@ function forward(message, body, counted, retried = false, keepsSlot = false) {
         if (message.method === "initialize" && typeof value.result?.protocolVersion === "string") {
           negotiated = value.result.protocolVersion;
         }
-        const matching = isRequest(message) && value.id === message.id && value.method === undefined;
+        const matching = isRequest(message) && idKey(value.id) === idKey(message.id) && value.method === undefined;
         if (matching) {
           replied = true;
         }
@@ -456,7 +699,7 @@ function forward(message, body, counted, retried = false, keepsSlot = false) {
         if (!stream) {
           return;
         }
-        const events = buffered.split(/\r?\n\r?\n/);
+        const events = buffered.split("\n\n");
         buffered = final ? "" : events.pop();
         bufferedBytes = Buffer.byteLength(buffered);
         for (const event of events) {
@@ -478,7 +721,8 @@ function forward(message, body, counted, retried = false, keepsSlot = false) {
         if (answered) {
           return;
         }
-        buffered += decoder.write(chunk);
+        const text = decoder.write(chunk);
+        buffered += stream ? normalize(text) : text;
         bufferedBytes += chunk.length;
         drain(false);
         if (bufferedBytes > MAX_BUFFERED) {
@@ -512,7 +756,7 @@ function forward(message, body, counted, retried = false, keepsSlot = false) {
         buffered += decoder.end();
         if (stream) {
           drain(true);
-        } else if (buffered.length > 0) {
+        } else if (buffered.length > 0 && !(direct && response.statusCode === 401)) {
           parsed(buffered).forEach(emit);
         }
         if (!done()) {
@@ -523,7 +767,7 @@ function forward(message, body, counted, retried = false, keepsSlot = false) {
     },
   );
   if (isRequest(message)) {
-    inFlight.set(message.id, request);
+    inFlight.set(idKey(message.id), request);
   }
   request.on("timeout", () => request.destroy(new Error("timeout")));
   request.on("error", (error) => {
@@ -550,13 +794,13 @@ function cancel(message) {
   if (message?.method !== "notifications/cancelled") {
     return;
   }
-  const id = message.params?.requestId;
-  const queued = queue.findIndex((item) => item.message.id === id);
+  const id = idKey(message.params?.requestId);
+  const queued = queue.findIndex((item) => idKey(item.message.id) === id);
   if (queued !== -1) {
     queue.splice(queued, 1);
     return;
   }
-  const waiting = heldDuringRecovery.findIndex((item) => item.message.id === id);
+  const waiting = heldDuringRecovery.findIndex((item) => idKey(item.message.id) === id);
   if (waiting !== -1) {
     heldDuringRecovery.splice(waiting, 1);
     return;
@@ -574,6 +818,9 @@ function cancel(message) {
 }
 
 function dispatch(message, line) {
+  if (direct && message.method === "notifications/initialized") {
+    opening = true;
+  }
   if (isControl(message)) {
     forward(message, line, false);
   } else if (active < MAX_IN_FLIGHT && queue.length === 0) {
@@ -585,14 +832,36 @@ function dispatch(message, line) {
   }
 }
 
-const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-input.on("line", (line) => {
+// One message per `\n`. Unlike readline, which also ends a line at U+2028 and U+2029, both
+// legal inside a JSON string.
+function lines(stream, onLine, onClose) {
+  let partial = [];
+  stream.setEncoding("utf8");
+  stream.on("data", (chunk) => {
+    const parts = chunk.split("\n");
+    partial.push(parts[0]);
+    if (parts.length > 1) {
+      parts[0] = partial.join("");
+      partial = [parts.pop()];
+      parts.forEach(onLine);
+    }
+  });
+  stream.on("end", () => {
+    const rest = partial.join("");
+    if (rest) {
+      onLine(rest);
+    }
+    onClose();
+  });
+}
+
+function fromAgent(line) {
   if (line.trim().length === 0) {
     return;
   }
   let message;
   try {
-    message = JSON.parse(line);
+    message = exact(line);
   } catch {
     write({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
     return;
@@ -608,7 +877,7 @@ input.on("line", (line) => {
   } else if (message.method === "notifications/initialized") {
     initializedMessage = message;
   }
-  if (recovery !== undefined && message.method !== "initialize") {
+  if ((recovery !== undefined || opening) && message.method !== "initialize") {
     if (heldDuringRecovery.length < MAX_QUEUED) {
       heldDuringRecovery.push({ message, line });
     } else {
@@ -617,12 +886,13 @@ input.on("line", (line) => {
     return;
   }
   dispatch(message, line);
-});
-input.on("close", () => {
+}
+
+lines(process.stdin, fromAgent, () => {
   stdinClosed = true;
   if (idle()) {
     exitAfterFlush();
     return;
   }
-  setTimeout(() => process.exit(0), EXIT_GRACE_MS).unref();
+  setTimeout(() => endSession(() => process.exit(0)), EXIT_GRACE_MS).unref();
 });

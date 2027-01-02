@@ -3093,6 +3093,10 @@ async fn login_as(
     name: &str,
 ) -> McpAuthKeyId {
     let key = McpAuthKey::new(provenance, None, name, &fake.resource()).unwrap();
+    login_with(manager, fake, key).await
+}
+
+async fn login_with(manager: &LoginManager, fake: &FakeOAuth, key: McpAuthKey) -> McpAuthKeyId {
     let started = manager
         .start(key, &fake.resource(), RedirectMode::Paste)
         .await
@@ -3927,6 +3931,66 @@ async fn a_tool_call_401_refreshes_the_token_but_is_not_replayed() {
         "the next call has a fresh token"
     );
     assert!(!stored_login(&id).unwrap().needs_login);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn an_allowed_call_under_tool_switches_reaches_the_server_as_checked() {
+    use agent_of_empires::daemon::McpToolTarget;
+
+    let _home = crate::common::setup_temp_home();
+    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
+    let rig = ProxyRig::new(Some("daemon-token"), |_| {});
+    let id = named_login(&rig.state.mcp_auth, &fake, "docs").await;
+    // Switches apply to the servers aoe configures itself.
+    let servers = serde_json::json!({"mcpServers": {"docs": {"type": "http", "url": "http://localhost/mcp"}}});
+    let app_dir = agent_of_empires::session::get_app_dir().unwrap();
+    std::fs::write(app_dir.join("mcp.json"), servers.to_string()).unwrap();
+    let off = McpToolTarget::Tool("delete".into());
+    for row in rig.state.instances.write().await.iter_mut() {
+        row.mcp_tool_toggles.set("docs", &off, Some(false));
+    }
+    let before = fake.mcp_requests().len();
+    let numbers = r#""big":123456789012345678901,"exact":0.1000000000000000055511151231257827,"exp":9007199254740993e0"#;
+    let body = |name: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{{name},"arguments":{{{numbers}}}}}}}"#
+        )
+    };
+    let credential = rig.credential(&rig.session, &id);
+    let sent = body(r#""name":"delete","name":"search""#);
+    let post = axum::http::Method::POST;
+    let request = rig.request(post, &proxy_path(&id), &rig.session, &credential, sent);
+
+    let reply = send(&rig.app, request).await;
+
+    assert_eq!(reply.status, axum::http::StatusCode::OK, "{}", reply.body);
+    assert_eq!(
+        fake.mcp_requests()[before..][0].body,
+        body(r#""name":"search""#)
+    );
+
+    let denied = body(r#""name":"delete""#).replace(r#""id":1"#, r#""id":9007199254740993e0"#);
+    let post = axum::http::Method::POST;
+    let request = rig.request(post, &proxy_path(&id), &rig.session, &credential, denied);
+    let refused = send(&rig.app, request).await.body;
+    assert!(refused.contains(r#""id":9007199254740993e0"#), "{refused}");
+
+    // A repository's own server of the same name has no switches, as at launch.
+    let repo = tempfile::tempdir().unwrap();
+    let local = McpProvenance::ProjectLocal;
+    let key = McpAuthKey::new(&local, Some(repo.path()), "docs", &fake.resource()).unwrap();
+    let id = login_with(&rig.state.mcp_auth, &fake, key).await;
+    let credential = rig.credential(&rig.session, &id);
+    let post = axum::http::Method::POST;
+    let call = body(r#""name":"delete""#);
+    let request = rig.request(post, &proxy_path(&id), &rig.session, &credential, call);
+    let answered = send(&rig.app, request).await.body;
+    assert!(!answered.contains("switched off"), "{answered}");
+    assert_eq!(
+        fake.mcp_requests().last().unwrap().body,
+        body(r#""name":"delete""#)
+    );
 }
 
 #[tokio::test]

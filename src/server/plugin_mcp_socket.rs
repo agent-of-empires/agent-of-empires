@@ -35,18 +35,24 @@ mod linux {
     };
 
     pub(crate) const FORWARDER: &str = include_str!("../../assets/plugin-mcp/forward.mjs");
+    use crate::acp::mcp_tool_filter::{FILTER, FILTER_FILE};
 
     /// Replaces the forwarder through a unique temporary file, so concurrent writers never
     /// trip over each other. Only a daemon that bound the socket writes it.
     fn write_forwarder(dir: &OwnedFd) -> std::io::Result<()> {
-        let script = anchored(dir, FORWARDER_FILE)?;
-        if std::fs::read(&script).ok().as_deref() == Some(FORWARDER.as_bytes()) {
+        write_script(dir, FORWARDER_FILE, FORWARDER)?;
+        write_script(dir, FILTER_FILE, FILTER)
+    }
+
+    fn write_script(dir: &OwnedFd, name: &str, content: &str) -> std::io::Result<()> {
+        let script = anchored(dir, name)?;
+        if std::fs::read(&script).ok().as_deref() == Some(content.as_bytes()) {
             return Ok(());
         }
         let mut tmp = tempfile::Builder::new()
             .prefix(".forward.")
             .tempfile_in(anchored(dir, ".")?)?;
-        tmp.write_all(FORWARDER.as_bytes())?;
+        tmp.write_all(content.as_bytes())?;
         tmp.as_file().sync_all()?;
         tmp.persist(&script).map_err(|e| e.error)?;
         Ok(())

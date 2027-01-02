@@ -98,7 +98,7 @@ impl Drop for RemoteExposureGuard {
 
 pub(crate) type NodeEnv = Vec<(&'static str, std::ffi::OsString)>;
 
-fn resolve_node() -> anyhow::Result<crate::acp::node::ResolvedNode> {
+pub(crate) fn resolve_node() -> anyhow::Result<crate::acp::node::ResolvedNode> {
     let config = crate::session::Config::load_or_warn();
     let app_dir = crate::session::get_app_dir()?;
     let node = crate::acp::node::resolve(&config.acp.node_path, &app_dir)?;

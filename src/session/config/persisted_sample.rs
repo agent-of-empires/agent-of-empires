@@ -12,7 +12,7 @@ pub(crate) fn config() -> Value {
             "status_rules": [{"status": "waiting", "contains": "approve?", "regex": "y/n"}],
         }},
         "environment": ["KEY=value"],
-        "mcp": {"toggles": {"docs": false}},
+        "mcp": {"toggles": {"docs": false}, "tool_toggles": {"all": {"write": false}, "servers": {"docs": {"read": true, "tools": {"t": false}}}}},
         "tools": {"lazygit": {"command": "lazygit", "hotkey": "g", "background": true}},
         "keybinds": {"quit": ["q"]},
         "plugins": {"aoe.web": {

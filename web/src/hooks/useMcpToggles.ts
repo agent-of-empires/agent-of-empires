@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
-import { fetchMcpToggles, setMcpToggle, type McpToggleList, type McpToggleTarget } from "../lib/api";
+import {
+  fetchMcpToggles,
+  setMcpToggle,
+  type McpToggleList,
+  type McpToggleSwitch,
+  type McpToggleTarget,
+} from "../lib/api";
 
 export type McpToggleScope =
   | { layer: "global" }
@@ -12,11 +18,38 @@ export interface McpTogglesState {
   failed: boolean;
   busy: boolean;
   notice: string | null;
-  pick: (key: string, enabled: boolean | null) => Promise<void>;
+  pick: (key: string, enabled: boolean | null, which?: McpToggleSwitch) => Promise<void>;
   reload: () => void;
 }
 
-function targetOf(scope: McpToggleScope): McpToggleTarget {
+const switchListeners = new Set<() => void>();
+
+export function onMcpSwitchesChanged(listener: () => void): () => void {
+  switchListeners.add(listener);
+  return () => {
+    switchListeners.delete(listener);
+  };
+}
+
+export function mcpSwitchesChanged() {
+  switchListeners.forEach((listener) => listener());
+}
+
+const serverListeners = new Set<() => void>();
+
+/** A server's definition changed, so its tools may have too. */
+export function onMcpServersChanged(listener: () => void): () => void {
+  serverListeners.add(listener);
+  return () => {
+    serverListeners.delete(listener);
+  };
+}
+
+export function mcpServersChanged() {
+  serverListeners.forEach((listener) => listener());
+}
+
+export function targetOf(scope: McpToggleScope): McpToggleTarget {
   switch (scope.layer) {
     case "global":
       return {};
@@ -53,9 +86,9 @@ export function useMcpToggles(scope: McpToggleScope, view: McpToggleScope = scop
 
   const reload = useCallback(() => setGeneration((n) => n + 1), []);
 
-  const pick = async (key: string, enabled: boolean | null) => {
+  const pick = async (key: string, enabled: boolean | null, which?: McpToggleSwitch) => {
     setBusy(true);
-    const result = await setMcpToggle(scope.layer, key, enabled, target);
+    const result = await setMcpToggle(scope.layer, key, enabled, target, which);
     setBusy(false);
     if (result.ok) {
       setNotice(null);
@@ -63,6 +96,7 @@ export function useMcpToggles(scope: McpToggleScope, view: McpToggleScope = scop
       setNotice(result.code === "elevation_required" ? "Confirm your passphrase, then pick again." : result.message);
     }
     reload();
+    mcpSwitchesChanged();
   };
 
   return { list, failed, busy, notice, pick, reload };

@@ -3,6 +3,35 @@ use std::path::Path;
 
 pub use aoe_daemon_client::McpToggles;
 
+use super::tool_policy::{McpToolTarget, McpToolToggles, ServerToolPolicy};
+
+/// Set or clear one switch of a layer: the server's when `target` is `None`.
+pub fn set_switch(
+    servers: &mut McpToggles,
+    tools: &mut McpToolToggles,
+    key: &str,
+    target: Option<&McpToolTarget>,
+    enabled: Option<bool>,
+) {
+    match (target, enabled) {
+        (Some(McpToolTarget::All), _) => {
+            servers.remove(key);
+            tools.servers.remove(key);
+        }
+        (Some(target), _) => tools.set(key, target, enabled),
+        (None, Some(enabled)) => {
+            servers.insert(key.to_string(), enabled);
+        }
+        (None, None) => {
+            servers.remove(key);
+        }
+    }
+}
+
+pub fn is_valid_tool_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToggleLayer {
     Session,
@@ -70,22 +99,26 @@ fn decide_among<'a>(
         })
 }
 
-pub fn resolved_global_and_profile_toggles(
-    profile: Option<&str>,
-) -> (McpToggles, McpToggles, bool) {
+/// One config file's server and tool switches.
+pub type McpLayer = (McpToggles, McpToolToggles);
+
+/// The global and profile switches, and whether both could be read.
+pub fn resolved_global_and_profile_toggles(profile: Option<&str>) -> (McpLayer, McpLayer, bool) {
     let mut readable = true;
-    let global = crate::session::Config::load_mcp_toggles().unwrap_or_else(|e| {
+    let mut read = |layer: &str, loaded: anyhow::Result<McpLayer>| {
+        loaded.unwrap_or_else(|e| {
             readable = false;
-            tracing::warn!(target: "acp.mcp", error = %e, "failed to load global MCP toggles; undecided servers stay off");
-            McpToggles::new()
-        });
+            tracing::warn!(target: "acp.mcp", %layer, error = %e, "failed to load MCP toggles; undecided servers stay off");
+            McpLayer::default()
+        })
+    };
+    let global = read("global", crate::session::Config::load_mcp_layer());
     let profile = profile
         .map(|name| {
-            crate::session::config::profile_config::load_profile_mcp_toggles(name).unwrap_or_else(|e| {
-                readable = false;
-                tracing::warn!(target: "acp.mcp", profile = %name, error = %e, "failed to load profile MCP toggles; undecided servers stay off");
-                McpToggles::new()
-            })
+            read(
+                "profile",
+                crate::session::config::profile_config::load_profile_mcp_layer(name),
+            )
         })
         .unwrap_or_default();
     (global, profile, readable)
@@ -97,10 +130,34 @@ pub struct OwnedToggleLayers {
     pub project: McpToggles,
     pub profile: McpToggles,
     pub global: McpToggles,
+    /// Tool switches, Session first.
+    pub tools: [McpToolToggles; 4],
     pub unreadable: bool,
 }
 
 impl OwnedToggleLayers {
+    pub fn with_session_tools(mut self, tools: &McpToolToggles) -> Self {
+        self.tools[0] = tools.clone();
+        self
+    }
+
+    pub fn own_tools(&self, layer: ToggleLayer) -> &McpToolToggles {
+        &self.tools[match layer {
+            ToggleLayer::Session => 0,
+            ToggleLayer::Project => 1,
+            ToggleLayer::Profile => 2,
+            ToggleLayer::Global | ToggleLayer::Default => 3,
+        }]
+    }
+
+    pub fn tool_layers(&self) -> [&McpToolToggles; 4] {
+        self.tools.each_ref()
+    }
+
+    pub fn tool_policy(&self, key: &str) -> ServerToolPolicy {
+        super::tool_policy::resolve(key, self.tool_layers(), self.unreadable)
+    }
+
     pub fn layers(&self) -> ToggleLayers<'_> {
         ToggleLayers {
             session: &self.session,
@@ -136,9 +193,15 @@ impl OwnedToggleLayers {
 }
 
 pub fn global_toggle_layers() -> OwnedToggleLayers {
-    let (global, _, readable) = resolved_global_and_profile_toggles(None);
+    let ((global, global_tools), _, readable) = resolved_global_and_profile_toggles(None);
     OwnedToggleLayers {
         global,
+        tools: [
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            global_tools,
+        ],
         unreadable: !readable,
         ..Default::default()
     }
@@ -150,30 +213,42 @@ pub fn load_toggle_layers(
     project_path: Option<&Path>,
 ) -> OwnedToggleLayers {
     let profile = crate::session::config::effective_profile(profile.unwrap_or_default());
-    let (global, profile_own, readable) = resolved_global_and_profile_toggles(Some(&profile));
-    let (project, project_readable) = project_path
+    let ((global, global_tools), (profile_own, profile_tools), readable) =
+        resolved_global_and_profile_toggles(Some(&profile));
+    let ((project, project_tools), project_readable) = project_path
         .map(|path| project_toggles(&profile, path))
-        .unwrap_or_else(|| (McpToggles::new(), true));
+        .unwrap_or_else(|| (Default::default(), true));
     OwnedToggleLayers {
         session: session_toggles.clone(),
         project,
         profile: profile_own,
         global,
+        tools: [
+            Default::default(),
+            project_tools,
+            profile_tools,
+            global_tools,
+        ],
         unreadable: !(readable && project_readable),
     }
 }
 
-fn project_toggles(profile: &str, path: &Path) -> (McpToggles, bool) {
+fn project_toggles(profile: &str, path: &Path) -> ((McpToggles, McpToolToggles), bool) {
     match crate::session::projects::find_by_canonical_path_strict(profile, path) {
         Ok(project) => (
             project
-                .map(|project| project.overrides.mcp_toggles)
+                .map(|project| {
+                    (
+                        project.overrides.mcp_toggles,
+                        project.overrides.mcp_tool_toggles,
+                    )
+                })
                 .unwrap_or_default(),
             true,
         ),
         Err(e) => {
             tracing::warn!(target: "acp.mcp", profile = %profile, error = %e, "failed to read the project registry for MCP toggles; undecided servers stay off");
-            (McpToggles::new(), false)
+            (Default::default(), false)
         }
     }
 }
@@ -190,18 +265,19 @@ pub fn session_toggle_layers(
     launch_path: &Path,
 ) -> SessionToggleLayers {
     let name = crate::session::config::effective_profile(profile.unwrap_or_default());
-    let row = crate::session::Storage::open_unwatched(&name)
-        .and_then(|storage| storage.load())
-        .map_err(|e| format!("{e:#}"))
-        .and_then(|rows| {
-            rows.into_iter()
-                .find(|row| row.id == session_id)
-                .ok_or_else(|| format!("no session {session_id} in profile {name}"))
-        });
+    let rows = crate::session::Storage::open_unwatched(&name).and_then(|storage| storage.load());
+    // A session without a row has no switches; rows that cannot be read may hold some.
+    let lost_switches = rows.is_err();
+    let row = rows.map_err(|e| format!("{e:#}")).and_then(|rows| {
+        rows.into_iter()
+            .find(|row| row.id == session_id)
+            .ok_or_else(|| format!("no session {session_id} in profile {name}"))
+    });
     match row {
         Ok(row) => {
             let project = (!row.scratch).then(|| Path::new(row.project_registry_path()));
-            let layers = load_toggle_layers(&row.mcp_toggles, Some(&name), project);
+            let layers = load_toggle_layers(&row.mcp_toggles, Some(&name), project)
+                .with_session_tools(&row.mcp_tool_toggles);
             SessionToggleLayers {
                 unreadable: layers
                     .unreadable
@@ -213,9 +289,16 @@ pub fn session_toggle_layers(
             tracing::warn!(target: "acp.mcp", session = %session_id, error = %reason, "session MCP toggles unreadable; applying the project, profile and global layers only");
             let project = crate::git::GitWorktree::find_main_repo(launch_path)
                 .unwrap_or_else(|_| launch_path.to_path_buf());
-            let layers = load_toggle_layers(&McpToggles::new(), Some(&name), Some(&project));
+            let mut layers = load_toggle_layers(&McpToggles::new(), Some(&name), Some(&project));
+            let mut outcome = "the project, profile and global toggles only";
+            if lost_switches {
+                // A tool the session switched off must not come back.
+                layers.tools[0].all.read = Some(false);
+                layers.tools[0].all.write = Some(false);
+                outcome = "the project, profile and global server toggles and with every tool of configured servers switched off";
+            }
             let mut reason = format!(
-                "the session's own toggles are unreadable ({reason}), so the agent started with the project, profile and global toggles only"
+                "the session's own toggles are unreadable ({reason}), so the agent started with {outcome}"
             );
             if layers.unreadable {
                 reason = format!(
@@ -253,10 +336,10 @@ fn failure_note(layer: &str, error: &anyhow::Error) -> String {
 
 fn unreadable_layers_notice(profile: &str, project: Option<&Path>) -> String {
     let mut failures = Vec::new();
-    if let Err(error) = crate::session::Config::load_mcp_toggles() {
+    if let Err(error) = crate::session::Config::load_mcp_layer() {
         failures.push(failure_note("global layer", &error));
     }
-    if let Err(error) = crate::session::config::profile_config::load_profile_mcp_toggles(profile) {
+    if let Err(error) = crate::session::config::profile_config::load_profile_mcp_layer(profile) {
         failures.push(failure_note("profile layer", &error));
     }
     if let Some(path) = project {
@@ -357,6 +440,18 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn a_session_whose_row_cannot_be_read_gets_no_tool() {
+        let guard = crate::session::test_support::isolate_app_dir();
+        let profile = crate::session::get_profile_dir_path("default").unwrap();
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("sessions.json"), "{ not json").unwrap();
+        let layers = session_toggle_layers(Some("default"), "gone", guard.path()).layers;
+        let policy = layers.tool_policy("docs");
+        assert!(!policy.read && !policy.write);
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn an_unreadable_profile_layer_does_not_let_the_global_layer_override_it() {
         let _guard = crate::session::test_support::isolate_app_dir();
         crate::session::create_profile("work").unwrap();
@@ -408,13 +503,13 @@ mod tests {
         let state_path = crate::session::get_app_dir().unwrap().join("state.toml");
         std::fs::write(state_path, "not = [valid").unwrap();
 
-        let (global, _, readable) = resolved_global_and_profile_toggles(None);
+        let ((global, _), _, readable) = resolved_global_and_profile_toggles(None);
         assert!(readable);
         assert_eq!(global, t(&[("pinned", false)]));
 
         let config_path = crate::session::get_app_dir().unwrap().join("config.toml");
         std::fs::write(config_path, "[mcp.toggles]\npinned = \"nope\"\n").unwrap();
-        let (global, _, readable) = resolved_global_and_profile_toggles(None);
+        let ((global, _), _, readable) = resolved_global_and_profile_toggles(None);
         assert!(!readable);
         assert!(global.is_empty());
     }
@@ -461,6 +556,7 @@ mod tests {
                     project: t(&[("docs", false)]),
                     profile: McpToggles::new(),
                     global: t(&[("g", false)]),
+                    tools: Default::default(),
                     unreadable: false,
                 },
                 unreadable: None,

@@ -86,10 +86,25 @@ fn load_profile_config_via(profile: &str, read: super::ReadFile) -> Result<Profi
     result.map_err(|error: anyhow::Error| error.context(crate::session::LoadSource(path)))
 }
 
-/// The profile's `[mcp.toggles]` alone, so an unrelated wrong-typed override does not hide it.
-pub fn load_profile_mcp_toggles(
+/// Server and tool switches from one read, so a concurrent write cannot mix two states. Only
+/// `[mcp]` counts, so an unrelated wrong-typed override does not hide them.
+pub fn load_profile_mcp_layer(profile: &str) -> Result<crate::session::mcp::mcp_toggle::McpLayer> {
+    with_profile_mcp(profile, |mcp| {
+        Ok((entry(mcp, "toggles")?, entry(mcp, "tool_toggles")?))
+    })
+}
+
+fn entry<T: serde::de::DeserializeOwned + Default>(mcp: &toml::Table, name: &str) -> Result<T> {
+    match mcp.get(name) {
+        None => Ok(Default::default()),
+        Some(toggles) => Ok(toggles.clone().try_into()?),
+    }
+}
+
+fn with_profile_mcp<T: Default>(
     profile: &str,
-) -> Result<crate::session::mcp::mcp_toggle::McpToggles> {
+    read: impl FnOnce(&toml::Table) -> Result<T>,
+) -> Result<T> {
     let path = crate::session::get_profile_dir_path(profile)?.join("config.toml");
     let result = (|| {
         let Some(content) = super::read_optional_config(&path, &super::read_file)? else {
@@ -105,10 +120,7 @@ pub fn load_profile_mcp_toggles(
         let Some(mcp) = mcp.as_table() else {
             anyhow::bail!("[mcp] in the profile config is not a table");
         };
-        match mcp.get("toggles") {
-            None => Ok(Default::default()),
-            Some(toggles) => Ok(toggles.clone().try_into()?),
-        }
+        read(mcp)
     })();
     result.map_err(|error: anyhow::Error| error.context(crate::session::LoadSource(path)))
 }

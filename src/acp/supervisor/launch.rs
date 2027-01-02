@@ -1746,7 +1746,8 @@ impl<S: BroadcastSink> Supervisor<S> {
             SupervisorError::Acp(AcpError::Spawn(format!("worker socket path: {e:#}")))
         })?;
         let (resolved_mcp, unanswered) =
-            crate::acp::mcp_rewrite::noting_unanswered(resolve_mcp_servers(
+            // Boxed: inline it overflows the stack of the restart paths.
+            crate::acp::mcp_rewrite::noting_unanswered(Box::pin(resolve_mcp_servers(
                 McpAgent {
                     key: discovery_key(req.sandbox_info.is_some(), &req.agent, native),
                     adapter: native,
@@ -1770,7 +1771,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     runtime: Default::default(),
                 },
                 "MCP resolution task failed",
-            ))
+            )))
             .await;
         let (resolved_mcp, require_load) = record_mcp_launch(
             &req.session_id,
@@ -4662,7 +4663,7 @@ pub(super) async fn resolve_mcp_servers(
                 &session,
                 &paths.config_path,
             );
-            let ((defs, logins, configured), unloaded, malformed) =
+            let ((defs, logins, configured, switchable, named), unloaded, malformed) =
                 crate::session::mcp::mcp_model::noting_unreadable(|| {
                     let defs = resolve_mcp_defs(
                         &agent_key,
@@ -4687,14 +4688,34 @@ pub(super) async fn resolve_mcp_servers(
                         .inspect_err(|_| crate::session::mcp::mcp_model::mark_unreadable())
                         .unwrap_or_default()
                     });
+                    // Also by provenance, so a definition renamed between the two reads
+                    // keeps its filter.
+                    let mut switchable =
+                        crate::session::mcp::mcp_model::owned_server_names(profile.as_deref());
+                    switchable.extend(
+                        defs.iter()
+                            .filter(|server| {
+                                matches!(
+                                    server.provenance,
+                                    McpProvenance::Global | McpProvenance::Profile { .. }
+                                )
+                            })
+                            .map(|server| server.def.name.clone()),
+                    );
                     (
                         defs,
                         oauth_logins(&paths.config_path),
                         configured.unwrap_or_default(),
+                        switchable,
+                        crate::session::mcp::mcp_model::readable_server_names(profile.as_deref()),
                     )
                 });
             let login_route = sandboxed && expands_refs && logins.matches_any(&defs);
-            let runtime = if hook_applies || login_route {
+            let restricted = sandboxed
+                && switchable
+                    .iter()
+                    .any(|name| !toggles.tool_policy(name).unrestricted());
+            let runtime = if hook_applies || login_route || restricted {
                 scope_runtime
             } else {
                 crate::acp::mcp_rewrite::RuntimeUse::Skip
@@ -4710,6 +4731,7 @@ pub(super) async fn resolve_mcp_servers(
             });
             (
                 defs, sandbox, toggles, unreadable, unloaded, malformed, logins, configured,
+                switchable, named,
             )
         })
         .await
@@ -4723,6 +4745,8 @@ pub(super) async fn resolve_mcp_servers(
         malformed,
         mut logins,
         configured,
+        switchable,
+        configured_names,
     ) = match resolved {
         Ok(resolved) => resolved,
         Err(e) => {
@@ -4845,12 +4869,22 @@ pub(super) async fn resolve_mcp_servers(
     // untouched keeps its provenance; an added or redefined one is project-local so it never
     // receives session env values. Plugin provenance also needs a credential owner for the
     // final transport, so a hook cannot keep it by reusing a key while changing the transport.
+    // Definitions AoE does not own have no switches, even under a switchable name.
+    let mut unowned = std::collections::HashSet::new();
     let resolved: Vec<ResolvedMcpServer> = defs
         .into_iter()
         .map(|def| {
             let provenance = match (served_by.remove(&def.name), originals.remove(&def.name)) {
                 (Some(plugin_id), _) => McpProvenance::Plugin { plugin_id },
-                (None, Some((original, provenance))) if original == def => provenance,
+                (None, Some((original, provenance))) if original == def => {
+                    if matches!(
+                        provenance,
+                        McpProvenance::ProjectLocal | McpProvenance::AgentNative { .. }
+                    ) {
+                        unowned.insert(def.name.clone());
+                    }
+                    provenance
+                }
                 (None, Some((original, provenance))) => {
                     if same_url(&original.transport, &def.transport) {
                         logins.key_as(&def.name, provenance);
@@ -4925,8 +4959,35 @@ pub(super) async fn resolve_mcp_servers(
         &mut minted,
         &mut login_notices,
     );
+    // The Daemon filters its built-in entry itself. A hook-served entry keeps the configured
+    // key, whose switches the plugin endpoint does not know.
+    let filtered_here: std::collections::HashSet<String> = resolved
+        .iter()
+        .filter(|server| {
+            server.def.name != crate::plugin::mcp_serve::AOE_SERVER_KEY
+                || !matches!(server.provenance, McpProvenance::Plugin { .. })
+        })
+        .map(|server| server.def.name.clone())
+        .filter(|name| switchable.contains(name) && !unowned.contains(name))
+        .collect();
+    let restrict = ToolRestrictions {
+        servers: filtered_here,
+        layers: toggles,
+        sandbox: sandbox_socket,
+    };
     stamp.fingerprint = sent_fingerprint(
-        shown,
+        shown
+            .into_iter()
+            .map(|server| {
+                let filtered = restrict.policy(&server.def.name);
+                let tools = SentTools {
+                    unfilterable: filtered.is_some() && restrict.cannot_filter(),
+                    filtered,
+                    enforced: daemon_policies(&restrict.layers, &server, configured_names.as_ref()),
+                };
+                (server, tools)
+            })
+            .collect(),
         &resolved,
         &logins,
         expands_refs,
@@ -4982,6 +5043,7 @@ pub(super) async fn resolve_mcp_servers(
             &projection_env,
             PluginCredentials::None,
         );
+        let servers = restrict.apply(servers, &mut login_notices).await;
         return ResolvedMcp {
             toggles_unreadable,
             login_notices,
@@ -4994,6 +5056,8 @@ pub(super) async fn resolve_mcp_servers(
         &projection_env,
         PluginCredentials::Reference(&minted),
     );
+    // Before the credentials are picked, so a server left out takes its own with it.
+    let servers = restrict.apply(servers, &mut login_notices).await;
     let mut credentials: Vec<(String, String)> = minted
         .into_iter()
         .filter(|var| {
@@ -5011,6 +5075,151 @@ pub(super) async fn resolve_mcp_servers(
         login_notices,
         stamp: Some(stamp),
     }
+}
+
+/// The tool switches this launch has to enforce in front of the agent's servers.
+struct ToolRestrictions {
+    servers: std::collections::HashSet<String>,
+    layers: crate::session::mcp::mcp_toggle::OwnedToggleLayers,
+    /// Set for a sandboxed session.
+    sandbox: Option<crate::session::mcp::daemon_endpoint::SandboxSocket>,
+}
+
+impl ToolRestrictions {
+    fn policy(&self, name: &str) -> Option<crate::session::mcp::tool_policy::ServerToolPolicy> {
+        self.servers
+            .contains(name)
+            .then(|| self.layers.tool_policy(name))
+            .filter(|policy| !policy.unrestricted())
+    }
+
+    /// Not `Unchecked`, which the next check may answer differently.
+    fn cannot_filter(&self) -> bool {
+        use crate::session::mcp::daemon_endpoint::SandboxSocket;
+        !matches!(
+            self.sandbox,
+            None | Some(SandboxSocket::Reachable | SandboxSocket::Unchecked)
+        )
+    }
+
+    async fn apply(
+        &self,
+        servers: Vec<agent_client_protocol::v1::schema::McpServer>,
+        notices: &mut Vec<Event>,
+    ) -> Vec<agent_client_protocol::v1::schema::McpServer> {
+        use crate::acp::mcp_tool_filter::{filter_entries, host_scripts, sandbox_scripts};
+        let policy = |name: &str| self.policy(name);
+        if !self.servers.iter().any(|name| policy(name).is_some()) {
+            return servers;
+        }
+        let scripts = match self.sandbox {
+            None => tokio::task::spawn_blocking(host_scripts)
+                .await
+                .ok()
+                .flatten(),
+            Some(crate::session::mcp::daemon_endpoint::SandboxSocket::Reachable) => {
+                Some(sandbox_scripts())
+            }
+            Some(_) => None,
+        };
+        let sse: std::collections::HashSet<String> = servers
+            .iter()
+            .filter_map(|server| match server {
+                agent_client_protocol::v1::schema::McpServer::Sse(sse) => Some(sse.name.clone()),
+                _ => None,
+            })
+            .collect();
+        let (servers, dropped) = filter_entries(servers, policy, scripts.as_ref());
+        if !dropped.is_empty() {
+            let names = dropped.join(", ");
+            let (their, them) = if dropped.len() == 1 {
+                ("its", names.as_str())
+            } else {
+                ("their", "those servers")
+            };
+            let switch = format!(
+                "Switch those tools on again, or switch {them} off, then restart the session."
+            );
+            let sse = dropped.iter().any(|name| sse.contains(name));
+            let advice = match self.sandbox {
+                _ if sse => format!("{switch} An sse server cannot be filtered."),
+                // The first start on a host without `node` comes before AoE downloads one.
+                None => "No `node` was found to run the filter. Restart the session to try again. If that does not help, install Node.js, or switch those tools on again."
+                    .to_string(),
+                Some(socket) => format!("{switch} {}", unfiltered_reason(socket)),
+            };
+            notices.push(Event::SessionNotice {
+                severity: "warning".into(),
+                title: "MCP servers not forwarded".into(),
+                description: Some(format!(
+                    "The agent started without {names}. Some of {their} tools are switched off, and AoE cannot hide single tools here. {advice}"
+                )),
+                key: None,
+            });
+        }
+        servers
+    }
+}
+
+/// Why a sandbox cannot run the filter.
+fn unfiltered_reason(socket: crate::session::mcp::daemon_endpoint::SandboxSocket) -> &'static str {
+    use crate::session::mcp::daemon_endpoint::SandboxSocket;
+    match socket {
+        SandboxSocket::NoNode => "The sandbox image has no `node`.",
+        SandboxSocket::NoAccess => {
+            "The sandbox user cannot open the filter; run the sandbox as the daemon's user."
+        }
+        SandboxSocket::Unchecked => "AoE could not check whether the sandbox can run the filter.",
+        // A Daemon without the socket, as on macOS, reports every sandbox as `Unmounted`.
+        SandboxSocket::Unmounted
+            if crate::session::mcp::daemon_endpoint::daemon_endpoint()
+                .is_some_and(|endpoint| endpoint.sandbox_socket.is_none())
+                && cfg!(target_os = "linux") =>
+        {
+            "The daemon's MCP socket did not start (see the daemon log)."
+        }
+        SandboxSocket::Unmounted if cfg!(target_os = "linux") => {
+            "The sandbox container was created without access to the filter. Recreate the container."
+        }
+        _ => "In a sandbox the filter needs Linux with a kernel shared with the host.",
+    }
+}
+
+/// The tool switches the Daemon applies itself. The agent listed the tools when it started, so
+/// one switched on again reaches it only after a restart.
+fn daemon_policies(
+    layers: &crate::session::mcp::mcp_toggle::OwnedToggleLayers,
+    server: &ResolvedMcpServer,
+    configured: Option<&std::collections::BTreeSet<String>>,
+) -> Vec<ToolPolicy> {
+    let McpProvenance::Plugin { plugin_id } = &server.provenance else {
+        return Vec::new();
+    };
+    let entry = &server.def.name;
+    let aoe = crate::plugin::mcp_serve::AOE_SERVER_KEY;
+    // What the plugin endpoint reads: the served server's switches, then the entry's if
+    // `has_switches` would find it.
+    let policies = if plugin_id == aoe && entry == aoe {
+        vec![layers.tool_policy(aoe)]
+    } else {
+        let served = crate::plugin::mcp_serve::served_name(&server.def.transport);
+        let served = served.map(|name| {
+            layers.tool_policy(&crate::session::mcp::mcp_toggle::plugin_key(
+                plugin_id, name,
+            ))
+        });
+        let of_entry = if configured.is_none_or(|names| names.contains(entry)) {
+            layers.tool_policy(entry)
+        } else {
+            crate::session::mcp::mcp_toggle::OwnedToggleLayers::default().tool_policy(entry)
+        };
+        served.into_iter().chain([of_entry]).collect()
+    };
+    // Kept in place when any restricts, so a switch moving between keys still shows.
+    if policies.iter().all(|policy| policy.unrestricted()) {
+        return Vec::new();
+    }
+    policies
 }
 
 /// Drops the daemon's own servers from a sandboxed session's set. An entry aoe minted for a plugin
@@ -5072,10 +5281,31 @@ fn same_url(
     }
 }
 
+type ToolPolicy = crate::session::mcp::tool_policy::ServerToolPolicy;
+
+/// The tool switches a server is sent under.
+#[derive(Default, serde::Serialize)]
+struct SentTools {
+    /// Filtered in a sandbox that cannot run the filter, so never forwarded.
+    #[serde(skip)]
+    unfilterable: bool,
+    /// Baked into the command of the filter the agent starts.
+    filtered: Option<ToolPolicy>,
+    enforced: Vec<ToolPolicy>,
+}
+
+/// Without switches the digest is that of the definition alone.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum Sent<'a, D, L> {
+    Plain(&'a D, bool, &'a L),
+    Switched(&'a D, bool, &'a L, &'a SentTools),
+}
+
 /// Over what gets sent, so an edit that changes none of it restarts nothing. `forwarded` is
 /// `shown` after the OAuth logins were applied.
 fn sent_fingerprint(
-    shown: Vec<ResolvedMcpServer>,
+    shown: Vec<(ResolvedMcpServer, SentTools)>,
     forwarded: &[ResolvedMcpServer],
     logins: &crate::acp::mcp_oauth_inject::OAuthLogins,
     expands_refs: bool,
@@ -5087,7 +5317,7 @@ fn sent_fingerprint(
     use std::mem::discriminant;
     let sent: Vec<_> = shown
         .into_iter()
-        .filter_map(|server| {
+        .filter_map(|(server, tools)| {
             let login = logins.id_for(&server).filter(|_| expands_refs);
             // These alone get no launch environment expanded into their headers.
             let isolated = matches!(
@@ -5099,8 +5329,22 @@ fn sent_fingerprint(
             // What the projection rejects never reaches the agent.
             let vars = if expands_refs { minted } else { &[] };
             crate::acp::mcp_config::project_server(entry.clone(), env, vars, false)?;
-            // The login proxy can change the transport that reaches the agent.
-            let kind = discriminant(&entry.def.transport);
+            // No switch of a server that is left out needs a restart.
+            if tools.unfilterable {
+                return None;
+            }
+            // The login proxy and the tool filter can change the transport that reaches the agent.
+            let kind = match (&entry.def.transport, &tools.filtered) {
+                (ProjectMcpTransport::Sse { .. }, Some(_)) => return None,
+                (ProjectMcpTransport::Http { .. }, Some(_)) => {
+                    discriminant(&ProjectMcpTransport::Stdio {
+                        command: String::new(),
+                        args: Vec::new(),
+                        env: Default::default(),
+                    })
+                }
+                (transport, _) => discriminant(transport),
+            };
             // A login counts only where the agent is sent to its proxy.
             let login = login.filter(|_| entry.def != def);
             if login.is_some() {
@@ -5117,14 +5361,20 @@ fn sent_fingerprint(
             // The agent gets a value here that the kept reference does not show.
             let unseen = crate::acp::mcp_config::mentions_reference(&def, opaque);
             let login = login.map(|id| (logins.needs_login(&id), id));
-            Some((kind, def, unseen, login))
+            Some((kind, def, unseen, login, tools))
         })
         .collect();
     let of = |transport: ProjectMcpTransport| {
         crate::acp::mcp_stamp::fingerprint(
             sent.iter()
                 .filter(|(kind, ..)| *kind == discriminant(&transport))
-                .map(|(_, def, unseen, login)| (def, *unseen, login.clone())),
+                .map(|(_, def, unseen, login, tools)| {
+                    if tools.filtered.is_none() && tools.enforced.is_empty() {
+                        Sent::Plain(def, *unseen, login)
+                    } else {
+                        Sent::Switched(def, *unseen, login, tools)
+                    }
+                }),
         )
     };
     let remote = || (String::new(), Default::default());
@@ -6333,6 +6583,45 @@ time.sleep(60)
     }
 
     #[test]
+    fn the_daemons_own_tool_switches_are_looked_up_under_the_switch_key() {
+        use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
+        let server = |segment: &str| ResolvedMcpServer {
+            provenance: McpProvenance::Plugin {
+                plugin_id: "acme.plug".into(),
+            },
+            def: ProjectMcpServer {
+                name: "acme_plug__srv".into(),
+                transport: ProjectMcpTransport::Http {
+                    url: format!("http://127.0.0.1:1/mcp/plugins/acme.plug/{segment}"),
+                    headers: Default::default(),
+                },
+            },
+            shadowed: Vec::new(),
+        };
+        let entry = std::collections::BTreeSet::from(["acme_plug__srv".to_string()]);
+        let read = |key: &str, segment: &str, configured: Option<&_>| {
+            let mut layers = crate::session::mcp::mcp_toggle::OwnedToggleLayers::default();
+            let search = crate::daemon::McpToolTarget::Tool("search".into());
+            layers.tools[0].set(key, &search, Some(false));
+            daemon_policies(&layers, &server(segment), configured)
+        };
+        let policies = |key: &str, segment: &str| read(key, segment, Some(&entry));
+        // As at the endpoint, an entry nothing configures has no switches, unless unreadable.
+        let none = Default::default();
+        assert!(read("acme_plug__srv", "srv", Some(&none)).is_empty());
+        assert!(!read("acme_plug__srv", "srv", None).is_empty());
+        // The offer that won the entry decides, not the other one that could have.
+        let prefixed = "plugin:acme.plug/srv";
+        let bare = "plugin:acme.plug/acme_plug__srv";
+        assert!(!policies(prefixed, "srv").is_empty());
+        assert!(policies(bare, "srv").is_empty());
+        assert!(!policies(bare, "acme_plug__srv~").is_empty());
+        assert!(policies(prefixed, "acme_plug__srv~").is_empty());
+        // Moving a switch to the configured server of the entry's name is a change too.
+        assert_ne!(policies(prefixed, "srv"), policies("acme_plug__srv", "srv"));
+    }
+
+    #[test]
     #[serial_test::serial]
     fn the_fingerprint_follows_the_login_route_the_agent_gets() {
         use crate::acp::mcp_oauth_inject::{inject_oauth_proxies, ProxyRoute, Unrouted};
@@ -6392,7 +6681,7 @@ time.sleep(60)
                 Some(crate::acp::mcp_rewrite::McpEnvRefs::Braced),
             );
             sent_fingerprint(
-                vec![shown],
+                vec![(shown, Default::default())],
                 &injected.servers,
                 &logins,
                 true,
@@ -6418,7 +6707,7 @@ time.sleep(60)
         );
         // Without a proxy the login changes nothing that is sent.
         let logged_out = sent_fingerprint(
-            vec![server(&[("Accept-Language", "de")])],
+            vec![(server(&[("Accept-Language", "de")]), Default::default())],
             &[server(&[("Accept-Language", "de")])],
             &Default::default(),
             true,
@@ -6434,7 +6723,7 @@ time.sleep(60)
                 ..server(&[("Authorization", "${AOE_TEST_UNSET}")])
             };
             sent_fingerprint(
-                vec![server.clone()],
+                vec![(server.clone(), Default::default())],
                 &[server],
                 &Default::default(),
                 false,
@@ -6464,7 +6753,7 @@ time.sleep(60)
         };
         let logs = crate::session::test_support::LogCapture::start();
         let sent = sent_fingerprint(
-            vec![server.clone()],
+            vec![(server.clone(), SentTools::default())],
             std::slice::from_ref(&server),
             &Default::default(),
             false,
@@ -6475,7 +6764,11 @@ time.sleep(60)
         assert_eq!(logs.contents(), "");
         assert_eq!(
             sent.http,
-            crate::acp::mcp_stamp::fingerprint(std::iter::once((&server.def, true, None))),
+            crate::acp::mcp_stamp::fingerprint(std::iter::once((
+                &server.def,
+                true,
+                None::<crate::session::mcp::mcp_auth::McpAuthKeyId>,
+            ))),
         );
     }
 

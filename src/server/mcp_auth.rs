@@ -14,6 +14,7 @@ use crate::session::mcp::mcp_auth::{McpAuthKey, McpAuthKeyId};
 use crate::session::mcp::mcp_auth_store::{
     ClientRegistration, McpAuthStore, StoredLogin, StoredLoginSummary, TokenSet,
 };
+use crate::session::mcp::mcp_model::McpProvenance;
 
 const ATTEMPT_TTL_SECS: u64 = 10 * 60;
 const MAX_PENDING_ATTEMPTS: usize = 16;
@@ -68,6 +69,9 @@ impl std::fmt::Debug for LoginStarted {
 
 #[derive(Debug, Clone)]
 pub struct ProxyTarget {
+    /// A repository's own server has no tool switches, even under a configured name.
+    pub project_local: bool,
+    pub server: String,
     pub login_command: String,
     pub resource: String,
 }
@@ -435,6 +439,8 @@ impl LoginManager {
             .map_err(|error| TokenError::Store(Arc::new(error)))?
             .ok_or(TokenError::NotLoggedIn)?;
         let target = ProxyTarget {
+            project_local: login.key.provenance() == McpProvenance::ProjectLocal.label(),
+            server: login.key.name().to_string(),
             login_command: login.key.login_command(),
             resource: login.resource.clone(),
         };

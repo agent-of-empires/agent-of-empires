@@ -11,7 +11,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-use super::mcp::mcp_toggle::McpToggles;
+use super::mcp::mcp_toggle::{set_switch, McpToggles};
+use super::mcp::tool_policy::{McpToolTarget, McpToolToggles};
 use super::{get_app_dir_path, get_profile_dir_path};
 
 /// Distinct failure modes for registry mutations. The web layer maps these to
@@ -680,6 +681,7 @@ pub fn set_mcp_toggle(
     scope: ProjectScope,
     path: &str,
     key: String,
+    switch: Option<McpToolTarget>,
     enabled: Option<bool>,
 ) -> std::result::Result<ProjectCommit<usize>, RegistryError> {
     let target = canonical_key(path);
@@ -703,15 +705,14 @@ pub fn set_mcp_toggle(
                     scope.as_str()
                 ))
             })?;
-        let toggles = &mut existing[idx].overrides.mcp_toggles;
-        match enabled {
-            Some(enabled) => {
-                toggles.insert(key, enabled);
-            }
-            None => {
-                toggles.remove(&key);
-            }
-        }
+        let overrides = &mut existing[idx].overrides;
+        set_switch(
+            &mut overrides.mcp_toggles,
+            &mut overrides.mcp_tool_toggles,
+            &key,
+            switch.as_ref(),
+            enabled,
+        );
         Ok(idx)
     })
 }
@@ -902,7 +903,7 @@ fn locked_update_both<R>(
 /// Per-project plugin setting values by plugin id, then setting key.
 pub type PluginValues = BTreeMap<String, BTreeMap<String, serde_json::Value>>;
 
-type EffectiveValues = (PluginValues, McpToggles, McpAccess);
+type EffectiveValues = (PluginValues, McpToggles, McpAccess, McpToolToggles);
 
 /// The per-project plugin values and MCP toggles in effect at one path before and after a
 /// registry edit. A profile entry shadows a global one, so adding or removing an entry can change
@@ -916,6 +917,8 @@ pub struct EffectiveChange {
     pub toggles_after: McpToggles,
     pub access_before: McpAccess,
     pub access_after: McpAccess,
+    pub tools_before: McpToolToggles,
+    pub tools_after: McpToolToggles,
 }
 
 impl EffectiveChange {
@@ -928,6 +931,8 @@ impl EffectiveChange {
             toggles_after: after.1,
             access_before: before.2,
             access_after: after.2,
+            tools_before: before.3,
+            tools_after: after.3,
         }
     }
 
@@ -935,6 +940,7 @@ impl EffectiveChange {
         self.before == self.after
             && self.toggles_before == self.toggles_after
             && self.access_before == self.access_after
+            && self.tools_before == self.tools_after
     }
 
     /// Plugin ids with the setting keys whose effective value differs.
@@ -993,6 +999,7 @@ fn effective_in(
                 project.overrides.plugin_settings.clone(),
                 project.overrides.mcp_toggles.clone(),
                 project.overrides.mcp_access,
+                project.overrides.mcp_tool_toggles.clone(),
             )
         })
         .unwrap_or_default()
@@ -1370,7 +1377,14 @@ mod tests {
             false,
         )?;
 
-        set_mcp_toggle("default", global, &repo_path, "docs".into(), Some(false))?;
+        set_mcp_toggle(
+            "default",
+            global,
+            &repo_path,
+            "docs".into(),
+            None,
+            Some(false),
+        )?;
         let stored = load_global()?;
         let named = stored.iter().find(|p| p.name == repo_path).unwrap();
         let by_path = stored.iter().find(|p| p.name == "t").unwrap();
@@ -1386,7 +1400,7 @@ mod tests {
             Project::new("t-local", &repo_path, ProjectScope::Profile),
             true,
         )?;
-        let refused = set_mcp_toggle("default", global, &repo_path, "docs".into(), None);
+        let refused = set_mcp_toggle("default", global, &repo_path, "docs".into(), None, None);
         assert!(matches!(refused, Err(RegistryError::Conflict(_))));
         assert_eq!(
             load_global()?
