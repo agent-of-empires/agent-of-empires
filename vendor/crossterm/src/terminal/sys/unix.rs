@@ -265,11 +265,9 @@ fn query_keyboard_enhancement_flags_raw() -> io::Result<Option<KeyboardEnhanceme
 /// answers `CSI c` would hang here. Bound the wait to the same timeout as the flags probe.
 #[cfg(feature = "events")]
 fn flush_primary_device_attributes(timeout: std::time::Duration) {
-    use crate::event::{filter::PrimaryDeviceAttributesFilter, poll_internal, read_internal};
+    use crate::event::{drain_matching_internal, filter::PrimaryDeviceAttributesFilter};
 
-    if let Ok(true) = poll_internal(Some(timeout), &PrimaryDeviceAttributesFilter) {
-        let _ = read_internal(&PrimaryDeviceAttributesFilter);
-    }
+    let _ = drain_matching_internal(timeout, &PrimaryDeviceAttributesFilter);
 }
 
 /// execute tput with the given argument and parse

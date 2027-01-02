@@ -125,7 +125,7 @@ The first nightly appears after the next scheduled run, or `gh workflow run nigh
 The Crossterm patch is an experiment in [draft PR #5593](https://github.com/agent-of-empires/agent-of-empires/pull/5593),
 not an approved fork or supported-release commitment.
 The Unix Mio reader and wake socket track [Crossterm #1179 at `568cd248`](https://github.com/crossterm-rs/crossterm/pull/1179/commits/568cd24815c2e0b4060e213f693ad9ad66cb0f54).
-The deferred wake and Unix terminal hangup fixes track [Crossterm #1196 at `7698d8fc`](https://github.com/crossterm-rs/crossterm/pull/1196/commits/7698d8fc5368983517ab9caaaeec4cc0c8a0b998).
+The deferred wake and Unix terminal hangup fixes track [Crossterm #1196 at `b884e867`](https://github.com/crossterm-rs/crossterm/pull/1196/commits/b884e867157ffc37787468645467e494afa1d5f3).
 The 0.29 import layout and the draft's test probes are local adaptations.
 The cursor and keyboard query changes backport poll-error propagation from
 [Crossterm #1067](https://github.com/crossterm-rs/crossterm/pull/1067) and
