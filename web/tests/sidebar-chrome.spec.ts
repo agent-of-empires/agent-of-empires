@@ -122,6 +122,8 @@ test("the footer shows the server's whole name and CPU and memory inside the sid
         swap_total_bytes: 0,
         agent_count: 12,
         proc_count: 140,
+        cost_window: "7d",
+        cost_totals: [],
         agents: [],
       },
     }),

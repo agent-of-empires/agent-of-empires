@@ -770,6 +770,8 @@ export interface SystemHealthAgent {
   usage?: AgentUsage;
 }
 
+export type CostWindow = "24h" | "7d" | "30d";
+
 export interface SystemHealth {
   status: "ok" | "warn" | "critical";
   cpu_fraction: number | null;
@@ -780,12 +782,13 @@ export interface SystemHealth {
   swap_total_bytes: number;
   agent_count: number;
   proc_count: number;
+  cost_window: CostWindow;
   cost_totals: UsageCost[];
   agents: SystemHealthAgent[];
 }
 
-export function fetchSystemHealth(): Promise<SystemHealth | null> {
-  return fetchJson<SystemHealth>("/api/system/health");
+export function fetchSystemHealth(window: CostWindow = "7d"): Promise<SystemHealth | null> {
+  return fetchJson<SystemHealth>(`/api/system/health?window=${window}`);
 }
 
 /** Settings as they apply: the served profile's overrides over the

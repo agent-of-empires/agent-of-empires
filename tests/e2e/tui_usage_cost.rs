@@ -63,9 +63,9 @@ fn tui_shows_daemon_recorded_cost_from_a_separate_process() {
     let now = agent_of_empires::time::Timestamp::now().as_millis();
     conn.execute(
         "INSERT INTO acp_usage_turns
-            (session_id, turn_id, recorded_at_ms, cost_amount, cost_currency, source,
+            (session_id, turn_id, turn_key, recorded_at_ms, cost_amount, cost_currency, source,
              input_tokens, output_tokens)
-         VALUES (?1, 'turn-cost-1', ?2, 1.25, 'USD', 'acme.omp', 120, 30)",
+         VALUES (?1, 'turn-cost-1', 'turn-cost-1', ?2, 1.25, 'USD', 'acme.omp', 120, 30)",
         rusqlite::params![id, now],
     )
     .expect("record usage row");

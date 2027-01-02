@@ -134,6 +134,9 @@ pub struct MetricsSnapshot {
     pub memory: MemorySample,
     pub system: SystemSample,
     pub counts: AgentCounts,
+    /// Aggregate cost per currency for `cost_window`.
+    pub cost_totals: Vec<crate::process::usage::UsageCost>,
+    pub cost_window: crate::process::usage::CostWindow,
     pub agents: Vec<AgentMetric>,
 }
 
@@ -246,6 +249,8 @@ impl MetricsSampler {
                 swap_used_bytes: swap.1,
             },
             counts,
+            cost_totals: Vec::new(),
+            cost_window: crate::process::usage::CostWindow::default(),
             agents,
         }
     }

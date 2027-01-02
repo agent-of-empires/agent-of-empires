@@ -44,6 +44,7 @@
       "show_preview_info": "boolean",
       "sidebar_view_changed_by": "string",
       "sort_order": "string",
+      "system_health_cost_window": "string",
       "system_health_tip_earned": "boolean",
       "tips_seen": [
         "string"

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { fetchSystemHealth, type SystemHealth } from "../lib/api";
+import { type CostWindow, fetchSystemHealth, type SystemHealth } from "../lib/api";
 
 /** Gap between a reading landing and the next request while the per-agent
  *  detail is open, matching the TUI's status tick. */
@@ -24,7 +24,11 @@ const IDLE_POLL_GAP = 15000;
  *
  *  CPU is a delta on the server, so the first reading after a daemon start
  *  reports it unknown. */
-export function useSystemHealth(enabled: boolean, detailOpen = false): SystemHealth | null {
+export function useSystemHealth(
+  enabled: boolean,
+  detailOpen = false,
+  costWindow: CostWindow = "7d",
+): SystemHealth | null {
   const [health, setHealth] = useState<SystemHealth | null>(null);
   const [visible, setVisible] = useState(() => !document.hidden);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -59,7 +63,7 @@ export function useSystemHealth(enabled: boolean, detailOpen = false): SystemHea
         await inFlight.current;
         if (generation.current !== mine) return;
       }
-      const request = fetchSystemHealth().catch(() => null);
+      const request = fetchSystemHealth(costWindow).catch(() => null);
       inFlight.current = request;
       const next = await request;
       if (inFlight.current === request) inFlight.current = null;
@@ -73,7 +77,7 @@ export function useSystemHealth(enabled: boolean, detailOpen = false): SystemHea
       generation.current += 1;
       if (timer.current) clearTimeout(timer.current);
     };
-  }, [enabled, visible, detailOpen, apply]);
+  }, [enabled, visible, detailOpen, costWindow, apply]);
 
   return enabled ? health : null;
 }

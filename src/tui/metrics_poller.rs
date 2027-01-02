@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex};
 
 use crate::process::metrics::{MetricsSampler, MetricsSnapshot};
-use crate::process::usage::AgentUsage;
+use crate::process::usage::{AgentUsage, CostWindow, UsageCost};
 use crate::session::Instance;
 use crate::tui::worker::Worker;
 
@@ -19,11 +19,16 @@ pub struct SampleRequest {
     pub instances: Vec<Instance>,
     /// Whether to fetch Daemon-owned usage for the agents.
     pub include_usage: bool,
+    pub cost_window: CostWindow,
 }
 
 /// One agent's Daemon-reported usage from `/api/system/health`.
 #[derive(serde::Deserialize)]
 struct DaemonHealth {
+    #[serde(default)]
+    cost_totals: Vec<UsageCost>,
+    #[serde(default)]
+    cost_window: CostWindow,
     #[serde(default)]
     agents: Vec<DaemonAgent>,
 }
@@ -35,7 +40,14 @@ struct DaemonAgent {
     usage: Option<AgentUsage>,
 }
 
-async fn fetch_daemon_usage() -> Result<HashMap<String, AgentUsage>, String> {
+#[derive(Clone, Default)]
+struct DaemonUsage {
+    window: CostWindow,
+    agents: HashMap<String, AgentUsage>,
+    cost_totals: Vec<UsageCost>,
+}
+
+async fn fetch_daemon_usage(window: CostWindow) -> Result<DaemonUsage, String> {
     let endpoint = crate::acp::client::locate_daemon()
         .await
         .map_err(|error| error.to_string())?;
@@ -43,20 +55,29 @@ async fn fetch_daemon_usage() -> Result<HashMap<String, AgentUsage>, String> {
         .daemon_client()
         .map_err(|error| error.to_string())?;
     let value = client
-        .system_health()
+        .system_health_for_window(window.as_str())
         .await
         .map_err(|error| error.to_string())?;
     let health: DaemonHealth = serde_json::from_value(value).map_err(|error| error.to_string())?;
-    Ok(health
-        .agents
-        .into_iter()
-        .filter_map(|agent| agent.usage.map(|usage| (agent.id, usage)))
-        .collect())
+    Ok(DaemonUsage {
+        window: if health.cost_window == CostWindow::default() && health.cost_totals.is_empty() {
+            window
+        } else {
+            health.cost_window
+        },
+        agents: health
+            .agents
+            .into_iter()
+            .filter_map(|agent| agent.usage.map(|usage| (agent.id, usage)))
+            .collect(),
+        cost_totals: health.cost_totals,
+    })
 }
 
 fn daemon_usage(
     runtime: &mut Option<tokio::runtime::Runtime>,
-) -> Result<HashMap<String, AgentUsage>, String> {
+    window: CostWindow,
+) -> Result<DaemonUsage, String> {
     let runtime = match runtime {
         Some(runtime) => runtime,
         None => match tokio::runtime::Builder::new_current_thread()
@@ -74,7 +95,7 @@ fn daemon_usage(
             }
         },
     };
-    runtime.block_on(fetch_daemon_usage())
+    runtime.block_on(fetch_daemon_usage(window))
 }
 
 /// Background thread that samples system memory + agent counts without blocking
@@ -85,15 +106,15 @@ pub struct MetricsPoller {
 
 impl MetricsPoller {
     pub fn new() -> Self {
-        let usage_cache: Arc<Mutex<HashMap<String, AgentUsage>>> = Default::default();
-        let (usage_tx, usage_rx) = mpsc::sync_channel::<()>(1);
+        let usage_cache: Arc<Mutex<DaemonUsage>> = Default::default();
+        let (usage_tx, usage_rx) = mpsc::sync_channel::<CostWindow>(1);
         let fetched = Arc::clone(&usage_cache);
         let _usage_thread = std::thread::Builder::new()
             .name("aoe-usage-fetcher".into())
             .spawn(move || {
                 let mut runtime: Option<tokio::runtime::Runtime> = None;
-                while usage_rx.recv().is_ok() {
-                    match daemon_usage(&mut runtime) {
+                while let Ok(window) = usage_rx.recv() {
+                    match daemon_usage(&mut runtime, window) {
                         // Replace even on an empty result so a pruned or expired
                         // agent does not keep an old cost.
                         Ok(usage) => {
@@ -116,12 +137,16 @@ impl MetricsPoller {
                 if request.include_usage {
                     // The health request runs on its own thread; a slow Daemon
                     // never holds up the local CPU/memory sample.
-                    if usage_tx.try_send(()).is_err() {
+                    if usage_tx.try_send(request.cost_window).is_err() {
                         // A fetch is already queued; reuse the cached usage.
                     }
                     let usage = sampled.lock().unwrap_or_else(|p| p.into_inner()).clone();
                     for agent in &mut snapshot.agents {
-                        agent.usage = usage.get(&agent.id).cloned();
+                        agent.usage = usage.agents.get(&agent.id).cloned();
+                    }
+                    snapshot.cost_window = request.cost_window;
+                    if usage.window == request.cost_window {
+                        snapshot.cost_totals = usage.cost_totals;
                     }
                 }
                 snapshot
@@ -130,10 +155,16 @@ impl MetricsPoller {
     }
 
     /// Request a sample for the given instances (non-blocking).
-    pub fn request_refresh(&self, instances: Vec<Instance>, include_usage: bool) {
+    pub fn request_refresh(
+        &self,
+        instances: Vec<Instance>,
+        include_usage: bool,
+        cost_window: CostWindow,
+    ) {
         self.worker.request(SampleRequest {
             instances,
             include_usage,
+            cost_window,
         });
     }
 

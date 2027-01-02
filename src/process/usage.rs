@@ -6,6 +6,47 @@ use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
+/// Window for the aggregate cost shown next to memory in System Health.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CostWindow {
+    #[serde(rename = "24h")]
+    Day,
+    #[default]
+    #[serde(rename = "7d")]
+    SevenDays,
+    #[serde(rename = "30d")]
+    ThirtyDays,
+}
+
+impl CostWindow {
+    pub const ALL: [Self; 3] = [Self::Day, Self::SevenDays, Self::ThirtyDays];
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "24h" => Some(Self::Day),
+            "7d" => Some(Self::SevenDays),
+            "30d" => Some(Self::ThirtyDays),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Day => "24h",
+            Self::SevenDays => "7d",
+            Self::ThirtyDays => "30d",
+        }
+    }
+
+    pub fn millis(self) -> i64 {
+        match self {
+            Self::Day => 24 * 60 * 60 * 1000,
+            Self::SevenDays => 7 * 24 * 60 * 60 * 1000,
+            Self::ThirtyDays => 30 * 24 * 60 * 60 * 1000,
+        }
+    }
+}
+
 /// Token counts reported for a session or turn. `None` means the source did
 /// not report that counter; it never stands for zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -976,6 +1017,17 @@ mod tests {
                 .reasoning,
             Some(50)
         );
+    }
+
+    #[test]
+    fn cost_window_parses_labels_and_durations() {
+        assert_eq!(CostWindow::default(), CostWindow::SevenDays);
+        assert_eq!(CostWindow::parse("24h"), Some(CostWindow::Day));
+        assert_eq!(CostWindow::parse("7d"), Some(CostWindow::SevenDays));
+        assert_eq!(CostWindow::parse("30d"), Some(CostWindow::ThirtyDays));
+        assert_eq!(CostWindow::parse("1y"), None);
+        assert_eq!(CostWindow::Day.millis(), 24 * 60 * 60 * 1000);
+        assert_eq!(CostWindow::SevenDays.as_str(), "7d");
     }
 
     #[test]

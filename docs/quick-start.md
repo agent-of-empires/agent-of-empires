@@ -38,6 +38,22 @@ Press `n`, or run `aoe add /path/to/project`. The path starts on the current dir
 
 A **project** is a saved path for starting sessions without retyping it: `aoe project add /path/to/repo`, or `p` then `a`, and `b` starts from it. A **group** is a label for sorting existing sessions, set from the rename dialog or with `aoe group move`. See [Multi-repo workspaces](guides/multi-repo-workspaces.md#the-project-registry) and the [sidebar groupings](guides/web/dashboard.md#sidebar-grouping-and-sort). In the TUI, `g` opens Group By and `o` the sort.
 
+## System Health and cost
+
+The TUI's bottom readout and the web sidebar footer show CPU, memory, the
+aggregate cost and the running Agent count when **System health strip** is on
+in Settings. The TUI's **Open System Health** view (command palette, or clicking
+the strip) and the web strip's drill-down show the cost and its window. The
+cost covers the stored usage rows in the selected window: **24h**, **7d**
+(default) or **30d**.
+
+In the TUI's System Health view, press `1`, `2` or `3` to choose 24h, 7d or 30d.
+The choice is saved in `state.toml` and survives restarts. In the web
+dashboard, open the strip's drill-down and choose the window beside the Cost
+row; each browser remembers its own choice. Amounts in different currencies
+are shown separately, never added together. See the
+[API reference](api.md#system-health-and-usage) for the health endpoint fields.
+
 ## Worktrees
 
 ```bash

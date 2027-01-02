@@ -288,6 +288,10 @@ impl HomeView {
             metrics: crate::process::metrics::MetricsSnapshot::default(),
             system_health_open: false,
             system_health_scroll: 0,
+            system_health_cost_window: user_config
+                .as_ref()
+                .and_then(|config| config.app_state.system_health_cost_window)
+                .unwrap_or_default(),
             diagnostics_area: Rect::default(),
             diagnostics_hovered: false,
             system_health_tip_high_samples: 0,

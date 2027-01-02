@@ -250,6 +250,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 /// The agent's last-reported context-window usage and cumulative cost.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionUsage {
@@ -258,7 +262,7 @@ pub struct SessionUsage {
     /// False when the update carries only turn tokens, not a new context
     /// reading. Reducers keep the previous context and never resurrect one
     /// cleared at a compaction boundary.
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub context_reading: bool,
     #[serde(default)]
     pub cost: Option<UsageCost>,

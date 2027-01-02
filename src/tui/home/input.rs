@@ -2553,6 +2553,18 @@ impl HomeView {
             }
         }
         let overlay = self.has_non_live_send_overlay();
+        if self.system_health_open && !overlay && key.modifiers == KeyModifiers::NONE {
+            let window = match key.code {
+                KeyCode::Char('1') => Some(crate::process::usage::CostWindow::Day),
+                KeyCode::Char('2') => Some(crate::process::usage::CostWindow::SevenDays),
+                KeyCode::Char('3') => Some(crate::process::usage::CostWindow::ThirtyDays),
+                _ => None,
+            };
+            if let Some(window) = window {
+                self.set_system_health_cost_window(window);
+                return None;
+            }
+        }
         // A key the pane never sees ends a half-done permanent dismissal.
         if !(self.suggestions_focused && !overlay) {
             if let Some(view) = &mut self.suggestions_view {

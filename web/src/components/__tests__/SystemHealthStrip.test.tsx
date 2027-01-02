@@ -2,11 +2,11 @@
 // The sidebar system-health strip: the compact readout and its polling.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import { SidebarSystemHealth, SystemHealthStrip } from "../SystemHealthStrip";
-import { SystemHealthEnabledContext } from "../../lib/systemHealth";
-import { type SystemHealth, fetchSystemHealth } from "../../lib/api";
+import { COST_WINDOW_STORAGE_KEY, SystemHealthEnabledContext } from "../../lib/systemHealth";
+import { type CostWindow, type SystemHealth, fetchSystemHealth } from "../../lib/api";
 
 vi.mock("../../lib/api", () => ({ fetchSystemHealth: vi.fn() }));
 
@@ -21,6 +21,7 @@ function health(overrides: Partial<SystemHealth> = {}): SystemHealth {
     swap_total_bytes: 0,
     agent_count: 2,
     proc_count: 7,
+    cost_window: "7d",
     cost_totals: [],
     agents: [],
     ...overrides,
@@ -30,10 +31,39 @@ function health(overrides: Partial<SystemHealth> = {}): SystemHealth {
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  window.localStorage.clear();
 });
 
 function Strip({ health: value }: { health: SystemHealth }) {
-  return <SystemHealthStrip health={value} expanded={false} onToggle={() => {}} />;
+  return (
+    <SystemHealthStrip
+      health={value}
+      expanded={false}
+      onToggle={() => {}}
+      costWindow="7d"
+      onCostWindowChange={() => {}}
+    />
+  );
+}
+
+function Expanded({
+  health: value,
+  costWindow = "7d",
+  onCostWindowChange = () => {},
+}: {
+  health: SystemHealth;
+  costWindow?: CostWindow;
+  onCostWindowChange?: (window: CostWindow) => void;
+}) {
+  return (
+    <SystemHealthStrip
+      health={value}
+      expanded
+      onToggle={() => {}}
+      costWindow={costWindow}
+      onCostWindowChange={onCostWindowChange}
+    />
+  );
 }
 
 describe("SystemHealthStrip", () => {
@@ -44,6 +74,7 @@ describe("SystemHealthStrip", () => {
     expect(screen.getByText("Mem 25%")).toBeTruthy();
     expect(screen.getByText("2 agents · 7 procs")).toBeTruthy();
     expect(screen.queryByTestId("system-health-detail")).toBeNull();
+    expect(screen.getByText("Cost ?/7d")).toBeTruthy();
     cleanup();
 
     const cases: Array<[SystemHealth["status"], string]> = [
@@ -65,7 +96,7 @@ describe("SystemHealthStrip", () => {
 
   it("shows each agent's cost in the drill-down, and ? when none was reported", () => {
     render(
-      <SystemHealthStrip
+      <Expanded
         health={health({
           agents: [
             {
@@ -92,8 +123,6 @@ describe("SystemHealthStrip", () => {
             },
           ],
         })}
-        expanded
-        onToggle={() => {}}
       />,
     );
     expect(screen.getByText("$1.50")).toBeTruthy();
@@ -103,7 +132,7 @@ describe("SystemHealthStrip", () => {
 
   it("shows each currency total separately instead of picking one", () => {
     render(
-      <SystemHealthStrip
+      <Expanded
         health={health({
           agents: [
             {
@@ -126,11 +155,60 @@ describe("SystemHealthStrip", () => {
             },
           ],
         })}
-        expanded
-        onToggle={() => {}}
       />,
     );
     expect(screen.getByText("$2.00, ¥100.00")).toBeTruthy();
+  });
+
+  it("shows aggregate cost next to memory and lets the user choose its window", () => {
+    const onCostWindowChange = vi.fn();
+    render(
+      <Expanded
+        health={health({
+          cost_window: "24h",
+          cost_totals: [
+            { amount: 3.5, currency: "USD" },
+            { amount: 100, currency: "JPY" },
+          ],
+        })}
+        costWindow="24h"
+        onCostWindowChange={onCostWindowChange}
+      />,
+    );
+    expect(screen.getByText("Cost $3.50, ¥100.00/24h")).toBeTruthy();
+    expect(screen.getByText("Cost")).toBeTruthy();
+    expect(screen.getByText("$3.50, ¥100.00 (24h)")).toBeTruthy();
+    const selected = screen.getByRole("button", { name: "24h" });
+    expect(selected.getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: "7d" }).getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(screen.getByRole("button", { name: "30d" }));
+    expect(onCostWindowChange).toHaveBeenCalledWith("30d");
+  });
+
+  it("persists the chosen cost window and requests it from the daemon", async () => {
+    vi.useFakeTimers();
+    const mockFetch = vi.mocked(fetchSystemHealth);
+    mockFetch.mockReset();
+    mockFetch.mockResolvedValue(health());
+    render(
+      <SystemHealthEnabledContext.Provider value={true}>
+        <SidebarSystemHealth />
+      </SystemHealthEnabledContext.Provider>,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(mockFetch).toHaveBeenLastCalledWith("7d");
+    fireEvent.click(screen.getByTitle("System health"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "30d" }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(window.localStorage.getItem(COST_WINDOW_STORAGE_KEY)).toBe("30d");
+    expect(mockFetch).toHaveBeenLastCalledWith("30d");
   });
 
   it("does not stack requests when a sample outlives the gap", async () => {
