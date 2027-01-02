@@ -186,6 +186,17 @@ impl RateLimiter {
             .map_or(0, |r| r.count)
     }
 
+    /// Let the next handler request count separately without sleeping or seeding failures.
+    #[cfg(test)]
+    pub(crate) async fn elapse_coalesce_window_for_test(&self, ip: IpAddr, budget: AuthBudget) {
+        self.failures
+            .write()
+            .await
+            .get_mut(&(ip, budget))
+            .expect("a failed request must precede advancing its coalesce window")
+            .last_failure = Instant::now() - COALESCE_WINDOW;
+    }
+
     #[cfg(test)]
     pub(crate) async fn lock_for_test(&self, ip: IpAddr, budget: AuthBudget) {
         let mut failures = self.failures.write().await;

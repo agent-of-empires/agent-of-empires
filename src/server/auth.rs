@@ -1396,11 +1396,11 @@ mod tests {
                 auth_middleware,
             ));
         let get =
-            || {
+            |bearer: &str| {
                 let mut request = Request::builder()
                     .uri("/api/probe")
                     .header("host", "localhost")
-                    .header("authorization", "Bearer secret-token")
+                    .header("authorization", bearer)
                     .body(axum::body::Body::empty())
                     .unwrap();
                 request.extensions_mut().insert(ConnectInfo(
@@ -1409,11 +1409,24 @@ mod tests {
                 app.clone().oneshot(request)
             };
 
-        assert_eq!(get().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(
+            get("Bearer secret-token").await.unwrap().status(),
+            StatusCode::OK
+        );
         let ip = "127.0.0.1".parse().unwrap();
         let budget = super::super::rate_limit::AuthBudget::Token;
-        state.rate_limiter.lock_for_test(ip, budget).await;
-        let res = get().await.unwrap();
+        for count in 1..=5 {
+            if count > 1 {
+                state
+                    .rate_limiter
+                    .elapse_coalesce_window_for_test(ip, budget)
+                    .await;
+            }
+            let res = get("Bearer wrong-token").await.unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(state.rate_limiter.failure_count(ip, budget).await, count);
+        }
+        let res = get("Bearer secret-token").await.unwrap();
         assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
         let secs: u64 = res.headers()["retry-after"]
             .to_str()

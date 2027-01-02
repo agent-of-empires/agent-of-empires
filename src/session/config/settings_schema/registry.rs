@@ -280,6 +280,54 @@ mod tests {
     }
 
     #[test]
+    fn sensitive_settings_require_local_access_or_web_step_up() {
+        use super::super::WebWritePolicy;
+
+        for (section, field) in [
+            ("acp", "node_path"),
+            ("acp", "allow_agent_install"),
+            ("acp", "auto_install_adapters"),
+        ] {
+            let d = descriptor(section, field).unwrap_or_else(|| panic!("{section}.{field}"));
+            assert!(
+                matches!(d.web_write, WebWritePolicy::LocalOnly { .. }),
+                "{section}.{field} must stay local-only, got {:?}",
+                d.web_write
+            );
+        }
+        for (section, field) in [
+            ("session", "pre_trust_agent_folders"),
+            ("worktree", "path_template"),
+            ("sandbox", "extra_volumes"),
+        ] {
+            let d = descriptor(section, field).unwrap_or_else(|| panic!("{section}.{field}"));
+            assert!(
+                matches!(d.web_write, WebWritePolicy::RequiresElevation { .. }),
+                "{section}.{field} must require web step-up, got {:?}",
+                d.web_write
+            );
+        }
+    }
+
+    #[test]
+    fn repo_config_cannot_override_sensitive_host_settings() {
+        use crate::session::config::repo_config::repo_may_override_field;
+
+        for (section, field) in [
+            ("session", "pre_trust_agent_folders"),
+            ("worktree", "path_template"),
+            ("sandbox", "extra_volumes"),
+            ("sandbox", "shared_credential"),
+        ] {
+            assert!(descriptor(section, field).is_some(), "{section}.{field}");
+            assert!(
+                !repo_may_override_field(section, field),
+                "{section}.{field} must not be writable from repo config"
+            );
+        }
+    }
+
+    #[test]
     fn field_repo_policy_resolves_from_field_then_section() {
         use super::super::RepoPolicy;
         for (section, field, expected) in [

@@ -25,7 +25,7 @@ pub fn clone_repo(url: &str, destination: &Path, shallow: bool) -> Result<()> {
     if shallow {
         args.extend(["--depth", "1"]);
     }
-    args.extend([url, dest_str]);
+    args.extend(["--", url, dest_str]);
 
     // Null stdin so an SSH passphrase prompt fails instead of hanging.
     let redacted_url = redact_url(url);
@@ -193,6 +193,38 @@ pub fn get_remote_slug(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clone_repo_refuses_an_existing_directory_and_reads_a_dash_url_as_a_repository() {
+        // A developer's `protocol.file.allow=never` would fail the local clones.
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ])
+        .and_unset(&[
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_ALLOW_PROTOCOL",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("missing");
+        let err = clone_repo(missing.to_str().unwrap(), tmp.path(), false).unwrap_err();
+        assert!(
+            err.to_string().contains("Destination already exists"),
+            "{err}"
+        );
+        for shallow in [false, true] {
+            let err = clone_repo("--no-hardlinks", &missing, shallow).unwrap_err();
+            assert!(err.to_string().contains("--no-hardlinks"), "{err}");
+        }
+        let source = tmp.path().join("source.git");
+        git2::Repository::init_bare(&source).unwrap();
+        for shallow in [false, true] {
+            let dest = tmp.path().join(format!("clone-{shallow}"));
+            clone_repo(source.to_str().unwrap(), &dest, shallow).unwrap();
+            assert!(git2::Repository::open(&dest).is_ok());
+        }
+    }
 
     /// The key scopes the owner by host, lowercased, so one login on two
     /// hosts never shares a bucket and two spellings of one host always do.

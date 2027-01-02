@@ -16,14 +16,17 @@ use crate::session::config::{LoggingConfig, RotationKind};
 
 /// Each pattern keeps capture group 1 (the key) and replaces the value. Quoted values run
 /// through backslash escapes to their closing quote.
-static REDACTORS: LazyLock<[Regex; 6]> = LazyLock::new(|| {
+static REDACTORS: LazyLock<[Regex; 8]> = LazyLock::new(|| {
     [
         r#"(?i)((?:set-)?cookie["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\r\n]+)"#,
         r#"(?i)(authorization["']?\s*[:=]\s*")(?:\\.|[^"\\\r\n])+"#,
         r#"(?i)(authorization["']?\s*[:=]\s*')(?:\\.|[^'\\\r\n])+"#,
         r#"(?i)(authorization["']?\s*[:=]\s*)[^\s"'][^\r\n]*"#,
-        r#"(?i)((?:\w*token|passphrase|api[_-]?key|\w*password|\w*secret)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&"',;]+)"#,
-        r#"()(?i:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)"#,
+        r#"(?i)((?:\w*token|passphrase|api[_-]?key|\w*password|\w*secret|\w*ticket|vapid\w*key|private_pem)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:bearer\s+)?[^\s&"',;]+)"#,
+        // An env entry serialized as `{"name": ..., "value": ...}`.
+        r#"(?i)("name"\s*:\s*"[^"]*(?:token|api[_-]?key|access[_-]?key|private[_-]?key|passphrase|password|secret)[^"]*"\s*,\s*"value"\s*:\s*)"(?:\\.|[^"\\])*""#,
+        r#"(?i)(\bbearer\s+)(?:[A-Za-z0-9._~+/=-]{16,}|[A-Za-z._~+/-]*[0-9][A-Za-z0-9._~+/-]*=*)"#,
+        r#"()(?:(?i:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)|\bsk-[A-Za-z0-9_-]{16,}|\bAKIA[0-9A-Z]{16}\b)"#,
     ]
     .map(|p| Regex::new(p).expect("static redaction pattern"))
 });
@@ -1315,6 +1318,36 @@ mod tests {
             (
                 "tokens=5 token_count=3 secrets=5 password_hash=x token=",
                 "tokens=5 token_count=3 secrets=5 password_hash=x token=",
+            ),
+            ("bad key sk-abcdefghij0123456789", "bad key [REDACTED]"),
+            ("sk-ant-api03-Ab_cd-0123456789 x", "[REDACTED] x"),
+            ("id AKIAIOSFODNN7EXAMPLE.", "id [REDACTED]."),
+            ("sent Bearer abc123", "sent Bearer [REDACTED]"),
+            ("Bearer abcdefghijklmnop", "Bearer [REDACTED]"),
+            ("Bearer YWJjZGVmZWhpag==", "Bearer [REDACTED]"),
+            ("token=Bearer abc next", "token=[REDACTED] next"),
+            ("Invalid bearer token", "Invalid bearer token"),
+            (
+                "Bearer authentication required",
+                "Bearer authentication required",
+            ),
+            (
+                "Missing bearer or basic authentication in header",
+                "Missing bearer or basic authentication in header",
+            ),
+            ("passphrase=a}b next", "passphrase=[REDACTED] next"),
+            ("passphrase=a]b next", "passphrase=[REDACTED] next"),
+            (
+                r#"{"name":"X_API_KEY","value":"abc"}"#,
+                r#"{"name":"X_API_KEY","value":[REDACTED]}"#,
+            ),
+            (
+                "/p?ticket=abc vapid_private_key=xyz private_pem=abc",
+                "/p?ticket=[REDACTED] vapid_private_key=[REDACTED] private_pem=[REDACTED]",
+            ),
+            (
+                r#"task-0123456789abcdef {"name":"PATH","value":"/bin"}"#,
+                r#"task-0123456789abcdef {"name":"PATH","value":"/bin"}"#,
             ),
         ];
         for (input, expected) in cases {
