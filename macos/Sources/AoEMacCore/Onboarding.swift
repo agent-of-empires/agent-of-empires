@@ -650,9 +650,15 @@ public struct OnboardingProbe: @unchecked Sendable {
             let tailnetURL = daemonStatus.urls.first(where: {
                 $0.label == "tailnet" || $0.label == "tailscale" || $0.url.contains(".ts.net")
             })?.url
-            let remoteMode = (daemonStatus.mode ?? "").contains("tailnet")
-                || (daemonStatus.mode ?? "").contains("funnel")
-            if let url = tailnetURL ?? (remoteMode ? daemonStatus.phoneURL : nil) {
+            let tunnelURL = daemonStatus.urls.first(where: {
+                let label = ($0.label ?? "").lowercased()
+                return label == "tunnel" || label == "cloudflare"
+                    || $0.url.contains(".trycloudflare.com")
+            })?.url
+            let mode = (daemonStatus.mode ?? "").lowercased()
+            let remoteMode = mode.contains("tailnet") || mode.contains("tailscale")
+                || mode.contains("funnel") || mode.contains("tunnel")
+            if let url = tailnetURL ?? tunnelURL ?? (remoteMode ? daemonStatus.phoneURL : nil) {
                 return OnboardingItem(
                     id: "tailscale",
                     title: title,

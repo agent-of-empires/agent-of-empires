@@ -449,6 +449,31 @@ final class OnboardingTests: XCTestCase {
         XCTAssertEqual(unavailable.action, .retry)
     }
 
+    func testCloudflareTunnelDaemonIsReadyWithItsPublishedURL() {
+        let cli = "/opt/homebrew/bin/tailscale"
+        let runner = FakeRunner()
+        runner.handler = { _ in
+            CommandResult(
+                stdout: #"{"BackendState":"Running","Self":{"DNSName":"mac.example.ts.net."}}"#,
+                stderr: "",
+                exitCode: 0
+            )
+        }
+        let url = "https://quiet-lake.trycloudflare.com"
+        let status = DaemonStatus(
+            running: true,
+            mode: "tunnel",
+            urls: [DaemonURL(label: nil, url: url)],
+            known: true
+        )
+        let item = makeProbe(files: [cli], runner: runner)
+            .inspect(daemonStatus: status)
+            .tailscale
+        XCTAssertEqual(item.status, .ready)
+        XCTAssertTrue(item.detail.contains(url), item.detail)
+        XCTAssertNil(item.action)
+    }
+
     func testWithdrawnTailnetRouteOffersTheRestartAction() {
         let cli = "/opt/homebrew/bin/tailscale"
         let runner = FakeRunner()
