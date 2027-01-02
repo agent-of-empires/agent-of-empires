@@ -105,8 +105,8 @@ content. It is denser and quieter than the marketing site.
   `text-status-running`, and `border-surface-700`.
 - Each status colour means one thing. `waiting` is a Session or a plugin page
   that needs you: its glyph, "Needs you", the needs-you bar and a group's
-  count while one waits, which also shows the Waiting glyph, moving as in
-  rows, so it differs by more than colour. `unread` is unseen work and the
+  unread count while one of those unread Sessions waits, which also shows the
+  Waiting glyph, moving as in rows, so it differs by more than colour. `unread` is unseen work and the
   needs-you counts otherwise. `running` is work in progress, `warning` a plain
   warning and `error` an error. The accent is the main action, never a state.
   `statusWaitingUses.test.ts` keeps `status-waiting` to its uses. A plugin
@@ -133,8 +133,9 @@ content. It is denser and quieter than the marketing site.
   and hovered; where neither does, the count is its hue, opaque. The counts on
   the sidebar toggle and on a phone's ☰, on the page colour, step the same way
   against that fill alone, and so does a waiting ☰ itself against its
-  `float-control`. Running has no `-text` token; the raw hues are for fills,
-  glyphs and borders.
+  `float-control`. Phone status words use `-text` tokens for running, starting
+  and stopped too, lifted to 4.5:1 on the page, cards, sidebar and the open
+  row's fill; the raw hues remain for glyphs, fills and borders.
 - Prefer instant state changes or `transition-colors`. Named motion is limited
   to existing fade, slide, and terminal-cursor behavior, and to the dictation
   waveform, which shows the microphone's level.

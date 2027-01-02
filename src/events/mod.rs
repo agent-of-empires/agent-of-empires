@@ -229,7 +229,11 @@ fn ensure_discriminant_column(conn: &Connection, events: &str) -> Result<()> {
     }
     conn.execute_batch(&format!(
         "CREATE INDEX IF NOT EXISTS idx_{events}_session_discriminant_seq
-            ON {events}(session_id, discriminant, seq);"
+            ON {events}(session_id, discriminant, seq);
+         CREATE INDEX IF NOT EXISTS idx_{events}_titled_tool_updates
+            ON {events}(session_id, seq)
+            WHERE discriminant = 'ToolCallUpdated'
+              AND json_extract(event_json, '$.ToolCallUpdated.title') IS NOT NULL;"
     ))
     .context("create discriminant index")?;
     Ok(())

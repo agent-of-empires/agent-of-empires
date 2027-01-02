@@ -271,8 +271,8 @@ export function triageMenuShape(state: TriageState): TriageMenuShape {
   }
 }
 
-/** Whether a Session's own row shows the unread dot while the indicator is on: a live status outranks it, and an
- *  archived or snoozed row hides it. The open row hides it too, but opening a Session marks it read. */
+/** Whether a Session counts as Unread in the Filter menu while the indicator is on: a live status outranks the dot,
+ *  and an archived or snoozed Session is not Unread. */
 export function showsUnread(s: SessionResponse): boolean {
   return (
     s.unread === true &&
@@ -337,11 +337,23 @@ export function errorCountText(errors: number): string {
   return errors === 1 ? "1 Session has an error" : `${errors} Sessions have errors`;
 }
 
-/** A Group's count of the Sessions that need you, errors aside: waiting, urgent, plugin attention and unread. */
-export function needsYouCountText(count: number, waiting: number): string {
-  if (waiting === count) return `${count} waiting for you`;
-  const needs = `${count} need${count === 1 ? "s" : ""} you`;
-  return waiting > 0 ? `${needs} · ${waiting} waiting` : needs;
+/** The unread Sessions a header counts when the unread indicator is on; hidden and dismissed rows stay out. */
+export function workspaceUnreadCount(ws: Workspace, unreadCounts = true): number {
+  if (!unreadCounts) return 0;
+  return ws.sessions.filter((s) => s.unread === true && s.hidden !== true && !isDismissed(s)).length;
+}
+
+/** The Waiting Sessions among those `workspaceUnreadCount` counts. */
+export function workspaceUnreadWaitingCount(ws: Workspace, unreadCounts = true): number {
+  if (!unreadCounts) return 0;
+  return ws.sessions.filter((s) => s.unread === true && s.hidden !== true && !isDismissed(s) && s.status === "Waiting")
+    .length;
+}
+
+/** A Group's count pill says how many Sessions are unread, and how many of those need you. */
+export function groupCountText(unread: number, waiting: number): string {
+  if (waiting === 0) return `${unread} unread`;
+  return `${unread} unread, ${waiting} ${waiting === 1 ? "needs" : "need"} you`;
 }
 
 /** Plugin sort direction plus `session_id -> sort_value`, built at the component boundary. */

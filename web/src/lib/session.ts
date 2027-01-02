@@ -27,6 +27,36 @@ export const STATUS_TEXT_CLASS: Record<SessionStatus, string> = {
   Creating: "text-status-starting",
 };
 
+/** The status word a row shows beside its glyph; colour is never the only signal. */
+export const STATUS_WORD: Record<SessionStatus, string> = {
+  Running: "Running",
+  Waiting: "Needs you",
+  Idle: "Idle",
+  Error: "Error",
+  Starting: "Starting",
+  Stopped: "Stopped",
+  Unknown: "Unknown",
+  Deleting: "Deleting",
+  Creating: "Creating",
+};
+
+/** Status word text colours, raised to body-text contrast; Idle and Unknown stay secondary. */
+const STATUS_WORD_CLASS: Record<SessionStatus, string> = {
+  Running: "text-status-running-text",
+  Waiting: "text-status-waiting-text",
+  Idle: "text-text-secondary",
+  Error: "text-status-error-text",
+  Starting: "text-status-starting-text",
+  Stopped: "text-status-stopped-text",
+  Unknown: "text-text-secondary",
+  Deleting: "text-status-error-text",
+  Creating: "text-status-starting-text",
+};
+
+export function statusWordClass(status: SessionStatus): string {
+  return STATUS_WORD_CLASS[status] ?? "text-text-secondary";
+}
+
 /** Null unless Idle with a non-future `idle_entered_at`. */
 export function idleAgeMs(session: Pick<SessionResponse, "status" | "idle_entered_at">): number | null {
   if (session.status !== "Idle") return null;

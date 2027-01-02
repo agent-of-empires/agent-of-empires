@@ -80,30 +80,85 @@ const COUNT_VARS = [
   ["--color-status-unread", "--color-status-unread-count", "--color-status-unread-count-text"],
   ["--color-status-waiting", "--color-status-waiting-count", "--color-status-waiting-count-text"],
 ] as const;
+const STATUS_WORD_VARS = [
+  ["--color-status-error", "--color-status-error-text"],
+  ["--color-status-waiting", "--color-status-waiting-text"],
+  ["--color-status-running", "--color-status-running-text"],
+  ["--color-status-starting", "--color-status-starting-text"],
+  ["--color-status-stopped", "--color-status-stopped-text"],
+] as const;
+const TEXT_CONTRAST_RATIO = 4.5;
 
-/** Whether black reads better than white on a `#rgb` or `#rrggbb` colour, by WCAG contrast; null for anything else, as a cache may hold. */
-function blackReads(color: unknown): boolean | null {
+type Rgb = [number, number, number];
+const BLACK: Rgb = [0, 0, 0];
+const WHITE: Rgb = [255, 255, 255];
+
+function parseColor(color: unknown): Rgb | null {
   const m = typeof color === "string" && color.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i)?.[1];
   if (!m) return null;
   const hex = m.length === 3 ? [...m].map((c) => c + c).join("") : m;
-  const [r, g, b] = [0, 2, 4].map((i) => {
-    const v = parseInt(hex.slice(i, i + 2), 16) / 255;
-    return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
-  });
-  const lum = 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
-  return (lum + 0.05) / 0.05 >= 1.05 / (lum + 0.05);
+  return [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16)) as Rgb;
 }
+const hexOf = ([r, g, b]: Rgb) => `#${[r, g, b].map((v) => Math.round(v).toString(16).padStart(2, "0")).join("")}`;
+function mixColor(a: Rgb, b: Rgb, t: number): Rgb {
+  return [0, 1, 2].map((i) => a[i]! * (1 - t) + b[i]! * t) as Rgb;
+}
+function luminance([r, g, b]: Rgb): number {
+  const lin = (v: number) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+}
+function contrastRatio(a: Rgb, b: Rgb): number {
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (hi! + 0.05) / (lo! + 0.05);
+}
+const readableOnColor = (bg: Rgb) => (contrastRatio(BLACK, bg) >= contrastRatio(WHITE, bg) ? BLACK : WHITE);
 const readableOn = (color: unknown) => {
-  const black = blackReads(color);
-  return black === null ? null : black ? "#000000" : "#ffffff";
+  const rgb = parseColor(color);
+  return rgb ? hexOf(readableOnColor(rgb)) : null;
 };
 
+/** Surfaces a phone status word can sit on: page, cards, drawer and the open row's fill. */
+function statusWordSurfaces(vars: Record<string, string>): Rgb[] {
+  const surfaces: Rgb[] = [];
+  for (const name of ["--color-surface-900", "--color-surface-850", "--color-surface-800", "--color-surface-950"]) {
+    const rgb = parseColor(vars[name]);
+    if (rgb) surfaces.push(rgb);
+  }
+  const border = parseColor(vars["--color-surface-700"]);
+  const drawer = parseColor(vars["--color-surface-950"]);
+  if (border && drawer) surfaces.push(mixColor(border, drawer, 0.3));
+  // The open sidebar row is surface-700 at 70% over surface-950.
+  if (border && drawer) surfaces.push(mixColor(drawer, border, 0.7));
+  return surfaces;
+}
+
+/** Lifts `hue` toward the surface's readable pole until it clears 4.5:1 on every surface, as resolved.rs does. */
+function readableStatusText(hue: Rgb, surfaces: Rgb[]): string | null {
+  if (surfaces.length === 0) return null;
+  const pole = readableOnColor(surfaces[0]!);
+  let best = hue;
+  let bestWorst = -1;
+  for (let step = 0; step <= 50; step++) {
+    const candidate = mixColor(hue, pole, step / 50);
+    const worst = Math.min(...surfaces.map((s) => contrastRatio(candidate, s)));
+    if (worst >= TEXT_CONTRAST_RATIO) return hexOf(candidate);
+    if (worst > bestWorst) {
+      bestWorst = worst;
+      best = candidate;
+    }
+  }
+  return hexOf(best);
+}
+
 /**
- * A projection cached by an older release has no count colours, and their CSS defaults reuse its status text, which
- * need not read on a count's fill. Fill in each one missing as resolved.rs does where no tint reads: the toggles'
- * counts and a waiting ☰ black or white on their fill, a group count's fill its hue opaque under black or white.
+ * A projection cached by an older release can lack count colours and the newer status-word text tokens.
+ * Their CSS defaults are the dark palette, which need not read on a light cache. Fill each missing one as
+ * resolved.rs projects it: counts under black or white on their fill, status words lifted to 4.5:1.
  */
-export function withCountFallbacks(vars: Record<string, string>): Record<string, string> {
+export function withThemeFallbacks(vars: Record<string, string>): Record<string, string> {
   const out = { ...vars };
   for (const [fill, text] of FILL_TEXTS) {
     const readable = readableOn(vars[fill]);
@@ -116,14 +171,22 @@ export function withCountFallbacks(vars: Record<string, string>): Record<string,
     out[fill] = hue;
     out[fillText] = text;
   }
+  const surfaces = statusWordSurfaces(vars);
+  for (const [hueVar, textVar] of STATUS_WORD_VARS) {
+    if (textVar in out) continue;
+    const hue = parseColor(vars[hueVar]);
+    if (!hue) continue;
+    const text = readableStatusText(hue, surfaces);
+    if (text) out[textVar] = text;
+  }
   return out;
 }
 
-/** Before the first render: the bootstrap painted the cached projection, without the count colours an older one lacks. */
-export function fillCachedCountColours(): void {
+/** Before the first render: the bootstrap painted the cached projection, without the fallbacks an older one lacks. */
+export function fillCachedThemeFallbacks(): void {
   const vars: unknown = readCachedResolvedTheme()?.web?.cssVars;
   if (!vars || typeof vars !== "object") return;
-  for (const [name, value] of Object.entries(withCountFallbacks(vars as Record<string, string>))) {
+  for (const [name, value] of Object.entries(withThemeFallbacks(vars as Record<string, string>))) {
     if (!(name in vars)) document.documentElement.style.setProperty(name, value);
   }
 }
@@ -132,7 +195,7 @@ export function fillCachedCountColours(): void {
 export function setResolvedTheme(theme: ResolvedTheme, persist = true): void {
   // setProperty needs no CSP allowance and repaints Tailwind utilities immediately.
   const root = document.documentElement;
-  for (const [name, value] of Object.entries({ ...withCountFallbacks(theme.web.cssVars), ...theme.terminal.cssVars })) {
+  for (const [name, value] of Object.entries({ ...withThemeFallbacks(theme.web.cssVars), ...theme.terminal.cssVars })) {
     root.style.setProperty(name, value);
   }
   root.dataset.theme = theme.name;

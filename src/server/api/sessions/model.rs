@@ -18,6 +18,7 @@ pub(crate) fn session_response_from_instance(inst: &Instance) -> SessionResponse
         &agents,
         inst,
         None,
+        None,
         crate::daemon::AcpWorkerState::Absent,
         (None, None),
         None,
@@ -67,6 +68,7 @@ pub(super) fn session_response_from_instance_with_plan(
     registry: &crate::acp::AgentRegistry,
     inst: &Instance,
     plan_summary: Option<PlanSummary>,
+    activity: Option<String>,
     acp_worker_state: crate::daemon::AcpWorkerState,
     (next_wakeup_at, next_wakeup_reason): (Option<String>, Option<String>),
     // `Some(description)` when the session has an armed `Monitor`, `None`
@@ -300,6 +302,7 @@ pub(super) fn session_response_from_instance_with_plan(
         }),
         warnings: Vec::new(),
         plan_summary,
+        activity,
         next_wakeup_at,
         next_wakeup_reason,
         monitor_active,
@@ -356,9 +359,16 @@ pub(super) fn plan_summary_from_plan(plan: crate::acp::state::Plan) -> PlanSumma
     }
 }
 
+/// One line for the activity field: runs of whitespace, including newlines, become one space.
+pub(super) fn activity_title(s: &str) -> String {
+    let line = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_title(&line, 80)
+}
+
 pub(super) fn truncate_title(s: &str, max: usize) -> String {
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if s.chars().count() <= max {
-        return s.to_string();
+        return s;
     }
     let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
     out.push('…');

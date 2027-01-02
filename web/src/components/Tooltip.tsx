@@ -133,7 +133,7 @@ export function Tooltip({
             role="tooltip"
             style={{ left: pos?.x ?? 0, top: pos?.y ?? 0, visibility: pos ? "visible" : "hidden" }}
             className={`pointer-events-none fixed z-50 px-2 py-1 rounded bg-surface-950 border border-surface-700 text-[11px] md:text-meta text-text-secondary ${
-              multiline ? "max-w-xs whitespace-normal" : "whitespace-nowrap"
+              multiline ? "max-w-[min(20rem,calc(100vw-1rem))] whitespace-normal" : "whitespace-nowrap"
             } ${bubbleClassName}`}
           >
             {text}

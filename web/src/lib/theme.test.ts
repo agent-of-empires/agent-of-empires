@@ -11,10 +11,10 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { ClockStrip } from "../components/ClockStrip";
 import {
-  fillCachedCountColours,
+  fillCachedThemeFallbacks,
   readCachedResolvedTheme,
   setResolvedTheme,
-  withCountFallbacks,
+  withThemeFallbacks,
   type ResolvedTheme,
 } from "./theme";
 
@@ -54,7 +54,7 @@ describe("setResolvedTheme", () => {
 });
 
 // A grey palette from before the count colours: white unread text reads 4.17:1 on its #7c7c7c page.
-describe("withCountFallbacks", () => {
+describe("withThemeFallbacks", () => {
   const grey = {
     "--color-surface-900": "#7c7c7c",
     "--color-surface-800": "#101010",
@@ -89,7 +89,25 @@ describe("withCountFallbacks", () => {
     ["skips colours that aren't strings", { "--color-surface-900": 7, "--color-status-unread": 5 }, null],
   ])("%s", (_, vars, want) => {
     const input = vars as Record<string, string>;
-    expect(withCountFallbacks(input)).toEqual(want ?? input);
+    expect(withThemeFallbacks(input)).toEqual(want ?? input);
+  });
+
+  it("lifts missing status-word text until it reads on the cached light surfaces", () => {
+    const light = {
+      "--color-surface-900": "#eff1f5",
+      "--color-surface-950": "#e3e5e9",
+      "--color-surface-850": "#f5f6f9",
+      "--color-surface-800": "#e8eaee",
+      "--color-surface-700": "#bcc0cc",
+      "--color-status-running": "#40a02b",
+      "--color-status-starting": "#f59e0b",
+      "--color-status-stopped": "#525252",
+    };
+    const out = withThemeFallbacks(light);
+    for (const name of ["--color-status-running-text", "--color-status-starting-text", "--color-status-stopped-text"]) {
+      expect(out[name]).toMatch(/^#[0-9a-f]{6}$/);
+      expect(out[name]).not.toBe("#22c55e");
+    }
   });
 
   it.each([
@@ -97,7 +115,7 @@ describe("withCountFallbacks", () => {
     ["cssVars that aren't an object", "#7c7c7c"],
   ])("leaves the page alone before the first render for a cached theme with %s", (_, cssVars) => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...theme(), web: { cssVars } }));
-    fillCachedCountColours();
+    fillCachedThemeFallbacks();
     expect(document.documentElement.getAttribute("style")).toBeNull();
   });
 });

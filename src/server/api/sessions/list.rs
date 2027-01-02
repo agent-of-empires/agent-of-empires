@@ -1,5 +1,6 @@
 //! Listing, recent projects, and workspace ordering endpoints.
 
+use super::model::activity_title;
 use super::*;
 
 /// A structured session's pending approvals that can still be settled. A pending nonce only
@@ -122,11 +123,31 @@ pub(crate) async fn project_sessions_with_recovery(
             } else {
                 None
             };
+            let worker = worker_states.get(&inst.id);
+            let acp_worker_state = worker
+                .map(|worker| worker.state)
+                .unwrap_or(crate::daemon::AcpWorkerState::Absent);
             // An archived session is sunk, so its wakeup/monitor badge is
             // meaningless and the per-poll SQLite lookups are skipped.
             // latest_plan stays ungated: a collapsed archived row may still
             // show a plan summary.
             let structured_live = inst.is_structured() && !inst.is_archived() && !inst.is_trashed();
+            let live_approvals = if structured_live {
+                settleable_approvals(state, &inst.id, acp_worker_state)
+            } else {
+                Vec::new()
+            };
+            let approval_activity = live_approvals
+                .first()
+                .map(|approval| approval.tool_call.name.clone())
+                .filter(|title| !title.trim().is_empty());
+            let activity = if inst.is_structured() {
+                approval_activity
+                    .or_else(|| state.acp_event_store.latest_activity(&inst.id))
+                    .map(|title| activity_title(&title))
+            } else {
+                None
+            };
             let (next_wakeup_at, next_wakeup_reason) = if structured_live {
                 match state.acp_event_store.latest_pending_wakeup(&inst.id) {
                     Some((at, reason)) => (Some(at.to_rfc3339()), reason),
@@ -140,15 +161,12 @@ pub(crate) async fn project_sessions_with_recovery(
             } else {
                 None
             };
-            let worker = worker_states.get(&inst.id);
-            let acp_worker_state = worker
-                .map(|worker| worker.state)
-                .unwrap_or(crate::daemon::AcpWorkerState::Absent);
             let native_parent_id = worker.and_then(|worker| worker.native_session_id.as_deref());
             let mut session = session_response_from_instance_with_plan(
                 &acp_registry,
                 inst,
                 plan_summary,
+                activity,
                 acp_worker_state,
                 (next_wakeup_at, next_wakeup_reason),
                 active_monitor,
@@ -206,7 +224,7 @@ pub(crate) async fn project_sessions_with_recovery(
                         })
                         .collect();
                 }
-                session.pending_approvals = settleable_approvals(state, &inst.id, acp_worker_state)
+                session.pending_approvals = live_approvals
                     .into_iter()
                     .map(|approval| PendingApproval {
                         nonce: approval.nonce.0,
@@ -2003,6 +2021,7 @@ mod workspace_ordering_tests {
             workspace_cleanup_on_delete: None,
             warnings: Vec::new(),
             plan_summary: None,
+            activity: None,
             next_wakeup_at: None,
             next_wakeup_reason: None,
             monitor_active: false,

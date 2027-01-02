@@ -392,6 +392,95 @@ impl EventStore {
         (!dropped).then_some(plan)
     }
 
+    /// The latest tool-call title for the sidebar activity line, after the last clear or
+    /// agent switch. `None` when no tool started after it. Pending approvals are added by
+    /// the session list from its live approval list.
+    pub fn latest_activity(&self, session_id: &str) -> Option<String> {
+        // Project the two fields in SQL so larger tool payloads are never decoded on this path.
+        let conn = self.reader();
+        let table = self.schema.events_table();
+        // One read snapshot, so a reset, a tool start and its title all come from the same log.
+        let snapshot = conn.unchecked_transaction().ok()?;
+        let one = |sql: &str| {
+            snapshot
+                .query_row(sql, params![session_id], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)? as u64,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                })
+                .optional()
+                .ok()
+                .flatten()
+                .and_then(|(seq, title)| title.map(|title| (seq, title)))
+        };
+        // A certified Clear keeps the retained prefix up to `clear_after_seq`; legacy
+        // Clears and agent switches cut at their own seq.
+        let reset_seq = snapshot
+            .query_row(
+                &format!(
+                    "SELECT COALESCE(MAX(CASE
+                         WHEN discriminant = 'SessionCleared'
+                              AND json_extract(qualification_json, '$.clear_after_seq') IS NOT NULL
+                         THEN CAST(json_extract(qualification_json, '$.clear_after_seq') AS INTEGER)
+                         ELSE seq
+                     END), 0) FROM {table}
+                     WHERE session_id = ?1 AND discriminant IN ('SessionCleared', 'AgentSwitched')"
+                ),
+                params![session_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0);
+        let started = one(&format!(
+            "SELECT seq, json_extract(event_json, '$.ToolCallStarted.tool_call.name')
+             FROM {table}
+             WHERE session_id = ?1 AND discriminant = 'ToolCallStarted'
+               AND seq > {reset_seq}
+             ORDER BY seq DESC LIMIT 1"
+        ));
+        // An update can only win if it follows the latest start. When retention pruned the
+        // start but kept a later update, that update is the best remaining title; it still
+        // has to be after the last clear or switch.
+        let after = started.as_ref().map_or(reset_seq, |(seq, _)| *seq as i64);
+        let updated = snapshot
+            .query_row(
+                &format!(
+                    "SELECT seq, json_extract(event_json, '$.ToolCallUpdated.title')
+                     FROM {table}
+                     WHERE session_id = ?1 AND discriminant = 'ToolCallUpdated'
+                       AND seq > {reset_seq} AND seq > ?2
+                       AND json_extract(event_json, '$.ToolCallUpdated.title') IS NOT NULL
+                       AND json_extract(event_json, '$.ToolCallUpdated.tool_call_id') =
+                           COALESCE((
+                               SELECT json_extract(event_json, '$.ToolCallStarted.tool_call.id')
+                               FROM {table}
+                               WHERE session_id = ?1 AND discriminant = 'ToolCallStarted' AND seq <= ?2 AND seq > {reset_seq}
+                               ORDER BY seq DESC LIMIT 1
+                           ), json_extract(event_json, '$.ToolCallUpdated.tool_call_id'))
+                     ORDER BY seq DESC LIMIT 1"
+                ),
+                params![session_id, after],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)? as u64,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|(seq, title)| title.map(|title| (seq, title)));
+        let (_, title) = match (started, updated) {
+            (Some(started), Some(updated)) if updated.0 > started.0 => updated,
+            (Some(started), _) => started,
+            (None, Some(updated)) => updated,
+            (None, None) => return None,
+        };
+        let title: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!title.is_empty()).then_some(title)
+    }
+
     /// Latest advertised `(image, audio, embedded_context)` prompt capabilities.
     pub fn latest_prompt_capabilities(&self, session_id: &str) -> Option<(bool, bool, bool)> {
         let (_, json) = events::latest_by_discriminant(
@@ -2737,6 +2826,202 @@ mod tests {
     }
 
     #[test]
+    fn latest_activity_follows_tool_titles_and_resets() {
+        use crate::acp::state::ToolCall;
+        let tool = |id: &str, name: &str| ToolCall {
+            id: id.into(),
+            name: name.into(),
+            kind: "execute".into(),
+            args_preview: String::new(),
+            prompt: None,
+            started_at: Timestamp::now(),
+            parent_tool_call_id: None,
+            memory_recall: None,
+            tool_presentation: None,
+            diffs: Vec::new(),
+        };
+        let update = |id: &str, title: Option<&str>| Event::ToolCallUpdated {
+            tool_call_id: id.into(),
+            title: title.map(str::to_string),
+            args_preview: None,
+            prompt: None,
+            started_at: None,
+            diffs: None,
+            parent_tool_call_id: None,
+            tool_presentation: None,
+        };
+        let (_tmp, store) = open_store(1000);
+        assert!(store.latest_activity("s").is_none());
+        record_from(
+            &store,
+            "s",
+            1,
+            [Event::ToolCallStarted {
+                tool_call: tool("t1", "Read"),
+            }],
+        );
+        assert_eq!(store.latest_activity("s").as_deref(), Some("Read"));
+        record_from(&store, "s", 2, [update("t1", Some("Reading package.json"))]);
+        assert_eq!(
+            store.latest_activity("s").as_deref(),
+            Some("Reading package.json")
+        );
+        record_from(&store, "s", 3, [update("t1", None)]);
+        assert_eq!(
+            store.latest_activity("s").as_deref(),
+            Some("Reading package.json")
+        );
+        record_from(
+            &store,
+            "s",
+            4,
+            [Event::AgentSwitched {
+                from: "claude".into(),
+                to: "codex".into(),
+                reason: "user".into(),
+            }],
+        );
+        assert!(store.latest_activity("s").is_none());
+        record_from(
+            &store,
+            "s",
+            5,
+            [Event::ToolCallStarted {
+                tool_call: tool("t2", "Bash"),
+            }],
+        );
+        record_from(&store, "s", 6, [update("t2", Some("cargo test"))]);
+        assert_eq!(store.latest_activity("s").as_deref(), Some("cargo test"));
+        record_from(&store, "s", 7, [Event::SessionCleared]);
+        assert!(store.latest_activity("s").is_none());
+    }
+
+    #[test]
+    fn latest_activity_uses_a_certified_clear_cut_but_not_a_legacy_clear() {
+        use crate::acp::event_sender::EventMetadata;
+        use crate::acp::state::{Event, NativeEventOrigin, ToolCall};
+        let start = Event::ToolCallStarted {
+            tool_call: ToolCall {
+                id: "t1".into(),
+                name: "Read".into(),
+                kind: "read".into(),
+                args_preview: String::new(),
+                prompt: None,
+                started_at: Timestamp::now(),
+                parent_tool_call_id: None,
+                memory_recall: None,
+                tool_presentation: None,
+                diffs: Vec::new(),
+            },
+        };
+        let update = Event::ToolCallUpdated {
+            tool_call_id: "t1".into(),
+            title: Some("Reading package.json".into()),
+            args_preview: None,
+            prompt: None,
+            started_at: None,
+            diffs: None,
+            parent_tool_call_id: None,
+            tool_presentation: None,
+        };
+        let origin = NativeEventOrigin {
+            context: serde_json::from_value(serde_json::to_value([31u8; 32]).unwrap()).unwrap(),
+            generation: 1,
+            attempt_id: serde_json::from_value(serde_json::json!(uuid::Uuid::new_v4())).unwrap(),
+            producer: uuid::Uuid::new_v4(),
+            owner: None,
+        };
+        let (_tmp, store) = open_store(0);
+        for (session, metadata, expected) in [
+            (
+                "certified",
+                EventMetadata {
+                    native_origin: Some(origin),
+                    clear_after_seq: Some(1),
+                    ..EventMetadata::history()
+                },
+                Some("Reading package.json"),
+            ),
+            ("legacy", EventMetadata::history(), None),
+        ] {
+            record_from(&store, session, 2, [start.clone()]);
+            record_from(&store, session, 3, [update.clone()]);
+            store
+                .record(session, 4, &Event::SessionCleared, &metadata)
+                .unwrap();
+            assert_eq!(
+                store.latest_activity(session).as_deref(),
+                expected,
+                "{session}"
+            );
+        }
+    }
+
+    #[test]
+    fn latest_activity_keeps_a_surviving_update_after_its_start_is_pruned() {
+        use crate::acp::state::ToolCall;
+        let start = |id: &str| Event::ToolCallStarted {
+            tool_call: ToolCall {
+                id: id.into(),
+                name: "Read".into(),
+                kind: "read".into(),
+                args_preview: String::new(),
+                prompt: None,
+                started_at: Timestamp::now(),
+                parent_tool_call_id: None,
+                memory_recall: None,
+                tool_presentation: None,
+                diffs: Vec::new(),
+            },
+        };
+        let update = |id: &str, title: &str| Event::ToolCallUpdated {
+            tool_call_id: id.into(),
+            title: Some(title.into()),
+            args_preview: None,
+            prompt: None,
+            started_at: None,
+            diffs: None,
+            parent_tool_call_id: None,
+            tool_presentation: None,
+        };
+        let (_tmp, store) = open_store(0);
+        for (session, reset) in [
+            ("s-cleared", Event::SessionCleared),
+            (
+                "s-switched",
+                Event::AgentSwitched {
+                    from: "claude".into(),
+                    to: "codex".into(),
+                    reason: "user".into(),
+                },
+            ),
+        ] {
+            record_from(&store, session, 1, [start("t1")]);
+            record_from(&store, session, 2, [update("t1", "Reading package.json")]);
+            // Filler keeps the update above a cap of two; the start falls below the cutoff.
+            record_from(
+                &store,
+                session,
+                3,
+                [Event::AgentMessageChunk {
+                    text: "more".into(),
+                    message_id: None,
+                }],
+            );
+            store.test_prune(session, 2);
+            assert_eq!(
+                store.latest_activity(session).as_deref(),
+                Some("Reading package.json"),
+                "{session}: retained update after a pruned start"
+            );
+            record_from(&store, session, 4, [reset]);
+            assert!(
+                store.latest_activity(session).is_none(),
+                "{session}: update dropped by the reset"
+            );
+        }
+    }
+
     fn latest_plan_checks_drops_by_discriminant_index() {
         use crate::acp::state::{PlanStep, PlanStepStatus};
         let (_tmp, store) = open_store(1000);

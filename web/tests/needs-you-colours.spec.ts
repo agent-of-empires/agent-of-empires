@@ -34,7 +34,7 @@ const THEMES = {
       "--color-status-waiting-count": "#fbbf2426",
       "--color-status-waiting-count-text": "#fbbf24",
       "--color-text-primary": "#e2e8f0",
-      "--color-text-secondary": "#acb7c8",
+      "--color-text-secondary": "#b4bfcd",
       "--color-text-dim": "#8693a5",
     },
   },
@@ -62,15 +62,15 @@ const THEMES = {
       "--color-status-unread-count-text": "#445198",
       "--color-status-waiting-count": "#da560926",
       "--color-status-waiting-count-text": "#943a06",
-      "--color-text-primary": "#2f3141",
-      "--color-text-secondary": "#0f4c57",
+      "--color-text-primary": "#15161d",
+      "--color-text-secondary": "#0d4048",
       "--color-text-dim": "#5d5f67",
     },
   },
 } as const;
 
 const SESSIONS = [
-  sessionResponse({ id: "plan", title: "Plan", project_path: "/repo/shop", status: "Waiting" }),
+  sessionResponse({ id: "plan", title: "Plan", project_path: "/repo/shop", status: "Waiting", unread: true }),
   sessionResponse({ id: "read", title: "Read", project_path: "/repo/shop", status: "Idle", unread: true }),
   sessionResponse({ id: "notes", title: "Notes", project_path: "/repo/docs", status: "Idle", unread: true }),
   sessionResponse({ id: "build", title: "Build", project_path: "/repo/ops", status: "Error" }),
@@ -150,8 +150,9 @@ for (const [name, theme] of Object.entries(THEMES)) {
     const header = (text: string) => page.getByTestId("sidebar-group-header").filter({ hasText: text });
     const count = (text: string) => header(text).getByTestId("sidebar-group-needs-you-badge");
     await expect(count("shop")).toHaveCSS("color", rgb(vars["--color-status-waiting-count-text"]));
-    await expect(count("shop")).toContainText("2 need you · 1 waiting");
+    await expect(count("shop")).toContainText("2 unread, 1 needs you");
     expect((await ink(count("shop"))).contrast).toBeGreaterThanOrEqual(4.5);
+    await expect(count("docs")).toContainText("1 unread");
     await expect(count("docs")).toHaveCSS("color", rgb(vars["--color-status-unread-count-text"]));
     expect((await ink(count("docs"))).contrast).toBeGreaterThanOrEqual(4.5);
     const errors = header("ops").getByTestId("sidebar-group-error-badge");

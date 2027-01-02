@@ -8,7 +8,7 @@ import { installSidebarMocks } from "./helpers/sidebarMocks";
 import { iPhone13 } from "./helpers/viewports";
 
 const SESSIONS = [
-  sessionResponse({ id: "plan", title: "Plan", project_path: "/repo/shop", status: "Waiting" }),
+  sessionResponse({ id: "plan", title: "Plan", project_path: "/repo/shop", status: "Waiting", unread: true }),
   sessionResponse({ id: "build", title: "Build", project_path: "/repo/shop", status: "Running" }),
   sessionResponse({ id: "notes", title: "Notes", project_path: "/repo/docs", status: "Idle" }),
 ];
@@ -29,7 +29,7 @@ test("a waiting row stands out, and its group counts it even when collapsed", as
   const header = page.getByTestId("sidebar-group-header").filter({ hasText: "shop" });
   const pill = header.getByTestId("sidebar-group-needs-you-badge");
   await expect(pill).toBeVisible();
-  await expect(pill).toContainText("1 waiting for you");
+  await expect(pill).toContainText("1 unread, 1 needs you");
   await expect(
     page.getByTestId("sidebar-group-header").filter({ hasText: "docs" }).getByTestId("sidebar-group-needs-you-badge"),
   ).toHaveCount(0);
@@ -101,7 +101,7 @@ for (const [waiting, unread, errors] of [
     page,
   }) => {
     const statuses = [
-      ...Array<{ status: string; unread?: boolean }>(waiting).fill({ status: "Waiting" }),
+      ...Array<{ status: string; unread?: boolean }>(waiting).fill({ status: "Waiting", unread: true }),
       ...Array(unread).fill({ status: "Idle", unread: true }),
       ...Array(errors).fill({ status: "Error" }),
     ];
@@ -131,8 +131,7 @@ for (const [waiting, unread, errors] of [
     await page.keyboard.press("Home");
     await expect(rail).toHaveAttribute("data-compact", "true");
     const needsYou = waiting + unread;
-    const needsYouText =
-      waiting === needsYou ? `${needsYou} waiting for you` : `${needsYou} need you · ${waiting} waiting`;
+    const needsYouText = `${needsYou} unread, ${waiting} ${waiting === 1 ? "needs" : "need"} you`;
     for (const fontSize of ["100%", "150%", "200%"]) {
       await page.locator("html").evaluate((el, size) => (el.style.fontSize = size), fontSize);
       for (const header of [marked, nested]) {
@@ -165,7 +164,8 @@ test.describe("on a phone", () => {
     await page.goto("/");
     await page.getByTestId("topbar-menu").click();
     const row = page.getByTestId("sidebar-session-row").filter({ hasText: "Plan" });
-    await expect(row.getByTestId("sidebar-row-status-line")).toHaveText("Waiting for you");
-    await expect(row).toHaveAccessibleName(/^\S*\s*Plan\s*Waiting for you$/);
+    await expect(row.getByTestId("sidebar-row-status-line")).toContainText("Needs you");
+    await expect(row.getByTestId("sidebar-status-glyph-phone")).toBeVisible();
+    await expect(row).toHaveAccessibleName(/^Unread\s+Plan\s+Needs you$/);
   });
 });

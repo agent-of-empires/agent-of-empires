@@ -261,13 +261,15 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
     css.insert("--color-accent-700".into(), hex(mix(secondary, BLACK, 0.3)));
 
     // Body text sits on surface-900, -850, the modal surface-800, the code-block
-    // surface-950 and the startup error banner's tint.
+    // surface-950, the startup error banner's tint and the open sidebar row's fill.
+    let row_open = composite(theme.border, deeper, 0.7);
     let text_surfaces = [
         bg,
         elevated_1,
         elevated_2,
         deeper,
         composite(theme.error, bg, 0.1),
+        row_open,
     ];
     // Secondary stops short of the best primary the background allows, so a mid-tone
     // background cannot push both roles to the same pole colour.
@@ -313,19 +315,28 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
         "--color-text-on-status-error".into(),
         hex(readable_on(theme.error)),
     );
+    let starting = mix(theme.waiting, BLACK, 0.1);
+    let stopped = mix(theme.dimmed, BLACK, 0.1);
+    css.insert("--color-status-starting".into(), hex(starting));
+    css.insert("--color-status-stopped".into(), hex(stopped));
     let backdrops = group_header_backdrops(deeper, elevated_2);
+    let [row_wait_hover, _] = session_row_surfaces(waiting, deeper, theme.border);
     for (role, hue, row_fills, count_tint) in [
-        ("error", theme.error, 0, Some(10)),
-        ("warning", theme.waiting, 0, None),
-        ("unread", theme.unread, 1, Some(10)),
-        ("waiting", waiting, 2, Some(15)),
+        ("error", theme.error, &[row_open][..], Some(10)),
+        ("warning", theme.waiting, &[][..], None),
+        ("unread", theme.unread, &[row_wait_hover][..], Some(10)),
+        (
+            "waiting",
+            waiting,
+            &[row_wait_hover, row_open][..],
+            Some(15),
+        ),
+        ("running", theme.running, &[row_open][..], None),
+        ("starting", starting, &[row_open][..], None),
+        ("stopped", stopped, &[row_open][..], None),
     ] {
         let mut surfaces = status_text_surfaces(hue, bg, elevated_1, deeper).to_vec();
-        surfaces.extend(
-            session_row_surfaces(waiting, deeper, theme.border)
-                .into_iter()
-                .take(row_fills),
-        );
+        surfaces.extend_from_slice(row_fills);
         if role == "error" {
             surfaces.extend(top_bar_surfaces(bg, deeper, theme.border, elevated_2));
         }
@@ -357,14 +368,6 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
             }
         }
     }
-    css.insert(
-        "--color-status-starting".into(),
-        hex(mix(theme.waiting, BLACK, 0.1)),
-    );
-    css.insert(
-        "--color-status-stopped".into(),
-        hex(mix(theme.dimmed, BLACK, 0.1)),
-    );
     // Dormant (idle-reaped, resumable structured worker): a dim amber derived
     // from the theme's fresh-idle + dimmed, distinct from the neutral Stopped
     // grey and the brighter fresh-idle attention color. See #2250.
@@ -558,9 +561,9 @@ fn top_bar_surfaces(bg: Color, deeper: Color, border: Color, elevated_2: Color) 
     ]
 }
 
-/// The fills under a sidebar row's title (`web/src/lib/sessionRowChrome.ts`): the hovered waiting tint, under an
-/// unread or waiting title while any Session in its workspace waits, then the open row's fill, under a waiting title
-/// only, since an open row shows no unread mark.
+/// The fills under a sidebar row's text (`web/src/lib/sessionRowChrome.ts`): the hovered waiting tint, under an
+/// unread or waiting title while any Session in its workspace waits, and the open row's fill, under a waiting title
+/// and under the status words the open row shows on a phone.
 fn session_row_surfaces(waiting: Color, deeper: Color, border: Color) -> [Color; 2] {
     [
         composite(waiting, deeper, 0.2),
@@ -879,9 +882,12 @@ mod tests {
             );
             // Status text on the page, cards and sidebar, and on its own hue's /10 and /15 tints over the page
             // and the sidebar (notices and other tinted labels); unread and waiting titles also on a row's
-            // hovered waiting tint, and waiting titles on the open row's fill. Group header counts have their own pair.
+            // hovered waiting tint, and error and waiting titles plus the phone status words on the open row's
+            // fill. Group header counts have their own pair.
             let (page, sidebar) = (var("--color-surface-900"), var("--color-surface-950"));
-            for role in ["error", "warning", "unread", "waiting"] {
+            for role in [
+                "error", "warning", "unread", "waiting", "running", "starting", "stopped",
+            ] {
                 let (hue, text) = (
                     var(&format!("--color-status-{role}")),
                     var(&format!("--color-status-{role}-text")),
@@ -909,9 +915,20 @@ mod tests {
                     ]
                     .into_iter()
                     .take(match role {
-                        "unread" => 1,
-                        "waiting" => 2,
+                        "unread" | "waiting" => 1,
                         _ => 0,
+                    }),
+                )
+                .chain(
+                    (matches!(
+                        role,
+                        "error" | "waiting" | "running" | "starting" | "stopped"
+                    ))
+                    .then(|| {
+                        (
+                            composite(var("--color-surface-700"), sidebar, 0.7),
+                            "surface-700/70 over surface-950",
+                        )
                     }),
                 ) {
                     let ratio = contrast_ratio(text, surface);
@@ -959,6 +976,7 @@ mod tests {
                     "{name}: {fg} on {label} is {ratio:.2}, below body-text AA"
                 );
             }
+            let open_row = composite(var("--color-surface-700"), var("--color-surface-950"), 0.7);
             for (fg, floor) in [
                 ("--color-text-primary", READING_TEXT_CONTRAST_RATIO),
                 ("--color-text-secondary", READING_TEXT_CONTRAST_RATIO),
@@ -971,6 +989,7 @@ mod tests {
                     (var("--color-surface-800"), "surface-800"),
                     (var("--color-surface-950"), "surface-950"),
                     (tint, "bg-status-error/10"),
+                    (open_row, "surface-700/70 over surface-950"),
                 ] {
                     let ratio = contrast_ratio(var(fg), surface);
                     assert!(
@@ -979,6 +998,12 @@ mod tests {
                     );
                 }
             }
+            // A row's activity line is secondary prose under the open row's fill (`sessionRowChrome.ts`).
+            let activity = contrast_ratio(var("--color-text-secondary"), open_row);
+            assert!(
+                activity >= READING_TEXT_CONTRAST_RATIO,
+                "{name}: --color-text-secondary on surface-700/70 over surface-950 is {activity:.2}, below secondary prose AAA"
+            );
             let canvas = var("--color-surface-900");
             let (primary, secondary) = (
                 contrast_ratio(var("--color-text-primary"), canvas),
