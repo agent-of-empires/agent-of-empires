@@ -3736,3 +3736,53 @@ fn a_refused_pick_falling_back_is_not_named_as_a_peer_change() {
     let flash = env.view.status_flash_text();
     assert!(flash.is_some_and(|t| t.contains("disk full")), "{flash:?}");
 }
+
+#[test]
+fn autostart_notice_waits_for_a_drawn_daemon_list_and_closes_once_read() {
+    use crate::tui::session_feed::SidebarSource;
+    let mut env = create_test_env_empty();
+    let notice = "Started the local Daemon from saved settings; remote access is off. Run `aoe serve --rollback` to restore the previous launch.";
+    env.view
+        .session_feed
+        .queue_autostart_notice(notice.to_owned());
+    let warning =
+        |dialog: &Option<InfoDialog>| dialog.as_ref().map(InfoDialog::title) == Some("Warning");
+    let enter = || KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+
+    env.view.sidebar_source = SidebarSource::Connecting;
+    env.view.apply_session_feed();
+    assert!(!warning(&env.view.info_dialog));
+
+    // The first snapshot is taken in by a key: no frame has shown the notice,
+    // so it stays queued and the key cannot dismiss it.
+    env.view
+        .session_feed
+        .publish_for_test(snapshot_of(Vec::new()));
+    env.view.apply_session_feed_before_input();
+    assert_eq!(env.view.sidebar_source, SidebarSource::Daemon);
+    env.view.handle_key(enter(), None);
+    assert!(!warning(&env.view.info_dialog));
+
+    // Opened ahead of a draw. A frame too short for its text keeps it open
+    // until a resize shows it.
+    assert!(env.view.apply_session_feed());
+    assert!(warning(&env.view.info_dialog));
+    render_home_to_string(&mut env.view, 100, 6);
+    env.view.handle_key(enter(), None);
+    assert!(warning(&env.view.info_dialog));
+
+    // A refusal that replaces it unread sends it back to the queue; it opens
+    // again once the refusal is closed.
+    env.view.info_dialog = Some(InfoDialog::new("Error", "The Daemon refused the change."));
+    env.view.apply_session_feed();
+    assert!(!warning(&env.view.info_dialog));
+    env.view.handle_key(enter(), None);
+    assert!(env.view.info_dialog.is_none());
+    assert!(env.view.apply_session_feed());
+    assert!(warning(&env.view.info_dialog));
+    assert!(render_home_to_string(&mut env.view, 120, 40).contains("--rollback"));
+    env.view.handle_key(enter(), None);
+    assert!(env.view.info_dialog.is_none());
+    assert!(!env.view.apply_session_feed());
+    assert!(env.view.info_dialog.is_none());
+}

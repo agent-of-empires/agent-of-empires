@@ -326,7 +326,11 @@ impl HomeView {
     /// unless its row is trashed: that row is read-only, so the refusal is the end. A send
     /// dialog opened behind the refusal stays as it is; the refused text is the session's draft.
     pub(super) fn dismiss_info_dialog(&mut self) {
-        self.info_dialog = None;
+        if let Some(dialog) = self.info_dialog.take() {
+            if self.shown_autostart_notice.as_deref() == Some(dialog.message()) {
+                self.shown_autostart_notice = None;
+            }
+        }
         self.attach_project_progress = None;
         self.attach_project_failed = false;
         if !self.deferred_refusal_dialog.is_empty() {

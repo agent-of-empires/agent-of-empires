@@ -32,6 +32,12 @@ pub struct InfoDialog {
     /// the hover highlight so it reads as clickable.
     ok_button_area: Rect,
     hover: HoverState,
+    /// Set by [`Self::requiring_read`]: dismissal waits until every row has been drawn.
+    must_read: bool,
+    /// Rows drawn so far at `seen_width`; a resize that rewraps the message starts over.
+    seen: Vec<bool>,
+    seen_width: usize,
+    read: bool,
 }
 
 impl InfoDialog {
@@ -47,7 +53,27 @@ impl InfoDialog {
             dialog_area: Rect::default(),
             ok_button_area: Rect::default(),
             hover: HoverState::default(),
+            must_read: false,
+            seen: Vec::new(),
+            seen_width: 0,
+            read: false,
         }
+    }
+
+    /// For a notice that must not be dismissed unseen, as in a pane too short
+    /// for it: a dismiss key scrolls to the first row not yet drawn instead,
+    /// and closes only once every row has been on screen.
+    pub fn requiring_read(mut self) -> Self {
+        self.must_read = true;
+        self
+    }
+
+    fn first_unread_row(&self) -> Option<u16> {
+        if !self.must_read || self.read {
+            return None;
+        }
+        let row = self.seen.iter().position(|seen| !seen).unwrap_or(0);
+        Some(row as u16)
     }
 
     /// A dialog sized to fit `message` after wrapping, for content that would
@@ -86,17 +112,20 @@ impl InfoDialog {
         &self.message
     }
 
-    /// A click anywhere inside dismisses, as any of Esc/Enter/Space does.
-    /// `None` when the click landed outside the dialog area, so the
-    /// caller can decide whether to swallow it anyway.
+    /// A click anywhere inside dismisses, as any of Esc/Enter/Space does
+    /// (a [`Self::requiring_read`] dialog only once read). `None` when the
+    /// click landed outside the dialog area, so the caller can decide whether
+    /// to swallow it anyway.
     pub fn handle_click(&self, col: u16, row: u16) -> Option<DialogResult<()>> {
-        if self
+        if !self
             .dialog_area
             .contains(ratatui::layout::Position::from((col, row)))
         {
-            Some(DialogResult::Cancel)
-        } else {
             None
+        } else if self.first_unread_row().is_some() {
+            Some(DialogResult::Continue)
+        } else {
+            Some(DialogResult::Cancel)
         }
     }
 
@@ -116,10 +145,23 @@ impl InfoDialog {
         self
     }
 
+    /// What Enter or a click on the dialog does: dismiss it, or for a
+    /// [`Self::requiring_read`] dialog not yet read, scroll to the first row
+    /// not yet drawn.
+    pub fn acknowledge(&mut self) -> DialogResult<()> {
+        match self.first_unread_row() {
+            Some(row) => {
+                self.scroll = Some(row.min(self.max_scroll));
+                DialogResult::Continue
+            }
+            None => DialogResult::Cancel,
+        }
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<()> {
         let at = self.scroll_position();
         let to = match key.code {
-            KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ') => return DialogResult::Cancel,
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ') => return self.acknowledge(),
             KeyCode::Down | KeyCode::Char('j') => at.saturating_add(1),
             KeyCode::Up | KeyCode::Char('k') => at.saturating_sub(1),
             KeyCode::PageDown => at.saturating_add(5),
@@ -130,6 +172,23 @@ impl InfoDialog {
         };
         self.scroll = Some(to.min(self.max_scroll));
         DialogResult::Continue
+    }
+
+    fn mark_seen(&mut self, rows: usize, text: Rect) {
+        // With no text cells nothing is drawn, whatever the wrapped rows say.
+        if text.is_empty() {
+            return;
+        }
+        if self.seen_width != text.width as usize || self.seen.len() != rows {
+            // Rewrapped rows are new rows: read again from the start.
+            self.seen = vec![false; rows];
+            self.seen_width = text.width as usize;
+            self.scroll = None;
+        }
+        let start = (self.scroll_position() as usize).min(rows);
+        let end = (start + text.height as usize).min(rows);
+        self.seen[start..end].fill(true);
+        self.read = self.seen.iter().all(|seen| *seen);
     }
 
     fn scroll_position(&self) -> u16 {
@@ -163,6 +222,9 @@ impl InfoDialog {
         // `scroll_mode`'s end and scrolls with the keys.
         let rows = wrap_to_width(&self.message, chunks[0].width as usize);
         self.max_scroll = (rows.len() as u16).saturating_sub(chunks[0].height);
+        if self.must_read && !self.read {
+            self.mark_seen(rows.len(), chunks[0]);
+        }
         let message = Paragraph::new(rows.join("\n"))
             .style(Style::default().fg(theme.text))
             .scroll((self.scroll_position(), 0));
@@ -286,5 +348,59 @@ mod tests {
         let end = KeyEvent::from(KeyCode::End);
         assert!(matches!(dialog.handle_key(end), DialogResult::Continue));
         assert!(screen(&mut dialog, 30, 12).contains("tmux."));
+    }
+
+    /// A notice that must be read survives dismiss keys until each row was on screen.
+    #[test]
+    fn a_notice_that_must_be_read_closes_only_after_every_row_was_drawn() {
+        let enter = || KeyEvent::from(KeyCode::Enter);
+        let notice = || {
+            InfoDialog::sized_to_fit("Warning", ADVICE)
+                .with_scroll_mode(ScrollMode::Top)
+                .requiring_read()
+        };
+        let mut dialog = notice();
+        assert!(matches!(dialog.handle_key(enter()), DialogResult::Continue));
+
+        // Too short for any text: nothing can be read, so nothing closes it.
+        screen(&mut dialog, 80, 4);
+        assert!(matches!(dialog.handle_key(enter()), DialogResult::Continue));
+        let inside = (dialog.dialog_area.x + 1, dialog.dialog_area.y + 1);
+        assert!(matches!(
+            dialog.handle_click(inside.0, inside.1),
+            Some(DialogResult::Continue)
+        ));
+
+        // Tall enough for rows but with no text columns: still nothing read.
+        for _ in 0..20 {
+            screen(&mut dialog, 4, 24);
+            assert!(matches!(dialog.handle_key(enter()), DialogResult::Continue));
+        }
+
+        // Two rows at a time: a click pages like Enter, through the rows not
+        // yet shown.
+        let first = screen(&mut dialog, 30, 8);
+        assert!(first.contains("The Daemon") && !first.contains("tmux."));
+        let inside = (dialog.dialog_area.x + 1, dialog.dialog_area.y + 1);
+        assert!(dialog.handle_click(inside.0, inside.1).is_some());
+        assert!(matches!(dialog.acknowledge(), DialogResult::Continue));
+        assert!(!screen(&mut dialog, 30, 8).contains("The Daemon"));
+        let mut presses = 0;
+        while matches!(dialog.handle_key(enter()), DialogResult::Continue) {
+            screen(&mut dialog, 30, 8);
+            presses += 1;
+            assert!(presses < 20, "the notice never became dismissible");
+        }
+        assert!(presses >= 1);
+
+        // A resize that fits the whole notice makes it readable at once.
+        let mut resized = notice();
+        screen(&mut resized, 80, 4);
+        assert!(matches!(
+            resized.handle_key(enter()),
+            DialogResult::Continue
+        ));
+        assert!(screen(&mut resized, 120, 30).contains("tmux."));
+        assert!(matches!(resized.handle_key(enter()), DialogResult::Cancel));
     }
 }

@@ -1350,10 +1350,46 @@ impl HomeView {
         let outcomes_changed =
             outcomes_changed | (promote_dialogs && self.resume_unblocked_refused_send());
         self.defer_runtime_dialogs = false;
+        // A message that replaced the notice before it was dismissed puts it
+        // back in the queue, to open again once that message is closed.
+        let replaced = self
+            .shown_autostart_notice
+            .as_deref()
+            .is_some_and(|notice| {
+                self.info_dialog
+                    .as_ref()
+                    .is_none_or(|d| d.message() != notice)
+            });
+        if let Some(notice) = self.shown_autostart_notice.take_if(|_| replaced) {
+            self.session_feed.queue_autostart_notice(notice);
+        }
+        // Opened only ahead of a draw, once the Daemon's list is up, and never
+        // over another overlay or a structured view that owns the keys. It
+        // closes only after all of it was drawn.
+        let autostart_notice_shown = promote_dialogs
+            && self.sidebar_source == SidebarSource::Daemon
+            && !self.has_non_live_send_overlay()
+            && !self
+                .structured_preview
+                .as_ref()
+                .is_some_and(|view| view.is_active())
+            && self
+                .session_feed
+                .take_autostart_notice()
+                .is_some_and(|notice| {
+                    self.info_dialog = Some(
+                        crate::tui::dialogs::InfoDialog::sized_to_fit("Warning", &notice)
+                            .with_scroll_mode(crate::tui::dialogs::ScrollMode::Top)
+                            .requiring_read(),
+                    );
+                    self.shown_autostart_notice = Some(notice);
+                    true
+                });
         let pending_after =
             self.session_feed.any_pending() || self.pending_namespace_intent.is_some();
         updated
             || diagnostics_changed
+            || autostart_notice_shown
             || command_error
             || diff_changed
             || archive_cursor_changed

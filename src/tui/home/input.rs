@@ -2348,10 +2348,13 @@ impl HomeView {
     }
 
     fn handle_info_dialog_click(&mut self, col: u16, row: u16) -> bool {
-        let Some(dialog) = &self.info_dialog else {
+        let Some(dialog) = &mut self.info_dialog else {
             return false;
         };
-        if let Some(DialogResult::Cancel) = dialog.handle_click(col, row) {
+        // A click on it acts like Enter, which pages a notice not yet read.
+        if dialog.handle_click(col, row).is_some()
+            && matches!(dialog.acknowledge(), DialogResult::Cancel)
+        {
             self.dismiss_info_dialog();
         }
         true

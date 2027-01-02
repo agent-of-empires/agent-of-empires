@@ -349,3 +349,51 @@ fn autostart_with_remote_in_config_requires_a_passphrase() {
         "an empty passphrase started a daemon"
     );
 }
+
+#[test]
+#[parallel]
+fn autostart_announces_retained_rollback_launch_and_keeps_it() {
+    let mut h = TuiTestHarness::new_in_tmp("autostart_retained_launch");
+    h.stop_daemon_on_drop();
+    h.remove_env("AOE_SERVE_PASSPHRASE");
+    let app = app_dir_in(h.home_path());
+    let port = crate::harness::pick_free_port();
+
+    h.run_cli_ok(&["serve", "--port", &port.to_string(), "--no-open"]);
+    let raw = fs::read(app.join("serve.launch")).expect("serve.launch");
+    let launch: serde_json::Value = serde_json::from_slice(&raw).expect("parse serve.launch");
+    h.run_cli_ok(&["serve", "--stop"]);
+    fs::write(app.join("serve.rollback.launch"), &raw).unwrap();
+    fs::write(
+        app.join("serve.rollback.passphrase"),
+        serde_json::to_vec(&serde_json::json!({
+            "pid": launch["pid"],
+            "instance_id": launch["instance_id"],
+            "passphrase": serde_json::Value::Null,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let out = h.run_cli(&["list"]);
+    assert!(out.status.success(), "{:?}", out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(STARTED), "{stderr}");
+    assert!(stderr.contains("remote access is off"), "{stderr}");
+    assert!(stderr.contains("aoe serve --rollback"), "{stderr}");
+    assert!(app.join("serve.rollback.launch").exists());
+
+    // Subsequent calls reuse the running local Daemon without repeating the notice.
+    let again = h.run_cli(&["list"]);
+    assert!(again.status.success(), "{:?}", again);
+    let again_stderr = String::from_utf8_lossy(&again.stderr);
+    assert!(
+        !again_stderr.contains("aoe serve --rollback"),
+        "{again_stderr}"
+    );
+
+    h.run_cli_ok(&["serve", "--rollback"]);
+    let restored: serde_json::Value =
+        serde_json::from_slice(&fs::read(app.join("serve.launch")).unwrap()).unwrap();
+    assert_eq!(restored["port"], port);
+}

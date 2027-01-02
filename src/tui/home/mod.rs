@@ -459,6 +459,9 @@ pub struct HomeView {
     pub(super) no_agents_dialog: Option<NoAgentsDialog>,
     pub(super) changelog_dialog: Option<ChangelogDialog>,
     pub(super) info_dialog: Option<InfoDialog>,
+    /// The autostart notice `info_dialog` shows until it is dismissed; queued
+    /// again if another message replaces it first.
+    pub(super) shown_autostart_notice: Option<String>,
     /// Unknown mutation selected for explicit, operator-confirmed resolution.
     pub(super) pending_indeterminate_resolution: Option<String>,
     /// Every unknown-outcome id awaiting resolution, as `(id, message)`.
