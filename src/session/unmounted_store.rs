@@ -142,7 +142,7 @@ impl UnmountedStore {
         )
     }
 
-    fn refusal(&self, container: &DockerContainer, session_id: &str) -> SandboxRefusal {
+    fn refusal(&self, name: &str, session_id: &str) -> SandboxRefusal {
         let when = if self.running {
             "wait until the agent is idle, then run"
         } else {
@@ -155,10 +155,21 @@ impl UnmountedStore {
              the session during the copy. When {}/projects holds the conversation's .jsonl files, open this session's \
              menu in the web dashboard, choose More > Recreate container, and try again. If you do not need the \
              conversation, choose Recreate container without the copy.",
-            self.copy_command(&container.name, session_id),
+            self.copy_command(name, session_id),
             self.destination(session_id).display(),
         ))
     }
+}
+
+/// Use the same inspection that proved the Apple guest was stopped, so Restore can distinguish
+/// a confirmed only copy from an inspection failure.
+pub(crate) fn stopped_worktree_store(
+    inspected: &InspectedContainer,
+    name: &str,
+    session_id: &str,
+) -> Option<SandboxRefusal> {
+    debug_assert!(!inspected.running);
+    dropped_store(inspected).map(|store| store.refusal(name, session_id))
 }
 
 /// Refuses to remove a container that holds, or may hold, the only copy of its conversation.
@@ -168,7 +179,7 @@ pub fn ensure_removable(
 ) -> Result<(), SandboxRefusal> {
     match find(container) {
         Ok(None) => Ok(()),
-        Ok(Some(found)) => Err(found.refusal(container, session_id)),
+        Ok(Some(found)) => Err(found.refusal(&container.name, session_id)),
         Err(error) => {
             log_unchecked(&container.name, &error);
             Err(SandboxRefusal(

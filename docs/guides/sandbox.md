@@ -119,6 +119,8 @@ AoE never removes such a container on its own. It refuses actions that need a di
 
 If you change runtimes or move the `container` program, AoE checks the old store through the program and settings the session last used. A container with the same name elsewhere is not proof that it is the old one. If AoE can't check the old store, restore the previous setup or, if you don't need the conversation, choose **Recreate container**. This creates a container on the configured runtime and leaves the old one alone if AoE can't reach it. Two actions can delete the old container and the conversation in it: **Recreate container** and deleting the session. A session in the trash counts as deleted when its retention time ends.
 
+Before removing any container for a worktree move, AoE checks that none are running and that it can verify which ones may be removed. Restoring to the original path can keep a stopped container that holds the only copy and already uses that path, but only if the other containers also pass the checks.
+
 A fork of such a session is refused too, in Structured or Terminal view and into a sandbox or onto the host, because the fork can't read the conversation inside the container.
 
 To keep the conversation, copy it out first. This needs Apple Container 1.0.0 or newer:

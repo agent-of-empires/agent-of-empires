@@ -13,8 +13,8 @@ use crate::daemon::{
 };
 use crate::server::api::api_error_with_code_header;
 use crate::session::rename_transaction::{
-    apply_worktree_edit, ensure_container_released, ensure_idle, ensure_unique, rekey_tmux,
-    rekey_warning, RenameRefusal, WorktreeChange,
+    ensure_container_released, ensure_idle, ensure_unique, rekey_tmux, rekey_warning,
+    RenameRefusal, WorktreeChange,
 };
 use crate::session::worktree_edit::{
     self, BranchRenameRefused, BranchRenameUnconfirmed, ExplicitBranchEdit, WorktreeEditError,
@@ -1127,15 +1127,26 @@ async fn edit_session(
                     return Ok(());
                 }
                 worktree_edit::edit_worktree_workdir_in(request, Some(&found.git))
-            } else {
-                ensure_container_released(
-                    before,
-                    WorktreeChange {
-                        moves_dir: moves_directory,
-                        renames_branch: false,
-                    },
+            } else if moves_directory && before.is_sandboxed() {
+                let git = crate::git::GitWorktree::new(PathBuf::from(
+                    &request.worktree_info.main_repo_path,
+                ))
+                .map_err(WorktreeEditError::from)?;
+                let target_branch = after
+                    .worktree_info
+                    .as_ref()
+                    .filter(|info| info.branch != request.worktree_info.branch)
+                    .map(|info| info.branch.as_str());
+                worktree_edit::check_sandbox_worktree_move(
+                    &git,
+                    current_path,
+                    FsPath::new(&after.project_path),
+                    target_branch,
                 )?;
-                apply_worktree_edit(request, before)
+                ensure_container_released(before)?;
+                worktree_edit::edit_worktree_workdir_in(request, Some(&git))
+            } else {
+                worktree_edit::edit_worktree_workdir(request)
             };
             match result {
                 Ok(result) => {
@@ -1400,7 +1411,9 @@ fn session_edit_error(
             RenameRefusal::Running | RenameRefusal::ContainerHoldsWorktree => {
                 ApiErrorCode::SessionRunning
             }
-            RenameRefusal::OnlyCopy(_) => ApiErrorCode::WorktreeEditConflict,
+            RenameRefusal::OnlyCopy(_) | RenameRefusal::ContainerReleaseFailed(_) => {
+                ApiErrorCode::WorktreeEditConflict
+            }
             RenameRefusal::Tied => ApiErrorCode::WorktreeTied,
         };
         return if typed_worktree_errors {
