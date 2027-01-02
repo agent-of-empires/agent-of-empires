@@ -761,6 +761,10 @@ pub async fn lock_for_startup(
     if args.stop || args.status || args.restart || args.rollback {
         return Ok(None);
     }
+    // A manager-started Daemon records supervision before it waits for the
+    // lifecycle lock, so a Client holding the lock never mistakes it for an
+    // unmanaged Daemon.
+    crate::cli::service::bind_running_supervision();
     // Asked before the lifecycle lock, which other launches wait on.
     let mut approve_hooks = false;
     if may_ask_about_hooks(args, announce) {
@@ -790,9 +794,6 @@ pub async fn lock_for_startup(
     } else {
         crate::daemon::lifecycle::Transaction::acquire().await?
     };
-    // A manager-started Daemon owns this profile's lifecycle from its first
-    // start, including when the install was staged with --no-start.
-    crate::cli::service::bind_running_supervision();
     let status = tokio::task::spawn_blocking(daemon_status).await?;
     if args.attach_if_running
         && !matches!(status, DaemonStatus::Verified(pid) if pid != std::process::id())
@@ -3623,12 +3624,17 @@ pub(crate) async fn stop_daemon() -> Result<()> {
 
 async fn stop_daemon_with(expected_pid: Option<u32>) -> Result<()> {
     let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
-    // A damaged service record does not prove the login service owns this
-    // Daemon; let the stop proceed so a corrupt file cannot strand it.
-    if crate::cli::service::service_installed().unwrap_or(false) {
-        bail!(
+    match crate::cli::service::service_installed() {
+        Ok(true) => bail!(
             "This Daemon is managed by the aoe login service. Stop it with `aoe service uninstall` or your service manager."
-        );
+        ),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(target: "serve.shutdown", %error, "could not read the service record");
+            bail!(
+                "Could not check whether a login service manages the Daemon. The Daemon was left running. Check `aoe service status`, then try again."
+            );
+        }
     }
     stop_daemon_locked_with(&transaction, AfterStop::Nothing, true, expected_pid).await
 }

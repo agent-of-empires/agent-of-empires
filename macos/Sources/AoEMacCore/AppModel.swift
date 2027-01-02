@@ -17,6 +17,8 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var pairing: PairingPhase = .idle
     @Published public private(set) var daemonOwnedByApp = false
     @Published public private(set) var upgradePending = false
+    /// A failure shown beside the Allow and Deny buttons of a restored claim.
+    @Published public private(set) var pairingNotice: String?
 
     private let controller: DaemonController?
     private let loginItem: LoginItemControlling
@@ -406,6 +408,7 @@ public final class AppModel: ObservableObject {
         let generation = pairGeneration
         let client = controller.makePairingClient()
         let previous = activePairCode
+        pairingNotice = nil
         pairing = .loading
         pairTask = Task { @MainActor [weak self] in
             if let previous {
@@ -468,6 +471,7 @@ public final class AppModel: ObservableObject {
     }
 
     private func pollPairing(client: PairingClient, code: PairCode, generation: Int) async {
+        var consecutiveFailures = 0
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             if Task.isCancelled || generation != pairGeneration { return }
@@ -486,8 +490,8 @@ public final class AppModel: ObservableObject {
                 if case .deciding(let current) = pairing, current.id == code.id {
                     continue
                 }
-                pairTask = nil
                 if case .allowed(let current) = pairing, current.id == code.id {
+                    pairTask = nil
                     // The Daemon may have stopped after Allow. Keep the code
                     // so the screen can offer a recheck or dismissal.
                     pairing = .unavailable(
@@ -496,9 +500,25 @@ public final class AppModel: ObservableObject {
                     )
                     return
                 }
+                let waiting = isWaitingForClaim(phase: pairing, code: code)
+                if waiting {
+                    consecutiveFailures += 1
+                    if consecutiveFailures < 3 {
+                        continue
+                    }
+                    pairTask = nil
+                    pairingNotice = nil
+                    pairing = .unavailable(
+                        code,
+                        "Could not check this pairing code. Start the Daemon, then try again."
+                    )
+                    return
+                }
+                pairTask = nil
                 pairing = .failed(error.localizedDescription)
                 return
             case .success(let state):
+                consecutiveFailures = 0
                 switch state {
                 case .open:
                     break
@@ -513,6 +533,7 @@ public final class AppModel: ObservableObject {
                         break
                     }
                 case .allowed:
+                    pairingNotice = nil
                     pairing = .allowed(code)
                 case .signedIn:
                     activePairCode = nil
@@ -534,10 +555,22 @@ public final class AppModel: ObservableObject {
         }
     }
 
+    private func isWaitingForClaim(phase: PairingPhase, code: PairCode) -> Bool {
+        switch phase {
+        case .showing(let current) where current.id == code.id:
+            return true
+        case .claimed(let current, _, _, _) where current.id == code.id:
+            return true
+        default:
+            return false
+        }
+    }
+
     public func allowPairing() {
         guard let controller, case .claimed(let code, _, _, _) = pairing,
               activePairCode?.id == code.id
         else { return }
+        pairingNotice = nil
         // Enter the decision state before any command can run, so Allow and
         // Deny cannot both be dispatched for one claim.
         pairing = .deciding(code)
@@ -584,15 +617,15 @@ public final class AppModel: ObservableObject {
             pairTask = nil
             pairing = .checking(code)
             Task { @MainActor [weak self] in
-                await self?.recheckAllowed(client: client, code: code, generation: generation)
+                await self?.recoverPairing(client: client, code: code, generation: generation)
             }
         default:
             return
         }
     }
 
-    /// Rechecks a code that was allowed while the Daemon may have stopped.
-    private func recheckAllowed(
+    /// Rechecks a code after a status failure and restores its real phase.
+    private func recoverPairing(
         client: PairingClient,
         code: PairCode,
         generation: Int
@@ -613,7 +646,20 @@ public final class AppModel: ObservableObject {
             )
         case .success(let state):
             switch state {
-            case .allowed, .open, .claimed:
+            case .open:
+                pairingNotice = nil
+                pairing = .showing(code)
+                pairTask = Task { @MainActor [weak self] in
+                    await self?.pollPairing(client: client, code: code, generation: generation)
+                }
+            case .claimed(let number, let device, let ip, _):
+                pairingNotice = nil
+                pairing = .claimed(code, number: number, device: device, ip: ip)
+                pairTask = Task { @MainActor [weak self] in
+                    await self?.pollPairing(client: client, code: code, generation: generation)
+                }
+            case .allowed:
+                pairingNotice = nil
                 pairing = .allowed(code)
                 pairTask = Task { @MainActor [weak self] in
                     await self?.pollPairing(client: client, code: code, generation: generation)
@@ -668,8 +714,20 @@ public final class AppModel: ObservableObject {
             case .tooManyGuesses:
                 activePairCode = nil
                 pairing = .ended("Too many wrong codes ended that code.")
-            case .open, .claimed:
-                pairing = .failed(failureMessage ?? "The device was not allowed. Try again or close the code.")
+            case .claimed(let number, let device, let ip, _):
+                // Keep the claim so Allow and Deny stay available; the
+                // failure sits beside them and polling resumes.
+                pairing = .claimed(code, number: number, device: device, ip: ip)
+                pairingNotice = failureMessage ?? "The device was not allowed. Try again or close the code."
+                pairTask = Task { @MainActor [weak self] in
+                    await self?.pollPairing(client: client, code: code, generation: generation)
+                }
+            case .open:
+                pairingNotice = nil
+                pairing = .unavailable(
+                    code,
+                    failureMessage ?? "The device was not allowed. Try again or close the code."
+                )
             }
         }
     }
@@ -683,6 +741,7 @@ public final class AppModel: ObservableObject {
     }
 
     public func dismissPairing() {
+        pairingNotice = nil
         if case .unavailable = pairing {
             pairTask?.cancel()
             pairTask = nil
@@ -723,6 +782,7 @@ public final class AppModel: ObservableObject {
         let generation = pairGeneration
         pairTask?.cancel()
         pairTask = nil
+        pairingNotice = nil
         pairing = .closing(code, message: pending)
         let client = controller.makePairingClient()
         Task { @MainActor [weak self] in

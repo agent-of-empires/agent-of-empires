@@ -116,16 +116,7 @@ fn agents_json(profile: &str) -> Result<Vec<AgentJson>> {
             .unwrap_or(agent.command);
         // Keep the declared executable path so onboarding can run a plugin
         // command such as `/opt/agents/bin/acmebot` directly.
-        let executable = shell_words::split(agent.command)
-            .ok()
-            .and_then(|words| {
-                words.into_iter().find(|word| {
-                    !word
-                        .split_once('=')
-                        .is_some_and(|(key, _)| crate::session::environment::is_valid_env_key(key))
-                })
-            })
-            .unwrap_or_else(|| agent.command.to_string());
+        let executable = executable_word(agent.command);
         let auth_state = agent
             .sign_in
             .and_then(|sign_in| sign_in.auth_state.as_ref());
@@ -162,7 +153,45 @@ fn agents_json(profile: &str) -> Result<Vec<AgentJson>> {
             auth_state_may_be_elsewhere,
         });
     }
+    let mut custom_agents: Vec<_> = config
+        .custom_agents
+        .iter()
+        .filter(|(name, command)| {
+            !name.trim().is_empty()
+                && !command.trim().is_empty()
+                && !crate::agents::listed_agents().any(|agent| agent.name == name.as_str())
+        })
+        .collect();
+    custom_agents.sort_by(|left, right| left.0.cmp(right.0));
+    for (name, command) in custom_agents {
+        agents.push(AgentJson {
+            id: name.clone(),
+            display_name: name.clone(),
+            command: command.clone(),
+            executable: executable_word(command),
+            install_hint: String::new(),
+            sign_in_command: command.clone(),
+            sign_in_argv: argv(command),
+            credential_paths: Vec::new(),
+            keychain_service: None,
+            auth_state_may_be_elsewhere: false,
+        });
+    }
     Ok(agents)
+}
+
+/// The first shell word that assigns no environment variable.
+fn executable_word(command: &str) -> String {
+    shell_words::split(command)
+        .ok()
+        .and_then(|words| {
+            words.into_iter().find(|word| {
+                !word
+                    .split_once('=')
+                    .is_some_and(|(key, _)| crate::session::environment::is_valid_env_key(key))
+            })
+        })
+        .unwrap_or_else(|| command.to_string())
 }
 
 #[tracing::instrument(target = "cli.agents", skip_all)]
@@ -421,5 +450,36 @@ command = "opencode"
                 ".config/opencode/auth.json"
             ]
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_custom_agent_only_configuration_reaches_the_json_catalog() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        crate::session::update_config(|config| {
+            config.session.custom_agents.insert(
+                "acme".to_string(),
+                "PATH=/opt/acme/bin acme-auth login --config \"$HOME/.acme/config.json\""
+                    .to_string(),
+            );
+        })
+        .unwrap();
+        let agents = agents_json("").unwrap();
+        let acme = agents.iter().find(|agent| agent.id == "acme").unwrap();
+        assert_eq!(acme.display_name, "acme");
+        assert_eq!(acme.executable, "acme-auth");
+        assert_eq!(
+            acme.sign_in_argv,
+            [
+                "PATH=/opt/acme/bin",
+                "acme-auth",
+                "login",
+                "--config",
+                "$HOME/.acme/config.json"
+            ]
+        );
+        assert!(acme.credential_paths.is_empty());
+        assert_eq!(acme.keychain_service, None);
+        assert!(!acme.auth_state_may_be_elsewhere);
     }
 }

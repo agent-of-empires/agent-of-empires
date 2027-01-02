@@ -221,7 +221,7 @@ public struct OnboardingProbe: @unchecked Sendable {
 
     public func inspect(daemonStatus: DaemonStatus? = nil) -> OnboardingState {
         OnboardingState(
-            tmux: tmuxItem(),
+            tmux: tmuxItem(daemonStatus: daemonStatus),
             agent: agentItem(),
             tailscale: tailscaleItem(daemonStatus: daemonStatus)
         )
@@ -323,9 +323,43 @@ public struct OnboardingProbe: @unchecked Sendable {
         ) ?? locate("aoe")
     }
 
-    private func tmuxItem() -> OnboardingItem {
+    /// The `PATH` of a running Daemon, which may differ from the app's own.
+    private func daemonPathEnvironment(pid: Int) -> String? {
+        let result = try? runner.run(
+            executable: URL(fileURLWithPath: "/bin/ps"),
+            arguments: ["eww", "-p", "\(pid)"],
+            stdin: nil,
+            environment: ["PATH": "/bin:/usr/bin"],
+            deadline: Self.probeDeadline
+        )
+        guard let result, result.exitCode == 0 else { return nil }
+        for token in result.stdout.split(whereSeparator: { $0.isWhitespace }) {
+            if token.hasPrefix("PATH=") {
+                return String(token.dropFirst("PATH=".count))
+            }
+        }
+        return nil
+    }
+
+    private func tmuxItem(daemonStatus: DaemonStatus?) -> OnboardingItem {
         let title = "tmux"
-        if let path = locate("tmux") {
+        // When attached to a running Daemon, only its own PATH decides whether
+        // it can find tmux; the app's PATH and extra directories do not.
+        var daemonPath: String?
+        if let status = daemonStatus, status.running, let pid = status.pid {
+            guard let path = daemonPathEnvironment(pid: pid) else {
+                return OnboardingItem(
+                    id: "tmux",
+                    title: title,
+                    detail: "Could not check whether the running Daemon can find tmux.",
+                    status: .unknown,
+                    actionTitle: "Retry",
+                    action: .retry
+                )
+            }
+            daemonPath = path
+        }
+        if let path = locate("tmux", pathEnvironment: daemonPath) {
             return OnboardingItem(
                 id: "tmux",
                 title: title,
@@ -465,8 +499,8 @@ public struct OnboardingProbe: @unchecked Sendable {
         let words = signInWords(candidate)
         let (assignments, remaining) = splitAssignments(words)
         let prefix = assignments.map { "\($0.key)=\(shellQuote($0.value))" }
-        let name = remaining.first ?? executableName(candidate)
-        let args = remaining.dropFirst()
+        let name = expandingHome(remaining.first ?? executableName(candidate))
+        let args = remaining.dropFirst().map(expandingHome)
         let helperPath = declaredPath(words)
             ?? declaredPath(declaredWords(candidate.command))
         // Keep the declared helper name when it cannot be resolved: Terminal
@@ -476,6 +510,21 @@ public struct OnboardingProbe: @unchecked Sendable {
         var command = prefix + [commandWord]
         command.append(contentsOf: args.map(shellQuote))
         return command.joined(separator: " ")
+    }
+
+    /// Expands home-relative shell arguments before they are single-quoted, so
+    /// a quoted declaration such as `"$HOME/.acme/config.json"` keeps its meaning.
+    private func expandingHome(_ value: String) -> String {
+        let home = homeDirectory.path
+        var expanded = value
+            .replacingOccurrences(of: "${HOME}", with: home)
+            .replacingOccurrences(of: "$HOME", with: home)
+        if expanded == "~" {
+            expanded = home
+        } else if expanded.hasPrefix("~/") {
+            expanded = home + "/" + expanded.dropFirst(2)
+        }
+        return expanded
     }
 
     private func shellQuote(_ value: String) -> String {
