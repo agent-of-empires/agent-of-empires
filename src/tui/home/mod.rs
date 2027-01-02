@@ -140,6 +140,16 @@ pub(super) enum PermissionResponseTarget {
     },
 }
 
+pub(super) enum MessageIntent {
+    Send(String),
+    RetryExisting { id: String, expected: String },
+}
+
+pub(super) enum StopIntent {
+    Ordinary(String),
+    Recovery { id: String, expected: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ViewMode {
     #[default]
@@ -283,6 +293,18 @@ impl PendingStructuredInput {
         if !self.draft.text.trim().is_empty() {
             self.completed.push(std::mem::take(&mut self.draft));
         }
+    }
+
+    pub(super) fn has_draft(&self) -> bool {
+        !self.draft.text.is_empty()
+    }
+
+    pub(super) fn take_draft(&mut self) -> PromptDraft {
+        std::mem::take(&mut self.draft)
+    }
+
+    pub(super) fn has_completed(&self) -> bool {
+        !self.completed.is_empty()
     }
 
     pub(super) fn into_parts(self) -> (Vec<PromptDraft>, PromptDraft) {
@@ -495,7 +517,8 @@ pub struct HomeView {
     pub(super) permission_response_dialog: Option<super::dialogs::PermissionResponseDialog>,
     pub(super) agent_question_dialog: Option<super::dialogs::AgentQuestionDialog>,
     pub(super) pending_permission_response: Option<PermissionResponseTarget>,
-    pub(super) pending_send_session: Option<String>,
+    pub(super) pending_message: Option<MessageIntent>,
+    pub(super) operation_retry_drafts: HashMap<String, String>,
     pub(super) pending_send_target: live_send::LiveSendTarget,
     pub(super) pending_live_send_target: live_send::LiveSendTarget,
     pending_native_attachment: Option<panes::PendingNativeAttachment>,
@@ -536,10 +559,9 @@ pub struct HomeView {
     /// A send refused at delivery, reopened with its text once its refusal is dismissed:
     /// the session, target, title and message.
     pub(super) refused_send: Option<(String, live_send::LiveSendTarget, String, String, String)>,
-    /// Text of a send the person's own action superseded, by session and target, until the
-    /// next send for it is submitted or the row is gone or trashed.
+    /// Text of a superseded send, keyed by session and target.
     pub(super) send_drafts: HashMap<(String, live_send::LiveSendTarget), String>,
-    pub(super) pending_stop_session: Option<String>,
+    pub(super) pending_stop_session: Option<StopIntent>,
     /// Target captured when the auxiliary stop confirmation opens.
     pub(super) pending_stop_auxiliary: Option<(String, crate::daemon::StopAuxiliaryBody)>,
     pending_legacy_tool_preparation: Option<panes::PendingLegacyToolPreparation>,
@@ -553,6 +575,12 @@ pub struct HomeView {
     pub(in crate::tui) structured_preview:
         Option<crate::tui::structured_view::embedded::EmbeddedView>,
     pub(in crate::tui) structured_preview_pending: bool,
+    /// The selected row whose explicitly requested composer awaits its mount.
+    /// Unlike the background preview flag, it owns input in any display mode.
+    pub(in crate::tui) structured_mount_activate: Option<String>,
+    /// The row whose requested composer awaits buffered input replay.
+    /// During Fresh settlement it can still own the next key without a view.
+    pub(in crate::tui) structured_paste_drain: Option<String>,
     pub(in crate::tui) retained_preview:
         Option<crate::tui::structured_view::embedded::RetainedView>,
     pub(in crate::tui) retained_focus: Option<(String, u64)>,
@@ -599,6 +627,15 @@ pub struct HomeView {
     pending_namespace_intent: Option<NamespaceIntent>,
     namespace_unknown_message: Option<String>,
     runtime_outcome_messages: Vec<String>,
+    // Feed application before input records these without opening an unseen modal.
+    defer_runtime_dialogs: bool,
+    deferred_refusal_dialog: Vec<(String, live_send::LiveSendTarget, String)>,
+    runtime_command_diagnostics: Vec<String>,
+    runtime_command_prompts: Vec<String>,
+    namespace_dialog_pending: bool,
+    retained_reveal_dialog_pending: bool,
+    attach_project_progress: Option<String>,
+    attach_project_failed: bool,
     pub(super) structured_pending_approvals: HashMap<String, Vec<crate::daemon::PendingApproval>>,
     /// Pending approvals for pane runtimes, which answer through the integration
     /// dialog and need its `accepted_decision`/`retry` metadata.
@@ -612,6 +649,14 @@ pub struct HomeView {
     // snapshot drives the row; see `apply_restart_results`.
     /// Sessions awaiting a daemon start snapshot (see `apply_restart_results`).
     pub(super) restart_in_flight: std::collections::HashSet<String>,
+    // Keep pre-Fresh input separate until a definite rejection allows restoring it.
+    pub(super) fresh_restart_in_flight: HashMap<
+        String,
+        (
+            crate::tui::session_feed::MutationConfirmation,
+            Option<PendingStructuredInput>,
+        ),
+    >,
 
     /// The creation this view submitted to the daemon and still displays. The
     /// daemon owns provisioning, hooks, and the committed row.

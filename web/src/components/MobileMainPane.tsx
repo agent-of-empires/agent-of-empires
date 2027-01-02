@@ -48,6 +48,7 @@ interface Props {
   /** Applies a session the Daemon returned for an answer given in the view. */
   onSessionMutation?: (mutation: SessionMutation) => void;
   readOnly: boolean;
+  recoveryCurrentIds?: readonly string[];
   view: RightPanelView;
   pluginPanes: PluginPane[];
   onBackToAgent: () => void;
@@ -124,6 +125,7 @@ export function MobileMainPane({
   onRestoreTrashed,
   onSessionMutation,
   readOnly,
+  recoveryCurrentIds,
   view,
   pluginPanes,
   onBackToAgent,
@@ -264,6 +266,7 @@ export function MobileMainPane({
               <TerminalSessionStack
                 readOnly={readOnly}
                 onDeleteCreating={onDeleteSession}
+                recoveryCurrentIds={recoveryCurrentIds}
                 active={view === "agent"}
                 activeSessionId={activeSessionId!}
                 missingCreating={missingCreating}
