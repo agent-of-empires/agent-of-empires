@@ -1141,9 +1141,14 @@ does not relaunch or resize its existing pane.
 
 An omitted `view` opens the Agent's configured default view:
 `acp.structured_view_agents` first, then `acp.structured_view`, with `auto` read
-as terminal view here. An Agent that cannot run structured view opens terminal
-when it has a terminal launch command; an Agent with only an ACP command is
-refused with adapter installation guidance, so the default is never a request. Send `"view": "structured"`
+as terminal view here. When structured view is offered, a worker-only Agent (a
+tool with no terminal launch command and no `command_override`) opens in
+structured view before that default is applied, whatever the configured default
+says. This selection is separate from the refusal case: an Agent that cannot run
+structured view opens terminal when it has a terminal launch command, but an
+Agent with no available adapter and no Terminal program is refused with `400`,
+`aoe-error-code: acp_adapter_missing` and adapter installation guidance, so the
+default is never a request. Send `"view": "structured"`
 or `"view": "terminal"` to choose the view for that session; a view a client
 resolves from the same setting is a request, so it is refused when the Agent
 cannot run it. A create that names a `fork_from` or `fork_session_id` keeps the
