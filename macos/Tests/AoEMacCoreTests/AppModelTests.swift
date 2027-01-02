@@ -71,6 +71,48 @@ final class AppModelTests: XCTestCase {
         XCTAssertNotNil(model.message)
     }
 
+
+    func testReplacingAnAcceptedPairingConfirmsSignedIn() async throws {
+        let binary = URL(fileURLWithPath: "/Applications/AoE.app/Contents/Resources/bin/aoe")
+        let runner = FakeRunner()
+        runner.handler = { invocation in
+            switch invocation.arguments {
+            case ["pair", "create", "--json"]:
+                return CommandResult(
+                    stdout: #"{"id":"first","code":"123456","address":"http://127.0.0.1:8080","link":"http://example.test/pair","expires_in_secs":300}"#,
+                    stderr: "",
+                    exitCode: 0
+                )
+            case ["pair", "close", "first", "--json"]:
+                return CommandResult(
+                    stdout: #"{"ok":false,"state":"signed_in"}"#,
+                    stderr: "",
+                    exitCode: 0
+                )
+            default:
+                return CommandResult(
+                    stdout: #"{"state":"open","expires_in_secs":300}"#,
+                    stderr: "",
+                    exitCode: 0
+                )
+            }
+        }
+        let controller = DaemonController(
+            binary: binary,
+            vault: PassphraseVault(store: InMemorySecretStore()),
+            runner: runner
+        )
+        let model = AppModel(controller: controller, loginItem: FailingLoginItem())
+
+        model.startPairing()
+        await waitUntil {
+            if case .showing = model.pairing { return true }
+            return false
+        }
+        model.startPairing()
+        await waitUntil { model.pairing == .signedIn }
+    }
+
     private func waitUntil(_ predicate: @escaping @MainActor () -> Bool) async {
         let deadline = Date().addingTimeInterval(5)
         while Date() < deadline {

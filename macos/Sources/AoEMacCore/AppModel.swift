@@ -323,14 +323,42 @@ public final class AppModel: ObservableObject {
             if let previous {
                 guard let self else { return }
                 self.pairing = .closing(previous, message: "Closing the previous code...")
-                let closeError = await Self.closeError(client: client, id: previous.id)
+                let result = await Self.closeOutcome(client: client, id: previous.id)
                 guard !Task.isCancelled, generation == self.pairGeneration else { return }
-                if let closeError {
-                    self.pairing = .failed("Could not close the previous code. \(closeError)")
+                if let error = result.error {
+                    self.pairing = .failed("Could not close the previous code. \(error)")
                     return
                 }
-                self.activePairCode = nil
-                self.pairing = .loading
+                guard let outcome = result.outcome else {
+                    self.pairing = .failed("The Daemon did not confirm the close.")
+                    return
+                }
+                switch outcome {
+                case .closed, .alreadyEnded:
+                    self.activePairCode = nil
+                    self.pairing = .loading
+                case .alreadyApproved(let state):
+                    switch state {
+                    case .allowed:
+                        self.pairing = .allowed(previous)
+                        self.pairTask = Task { @MainActor [weak self] in
+                            await self?.pollPairing(
+                                client: client,
+                                code: previous,
+                                generation: generation
+                            )
+                        }
+                    case .signedIn:
+                        self.activePairCode = nil
+                        self.pairing = .signedIn
+                    default:
+                        self.pairing = .unconfirmed(
+                            previous,
+                            "The code was already approved and remains active; Close does not undo an approval."
+                        )
+                    }
+                    return
+                }
             }
             let result = await Task.detached(priority: .userInitiated) { () -> Result<PairCode, Error> in
                 do {
@@ -663,16 +691,4 @@ public final class AppModel: ObservableObject {
         }.value
     }
 
-    private static func closeError(client: PairingClient, id: String) async -> String? {
-        let result = await closeOutcome(client: client, id: id)
-        if let error = result.error { return error }
-        switch result.outcome {
-        case .closed, .alreadyEnded:
-            return nil
-        case .alreadyApproved:
-            return "The code was already approved and remains active; Close does not undo an approval."
-        case .none:
-            return "The Daemon did not confirm the close."
-        }
-    }
 }
