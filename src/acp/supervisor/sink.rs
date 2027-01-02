@@ -367,6 +367,10 @@ struct Persister {
     /// cache so a plugin's per-turn rows are never read as ACP totals.
     acp_usage:
         std::sync::Mutex<std::collections::HashMap<String, crate::process::usage::AgentUsage>>,
+    /// Usage fields reported in the current turn, cleared after its Stopped so a
+    /// later stop without a fresh report does not count a zero-cost turn.
+    turn_usage:
+        std::sync::Mutex<std::collections::HashMap<String, crate::process::usage::AgentUsage>>,
     /// ACP turns whose usage row failed to store, retried on a later event.
     pending_usage: std::sync::Mutex<Vec<PendingUsage>>,
     /// Runs transcript rung builds off the writer thread; none outside a runtime.
@@ -377,6 +381,8 @@ struct PendingUsage {
     session_id: String,
     seq: u64,
     reported: crate::process::usage::ReportedUsage,
+    generation: Option<i64>,
+    prepared: Option<crate::acp::event_store::usage::PreparedAcpUsageTurn>,
 }
 
 struct Publication {
@@ -435,6 +441,7 @@ impl ChannelSink {
             retired_lives: Default::default(),
             launch_accounts: Default::default(),
             acp_usage: Default::default(),
+            turn_usage: Default::default(),
             pending_usage: Default::default(),
             runtime: tokio::runtime::Handle::try_current().ok(),
         });
@@ -1096,12 +1103,20 @@ impl Persister {
                     self.event_store.control_cache().forget(&session_id);
                     super::lock_recover(&self.launch_accounts).remove(&session_id);
                     // The journal restarts its sequence, so usage rows need a new
-                    // generation key and the cumulative baseline starts over.
-                    if let Err(error) = self.event_store.advance_usage_journal(&session_id) {
+                    // generation key. The same native conversation can replay on
+                    // return to structured view, so keep its cumulative baseline.
+                    if let Err(error) = self
+                        .event_store
+                        .advance_usage_journal_preserving_baseline(&session_id)
+                    {
                         tracing::warn!(target: "acp.event_store", session = %session_id,
                             "start a usage journal generation: {error}");
                     }
                     self.acp_usage
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&session_id);
+                    self.turn_usage
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .remove(&session_id);
@@ -1238,9 +1253,39 @@ impl Persister {
                     merged
                 };
                 crate::process::usage::record_cached_usage(session_id, merged);
+                let mut turn = self.turn_usage.lock().unwrap_or_else(|p| p.into_inner());
+                let previous = turn.get(session_id).cloned();
+                let old_tokens = previous.as_ref().map(|u| u.tokens).unwrap_or_default();
+                let fresh = usage.tokens.unwrap_or_default();
+                turn.insert(
+                    session_id.to_owned(),
+                    AgentUsage {
+                        tokens: crate::process::usage::TokenCounts {
+                            input: fresh.input.or(old_tokens.input),
+                            output: fresh.output.or(old_tokens.output),
+                            cached_read: fresh.cached_read.or(old_tokens.cached_read),
+                            cached_write: fresh.cached_write.or(old_tokens.cached_write),
+                        },
+                        cost: usage
+                            .cost
+                            .as_ref()
+                            .map(to_cost)
+                            .or_else(|| previous.as_ref().and_then(|u| u.cost.clone())),
+                        model: usage
+                            .model
+                            .clone()
+                            .or_else(|| previous.as_ref().and_then(|u| u.model.clone())),
+                        as_of: at_ms,
+                        source: "acp".into(),
+                    },
+                );
             }
             Event::SessionCleared | Event::SessionContextReset { .. } => {
                 self.acp_usage
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(session_id);
+                self.turn_usage
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(session_id);
@@ -1252,11 +1297,10 @@ impl Persister {
             }
             Event::Stopped { .. } => {
                 let observation = self
-                    .acp_usage
+                    .turn_usage
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .get(session_id)
-                    .cloned();
+                    .remove(session_id);
                 let Some(cached) = observation else {
                     return;
                 };
@@ -1269,20 +1313,46 @@ impl Persister {
                 };
                 let attribution =
                     crate::acp::event_store::UsageAttribution::from_session(session_id);
-                if let Err(error) =
-                    self.event_store
-                        .record_acp_usage_turn(session_id, seq, &reported, &attribution)
-                {
-                    tracing::warn!(target: "acp.event_store", session = %session_id, seq,
-                        "store usage turn: {error}");
-                    self.pending_usage
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .push(PendingUsage {
-                            session_id: session_id.to_owned(),
-                            seq,
-                            reported,
-                        });
+                match self.event_store.prepare_acp_usage_turn(
+                    session_id,
+                    seq,
+                    &reported,
+                    &attribution,
+                ) {
+                    Ok(prepared) => {
+                        if let Err(error) =
+                            self.event_store.insert_prepared_acp_usage_turn(&prepared)
+                        {
+                            tracing::warn!(target: "acp.event_store", session = %session_id, seq,
+                                "store usage turn: {error}");
+                            let generation = Some(prepared.generation());
+                            self.pending_usage
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .push(PendingUsage {
+                                    session_id: session_id.to_owned(),
+                                    seq,
+                                    reported,
+                                    generation,
+                                    prepared: Some(prepared),
+                                });
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(target: "acp.event_store", session = %session_id, seq,
+                            "store usage turn: {error}");
+                        let generation = self.event_store.usage_journal_generation(session_id).ok();
+                        self.pending_usage
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(PendingUsage {
+                                session_id: session_id.to_owned(),
+                                seq,
+                                reported,
+                                generation,
+                                prepared: None,
+                            });
+                    }
                 }
             }
             _ => {}
@@ -1301,13 +1371,32 @@ impl Persister {
             let entry = &entries[done];
             let attribution =
                 crate::acp::event_store::UsageAttribution::from_session(&entry.session_id);
-            match self.event_store.record_acp_usage_turn(
-                &entry.session_id,
-                entry.seq,
-                &entry.reported,
-                &attribution,
-            ) {
-                Ok(_) => done += 1,
+            let result = if let Some(prepared) = &entry.prepared {
+                self.event_store
+                    .insert_prepared_acp_usage_turn(prepared)
+                    .map(|_| ())
+            } else if let Some(generation) = entry.generation {
+                self.event_store
+                    .record_acp_usage_turn_at_generation(
+                        &entry.session_id,
+                        generation,
+                        entry.seq,
+                        &entry.reported,
+                        &attribution,
+                    )
+                    .map(|_| ())
+            } else {
+                self.event_store
+                    .record_acp_usage_turn(
+                        &entry.session_id,
+                        entry.seq,
+                        &entry.reported,
+                        &attribution,
+                    )
+                    .map(|_| ())
+            };
+            match result {
+                Ok(()) => done += 1,
                 Err(error) => {
                     tracing::warn!(target: "acp.event_store", session = %entry.session_id,
                         seq = entry.seq, "retry usage turn: {error}");
@@ -2480,9 +2569,13 @@ mod tests {
         assert_eq!(turns[0].tokens.input, Some(100));
         assert_eq!(turns[0].cost.as_ref().map(|c| c.amount), Some(1.0));
 
-        publish(4, Event::SessionCleared);
-        publish(5, usage(150, 1.5));
-        publish(6, stopped());
+        // A second stop with no fresh usage report must not record a $0 turn.
+        publish(4, stopped());
+        assert_eq!(store.usage_turns(0).unwrap().len(), 1);
+
+        publish(5, Event::SessionCleared);
+        publish(6, usage(150, 1.5));
+        publish(7, stopped());
         let turns = store.usage_turns(0).unwrap();
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[1].tokens.input, Some(150));

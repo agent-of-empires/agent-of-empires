@@ -140,25 +140,47 @@ fn insert_row(
     )
 }
 
-/// The latest ACP cumulative baseline for a session. Equal observation times
-/// order by journal generation and numeric sequence, not by text.
+/// The latest ACP cumulative baseline at or before `generation`. Equal
+/// observation times order by journal generation and numeric sequence, not by
+/// text. A newer generation can still use a preserved previous baseline until
+/// its own first row is stored.
 fn last_baseline(
     conn: &rusqlite::Connection,
     session_id: &str,
+    generation: i64,
 ) -> rusqlite::Result<Option<UsageBaseline>> {
     let json: Option<String> = conn
         .query_row(
             &format!(
                 "SELECT baseline_json FROM {USAGE_TURNS_TABLE}
                  WHERE session_id = ?1 AND baseline_json IS NOT NULL
+                   AND journal_generation <= ?2
                  ORDER BY recorded_at_ms DESC, journal_generation DESC,
                           COALESCE(journal_seq, 0) DESC, turn_id DESC LIMIT 1"
             ),
-            params![session_id],
+            params![session_id, generation],
             |row| row.get(0),
         )
         .optional()?;
     Ok(json.and_then(|json| serde_json::from_str(&json).ok()))
+}
+
+/// A usage turn computed against one journal generation and baseline, kept so a
+/// failed insert retries the same delta without seeding a later conversation.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedAcpUsageTurn {
+    session_id: String,
+    generation: i64,
+    journal_seq: i64,
+    row: Option<UsageTurnRecord>,
+    baseline_json: Option<String>,
+    cache: AgentUsage,
+}
+
+impl PreparedAcpUsageTurn {
+    pub(crate) fn generation(&self) -> i64 {
+        self.generation
+    }
 }
 
 fn journal_generation(conn: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<i64> {
@@ -181,6 +203,102 @@ fn clear_baseline(conn: &rusqlite::Connection, session_id: &str) -> rusqlite::Re
 }
 
 impl EventStore {
+    /// Compute one completed ACP turn against the current journal generation
+    /// and baseline without writing it, so a failed insert can retry the same
+    /// delta after storage recovers or the journal moves on.
+    pub(crate) fn prepare_acp_usage_turn(
+        &self,
+        session_id: &str,
+        seq: u64,
+        reported: &ReportedUsage,
+        attribution: &UsageAttribution,
+    ) -> rusqlite::Result<PreparedAcpUsageTurn> {
+        let conn = self.conn();
+        let generation = journal_generation(&conn, session_id)?;
+        self.prepare_acp_usage_turn_at(&conn, session_id, generation, seq, reported, attribution)
+    }
+
+    fn prepare_acp_usage_turn_at(
+        &self,
+        conn: &rusqlite::Connection,
+        session_id: &str,
+        generation: i64,
+        seq: u64,
+        reported: &ReportedUsage,
+        attribution: &UsageAttribution,
+    ) -> rusqlite::Result<PreparedAcpUsageTurn> {
+        let previous = last_baseline(conn, session_id, generation)?.unwrap_or_default();
+        let delta = delta_from_baseline(&previous, reported);
+        let baseline = previous.merged(reported);
+        let journal_seq = i64::try_from(seq).unwrap_or(i64::MAX);
+        let row = if delta.is_empty() && previous == baseline {
+            None
+        } else {
+            Some(UsageTurnRecord {
+                session_id: session_id.to_owned(),
+                turn_id: format!("{generation}:{seq}"),
+                recorded_at_ms: reported.as_of,
+                agent: attribution.agent.clone(),
+                model: reported.model.clone().or_else(|| attribution.model.clone()),
+                project_path: attribution.project_path.clone(),
+                tokens: delta.tokens,
+                cost: delta.cost.clone(),
+                source: reported.source.clone(),
+            })
+        };
+        let cache = AgentUsage {
+            tokens: baseline.tokens,
+            cost: baseline
+                .cost_amount
+                .zip(baseline.cost_currency.clone())
+                .map(|(amount, currency)| UsageCost { amount, currency }),
+            model: reported.model.clone().or_else(|| attribution.model.clone()),
+            as_of: reported.as_of,
+            source: reported.source.clone(),
+        };
+        Ok(PreparedAcpUsageTurn {
+            session_id: session_id.to_owned(),
+            generation,
+            journal_seq,
+            row,
+            baseline_json: serde_json::to_string(&baseline).ok(),
+            cache,
+        })
+    }
+
+    /// Write a prepared ACP turn. A row whose generation was left behind by a
+    /// reset keeps its old turn key but never becomes a baseline for the new
+    /// conversation, so a retry cannot shift its next turn's delta.
+    pub(crate) fn insert_prepared_acp_usage_turn(
+        &self,
+        prepared: &PreparedAcpUsageTurn,
+    ) -> rusqlite::Result<bool> {
+        let conn = self.conn();
+        let current_generation = journal_generation(&conn, &prepared.session_id)?;
+        let inserted = match &prepared.row {
+            Some(row) => {
+                let baseline_json = (prepared.generation == current_generation)
+                    .then_some(prepared.baseline_json.as_deref())
+                    .flatten();
+                insert_row(
+                    &conn,
+                    row,
+                    prepared.generation,
+                    Some(prepared.journal_seq),
+                    baseline_json,
+                )?
+            }
+            None => 0,
+        };
+        if inserted == 1 {
+            prune(&conn, daemon_now_ms())?;
+            self.bump_revision();
+        }
+        drop(conn);
+        crate::process::usage::record_cached_usage(&prepared.session_id, prepared.cache.clone());
+        Ok(inserted == 1)
+    }
+
     /// Record one completed ACP turn from an adapter's cumulative report,
     /// storing only the non-negative delta since the previous turn. A lower
     /// cumulative total starts a new baseline. Idempotent on the turn's journal
@@ -192,51 +310,35 @@ impl EventStore {
         reported: &ReportedUsage,
         attribution: &UsageAttribution,
     ) -> rusqlite::Result<bool> {
+        let prepared = self.prepare_acp_usage_turn(session_id, seq, reported, attribution)?;
+        self.insert_prepared_acp_usage_turn(&prepared)
+    }
+
+    /// Record a turn into the journal generation it was observed in.
+    pub(crate) fn record_acp_usage_turn_at_generation(
+        &self,
+        session_id: &str,
+        generation: i64,
+        seq: u64,
+        reported: &ReportedUsage,
+        attribution: &UsageAttribution,
+    ) -> rusqlite::Result<bool> {
         let conn = self.conn();
-        let previous = last_baseline(&conn, session_id)?.unwrap_or_default();
-        let delta = delta_from_baseline(&previous, reported);
-        let baseline = previous.merged(reported);
-        let generation = journal_generation(&conn, session_id)?;
-        let journal_seq = i64::try_from(seq).unwrap_or(i64::MAX);
-        let row = UsageTurnRecord {
-            session_id: session_id.to_owned(),
-            turn_id: format!("{generation}:{seq}"),
-            recorded_at_ms: reported.as_of,
-            agent: attribution.agent.clone(),
-            model: reported.model.clone().or_else(|| attribution.model.clone()),
-            project_path: attribution.project_path.clone(),
-            tokens: delta.tokens,
-            cost: delta.cost.clone(),
-            source: reported.source.clone(),
-        };
-        let baseline_json = serde_json::to_string(&baseline).ok();
-        let inserted = if delta.is_empty() && previous == baseline {
-            0
-        } else {
-            insert_row(
-                &conn,
-                &row,
-                generation,
-                Some(journal_seq),
-                baseline_json.as_deref(),
-            )?
-        };
-        if inserted == 1 {
-            prune(&conn, daemon_now_ms())?;
-            self.bump_revision();
-        }
-        drop(conn);
-        crate::process::usage::record_cached_usage(
+        let prepared = self.prepare_acp_usage_turn_at(
+            &conn,
             session_id,
-            AgentUsage {
-                tokens: reported.tokens,
-                cost: reported.cost.clone(),
-                model: reported.model.clone().or_else(|| attribution.model.clone()),
-                as_of: reported.as_of,
-                source: reported.source.clone(),
-            },
-        );
-        Ok(inserted == 1)
+            generation,
+            seq,
+            reported,
+            attribution,
+        )?;
+        drop(conn);
+        self.insert_prepared_acp_usage_turn(&prepared)
+    }
+
+    /// Current ACP usage journal generation for a session.
+    pub(crate) fn usage_journal_generation(&self, session_id: &str) -> rusqlite::Result<i64> {
+        journal_generation(&self.conn(), session_id)
     }
 
     /// Record one per-turn usage row reported by a plugin. Idempotent on
@@ -264,16 +366,7 @@ impl EventStore {
         Ok(inserted)
     }
 
-    /// Start a new cumulative baseline for a session, keeping its recorded
-    /// rows. The next report is counted in full, as after `/clear`.
-    pub fn reset_acp_usage_baseline(&self, session_id: &str) -> rusqlite::Result<()> {
-        clear_baseline(&self.conn(), session_id)
-    }
-
-    /// Mark a cleared journal as a new generation, so later turns reuse no
-    /// recorded key, and start a new cumulative baseline.
-    pub fn advance_usage_journal(&self, session_id: &str) -> rusqlite::Result<i64> {
-        let conn = self.conn();
+    fn bump_usage_journal(conn: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<i64> {
         conn.execute(
             &format!(
                 "INSERT INTO {USAGE_JOURNALS_TABLE} (session_id, generation) VALUES (?1, 1)
@@ -281,8 +374,38 @@ impl EventStore {
             ),
             params![session_id],
         )?;
-        let generation = journal_generation(&conn, session_id)?;
+        journal_generation(conn, session_id)
+    }
+
+    /// Start a new conversation boundary: a new generation and an empty
+    /// cumulative baseline, keeping the recorded rows. The next report is
+    /// counted in full, as after `/clear` or a context reset.
+    pub fn reset_acp_usage_baseline(&self, session_id: &str) -> rusqlite::Result<()> {
+        let conn = self.conn();
+        Self::bump_usage_journal(&conn, session_id)?;
         clear_baseline(&conn, session_id)?;
+        self.bump_revision();
+        Ok(())
+    }
+
+    /// Mark a cleared journal as a new generation, so later turns reuse no
+    /// recorded key, and start a new cumulative baseline.
+    pub fn advance_usage_journal(&self, session_id: &str) -> rusqlite::Result<i64> {
+        let conn = self.conn();
+        let generation = Self::bump_usage_journal(&conn, session_id)?;
+        clear_baseline(&conn, session_id)?;
+        self.bump_revision();
+        Ok(generation)
+    }
+
+    /// Mark a cleared journal as a new generation while keeping the cumulative
+    /// baseline: replaying the same native conversation continues its totals.
+    pub(crate) fn advance_usage_journal_preserving_baseline(
+        &self,
+        session_id: &str,
+    ) -> rusqlite::Result<i64> {
+        let conn = self.conn();
+        let generation = Self::bump_usage_journal(&conn, session_id)?;
         self.bump_revision();
         Ok(generation)
     }
@@ -544,6 +667,47 @@ mod tests {
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[1].tokens.input, Some(150));
         assert_eq!(turns[1].cost.as_ref().map(|c| c.amount), Some(1.5));
+    }
+
+    /// A journal generation advance for a replay keeps the cumulative baseline,
+    /// and a prepared turn inserted after a reset keeps its old key without
+    /// seeding the new conversation's baseline.
+    #[test]
+    fn journal_replay_keeps_baseline_and_stale_prepared_turn_does_not_seed_it() {
+        let (_dir, replay_store) = store();
+        let now = daemon_now_ms();
+        let attribution = UsageAttribution::default();
+        replay_store
+            .record_acp_usage_turn("s-1", 1, &reported(100, 1.0, now), &attribution)
+            .unwrap();
+        assert_eq!(
+            replay_store
+                .advance_usage_journal_preserving_baseline("s-1")
+                .unwrap(),
+            1
+        );
+        replay_store
+            .record_acp_usage_turn("s-1", 2, &reported(150, 1.5, now + 1_000), &attribution)
+            .unwrap();
+        let turns = replay_store.usage_turns(0).unwrap();
+        assert_eq!(turns[1].turn_id, "1:2");
+        assert_eq!(turns[1].tokens.input, Some(50));
+
+        let (_dir2, retry_store) = store();
+        let prepared = retry_store
+            .prepare_acp_usage_turn("s-2", 2, &reported(100, 1.0, now), &attribution)
+            .unwrap();
+        retry_store.reset_acp_usage_baseline("s-2").unwrap();
+        assert!(retry_store
+            .insert_prepared_acp_usage_turn(&prepared)
+            .unwrap());
+        retry_store
+            .record_acp_usage_turn("s-2", 3, &reported(150, 1.5, now + 1_000), &attribution)
+            .unwrap();
+        let turns = retry_store.usage_turns(0).unwrap();
+        assert_eq!(turns[0].turn_id, "0:2");
+        assert_eq!(turns[1].turn_id, "1:3");
+        assert_eq!(turns[1].tokens.input, Some(150));
     }
 
     /// Equal observation times pick the higher numeric sequence as baseline.
