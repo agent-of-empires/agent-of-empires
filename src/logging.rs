@@ -705,10 +705,20 @@ pub struct SizeRotatingWriter {
     policy: RotationPolicy,
     fd_inode: u64,
     line_buf: Vec<u8>,
+    /// Lines that arrived while another writer held the rotation lock.
+    held: Vec<u8>,
     unsynced_archive: Option<std::fs::File>,
 }
 
 const MAX_BUFFERED_LINE: usize = 8 * 1024;
+const MAX_HELD_BYTES: usize = 1024 * 1024;
+const ROTATION_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+enum Rotation {
+    Settled,
+    /// Another writer still holds the lock, so the full file must not grow.
+    Busy,
+}
 
 impl SizeRotatingWriter {
     pub fn new(path: PathBuf, policy: RotationPolicy) -> std::io::Result<Self> {
@@ -722,6 +732,7 @@ impl SizeRotatingWriter {
             policy,
             fd_inode,
             line_buf: Vec::with_capacity(1024),
+            held: Vec::new(),
             unsynced_archive: None,
         };
         _ = writer.check_rotation();
@@ -747,11 +758,18 @@ impl SizeRotatingWriter {
     }
 
     fn emit_line(&mut self, line: &[u8]) -> std::io::Result<()> {
-        if line.is_empty() {
+        if line.is_empty() && self.held.is_empty() {
             return Ok(());
         }
-        _ = self.check_rotation();
-        let written = self.file.write_all(line);
+        if matches!(self.check_rotation(), Ok(Rotation::Busy)) {
+            if self.held.len() + line.len() <= MAX_HELD_BYTES {
+                self.held.extend_from_slice(line);
+            }
+            return Ok(());
+        }
+        let mut lines = std::mem::take(&mut self.held);
+        lines.extend_from_slice(line);
+        let written = self.file.write_all(&lines);
         // Sync last: during a slow sync another process can rotate the file just opened.
         if let Some(archive) = self.unsynced_archive.take() {
             _ = archive.sync_all();
@@ -759,9 +777,9 @@ impl SizeRotatingWriter {
         written
     }
 
-    fn check_rotation(&mut self) -> std::io::Result<()> {
+    fn check_rotation(&mut self) -> std::io::Result<Rotation> {
         if matches!(self.policy.kind, RotationKind::Never) {
-            return Ok(());
+            return Ok(Rotation::Settled);
         }
         match std::fs::metadata(&self.path) {
             Ok(meta) => {
@@ -770,10 +788,10 @@ impl SizeRotatingWriter {
                     let (file, ino) = Self::open_and_stat(&self.path)?;
                     self.file = file;
                     self.fd_inode = ino;
-                    return Ok(());
+                    return Ok(Rotation::Settled);
                 }
                 if meta.len() >= self.policy.max_size_bytes {
-                    self.try_rotate()?;
+                    return self.try_rotate();
                 }
             }
             Err(_) => {
@@ -782,10 +800,10 @@ impl SizeRotatingWriter {
                 self.fd_inode = ino;
             }
         }
-        Ok(())
+        Ok(Rotation::Settled)
     }
 
-    fn try_rotate(&mut self) -> std::io::Result<()> {
+    fn try_rotate(&mut self) -> std::io::Result<Rotation> {
         let lock_path = path_with_suffix(&self.path, ".lock");
         let lock_file = std::fs::OpenOptions::new()
             .create(true)
@@ -793,8 +811,15 @@ impl SizeRotatingWriter {
             .write(true)
             .truncate(false)
             .open(&lock_path)?;
-        // Wait for a writer that is rotating: writing on would grow the file it archives.
-        lock_file.lock_exclusive()?;
+        // A suspended process can hold this lock for good, so only the first line waits for it.
+        let wait = if self.held.is_empty() {
+            ROTATION_WAIT
+        } else {
+            std::time::Duration::ZERO
+        };
+        if !lock_within(&lock_file, wait)? {
+            return Ok(Rotation::Busy);
+        }
 
         // Re-stat under the lock: another process may have rotated since the caller's check.
         let still_full = std::fs::metadata(&self.path).is_ok_and(|meta| {
@@ -831,7 +856,19 @@ impl SizeRotatingWriter {
             self.unsynced_archive = Some(previous);
         }
         // Removing the lockfile would race another process about to lock it.
-        Ok(())
+        Ok(Rotation::Settled)
+    }
+}
+
+fn lock_within(file: &std::fs::File, wait: std::time::Duration) -> std::io::Result<bool> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => return Ok(true),
+            Err(error) if error.kind() != std::io::ErrorKind::WouldBlock => return Err(error),
+            Err(_) if std::time::Instant::now() >= deadline => return Ok(false),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+        }
     }
 }
 
@@ -868,10 +905,8 @@ impl Write for SizeRotatingWriter {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        if !self.line_buf.is_empty() {
-            let line = std::mem::take(&mut self.line_buf);
-            self.emit_line(&line)?;
-        }
+        let line = std::mem::take(&mut self.line_buf);
+        self.emit_line(&line)?;
         self.file.flush()
     }
 }
@@ -1253,9 +1288,9 @@ mod tests {
         assert!(!path_with_suffix(&path, ".2").exists(), "rotated twice");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
-    fn rotation_writer_adds_nothing_to_a_full_file_while_another_writer_rotates_it() {
+    fn rotation_writer_holds_lines_while_a_stuck_writer_keeps_the_rotation_lock() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("worker.log");
         let policy = RotationPolicy {
@@ -1268,29 +1303,12 @@ mod tests {
         let lock = std::fs::File::create(path_with_suffix(&path, ".lock")).unwrap();
         lock.lock_exclusive().unwrap();
 
-        let waiter = {
-            use std::os::unix::fs::MetadataExt;
-            format!(":{} ", lock.metadata().unwrap().ino())
-        };
+        writer.write_all(b"one\ntwo\n").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 64);
 
-        let writing = std::thread::spawn(move || writer.write_all(b"one\ntwo\n").unwrap());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !std::fs::read_to_string("/proc/locks")
-            .unwrap()
-            .lines()
-            .any(|entry| entry.contains("->") && entry.contains(&waiter))
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the writer never waited for the lock"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        let archive = path_with_suffix(&path, ".1");
-        std::fs::rename(&path, &archive).unwrap();
         drop(lock);
-        writing.join().unwrap();
-
+        writer.flush().unwrap();
+        let archive = path_with_suffix(&path, ".1");
         assert_eq!(std::fs::metadata(archive).unwrap().len(), 64);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\n");
     }
