@@ -60,7 +60,8 @@ impl OperationLog {
         match self {
             OperationLog::Inherit => eprintln!("{msg}"),
             OperationLog::File(file) => {
-                let _ = writeln!(&mut &*file, "{msg}");
+                // Losing a progress log does not change the installation result.
+                _ = writeln!(&mut &*file, "{msg}");
             }
         }
     }
@@ -904,6 +905,9 @@ pub struct UpdateConsent {
     pub ui: Vec<UiView>,
     pub build_steps: Vec<String>,
     pub agent_integrations: Vec<AgentIntegrationContribution>,
+    /// Tools whose declared sandbox launches receive the writable report directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_report_tools: Option<Vec<String>>,
     /// Where a sandboxed provider's reports are read, as the container sees it.
     pub sandbox_report_dir: String,
     pub runtime_change: Option<String>,
@@ -1006,6 +1010,9 @@ pub struct InstallConsent {
     pub ui: Vec<UiView>,
     pub build_steps: Vec<String>,
     pub agent_integrations: Vec<AgentIntegrationContribution>,
+    /// Tools whose declared sandbox launches receive the writable report directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_report_tools: Option<Vec<String>>,
     /// Where a sandboxed provider's reports are read, as the container sees it.
     pub sandbox_report_dir: String,
     pub fingerprint: String,
@@ -1377,6 +1384,7 @@ pub async fn install(input: &str, assume_yes: bool, dev: bool) -> Result<Install
         } else {
             confirm_capabilities(
                 &prepared.id,
+                prepared.fetched.manifest.api_version,
                 &prepared.capabilities,
                 &prepared.fetched.manifest.ui,
                 build,
@@ -1414,6 +1422,12 @@ pub async fn install(input: &str, assume_yes: bool, dev: bool) -> Result<Install
 pub async fn preview_install(input: &str, dev: bool) -> Result<InstallConsent> {
     let operation = begin_operation()?;
     let p = prepare_install(input, dev, Some(operation)).await?;
+    let sandbox_report_tools = super::agent_integration::sandbox_report_tools(
+        &p.id,
+        p.fetched.manifest.api_version,
+        &p.fetched.manifest.agent_integrations,
+        &p.capabilities,
+    );
     let consent = InstallConsent {
         id: p.id.clone(),
         version: p.fetched.manifest.version.clone(),
@@ -1428,6 +1442,7 @@ pub async fn preview_install(input: &str, dev: bool) -> Result<InstallConsent> {
             .map(|s| s.command.join(" "))
             .collect(),
         agent_integrations: disclosure_integrations(&p.id, &p.fetched.manifest.agent_integrations),
+        sandbox_report_tools: Some(sandbox_report_tools),
         sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.to_string(),
         fingerprint: p.fingerprint,
     };
@@ -1930,16 +1945,18 @@ fn apply_prepared(
     );
     drop(_grant_lock);
     if let Err(error) = replaced {
-        // Rolled back: the old build and what it published still stand.
-        if cleanup == Cleanup::Persisted {
-            let _ = std::fs::remove_file(cleanup_marker(id)?);
-        }
         // Page files listed while the rejected tree was in place must not outlive it. Without a confirmed
-        // rollback both trees may be on disk, so the registry keeps its view until recovery.
+        // rollback both trees may be on disk, so the registry and cleanup marker stay until recovery.
         if error
             .downcast_ref::<super::execution::RecoveryRequired>()
             .is_none()
         {
+            // The old build and what it published still stand after rollback.
+            if cleanup == Cleanup::Persisted {
+                if let Err(cleanup_error) = finish_suggestions_cleanup(id) {
+                    tracing::warn!(target: "plugin.install", plugin = %id, %cleanup_error, "rollback left suggestions cleanup pending");
+                }
+            }
             // Defaults would turn off other plugins, so an unreadable config keeps the live registry.
             if let Err(config_error) = super::reload_registry_if_config_reads() {
                 tracing::warn!(target: "plugin.install", plugin = %id, "registry kept after the rollback: {config_error:#}");
@@ -1991,6 +2008,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
             if mode == ConsentMode::AssumeYes
                 || confirm_capabilities(
                     id,
+                    prepared.fetched.manifest.api_version,
                     &prepared.capabilities,
                     &prepared.fetched.manifest.ui,
                     build_steps(&prepared.fetched.manifest),
@@ -2100,6 +2118,12 @@ fn consent_of(p: &Prepared, changelog: UpdateChangelog) -> UpdateConsent {
             .map(|s| s.command.join(" "))
             .collect(),
         agent_integrations: disclosure_integrations(&p.id, &p.fetched.manifest.agent_integrations),
+        sandbox_report_tools: Some(super::agent_integration::sandbox_report_tools(
+            &p.id,
+            p.fetched.manifest.api_version,
+            &p.fetched.manifest.agent_integrations,
+            &p.capabilities,
+        )),
         sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.to_string(),
         runtime_change: p.runtime_change.clone(),
         trust_downgrade: p.trust_downgrade,
@@ -2217,6 +2241,9 @@ pub struct ReapproveConsent {
     pub capabilities: Vec<String>,
     pub ui: Vec<UiView>,
     pub agent_integrations: Vec<AgentIntegrationContribution>,
+    /// Tools whose declared sandbox launches receive the writable report directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_report_tools: Option<Vec<String>>,
     pub fingerprint: String,
     /// The adapter input digests this approval grants.
     pub adapter_digests: BTreeMap<String, String>,
@@ -2282,6 +2309,12 @@ fn reapproval(id: &str) -> Result<(ReapproveConsent, CapabilityGrant)> {
         capabilities: grant.capabilities.clone(),
         ui: ui_views(&plugin.manifest.ui),
         agent_integrations: disclosure_integrations(id, &plugin.manifest.agent_integrations),
+        sandbox_report_tools: Some(super::agent_integration::sandbox_report_tools(
+            id,
+            plugin.manifest.api_version,
+            &plugin.manifest.agent_integrations,
+            &grant.capabilities,
+        )),
         fingerprint: format!("{policy}|{files}"),
         adapter_digests: grant.adapter_digests.clone(),
         changed_files,
@@ -2957,6 +2990,7 @@ fn install_needs_consent(
 
 fn confirm_capabilities(
     id: &str,
+    api_version: u32,
     capabilities: &[String],
     ui: &[UiContribution],
     build: &[BuildStep],
@@ -2993,8 +3027,18 @@ fn confirm_capabilities(
     }
     if !integrations.is_empty() {
         println!("Plugin {id} declares these agent behaviors (commands run as you, unsandboxed):");
+        let report_tools = super::agent_integration::sandbox_report_tools(
+            id,
+            api_version,
+            integrations,
+            capabilities,
+        );
         for integration in integrations {
-            for line in super::agent_integration::consent_lines(id, integration) {
+            for line in super::agent_integration::consent_lines_with_report_eligibility(
+                id,
+                integration,
+                Some(report_tools.contains(&integration.tool)),
+            ) {
                 println!("  {line}");
             }
         }
@@ -3868,10 +3912,11 @@ mod tests {
             UnixStream::connect(std::env::var_os("AOE_STAGING_CRASH_CONTROL").unwrap()).unwrap();
         control.write_all(b"R").unwrap();
         let mut release = [0];
-        let _ = control.read(&mut release);
+        // Either input or EOF releases the fixture if the parent did not crash it.
+        _ = control.read(&mut release).unwrap();
         if let Some(writer) = &mut writer {
-            let _ = writer.kill();
-            let _ = writer.wait();
+            _ = writer.kill();
+            _ = writer.wait().expect("reap test child");
         }
         if let Some(volume) = &mut volume {
             volume.close().unwrap();
@@ -4034,8 +4079,8 @@ mod tests {
                     break status;
                 }
                 if Instant::now() >= deadline {
-                    let _ = foreign.kill();
-                    let _ = foreign.wait();
+                    _ = foreign.kill();
+                    _ = foreign.wait();
                     panic!("foreign PID namespace recovery did not finish");
                 }
                 std::thread::yield_now();
@@ -4296,7 +4341,7 @@ mod tests {
         struct Mounted(PathBuf);
         impl Drop for Mounted {
             fn drop(&mut self) {
-                let _ = std::process::Command::new("umount").arg(&self.0).status();
+                _ = std::process::Command::new("umount").arg(&self.0).status();
             }
         }
 
@@ -4332,7 +4377,7 @@ mod tests {
         fn drop(&mut self) {
             use std::os::unix::fs::PermissionsExt;
             for path in &self.0 {
-                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+                _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
             }
         }
     }
@@ -5276,6 +5321,77 @@ mod tests {
         assert!(reject_incompatible_host(&manifest_with_aoe_version(None)).is_ok());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn consent_previews_report_the_writable_sandbox_tools() {
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _home = isolate_app_dir();
+        let source = tempfile::tempdir().unwrap();
+        let input = source.path().to_str().unwrap();
+        let id = "acme.report-preview";
+        let write_manifest = |version: &str, host_capture: &str, sandbox_capture: &str| {
+            let integration = |tool: &str, capture: &str| {
+                format!(
+                    r#"
+[[agent_integrations]]
+tool = "{tool}"
+command = "{tool}"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--resume"
+[agent_integrations.launch.capture]
+backend = "extension_sidecar"
+host = "pane_scoped"
+sandbox = "{capture}"
+"#
+                )
+            };
+            let manifest = format!(
+                r#"id = "{id}"
+name = "Report Preview"
+version = "{version}"
+api_version = 34
+{}{}{}"#,
+                integration("helper-host", host_capture),
+                integration("helper-sandbox", sandbox_capture),
+                integration("claude", "pane_scoped"),
+            );
+            std::fs::write(source.path().join("aoe-plugin.toml"), manifest).unwrap();
+        };
+        write_manifest("1.0.0", "unsupported", "pane_scoped");
+        let install = preview_install(input, false).await.unwrap();
+        assert_eq!(
+            install.sandbox_report_tools,
+            Some(vec!["helper-sandbox".into()])
+        );
+        apply_install(input, &install.fingerprint, false, OperationLog::Inherit)
+            .await
+            .unwrap();
+        assert_eq!(
+            reapprove_consent(id).unwrap().sandbox_report_tools,
+            Some(vec!["helper-sandbox".into()])
+        );
+
+        // Changing the declared capture contexts reverses which writable mount
+        // the next approval would grant.
+        write_manifest("2.0.0", "pane_scoped", "unsupported");
+        let UpdatePreview::ConsentRequired { consent, .. } =
+            preview_update(id, true).await.unwrap()
+        else {
+            panic!("changed capture declaration must require approval");
+        };
+        assert_eq!(
+            consent.sandbox_report_tools,
+            Some(vec!["helper-host".into()])
+        );
+        // Previewing the update must not change the installed declaration.
+        assert_eq!(
+            reapprove_consent(id).unwrap().sandbox_report_tools,
+            Some(vec!["helper-sandbox".into()])
+        );
+    }
+
     #[test]
     fn install_consent_required_for_caps_build_ui_or_agent_integrations() {
         assert!(!install_needs_consent(&[], &[], &[], &[]));
@@ -6080,7 +6196,7 @@ else:
         struct Cleanup(Option<crate::process::CapturedProcessTree>);
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                let _ = self.0.take().unwrap().settle(std::time::Duration::ZERO);
+                _ = self.0.take().unwrap().settle(std::time::Duration::ZERO);
             }
         }
         let _cleanup = Cleanup(Some(

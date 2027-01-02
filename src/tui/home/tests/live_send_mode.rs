@@ -1372,12 +1372,14 @@ fn a_superseded_send_keeps_its_text_as_a_draft() {
             By::TogglingTheView => env.view.view_mode = ViewMode::Terminal,
             By::TogglingTheTerminalMode => env.view.toggle_terminal_mode(&id),
             By::SwitchingTheProfile => {
-                let _ = env.view.switch_profile(Some("other".into()));
+                env.view
+                    .switch_profile(Some("other".into()))
+                    .expect("switch the active profile");
             }
             By::StartingAnotherPreparation => {
-                let _ = env
-                    .view
-                    .prepare_live_send_target(&id, LiveSendTarget::Agent, None);
+                env.view
+                    .prepare_live_send_target(&id, LiveSendTarget::Agent, None)
+                    .expect("prepare a replacement for the pending send");
             }
             By::OpeningTheSendDialogAgain
             | By::TypingInTheSendDialogAgain
@@ -1539,12 +1541,9 @@ fn a_send_draft_belongs_to_its_session_until_sent() {
                     .send_drafts
                     .insert((id.clone(), LiveSendTarget::Terminal), "term".into());
                 env.view.handle_paste("status?");
-                assert_eq!(
-                    (
-                        env.view.pending_send_session.as_deref(),
-                        &env.view.pending_send_target
-                    ),
-                    (Some(id.as_str()), &LiveSendTarget::Terminal),
+                assert!(
+                    matches!(&env.view.pending_message, Some(crate::tui::home::MessageIntent::Send(session)) if session == &id)
+                        && env.view.pending_send_target == LiveSendTarget::Terminal,
                     "{case}: the paste opens the selected session's dialog"
                 );
                 let sent = env.view.handle_key(key(KeyCode::Enter), None);

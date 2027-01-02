@@ -225,15 +225,17 @@ pub(super) async fn handle_control_connection(
 
     let attachment_id = shared.begin_attachment().await;
     #[cfg(any(test, debug_assertions))]
-    let _ = super::test_support::managed_runner::OBSERVE_CONTROL.try_with(|observer| {
-        use std::os::fd::AsFd;
-        let socket = read_half
-            .as_ref()
-            .as_fd()
-            .try_clone_to_owned()
-            .expect("private actual socket observation");
-        let _ = observer.send((attachment_id, socket));
-    });
+    {
+        _ = super::test_support::managed_runner::OBSERVE_CONTROL.try_with(|observer| {
+            use std::os::fd::AsFd;
+            let socket = read_half
+                .as_ref()
+                .as_fd()
+                .try_clone_to_owned()
+                .expect("private actual socket observation");
+            _ = observer.send((attachment_id, socket));
+        });
+    }
     let (writer_shutdown_tx, writer_shutdown_rx) = watch::channel(false);
     let mut writer = tokio::spawn(run_control_writer(
         write_half
@@ -474,16 +476,19 @@ pub(super) async fn handle_control_connection(
         }
     };
 
-    let _ = control_closed_tx.send(true);
+    // The receiver may already have stopped after a control failure.
+    _ = control_closed_tx.send(true);
     if !writer_finished {
-        let _ = writer_shutdown_tx.send(true);
+        _ = writer_shutdown_tx.send(true);
         log_writer_exit(writer.await, &session_id);
     }
     shared
         .disconnect_control(attachment_id, &agent_stdin, &session_id)
         .await;
     drop(handshake_tx);
-    let _ = handshake_worker.await;
+    if let Err(error) = handshake_worker.await {
+        warn!(target: "acp.runner", session = %session_id, %error, "control handshake worker failed");
+    }
     terminate_runner
 }
 pub(super) fn log_writer_exit(

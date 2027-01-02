@@ -899,6 +899,45 @@ impl Instance {
         })
     }
 
+    /// Explicit Same reasserts an already bound target, never an unqualified raw ID.
+    /// The launch repeats this validation after hooks, under its existing fences.
+    pub fn qualify_recovery_same(&mut self) -> Result<()> {
+        anyhow::ensure!(
+            self.pending_initial_turn.is_none(),
+            "Same recovery cannot launch with pending creation input"
+        );
+        anyhow::ensure!(
+            !matches!(
+                self.resume_intent,
+                ResumeIntent::Fork { .. } | ResumeIntent::Cleared
+            ),
+            "Same recovery cannot replace a Fresh or fork selection"
+        );
+        let (sid, binding, _) = self
+            .conversation_target()
+            .context("Same recovery has no selected conversation")?;
+        let mut binding = binding
+            .filter(|binding| binding.is_known() && binding.session_id == sid)
+            .context("Same recovery requires an execution-qualified conversation binding")?
+            .clone();
+        let sid = sid.to_owned();
+        binding.provenance = ConversationProvenance::Asserted;
+        self.resume_binding = Some(binding);
+        self.resume_intent = ResumeIntent::Use(sid);
+        self.force_fresh_next_launch = false;
+        self.preflight_resume_launch()?;
+        Ok(())
+    }
+
+    pub fn select_recovery_fresh(&mut self) {
+        self.resume_intent = ResumeIntent::Cleared;
+        self.resume_binding = None;
+        self.force_fresh_next_launch = false;
+        self.resume_probe_failed_sid = None;
+        self.pending_initial_turn = None;
+        self.queued_prompts.clear();
+    }
+
     pub(super) fn capture_resume_launch_target_in(&mut self, stores: CaptureStorage<'_>) {
         if !self.can_recover_launch_child() {
             return;
@@ -909,6 +948,10 @@ impl Instance {
                 self.settle_recovered_fork();
             }
         }
+    }
+
+    pub fn has_forced_fresh_launch(&self) -> bool {
+        self.force_fresh_next_launch
     }
 
     pub(super) fn apply_fresh_launch_intent(&mut self) -> bool {
@@ -1094,7 +1137,10 @@ impl Instance {
         .map(|(outcome, _)| outcome)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Reserved Terminal starts must pass through the hook result, admission check, and prior conversation slot"
+    )]
     pub fn finish_reserved_terminal_start(
         &mut self,
         storage: &dyn crate::session::SessionStore,
@@ -1137,7 +1183,10 @@ impl Instance {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Shared launch finalization needs the frozen reservation, hook result, and optional prior conversation slot"
+    )]
     fn finish_reserved_launch_inner(
         &mut self,
         storage: &dyn crate::session::SessionStore,
@@ -2786,7 +2835,7 @@ command = "prime-agent"
                 .unwrap();
 
             let tmux_name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
-            let _ = crate::tmux::tmux_command()
+            _ = crate::tmux::tmux_command()
                 .args(["kill-session", "-t", &tmux_name])
                 .output();
             let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(tmux_name);
@@ -3291,7 +3340,7 @@ command = "prime-agent"
         let result = instance.start_with_size_opts(None, true);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         // The shell creates the file before printf writes to it.
-        while std::fs::read(&births).unwrap_or_default().is_empty() {
+        while !std::fs::metadata(&births).is_ok_and(|metadata| metadata.len() > 0) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the real Native program did not start: {result:?}"
@@ -3493,7 +3542,7 @@ command = "prime-agent"
             .unwrap();
 
         let tmux_name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
-        let _ = crate::tmux::tmux_command()
+        _ = crate::tmux::tmux_command()
             .args(["kill-session", "-t", &tmux_name])
             .output();
 
@@ -3521,7 +3570,7 @@ command = "prime-agent"
             "the observer must enter the post-shell grace branch before death"
         );
 
-        let _ = crate::tmux::tmux_command()
+        _ = crate::tmux::tmux_command()
             .args(["kill-session", "-t", &tmux_name])
             .output();
 
