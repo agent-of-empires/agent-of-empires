@@ -5,13 +5,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { makeSession } from "../components/__tests__/fixtures";
 import { toastBus } from "../lib/toastBus";
+import { emptyAcpState } from "../lib/acpTypes";
 import type { SessionResponse } from "../lib/types";
+import { cacheSet, clearAcpCache, registerLiveAcpActions } from "./acpSession/stateCache";
 import { useRestartSession } from "./useRestartSession";
 
 const info = vi.fn();
 const error = vi.fn();
 
-const reply = (status: number, body = "") => new Response(body, { status });
+const reply = (status: number, body = "", code?: string) =>
+  new Response(body, { status, headers: code ? { "AoE-Error-Code": code } : undefined });
 
 beforeEach(() => {
   toastBus.handler = { info, error, push: vi.fn(), openLink: vi.fn(), action: vi.fn(), infoAction: vi.fn() };
@@ -65,6 +68,18 @@ describe("useRestartSession", () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
+  it("asks when only the open view shows the turn", async () => {
+    cacheSet("s1", { ...emptyAcpState(), turnActive: true });
+    const unregister = registerLiveAcpActions("s1", Symbol(), { cancelPrompt: vi.fn(), cancelSubagent: vi.fn() });
+    const { session, result, run } = setup({ status: "Idle" });
+    await run((hook) => hook.request("s1"));
+    expect(result.current.pending).toEqual(session);
+    await run((hook) => hook.cancel());
+    expect(fetch).not.toHaveBeenCalled();
+    unregister();
+    clearAcpCache("s1");
+  });
+
   it.each([
     ["moved to another view", { view: "terminal" }, ["/api/sessions/s1/restart"]],
     ["gone to sleep", { dormant: true }, []],
@@ -94,7 +109,6 @@ describe("useRestartSession", () => {
       "worker_not_stopped: internal details",
       "The previous agent has not finished stopping. Try again shortly.",
     ],
-    ["structured", "restart_in_progress: internal details", null],
     [
       "structured",
       "We could not confirm which conversation to open.",
@@ -110,7 +124,18 @@ describe("useRestartSession", () => {
     await run((hook) => hook.request("s1"));
 
     expect(fetch).toHaveBeenCalledTimes(1);
-    expect(error.mock.calls).toEqual(notice === null ? [] : [[notice]]);
+    expect(error.mock.calls).toEqual([[notice]]);
+  });
+
+  it("takes only the typed conflict for a restart already running", async () => {
+    const { run } = setup({});
+    vi.mocked(fetch).mockResolvedValueOnce(reply(409, "Other words.", "restart_in_progress"));
+    await run((hook) => hook.request("s1"));
+    expect(error).not.toHaveBeenCalled();
+
+    vi.mocked(fetch).mockResolvedValueOnce(reply(409, "restart_in_progress: misleading", "spawn_cancelled"));
+    await run((hook) => hook.request("s1"));
+    expect(error).toHaveBeenCalledTimes(1);
   });
 
   it("ignores a second press while a restart runs", async () => {

@@ -97,6 +97,8 @@ test.describe("phone header menu", () => {
       return r.fulfill({ status: 409, json: { error: "lifecycle_busy", message: "The session is busy." } });
     });
     await openStructuredSession(page, mock);
+    const status = page.getByTestId("session-title-status");
+    const before = (await status.textContent())!;
 
     await page.getByTestId("session-title-pill").click();
     await expect(page.getByTestId("sidebar-context-menu-start")).toBeVisible();
@@ -108,7 +110,7 @@ test.describe("phone header menu", () => {
     await menu.getByRole("menuitem", { name: "Start" }).click();
     await expect.poll(() => starts).toEqual(["POST"]);
     await expect(page.getByTestId("error-line")).toContainText("The session is busy.");
-    await expect(page.getByTestId("session-title-status")).not.toContainText("Error");
+    await expect(status).toHaveText(before);
   });
 });
 

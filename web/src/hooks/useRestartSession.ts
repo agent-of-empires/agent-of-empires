@@ -3,6 +3,7 @@ import { sessionActionEligible } from "../components/sidebar/sessionActionTarget
 import { restartSession } from "../lib/api";
 import { reportError, reportInfo } from "../lib/toastBus";
 import type { SessionResponse } from "../lib/types";
+import { liveTurnActive } from "./acpSession/stateCache";
 import { useLatestReader } from "./useLatestRef";
 import { restartAgentWorker, unconfirmedRestart } from "./useRespawnSession";
 
@@ -33,7 +34,8 @@ export function useRestartSession(sessions: SessionResponse[]): {
     (id: string) => {
       const session = readSessions().find((s) => s.id === id);
       if (!session || inFlight.current.has(id)) return;
-      if (session.status === "Running" || session.status === "Waiting") setPendingId(id);
+      // The open view can show a turn before the session list does.
+      if (session.status === "Running" || session.status === "Waiting" || liveTurnActive(id)) setPendingId(id);
       else void send(session);
     },
     [readSessions, send],
