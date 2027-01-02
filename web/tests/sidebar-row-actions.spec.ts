@@ -60,7 +60,9 @@ test("a row's ⋯ shows on hover and on the open row, opens its menu, and keeps 
 test("a Restart question closes alone: a held Enter reopens nothing, and it replaces an open confirmation", async ({
   page,
 }) => {
-  await mockSessionsList(page, () => [{ ...SESSIONS[0]!, status: "Running", cleanup_defaults: {} }]);
+  await mockSessionsList(page, () => [
+    { ...SESSIONS[0]!, status: "Running", is_sandboxed: true, cleanup_defaults: {} },
+  ]);
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.goto("/session/plan");
   const dots = page.getByRole("button", { name: "Actions for Plan" });
@@ -80,8 +82,10 @@ test("a Restart question closes alone: a held Enter reopens nothing, and it repl
   for (const [item, heading] of [
     ["stop", "Stop Session"],
     ["delete", /trash|delete/i],
+    ["recreate-container", /recreate/i],
   ] as const) {
     await dots.click();
+    if (item === "recreate-container") await page.getByRole("button", { name: "More", exact: true }).click();
     await page.getByTestId(`sidebar-context-menu-${item}`).click();
     const replaced = page.getByRole("dialog", { name: heading });
     await expect(replaced).toBeVisible();

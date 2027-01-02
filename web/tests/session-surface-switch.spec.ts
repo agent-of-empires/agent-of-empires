@@ -106,6 +106,25 @@ test.describe("phone header menu", () => {
     await expect.poll(() => restarts).toEqual(["POST"]);
   });
 
+  test("a held Enter on an idle Restart sends it once and reopens no menu", async ({ page }) => {
+    const mock = await mockAcpSession(page, { title: "idle", sessionFields: { status: "Idle" } });
+    const restarts: string[] = [];
+    await page.route(`**/api/sessions/${mock.sessionId}/acp/restart`, (r) => {
+      restarts.push(r.request().method());
+      return r.fulfill({ json: {} });
+    });
+    await openStructuredSession(page, mock);
+    const more = page.locator("header").getByRole("button", { name: "More options" });
+    await more.click();
+    await page.getByRole("menuitem", { name: "Restart" }).focus();
+    await page.keyboard.down("Enter");
+    await expect(more).toBeFocused();
+    await page.keyboard.down("Enter");
+    await page.keyboard.up("Enter");
+    await expect(page.getByRole("menu")).toHaveCount(0);
+    await expect.poll(() => restarts).toEqual(["POST"]);
+  });
+
   test("a dormant Session gets Start, in the title menu too", async ({ page }) => {
     const mock = await mockAcpSession(page, { title: "asleep", sessionFields: { status: "Idle", dormant: true } });
     const starts: string[] = [];

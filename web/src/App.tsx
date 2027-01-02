@@ -56,6 +56,7 @@ import { useConnectionRetry } from "./hooks/useConnectionRetry";
 import { useLiveUpdatesStatus } from "./hooks/useLiveUpdatesStatus";
 import { useDashboardPresence } from "./hooks/useDashboardPresence";
 import { useLatestReader, useLatestRef } from "./hooks/useLatestRef";
+import { keepHeldKey } from "./lib/heldKey";
 import { useRestartSession } from "./hooks/useRestartSession";
 import { useWizardReopen } from "./hooks/app/useWizardReopen";
 import { useAuthGate } from "./hooks/app/useAuthGate";
@@ -1881,17 +1882,20 @@ function AppContent({
     confirm: confirmRestart,
     cancel: cancelRestart,
   } = useRestartSession(sessions);
-  // The palette opens over other confirmations, and two open at once would share Escape and Enter.
-  const replaceDialogWithRestart = useCallback(
+  const restartAlone = useCallback(
     (id: string) => {
-      cancelStop();
-      setDeletingSessions([]);
-      setSwitchViewTarget(null);
+      keepHeldKey("Enter");
+      // The palette opens over other dialogs, and two questions open at once would share Escape and Enter.
+      if (!closeModals('[role="menu"], [data-owns-escape="open"]')) {
+        toastBus.handler?.info("The open dialog is still working. Restart once it finishes.");
+        return;
+      }
+      supersedeSwitchView();
       requestRestart(id);
     },
-    [cancelStop, requestRestart],
+    [supersedeSwitchView, requestRestart],
   );
-  const handleRestartSession = canRestartAgent ? replaceDialogWithRestart : undefined;
+  const handleRestartSession = canRestartAgent ? restartAlone : undefined;
 
   const handleConfirmSwitchView = useCallback(async () => {
     if (!switchViewTarget) return;
