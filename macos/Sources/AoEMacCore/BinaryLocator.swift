@@ -18,7 +18,7 @@ public enum BinaryLocator {
         var candidates: [String] = []
         if let bundleURL {
             candidates.append(
-                bundleURL.appendingPathComponent("Contents/Resources/bin/aoe").path
+                bundleURL.appendingPathComponent("Contents/MacOS/aoe").path
             )
             candidates.append(
                 bundleURL.appendingPathComponent("Contents/Resources/aoe").path

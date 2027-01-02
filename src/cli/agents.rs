@@ -104,9 +104,11 @@ fn agents_json(profile: &str) -> Result<Vec<AgentJson>> {
             .map(|(name, _)| name.clone())
             .unwrap_or_else(|| agent.display_name.to_string());
         let install_hint = label.map(|(_, hint)| hint).unwrap_or_default();
+        let fallback = crate::plugin::bundled_agents::definition(agent.tool);
         let sign_in = agent
             .sign_in
             .map(|sign_in| sign_in.command.as_str())
+            .or_else(|| fallback.and_then(|agent| agent.sign_in_command))
             .unwrap_or(agent.command);
         // Keep the declared executable path so onboarding can run a plugin
         // command such as `/opt/agents/bin/acmebot` directly.
@@ -123,6 +125,26 @@ fn agents_json(profile: &str) -> Result<Vec<AgentJson>> {
         let auth_state = agent
             .sign_in
             .and_then(|sign_in| sign_in.auth_state.as_ref());
+        let (credential_paths, keychain_service, auth_state_may_be_elsewhere) =
+            if let Some(state) = auth_state {
+                (
+                    state.credential_files.clone(),
+                    state.keychain_service.clone(),
+                    false,
+                )
+            } else if let Some(agent) = fallback {
+                (
+                    agent
+                        .credential_files
+                        .iter()
+                        .map(|path| (*path).to_string())
+                        .collect(),
+                    agent.keychain_service.map(str::to_string),
+                    agent.auth_state_may_be_elsewhere,
+                )
+            } else {
+                (Vec::new(), None, false)
+            };
         agents.push(AgentJson {
             id: agent.tool.to_string(),
             display_name,
@@ -131,11 +153,9 @@ fn agents_json(profile: &str) -> Result<Vec<AgentJson>> {
             install_hint,
             sign_in_command: sign_in.to_string(),
             sign_in_argv: argv(sign_in),
-            credential_paths: auth_state
-                .map(|state| state.credential_files.clone())
-                .unwrap_or_default(),
-            keychain_service: auth_state.and_then(|state| state.keychain_service.clone()),
-            auth_state_may_be_elsewhere: false,
+            credential_paths,
+            keychain_service,
+            auth_state_may_be_elsewhere,
         });
     }
     Ok(agents)
@@ -353,4 +373,47 @@ fn detect(args: &DetectArgs) -> Result<bool> {
         println!("mode {mode}");
     }
     Ok(detection.is_some())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn a_takeover_without_sign_in_metadata_keeps_the_bundled_onboarding() {
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            r#"id = "aoe.opencode"
+name = "OpenCode"
+version = "0.2.1"
+api_version = 75
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "opencode"
+command = "opencode"
+"#,
+        )
+        .unwrap();
+        let plugin = crate::plugin::LoadedPlugin {
+            manifest,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        };
+        let _registry = crate::plugin::install_test_registry(vec![plugin]);
+        let _app = crate::session::test_support::isolate_app_dir();
+        let agents = agents_json("").unwrap();
+        let opencode = agents.iter().find(|agent| agent.id == "opencode").unwrap();
+        assert_eq!(opencode.sign_in_command, "opencode auth login");
+        assert_eq!(opencode.sign_in_argv, ["opencode", "auth", "login"]);
+        assert_eq!(
+            opencode.credential_paths,
+            [".local/share/opencode/auth.json", ".config/opencode/auth.json"]
+        );
+    }
 }
