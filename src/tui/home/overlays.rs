@@ -29,19 +29,22 @@ impl HomeView {
         changed
     }
 
-    /// Leave Settings for the dismissed suggestions, if it shows the same Profile.
+    /// Leave Settings for a fresh list from the Daemon and Profile it showed.
     pub(super) fn show_dismissed_from_settings(&mut self) {
         let profile = self.active_profile.as_deref();
-        if !self
+        let Some(origin) = self
             .settings_view
             .as_mut()
-            .is_some_and(|view| view.may_show_dismissed(profile))
-        {
+            .and_then(|view| view.dismissed_origin(profile))
+        else {
             return;
-        }
+        };
         self.settings_view = None;
         self.drop_telemetry_ask_if_answered();
         self.refresh_from_config(crate::tui::home::ConfigRefreshOrigin::Interactive);
+        self.suggestions_feed.open_from_settings(origin);
+        self.suggestions_view = None;
+        self.rebuild_flat_items_keeping_cursor();
         self.focus_suggestions();
         if let Some(view) = &mut self.suggestions_view {
             view.show_dismissed(&self.suggestions_feed);

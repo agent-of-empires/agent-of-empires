@@ -12,11 +12,11 @@ use ratatui::{
 use serde_json::{json, Value};
 
 use crate::daemon::suggestions::{Provider, Snapshot};
-use crate::daemon::{ApiErrorCode, DaemonClientError};
+use crate::daemon::{ApiErrorCode, DaemonClientError, DaemonEndpoint};
 use crate::plugin::suggestions::{AGENT_PROVIDER_ID, REFRESH_MINUTES as INTERVALS};
 use crate::tui::components::text::{rendered_width, wrapped_line_count_with};
 use crate::tui::styles::Theme;
-use crate::tui::suggestions::{ago_label, plain_line};
+use crate::tui::suggestions::{ago_label, plain_line, SettingsSuggestionOrigin};
 use crate::tui::worker::Worker;
 
 const RELOAD_EVERY: Duration = Duration::from_secs(2);
@@ -49,6 +49,7 @@ struct Response {
     profile: String,
     outcome: WriteOutcome,
     result: Option<Result<Snapshot, String>>,
+    endpoint: Option<DaemonEndpoint>,
     notice: Option<String>,
 }
 
@@ -63,6 +64,7 @@ impl Response {
             profile: request.profile.clone(),
             outcome: WriteOutcome::NotSaved,
             result,
+            endpoint: None,
             notice,
         }
     }
@@ -99,6 +101,7 @@ async fn execute_at(
         profile: request.profile.clone(),
         outcome: WriteOutcome::NotSaved,
         result: None,
+        endpoint: None,
         notice: None,
     };
     if let Some(change) = &request.change {
@@ -206,7 +209,7 @@ async fn execute(request: &Request) -> Response {
         Err(error) => return unreachable(&error),
     };
     let base_url = located.base_url.clone();
-    let auth = match crate::acp::client::HttpClient::new(located) {
+    let auth = match crate::acp::client::HttpClient::new(located.clone()) {
         Ok(auth) => auth,
         Err(error) => return unreachable(&error),
     };
@@ -214,7 +217,7 @@ async fn execute(request: &Request) -> Response {
         Ok(client) => client,
         Err(error) => return unreachable(&error),
     };
-    execute_at(
+    let mut response = execute_at(
         request,
         &base_url,
         async {
@@ -236,7 +239,11 @@ async fn execute(request: &Request) -> Response {
                 .map_err(read_failed)
         },
     )
-    .await
+    .await;
+    if matches!(&response.result, Some(Ok(_))) {
+        response.endpoint = Some(located);
+    }
+    response
 }
 
 #[cfg(not(test))]
@@ -277,6 +284,7 @@ pub(super) struct SuggestionsSettings {
     queued: Option<Request>,
     mutated: bool,
     data: Option<Snapshot>,
+    endpoint: Option<DaemonEndpoint>,
     error: Option<String>,
     notice: Option<String>,
     success: Option<(String, Instant)>,
@@ -306,6 +314,7 @@ impl SuggestionsSettings {
             queued: None,
             mutated: false,
             data: None,
+            endpoint: None,
             error: None,
             notice: None,
             success: None,
@@ -325,6 +334,7 @@ impl SuggestionsSettings {
         if self.profile != profile {
             self.profile = profile.into();
             self.data = None;
+            self.endpoint = None;
             self.error = None;
             self.notice = None;
             self.success = None;
@@ -364,6 +374,7 @@ impl SuggestionsSettings {
                     match response.result {
                         Some(Ok(snapshot)) => {
                             self.data = Some(snapshot);
+                            self.endpoint = response.endpoint;
                             if self.stale {
                                 self.stale = false;
                                 self.refusal = None;
@@ -765,6 +776,15 @@ impl SuggestionsSettings {
         std::mem::take(&mut self.dismissed)
     }
 
+    pub(super) fn dismissed_origin(&self) -> Option<SettingsSuggestionOrigin> {
+        let data = self.data.as_ref()?;
+        let endpoint = self.endpoint.as_ref()?;
+        (!self.stale
+            && self.error.is_none()
+            && data.profile.as_deref() == Some(self.profile.as_str()))
+        .then(|| SettingsSuggestionOrigin::new(endpoint.clone(), self.profile.clone()))
+    }
+
     /// Each row as `(key, title, description)`, for the Settings search to score.
     pub(super) fn search_rows(&self) -> impl Iterator<Item = (String, String, String)> + '_ {
         self.items().into_iter().flat_map(|item| {
@@ -1146,6 +1166,73 @@ mod tests {
         assert_eq!(fixture.logins(), 1);
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn dismissed_read_uses_the_settings_session_and_rejects_another_profile() {
+        use crate::acp::client::passphrase_session::test_daemon::{TestDaemon, PASSPHRASE};
+        use crate::session::test_support::EnvGuard;
+        use axum::{extract::Query, http::StatusCode, routing::get, Json};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let other = TestDaemon::start(PASSPHRASE).await;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let routes = axum::Router::new().route("/api/suggestions", get({
+            let reads = reads.clone();
+            move |Query(query): Query<SettingsRead>| async move {
+                if query.expected_profile != "work" {
+                    return Err(StatusCode::CONFLICT);
+                }
+                let profile = match reads.fetch_add(1, Ordering::SeqCst) {
+                    0 | 1 => json!("work"),
+                    2 => json!("other"),
+                    _ => Value::Null,
+                };
+                Ok(Json(json!({"profile": profile, "providers": [], "items": [{
+                    "provider_id": "fixture", "id": "work-only", "title": "Work only",
+                    "reason": "Fixture item", "source_url": "", "source_ref": "", "preview": "",
+                    "draft": {"prompt": "Fixture"}, "dismissed": true
+                }]})))
+            }
+        }));
+        let selected = TestDaemon::start_with_authenticated_routes(PASSPHRASE, routes).await;
+        let request = Request {
+            profile: "work".into(),
+            daemon: None,
+            change: None,
+        };
+        let response = {
+            let _env = EnvGuard::set(&[
+                ("AOE_DAEMON_URL", selected.endpoint.base_url.as_str()),
+                ("AOE_DAEMON_TOKEN", ""),
+            ]);
+            execute(&request).await
+        };
+        let mut pane = SuggestionsSettings::new("work");
+        pane.worker = Worker::seeded_for_test("settings-origin", response);
+        assert!(pane.tick());
+        let origin = pane.dismissed_origin().unwrap();
+
+        let _env = EnvGuard::set(&[
+            ("AOE_DAEMON_URL", other.endpoint.base_url.as_str()),
+            ("AOE_DAEMON_TOKEN", ""),
+        ]);
+        let snapshot = origin.load().await.unwrap();
+        assert_eq!(snapshot.profile.as_deref(), Some("work"));
+        assert_eq!(snapshot.items[0].id, "work-only");
+        assert!(snapshot.items[0].dismissed);
+        assert!(
+            origin.load().await.is_err(),
+            "another Profile must not render"
+        );
+        assert!(
+            origin.load().await.is_err(),
+            "a missing Profile must not render"
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 4);
+        assert_eq!((selected.logins(), other.logins()), (1, 0));
+    }
+
     /// A loaded pane whose Daemon records each request and refuses it.
     fn pane() -> (SuggestionsSettings, Sent) {
         let mut snapshot: Snapshot = serde_json::from_value(json!({
@@ -1199,6 +1286,7 @@ mod tests {
             profile: pane.profile.clone(),
             outcome: WriteOutcome::NotSaved,
             result: Some(result),
+            endpoint: None,
             notice: None,
         }
     }
@@ -1336,6 +1424,7 @@ mod tests {
                     profile: pane.profile.clone(),
                     outcome: WriteOutcome::NotSaved,
                     result: None,
+                    endpoint: None,
                     notice: Some("Refused".into()),
                 })
                 .unwrap();
@@ -1409,6 +1498,7 @@ mod tests {
                         WriteOutcome::NotSaved
                     },
                     result: Some(Ok(snapshot)),
+                    endpoint: None,
                     notice: notice.map(str::to_owned),
                 })
                 .unwrap();
@@ -1449,6 +1539,7 @@ mod tests {
                 profile: pane.profile.clone(),
                 outcome: WriteOutcome::Saved,
                 result: Some(Ok(snapshot)),
+                endpoint: None,
                 notice: None,
             })
             .unwrap();
@@ -1463,6 +1554,7 @@ mod tests {
                 profile: pane.profile.clone(),
                 outcome: WriteOutcome::Saved,
                 result: Some(Ok(snapshot)),
+                endpoint: None,
                 notice: None,
             })
             .unwrap();
@@ -1562,6 +1654,7 @@ mod tests {
                 profile,
                 outcome: WriteOutcome::NotSaved,
                 result: None,
+                endpoint: None,
                 notice: Some("Refused".into()),
             })
             .unwrap();
@@ -1588,6 +1681,7 @@ mod tests {
                 profile: view.profile.clone(),
                 outcome: WriteOutcome::NotSaved,
                 result: None,
+                endpoint: None,
                 notice: Some("Refused".into()),
             })
             .unwrap();
@@ -2011,6 +2105,7 @@ mod tests {
                 profile: view.profile.clone(),
                 outcome: WriteOutcome::Saved,
                 result: Some(Ok(snapshot)),
+                endpoint: None,
                 notice: Some(message.into()),
             })
             .unwrap();

@@ -1269,16 +1269,23 @@ impl SettingsView {
         SettingsAction::ShowDismissed
     }
 
-    /// The dismissed list shows the Profile Home does.
-    pub(in crate::tui) fn may_show_dismissed(&mut self, home_profile: Option<&str>) -> bool {
+    pub(in crate::tui) fn dismissed_origin(
+        &mut self,
+        home_profile: Option<&str>,
+    ) -> Option<super::suggestions::SettingsSuggestionOrigin> {
         if home_profile.is_some_and(|shown| shown != self.profile) {
             self.error_message = Some(format!(
                 "The session list shows another Profile. Switch it to {} to see these.",
                 self.profile
             ));
-            return false;
+            return None;
         }
-        true
+        let origin = self.suggestions.dismissed_origin();
+        if origin.is_none() {
+            self.error_message =
+                Some("Reload Suggestions with r before opening the dismissed list.".into());
+        }
+        origin
     }
 
     /// Open the settings search: the permanent bar becomes the query
