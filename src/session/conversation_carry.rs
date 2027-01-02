@@ -41,7 +41,7 @@ use crate::session::{
 
 /// Claude refuses to open a transcript it cannot fit in memory long before
 /// this, so the cap only exists to keep [`AnchoredDir::open_regular`] bounded.
-const TRANSCRIPT_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
+pub const TRANSCRIPT_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 const NOT_SWITCHED: &str = "Could not copy your conversation to the new account, so the account \
      was not switched. Restart the session to keep using the current account, or try switching \
@@ -1561,12 +1561,10 @@ pub fn fork_conversation_gap(source: &Instance, store: &Path) -> Option<ForkCopy
     if newest.len > TRANSCRIPT_MAX_BYTES as u64 {
         return Some(ForkCopyRefusal::TooBig);
     }
-    let refusal = complete_lines(newest.file, newest.len).err()?;
-    matches!(
-        refusal.downcast_ref(),
-        Some(ForkCopyRefusal::NoCompleteLine)
-    )
-    .then_some(ForkCopyRefusal::NoCompleteLine)
+    complete_lines(newest.file, newest.len)
+        .err()?
+        .downcast()
+        .ok()
 }
 
 /// Put the newest file the agent keeps for `session_id` in `source_store` at the same path in

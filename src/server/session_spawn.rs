@@ -202,8 +202,8 @@ fn as_fork_of(instance: &Instance, parent: &Instance, own_workspace: bool) -> In
 }
 
 /// Gives the stored `row` what `fork` inherits from its source, keeping the MCP toggles in
-/// `toggles_set` and the diff bases changed since `planned`. A diff base it replaces moves the row's own generation on, and so
-/// does a new target for a diff base update that names no repo.
+/// `toggles_set` and the diff bases changed since `planned`. A diff base it replaces moves the
+/// row's own generation on, and so does a new target for a diff base update that names no repo.
 fn move_to_source(
     row: &mut Instance,
     planned: &Instance,
@@ -1715,15 +1715,7 @@ mod tests {
             side.workspace_info = workspace_info;
             side
         };
-        let planned = side(
-            &[
-                ("set", true),
-                ("cleared", false),
-                ("old", false),
-                ("restored", false),
-            ],
-            workspace("old", "old"),
-        );
+        let planned = side(&[], workspace("old", "old"));
         let mut fork = side(
             &[
                 ("set", true),

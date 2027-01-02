@@ -6442,11 +6442,16 @@ async fn a_sandboxed_fork_copies_a_session_that_still_has_the_conversation() {
         .map(|store| store.join(format!("projects/p/{FORK_PARENT_ACP_ID}.jsonl")));
     const CUT: &str = "{\"cut";
     const HUGE: &str = "over the copy limit";
+    const LOCKED: &str = "not readable here";
     let write = |file: &std::path::Path, body: &str| {
         std::fs::write(file, body).unwrap();
         if body == HUGE {
             let file = std::fs::File::options().write(true).open(file).unwrap();
-            file.set_len((2 << 30) + 1).unwrap();
+            let limit = crate::session::conversation_carry::TRANSCRIPT_MAX_BYTES;
+            file.set_len(limit as u64 + 1).unwrap();
+        } else if body == LOCKED {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o000);
+            std::fs::set_permissions(file, mode).unwrap();
         }
     };
     for (own, full, want) in [
@@ -6458,45 +6463,29 @@ async fn a_sandboxed_fork_copies_a_session_that_still_has_the_conversation() {
         (None, "{}\n", "full"),
         (None, CUT, "full"),
         (None, HUGE, "full"),
+        (Some(LOCKED), "{}\n", "own"),
     ] {
         match own {
             Some(body) => write(&own_file, body),
             None => _ = std::fs::remove_file(&own_file),
         }
         write(&full_file, full);
+        if own == Some(LOCKED) && std::fs::File::open(&own_file).is_ok() {
+            continue; // root reads it anyway
+        }
         let state = state_in_work(rows.to_vec()).await;
         let fork = fork_into_profile(&state, project.path(), "test", StatusCode::CREATED).await;
         let fork = fork.unwrap();
-        let store = if want == "own" {
-            &own_store
-        } else {
-            &full_store
+        let (toggle, _) = fork.mcp_toggles.first_key_value().unwrap();
+        let store = match want {
+            "own" => &own_store,
+            _ => &full_store,
         };
-        assert!(fork.mcp_toggles.contains_key(want), "{own:?}, {full:?}");
-        assert_eq!(
-            fork.fork_source_store.as_ref(),
-            Some(store),
-            "{own:?}, {full:?}"
-        );
+        let got = (toggle.as_str(), fork.fork_source_store.as_ref());
+        assert_eq!(got, (want, Some(store)), "{own:?}, {full:?}");
         // The fork records the conversation too, so the next one could copy it.
-        state
-            .instances
-            .write()
-            .await
-            .retain(|row| row.id != fork.id);
-    }
-
-    // Not known to be empty, so still the first pick.
-    std::fs::write(&own_file, CUT).unwrap();
-    std::fs::set_permissions(
-        &own_file,
-        std::os::unix::fs::PermissionsExt::from_mode(0o000),
-    )
-    .unwrap();
-    if std::fs::File::open(&own_file).is_err() {
-        let state = state_in_work(rows.to_vec()).await;
-        let fork = fork_into_profile(&state, project.path(), "test", StatusCode::CREATED).await;
-        assert!(fork.unwrap().mcp_toggles.contains_key("own"));
+        let mut instances = state.instances.write().await;
+        instances.retain(|row| row.id != fork.id);
     }
 }
 
