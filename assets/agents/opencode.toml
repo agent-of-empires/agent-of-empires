@@ -48,3 +48,10 @@ deny = [
     { kind = "named", value = "Right" },
     { kind = "named", value = "Enter" },
 ]
+
+[agent_integrations.profile.sign_in]
+command = "opencode auth login"
+api_key_env = "OPENCODE_API_KEY"
+
+[agent_integrations.profile.sign_in.auth_state]
+credential_files = [".local/share/opencode/auth.json", ".config/opencode/auth.json"]

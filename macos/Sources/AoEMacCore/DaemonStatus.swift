@@ -46,8 +46,29 @@ public struct DaemonStatus: Equatable, Sendable {
     /// The address a phone or another device should use: the published tailnet
     /// or tunnel address first, else the first advertised address.
     public var primaryURL: String? {
-        urls.first(where: { $0.label == "tailscale" || $0.label == "tailnet" })?.url
-            ?? urls.first?.url
+        publishedURL ?? urls.first?.url
+    }
+
+    /// The published tailnet or tunnel endpoint when one is advertised.
+    private var publishedURL: String? {
+        urls.first(where: {
+            let label = ($0.label ?? "").lowercased()
+            return label == "tailscale" || label == "tailnet" || label == "tunnel"
+                || label == "cloudflare"
+        })?.url
+    }
+
+    /// The address a phone can reach: the published tailnet or tunnel address
+    /// first, else the first non-loopback address.
+    public var phoneURL: String? {
+        if let published = publishedURL, !Self.isLoopback(published) { return published }
+        let reachable = urls.filter { !Self.isLoopback($0.url) }
+        return reachable.first?.url
+    }
+
+    private static func isLoopback(_ url: String) -> Bool {
+        guard let host = URL(string: url)?.host?.lowercased() else { return false }
+        return host == "localhost" || host == "127.0.0.1" || host == "::1"
     }
 }
 

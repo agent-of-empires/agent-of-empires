@@ -352,8 +352,9 @@ async fn run(
         run_startup_migrations(command_name, is_daemon_child, None).await?;
     }
 
-    // Skipped for the detached daemon child so a background `aoe serve` counts once.
-    if !is_daemon_child {
+    // Skipped for the detached daemon child so a background `aoe serve` counts once,
+    // and for the Mac app's internal agent catalog request.
+    if !is_daemon_child && cli::definition::records_cli_usage(cli.command.as_ref()) {
         if let Some(name) = command_name {
             agent_of_empires::telemetry::track_cli_command(name).await;
         }
@@ -371,11 +372,11 @@ async fn run(
                 TmuxCommands::Status(args) => cli::tmux::run_status(args),
             });
         }
-        Some(Commands::Agents { command }) => {
-            return exit_zero(match command {
-                None => cli::agents::run(cli.profile.as_deref().unwrap_or_default()),
-                Some(cli::agents::AgentsCommand::Detect(args)) => cli::agents::run_detect(args),
-            })
+        Some(Commands::Agents(args)) => {
+            return exit_zero(cli::agents::run(
+                args,
+                cli.profile.as_deref().unwrap_or_default(),
+            ))
         }
         Some(Commands::Logs(args)) => return exit_zero(cli::logs::run(args).await),
         Some(Commands::LogLevel(args)) => return exit_zero(cli::log_level::run(args).await),
