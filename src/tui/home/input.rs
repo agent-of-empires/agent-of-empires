@@ -1656,8 +1656,8 @@ impl HomeView {
                 match self.session_feed.resolve_namespace_indeterminate() {
                     Ok(()) => {
                         self.namespace_unknown_message = None;
-                        self.promote_next_indeterminate();
-                        self.offer_retained_reveal();
+                        // Only the draw pass may offer unseen outcomes or a retained reveal.
+                        self.retained_reveal_dialog_pending = self.retained_reveal.is_some();
                     }
                     Err(error) => {
                         self.info_dialog = Some(InfoDialog::new(
@@ -1686,8 +1686,12 @@ impl HomeView {
                     {
                         self.pending_indeterminate_queue.remove(at);
                     }
+                    if self.refused_send_belongs_to(&id) {
+                        self.reopen_refused_send();
+                    }
                 }
-                self.promote_next_indeterminate();
+                // Already presented outcomes remain quarantined until explicitly reopened.
+                // The next draw may offer another, as yet unseen, outcome.
                 None
             }
             "adopt_legacy_tool" => {
@@ -2091,7 +2095,7 @@ impl HomeView {
                     }
                     DialogResult::Cancel => {
                         self.confirm_dialog = None;
-                        self.pending_indeterminate_resolution = None;
+                        self.cancel_indeterminate_resolution(action == "resolve_indeterminate");
                         self.pending_stop_session = None;
                         self.pending_stop_auxiliary = None;
                         self.pending_legacy_tool_preparation = None;
@@ -3153,8 +3157,9 @@ impl HomeView {
                     return None;
                 }
                 DialogResult::Cancel => {
+                    let resolving = dialog.action() == "resolve_indeterminate";
                     self.confirm_dialog = None;
-                    self.pending_indeterminate_resolution = None;
+                    self.cancel_indeterminate_resolution(resolving);
                     self.pending_stop_session = None;
                     self.pending_stop_auxiliary = None;
                     self.pending_legacy_tool_preparation = None;
@@ -4041,7 +4046,7 @@ impl HomeView {
                 {
                     self.flash_status("No unknown runtime changes to resolve");
                 } else {
-                    self.promote_next_indeterminate();
+                    self.queue_next_indeterminate();
                 }
             }
             ActionId::Help => {
