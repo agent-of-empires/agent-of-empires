@@ -73,6 +73,7 @@ def main():
         ("forced_batch_", EXPECTED_TESTS),
         ("event::read::tests::", 17),
         ("event::stream::tests::", 2),
+        ("event::timeout::tests::", 6),
         ("terminal_query_poll_error_", 2 + int(sys.platform.startswith("linux"))),
     ]
     if sys.platform.startswith("linux"):
@@ -86,6 +87,13 @@ def main():
         )
         backend_suites.append(
             ("event-stream,use-dev-tty", "terminal_query_poll_error_preserves_eof", 1)
+        )
+        backend_suites.append(
+            (
+                "event-stream",
+                "keyboard_enhancement_query_returns_without_da1_or_on_hangup",
+                1,
+            )
         )
     for features, test_filter, expected_count in backend_suites:
         command = [

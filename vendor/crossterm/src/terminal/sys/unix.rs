@@ -213,7 +213,7 @@ fn query_keyboard_enhancement_flags_nonraw() -> io::Result<Option<KeyboardEnhanc
 #[cfg(feature = "events")]
 fn query_keyboard_enhancement_flags_raw() -> io::Result<Option<KeyboardEnhancementFlags>> {
     use crate::event::{
-        filter::{KeyboardEnhancementFlagsFilter, PrimaryDeviceAttributesFilter},
+        filter::KeyboardEnhancementFlagsFilter,
         poll_internal, read_internal, InternalEvent,
     };
     use std::io::Write;
@@ -246,8 +246,8 @@ fn query_keyboard_enhancement_flags_raw() -> io::Result<Option<KeyboardEnhanceme
     )? {
         true => match read_internal(&KeyboardEnhancementFlagsFilter) {
             Ok(InternalEvent::KeyboardEnhancementFlags(current_flags)) => {
-                // Flush the PrimaryDeviceAttributes out of the event queue.
-                read_internal(&PrimaryDeviceAttributesFilter).ok();
+                // Flush DA1 if the terminal sent it. Do not block forever when it did not.
+                flush_primary_device_attributes(Duration::from_millis(2000));
                 Ok(Some(current_flags))
             }
             _ => Ok(None),
@@ -256,6 +256,19 @@ fn query_keyboard_enhancement_flags_raw() -> io::Result<Option<KeyboardEnhanceme
             io::ErrorKind::Other,
             "The keyboard enhancement status could not be read within a normal duration",
         )),
+    }
+}
+
+/// Drain a Primary Device Attributes reply if it is already queued or arrives soon.
+///
+/// `read_internal` waits indefinitely, so a terminal that answers `CSI ? u` but never
+/// answers `CSI c` would hang here. Bound the wait to the same timeout as the flags probe.
+#[cfg(feature = "events")]
+fn flush_primary_device_attributes(timeout: std::time::Duration) {
+    use crate::event::{filter::PrimaryDeviceAttributesFilter, poll_internal, read_internal};
+
+    if let Ok(true) = poll_internal(Some(timeout), &PrimaryDeviceAttributesFilter) {
+        let _ = read_internal(&PrimaryDeviceAttributesFilter);
     }
 }
 
@@ -422,5 +435,123 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.to_string(), "Failed to initialize input reader");
         println!("keyboard enhancement query checked");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn keyboard_enhancement_query_returns_without_da1_or_on_hangup() {
+        use std::io::{Read, Write};
+
+        for hangup in [false, true] {
+            let (pty, terminal) = terminal_with_size();
+            let test_name = "terminal::sys::unix::tests::check_query_without_da1";
+            let mut child = child_test(test_name);
+            child
+                .arg("--nocapture")
+                .env("CROSSTERM_TEST_PROBE_HANGUP", if hangup { "1" } else { "0" })
+                .stdin(Stdio::from(terminal))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            detach_controlling_terminal(&mut child);
+            let mut child = child.spawn().unwrap();
+
+            let mut stdout = child.stdout.take().unwrap();
+            let mut output = Vec::new();
+            while !output.ends_with(b"\x1B[?u\x1B[c") {
+                let mut byte = [0];
+                stdout.read_exact(&mut byte).unwrap();
+                output.push(byte[0]);
+            }
+            let mut pty = Some(File::from(pty));
+            if hangup {
+                drop(pty.take());
+            } else {
+                pty.as_mut().unwrap().write_all(b"\x1B[?0u").unwrap();
+            }
+            stdout.read_to_end(&mut output).unwrap();
+            let result = child.wait_with_output().unwrap();
+            let diagnostics = String::from_utf8_lossy(&output);
+            assert!(
+                result.status.success(),
+                "{diagnostics}\n{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(
+                diagnostics.contains("keyboard enhancement query checked"),
+                "{diagnostics}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "launched by keyboard_enhancement_query_returns_without_da1_or_on_hangup"]
+    fn check_query_without_da1() {
+        assert_no_controlling_terminal();
+        let hangup = std::env::var("CROSSTERM_TEST_PROBE_HANGUP").as_deref() == Ok("1");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            assert!(!crate::event::poll(Duration::ZERO).unwrap());
+            sender.send(crate::terminal::supports_keyboard_enhancement())
+        });
+        let result = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the query must finish without waiting for DA1");
+        if hangup {
+            assert_eq!(
+                result.unwrap_err().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+        } else {
+            assert!(result.unwrap());
+        }
+        println!("keyboard enhancement query checked");
+    }
+
+    fn child_test(test_name: &str) -> process::Command {
+        let mut child = process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--ignored", "--exact", test_name]);
+        child
+    }
+
+    fn assert_no_controlling_terminal() {
+        let tty = File::open("/dev/tty");
+        assert!(tty.is_err(), "setsid must detach the controlling terminal");
+    }
+
+    fn detach_controlling_terminal(child: &mut process::Command) {
+        // SAFETY: setsid is async-signal-safe.
+        unsafe {
+            child.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn terminal_with_size() -> (rustix::fd::OwnedFd, File) {
+        use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
+        use rustix::termios::{tcsetwinsize, Winsize};
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::Path;
+
+        let pty = openpt(OpenptFlags::RDWR | OpenptFlags::CLOEXEC).unwrap();
+        grantpt(&pty).unwrap();
+        unlockpt(&pty).unwrap();
+        let name = ptsname(&pty, Vec::new()).unwrap();
+        let path = Path::new(OsStr::from_bytes(name.to_bytes()));
+        let terminal = File::options().read(true).write(true).open(path).unwrap();
+        let size = Winsize {
+            ws_col: 81,
+            ws_row: 23,
+            ws_xpixel: 810,
+            ws_ypixel: 460,
+        };
+        tcsetwinsize(&terminal, size).unwrap();
+        (pty, terminal)
     }
 }
