@@ -707,6 +707,8 @@ pub struct SizeRotatingWriter {
     line_buf: Vec<u8>,
     /// Lines that arrived while another writer held the rotation lock.
     held: Vec<u8>,
+    dropped_lines: usize,
+    lock_stuck: bool,
     unsynced_archive: Option<std::fs::File>,
 }
 
@@ -733,6 +735,8 @@ impl SizeRotatingWriter {
             fd_inode,
             line_buf: Vec::with_capacity(1024),
             held: Vec::new(),
+            dropped_lines: 0,
+            lock_stuck: false,
             unsynced_archive: None,
         };
         _ = writer.check_rotation();
@@ -758,16 +762,28 @@ impl SizeRotatingWriter {
     }
 
     fn emit_line(&mut self, line: &[u8]) -> std::io::Result<()> {
-        if line.is_empty() && self.held.is_empty() {
+        if line.is_empty() && !self.lock_stuck {
             return Ok(());
         }
-        if matches!(self.check_rotation(), Ok(Rotation::Busy)) {
-            if self.held.len() + line.len() <= MAX_HELD_BYTES {
+        self.lock_stuck = matches!(self.check_rotation(), Ok(Rotation::Busy));
+        if self.lock_stuck {
+            if line.is_empty() {
+                return Ok(());
+            }
+            if self.dropped_lines == 0 && self.held.len() + line.len() <= MAX_HELD_BYTES {
                 self.held.extend_from_slice(line);
+            } else {
+                self.dropped_lines += 1;
             }
             return Ok(());
         }
         let mut lines = std::mem::take(&mut self.held);
+        let dropped = std::mem::take(&mut self.dropped_lines);
+        if dropped > 0 {
+            lines.extend_from_slice(
+                format!("{dropped} log lines dropped while the log was locked\n").as_bytes(),
+            );
+        }
         lines.extend_from_slice(line);
         let written = self.file.write_all(&lines);
         // Sync last: during a slow sync another process can rotate the file just opened.
@@ -812,10 +828,10 @@ impl SizeRotatingWriter {
             .truncate(false)
             .open(&lock_path)?;
         // A suspended process can hold this lock for good, so only the first line waits for it.
-        let wait = if self.held.is_empty() {
-            ROTATION_WAIT
-        } else {
+        let wait = if self.lock_stuck {
             std::time::Duration::ZERO
+        } else {
+            ROTATION_WAIT
         };
         if !lock_within(&lock_file, wait)? {
             return Ok(Rotation::Busy);
@@ -1303,14 +1319,18 @@ mod tests {
         let lock = std::fs::File::create(path_with_suffix(&path, ".lock")).unwrap();
         lock.lock_exclusive().unwrap();
 
-        writer.write_all(b"one\ntwo\n").unwrap();
+        let started = std::time::Instant::now();
+        let lines = "line\n".repeat(100);
+        writer.write_all(lines.as_bytes()).unwrap();
+        writer.flush().unwrap();
+        assert!(started.elapsed() < ROTATION_WAIT * 20, "every line waited");
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 64);
 
         drop(lock);
         writer.flush().unwrap();
         let archive = path_with_suffix(&path, ".1");
         assert_eq!(std::fs::metadata(archive).unwrap().len(), 64);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), lines);
     }
 
     #[cfg(unix)]
