@@ -3236,6 +3236,16 @@ impl PluginManifest {
                     ),
                 );
                 check(
+                    self.api_version >= 76
+                        || profile
+                            .tool_presentations
+                            .values()
+                            .all(|d| d.output_format.is_none()),
+                    format!(
+                        "agent_integrations[{i}].profile.tool_presentations.output_format requires api_version >= 76"
+                    ),
+                );
+                check(
                     integration.acp.is_some() || profile.tool_presentations.is_empty(),
                     format!("agent_integrations[{i}].profile.tool_presentations require acp"),
                 );

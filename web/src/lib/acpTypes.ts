@@ -50,6 +50,8 @@ export interface ToolPresentation {
   role?: "todo_list" | "workflow";
   /** Input arguments the card leaves out of its input block. */
   omit_args?: string[];
+  /** How the card draws the output; absent draws it as sent. */
+  output_format?: "markdown";
   /** Built by AoE rather than sent by the agent; never replaces the agent's own header. */
   synthesized?: true;
 }

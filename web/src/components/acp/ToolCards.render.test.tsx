@@ -27,6 +27,7 @@ import {
   type ToolOutputBlock,
 } from "../../lib/acpTypes";
 import { highlightSnippet } from "../../lib/snippetHighlighter";
+import { asToolPresentation } from "../../lib/toolPresentation";
 import { AgentProfileProvider } from "../../lib/agentProfileContext";
 import { profileFor } from "../../lib/__tests__/agentProfileFixtures";
 import type { FileRef, FileRefSession } from "../../lib/fileRef";
@@ -317,6 +318,25 @@ describe("ToolCard headers", () => {
   });
 });
 
+describe("presented card output", () => {
+  it.each<["markdown" | undefined, ActivityRow, boolean]>([
+    ["markdown", makeCompletion(), true],
+    [undefined, makeCompletion(), false],
+    ["markdown", makeStopped(), false],
+    ["markdown", makeError(), false],
+  ])("output_format %s with %j draws markdown: %s", (output_format, result, drawn) => {
+    const tool = makeToolCall({
+      kind: "other",
+      args_preview: "{}",
+      tool_presentation: asToolPresentation({ label: "Consult", output_format }),
+    });
+    const { container, text, toggle } = renderCard(tool, { ...result, text: "Use a **queue**." });
+    if (result.kind !== "tool_error") toggle();
+    expect(text()).toContain(drawn ? "Use a queue." : "Use a **queue**.");
+    expect(container.querySelector("strong") !== null).toBe(drawn);
+  });
+});
+
 describe("presentation icon", () => {
   it.each([
     ["clock", "lucide-clock"],
@@ -507,6 +527,146 @@ describe("formatted tool input and output", () => {
     expect(highlighted).toContain("cc -c a.c");
     expect(highlighted.some((code) => code.includes("src/file4999.c"))).toBe(false);
     expect(container.querySelector('[data-testid="tool-output"]')?.textContent).toContain("src/file4999.c");
+  });
+
+  const patch = `diff --git a/message.txt b/message.txt
+index 45cf141..c376d89 100644
+--- a/message.txt
++++ b/message.txt
+@@ -1 +1 @@
+-left
++right`;
+
+  const stat = " message.txt | 2 +-";
+  const summary = " 1 file changed, 1 insertion(+), 1 deletion(-)";
+  const commit =
+    "commit b972787\nAuthor: A <a@example.org>\nDate:   Thu Dec 31 17:08:54 2026 +0100\n\n    Edit message";
+  const mail =
+    "From c66f9f7d4a7537e461961f41a9ce19c0d66884ed Mon Sep 17 00:00:00 2001\nSubject: [PATCH] Edit message\n\n";
+  const example = "~~~sh\n$ git status\n";
+  const preambles = [
+    ["full stat", `${stat}\n${summary}`],
+    ["dirstat", "  50.0% web/src/components/acp/\n  50.0% web/src/lib/"],
+    ["short stat", summary],
+    ["abbreviated stat", stat],
+    ["numstat", "1\t1\tmessage.txt\n"],
+    ["limited stat", `${stat}\n ...\n 2 files changed, 2 insertions(+), 2 deletions(-)`],
+    ["commit metadata", commit],
+    ["commit with literal backticks", `${commit}\n    \`\`\`\n`],
+    ["oneline commit", "b972787 Edit message"],
+    [
+      "format-patch",
+      `From 9851179dff2711021a571f029753975c0ddac7b2 Mon Sep 17 00:00:00 2001
+From: A <a@example.org>
+Subject: [PATCH] Edit message
+
+---
+${stat}
+${summary}
+`,
+    ],
+    ["format-patch with a fenced commit message", `${mail}${example}~~~\n\n---\n${stat}\n${summary}\n`],
+    ["format-patch with an unclosed commit-message fence", `${mail}${example}---\n${stat}\n${summary}\n`],
+    ["format-patch --no-stat with an unclosed fence", `${mail}${example}`],
+    ["format-patch --no-stat with leading blank lines and an unclosed fence", `\n\n${mail}${example}`],
+    ["format-patch with an earlier separator", `${mail}Notes\n---\n${example}---\n${stat}\n${summary}\n`],
+    ["patch-with-raw", ":100644 100644 45cf141 c376d89 M\tmessage.txt\n"],
+  ];
+
+  it.each(preambles)("keeps a Skill patch in the diff view after %s", (_, prefix) => {
+    const output = `${prefix}\n${patch}`;
+    const { getByTestId, queryByRole } = open(fixtures.skill, output);
+    const more = queryByRole("button", { name: /Show \d+ more lines?/ });
+    if (more) fireEvent.click(more);
+    expect(getByTestId("tool-output").querySelector("pre")?.textContent).toContain("-left\n+right");
+    expect(highlightSnippet).toHaveBeenCalledWith(output, expect.objectContaining({ langHint: "diff" }));
+  });
+
+  it.each(preambles)("keeps fenced %s and patch inside the Skill's markdown", (_, prefix) => {
+    const { getByTestId } = open(fixtures.skill, "````diff\n" + prefix + "\n\n" + patch + "\n````\n\n**Example**");
+    const markdown = getByTestId("tool-markdown");
+    expect(markdown.querySelector("strong")?.textContent).toBe("Example");
+    expect(markdown.querySelector("pre")?.textContent).toContain("+right");
+  });
+
+  it.each([
+    ["complete hunk and unindented closer", "@@ -1 +1 @@", "~~~"],
+    ["complete hunk and indented closer", "@@ -1 +1 @@", " ~~~"],
+    ["incomplete hunk and indented closer", "@@ -1,2 +1,3 @@", " ~~~"],
+  ])("keeps a mail patch example in Markdown with a %s", (_, hunk, closer) => {
+    const excerpt = patch.replace("@@ -1 +1 @@", hunk);
+    const { getByTestId } = open(fixtures.skill, `${mail}~~~diff\n${excerpt}\n${closer}\n\n**Example**`);
+    const markdown = getByTestId("tool-markdown");
+    const code = markdown.querySelector("pre")?.textContent;
+    expect(code).toContain("diff --git a/message.txt");
+    expect(code).toContain("-left\n+right");
+    expect(markdown.querySelector("pre ~ p strong")?.textContent).toBe("Example");
+  });
+
+  it("does not close a mail message fence on a hunk context line", () => {
+    const output = `${mail}${example}\n${patch.replace("@@ -1 +1 @@", "@@ -1,2 +1,2 @@")}\n ~~~`;
+    const { getByTestId } = open(fixtures.skill, output);
+    expect(getByTestId("tool-output").querySelector("pre")?.textContent).toContain("-left\n+right\n ~~~");
+    expect(highlightSnippet).toHaveBeenCalledWith(output, expect.objectContaining({ langHint: "diff" }));
+  });
+
+  const unified = patch.slice(patch.indexOf("--- a/"));
+
+  it("highlights a raw unified diff after prose", () => {
+    const output = `Suggested fix:\n\n${unified}`;
+    const { getByTestId } = open(fixtures.skill, output);
+    expect(getByTestId("tool-output").querySelector("pre")?.textContent).toContain("-left\n+right");
+    expect(highlightSnippet).toHaveBeenCalledWith(output, expect.objectContaining({ langHint: "diff" }));
+  });
+
+  it("keeps a unified diff quoted across a Markdown separator", () => {
+    const { getByTestId } = open(fixtures.skill, `Suggested fix:\n\n~~~diff\n---\n${unified}\n~~~\n\n**Example**`);
+    const markdown = getByTestId("tool-markdown");
+    expect(markdown.querySelector("pre")?.textContent).toContain("-left\n+right");
+    expect(markdown.querySelector("strong")?.textContent).toBe("Example");
+  });
+
+  it("highlights a Git summary followed by a new-file patch", () => {
+    const output = ` create mode 100644 web/src/lib/reorderTabs.ts
+
+diff --git a/web/src/lib/reorderTabs.ts b/web/src/lib/reorderTabs.ts
+new file mode 100644
+index 0000000000..7c3b8d6cfe
+--- /dev/null
++++ b/web/src/lib/reorderTabs.ts
+@@ -0,0 +1,9 @@
++import { arrayMove } from "@dnd-kit/sortable";`;
+    const { getByTestId } = open(fixtures.skill, output);
+    expect(getByTestId("tool-output").querySelector("pre")?.textContent).toContain("+import { arrayMove }");
+    expect(highlightSnippet).toHaveBeenCalledWith(output, expect.objectContaining({ langHint: "diff" }));
+  });
+
+  it("keeps a quoted patch inside a fence across an indented literal delimiter", () => {
+    const { getByTestId } = open(fixtures.skill, commit + "\n\n```diff\n    ```\n" + patch + "\n```\n\n**Example**");
+    const markdown = getByTestId("tool-markdown");
+    const blocks = Array.from(markdown.querySelectorAll("pre"), (block) => block.textContent);
+    expect(blocks).toContainEqual(expect.stringContaining("-left\n+right"));
+    expect(markdown.querySelector("strong")?.textContent).toBe("Example");
+  });
+
+  it("does not scan past a fence after commit metadata", () => {
+    const { getByTestId } = open(fixtures.skill, commit + "\n\n~~~diff\n" + patch + "\n~~~");
+    expect(getByTestId("tool-markdown").textContent).toContain("+right");
+  });
+
+  it.each(["--cc", "--combined"])("keeps a Skill's git diff %s in the diff view", (flag) => {
+    const patch = `diff ${flag} message.txt
+index 45cf141,c376d89..20b117f
+--- a/message.txt
++++ b/message.txt
+@@@ -1,1 -1,1 +1,1 @@@
+- left
+ -right
+++merged`;
+    const { getByTestId } = open(fixtures.skill, patch);
+    const output = getByTestId("tool-output");
+    expect(output.querySelector("pre")?.textContent).toContain("++merged");
+    expect(highlightSnippet).toHaveBeenCalledWith(patch, expect.objectContaining({ langHint: "diff" }));
   });
 
   it("renders markdown output without loading images or unsafe links", () => {

@@ -459,6 +459,7 @@ impl From<ToolPresentation> for crate::acp::state::ToolPresentation {
                 .collect(),
             role: p.role,
             omit_args: Vec::new(),
+            output_format: None,
             synthesized: false,
         }
     }
