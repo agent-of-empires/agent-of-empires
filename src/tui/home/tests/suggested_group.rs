@@ -137,6 +137,51 @@ fn a_right_click_on_the_terminal_row_takes_the_keys_from_the_pane() {
     assert!(!env.view.suggestions_focused);
 }
 
+#[test]
+#[serial]
+fn clicking_a_shelf_session_from_settings_suggestions_keeps_the_clicked_row() {
+    use crate::daemon::{DaemonEndpoint, Source};
+    use crate::tui::suggestions::SettingsSuggestionOrigin;
+
+    for from_end in [2, 1] {
+        let mut env = create_test_env_with_sessions(2);
+        for index in 0..2 {
+            let id = env.view.instance_at(index).id.clone();
+            env.view.mutate_instance(&id, |inst| {
+                inst.archived_at = Some(crate::time::Timestamp::now());
+            });
+        }
+        env.view.archived_section_collapsed = false;
+        let endpoint = DaemonEndpoint::new("http://fixture".into(), None, Source::Env);
+        let mut data = snapshot(2, &[1]);
+        data["profile"] = "test".into();
+        let feed = &mut env.view.suggestions_feed;
+        feed.open_from_settings(SettingsSuggestionOrigin::new(endpoint, "test".into()));
+        feed.set_snapshot_for_test(data);
+        env.view.rebuild_flat_items();
+        env.view.focus_suggestions();
+        env.view
+            .suggestions_view
+            .as_mut()
+            .unwrap()
+            .show_dismissed(&env.view.suggestions_feed);
+        render_geometry(&mut env.view);
+
+        let idx = env.view.flat_items.len() - from_end;
+        assert!(env.view.suggested_row().unwrap() < idx);
+        let Item::Session { id, .. } = &env.view.flat_items[idx] else {
+            panic!("expected an archived Session at {idx}");
+        };
+        let id = id.clone();
+        let row = shelf_row_for_idx(&env.view, idx);
+        assert_eq!(env.view.handle_click(5, row), None);
+        assert!(!env.view.suggestions_focused);
+        assert!(env.view.suggested_row().is_none());
+        assert_eq!(env.view.cursor, idx - 1);
+        assert_eq!(env.view.selected_session.as_deref(), Some(id.as_str()));
+    }
+}
+
 fn expanded_env(count: usize) -> (TestEnv, mpsc::Receiver<String>) {
     let started = StartAnswer::Started {
         session_id: "s-new".into(),

@@ -16,6 +16,7 @@ pub enum SettingsAction {
     Close,
     UnsavedChangesWarning,
     PreviewTheme(String),
+    ShowDismissed,
 }
 
 impl SettingsView {
@@ -26,7 +27,18 @@ impl SettingsView {
         // has moved off.
         self.mouse_pos = None;
 
-        if let Some(ref mut dialog) = self.custom_instruction_dialog {
+        if self.current_category() == SettingsCategory::SUGGESTIONS
+            && self.focus == SettingsFocus::Fields
+            && self.search_input.is_none()
+            && !self.show_help
+            && self.suggestions.handle_key(key)
+        {
+            return self.suggestions_action();
+        }
+        if self.guard_suggestion_write() {
+            return SettingsAction::Continue;
+        }
+        if let Some(dialog) = &mut self.custom_instruction_dialog {
             let result = dialog.handle_key(key);
             self.finish_custom_instruction(result);
             return SettingsAction::Continue;
@@ -739,6 +751,15 @@ impl SettingsView {
     /// either way). Overlays own the click; inline text editing ignores it so
     /// a stray click cannot drop a half-typed value.
     pub fn handle_click(&mut self, col: u16, row: u16) -> Option<SettingsAction> {
+        if self.suggestions.write_pending() {
+            if self.current_category() == SettingsCategory::SUGGESTIONS
+                && self.suggestions.handle_click(col, row)
+            {
+                return Some(self.suggestions_action());
+            }
+            self.guard_suggestion_write();
+            return Some(SettingsAction::Continue);
+        }
         if let Some(dialog) = self.custom_instruction_dialog.as_mut() {
             let result = dialog.handle_click(col, row)?;
             self.finish_custom_instruction(result);
@@ -799,6 +820,13 @@ impl SettingsView {
                 self.close_plugin_settings();
             }
             return Some(SettingsAction::Continue);
+        }
+
+        if self.current_category() == SettingsCategory::SUGGESTIONS
+            && self.suggestions.handle_click(col, row)
+        {
+            self.focus = SettingsFocus::Fields;
+            return Some(self.suggestions_action());
         }
 
         if self.current_category() == SettingsCategory::PLUGINS

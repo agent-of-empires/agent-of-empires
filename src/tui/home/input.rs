@@ -2043,7 +2043,9 @@ impl HomeView {
             // Settings is a full-screen takeover, so every click inside the area is for
             // it, hit or miss; `handle_click` mutates focus on hits and returns None
             // otherwise, and the click is swallowed either way.
-            let _ = view.handle_click(col, row);
+            if let Some(SettingsAction::ShowDismissed) = view.handle_click(col, row) {
+                self.show_dismissed_from_settings();
+            }
             return true;
         }
         if self.handle_info_dialog_click(col, row) {
@@ -2712,6 +2714,10 @@ impl HomeView {
                 }
                 SettingsAction::PreviewTheme(name) => {
                     return Some(Action::SetTheme(name));
+                }
+                SettingsAction::ShowDismissed => {
+                    self.show_dismissed_from_settings();
+                    return None;
                 }
             }
         }
@@ -7333,10 +7339,21 @@ impl HomeView {
         row: u16,
     ) -> Option<Action> {
         let abs_idx = self.resolve_row_to_index(col, row)?;
-        // A click in the list gives it the keys back from the suggestions pane.
+        let item = self.flat_items[abs_idx].clone();
         self.unfocus_suggestions();
 
-        let item = self.flat_items[abs_idx].clone();
+        // Leaving the Settings-scoped list can remove Suggested and shift the clicked row.
+        let abs_idx = if self
+            .flat_items
+            .get(abs_idx)
+            .is_some_and(|row| same_row(row, &item))
+        {
+            abs_idx
+        } else {
+            self.flat_items
+                .iter()
+                .position(|row| same_row(row, &item))?
+        };
         let target = match &item {
             Item::Session { id, .. } => Some(id.clone()),
             Item::PluginPage { page, .. } => Some(format!("{}/{}", page.plugin_id, page.id)),

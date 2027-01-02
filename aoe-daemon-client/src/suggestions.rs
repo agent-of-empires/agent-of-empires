@@ -40,15 +40,20 @@ pub struct Snapshot {
 #[serde(default)]
 pub struct Prefs {
     pub show_source_ref: bool,
+    /// "Show on the homepage" in the web dashboard.
+    pub homepage: bool,
     /// "Show in the sidebar": the web sidebar group and the TUI Home row.
     pub sidebar: bool,
+    pub refresh_minutes: u32,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
         Self {
             show_source_ref: true,
+            homepage: true,
             sidebar: false,
+            refresh_minutes: 15,
         }
     }
 }
@@ -70,12 +75,28 @@ pub struct Provider {
     pub checks: Vec<Check>,
     #[serde(default)]
     pub sources: Vec<Source>,
+    /// The plugin's own one-step fix for its current `error`.
+    #[serde(default)]
+    pub fix: Option<Fix>,
+    /// The provider runs an agent, which spends the user's agent usage.
+    #[serde(default)]
+    pub uses_agent: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Fix {
+    pub label: String,
 }
 
 /// One kind of suggestion a provider declares.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Source {
     pub criterion: String,
+    /// Plural and user-facing, such as "Review requests".
+    #[serde(default)]
+    pub label: String,
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
     /// Set to `{ cap, in_flight }` when open items of this kind start on their own.
     #[serde(default)]
     pub auto_start: Option<serde_json::Value>,
@@ -292,26 +313,70 @@ impl DaemonClient {
         }
     }
 
+    /// Sends a write and keeps the answer only when the daemon accepted it.
+    async fn suggestion_write(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, DaemonClientError> {
+        let response = self.send_suggestion_request(request).await?;
+        if response.status().is_success() {
+            Ok(response)
+        } else {
+            Err(Self::suggestion_refusal(response).await)
+        }
+    }
+
     async fn suggestion_post(
         &self,
         path: &str,
         body: serde_json::Value,
     ) -> Result<(), DaemonClientError> {
         let url = self.suggestions_url(path)?;
-        let response = self
-            .send_suggestion_request(self.http.post(url).json(&body))
+        self.suggestion_write(self.http.post(url).json(&body))
             .await?;
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(Self::suggestion_refusal(response).await)
-        }
+        Ok(())
     }
 
-    /// `GET /api/suggestions`.
-    pub async fn suggestions(&self) -> Result<Snapshot, DaemonClientError> {
+    /// `PATCH /api/suggestions/sources`: turns one kind of suggestion on or off.
+    pub async fn set_suggestion_source(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<(), DaemonClientError> {
+        let url = self.suggestions_url("suggestions/sources")?;
+        self.suggestion_write(self.http.patch(url).json(body))
+            .await?;
+        Ok(())
+    }
+
+    /// `POST /api/suggestions/fix`. False when no running plugin took the request.
+    pub async fn run_suggestion_fix(
+        &self,
+        provider_id: &str,
+        expected_profile: &str,
+    ) -> Result<bool, DaemonClientError> {
+        let url = self.suggestions_url("suggestions/fix")?;
+        let body =
+            serde_json::json!({ "provider_id": provider_id, "expected_profile": expected_profile });
+        let response = self
+            .suggestion_write(self.http.post(url).json(&body))
+            .await?;
+        let answer: serde_json::Value =
+            super::decode_json_bounded(response, MAX_REFUSAL_BYTES).await?;
+        Ok(answer["notified"].as_u64().is_some_and(|n| n > 0))
+    }
+
+    /// `GET /api/suggestions`, optionally guarded by the selected Profile.
+    pub async fn suggestions(
+        &self,
+        expected_profile: Option<&str>,
+    ) -> Result<Snapshot, DaemonClientError> {
         let url = self.suggestions_url("suggestions")?;
-        self.request_json(self.http.get(url)).await
+        let request = self.http.get(url);
+        let request = match expected_profile {
+            Some(profile) => request.query(&[("expected_profile", profile)]),
+            None => request,
+        };
+        self.request_json(request).await
     }
 
     /// `POST /api/suggestions/refresh`. Asks every provider to discover again;
@@ -361,14 +426,9 @@ impl DaemonClient {
         patch: &serde_json::Value,
     ) -> Result<(), DaemonClientError> {
         let url = self.suggestions_url("suggestions/prefs")?;
-        let response = self
-            .send_suggestion_request(self.http.patch(url).json(patch))
+        self.suggestion_write(self.http.patch(url).json(patch))
             .await?;
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(Self::suggestion_refusal(response).await)
-        }
+        Ok(())
     }
 
     /// `PUT /api/suggestions/auto-start`: turns auto start on or off for one kind.
@@ -377,14 +437,8 @@ impl DaemonClient {
         body: &serde_json::Value,
     ) -> Result<(), DaemonClientError> {
         let url = self.suggestions_url("suggestions/auto-start")?;
-        let response = self
-            .send_suggestion_request(self.http.put(url).json(body))
-            .await?;
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(Self::suggestion_refusal(response).await)
-        }
+        self.suggestion_write(self.http.put(url).json(body)).await?;
+        Ok(())
     }
 
     /// `POST /api/suggestions/prepare`. The New Session prefill for one item.

@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 mod auto;
 
 use super::{api_error, AppState};
+use crate::plugin::host::SuggestionFixOutcome;
 use crate::plugin::host_api::{DispatchError, PluginRpcContext};
 use crate::plugin::suggestions::{self, PrepareRefusal, Preset, Provider};
 use axum::http::StatusCode;
@@ -59,15 +60,20 @@ fn wrong_profile(
     host: &crate::plugin::host::PluginHost,
     expected: Option<&str>,
 ) -> Option<axum::response::Response> {
-    let served = host.suggestions_profile();
-    expected.filter(|expected| *expected != served).map(|_| {
-        super::api_error_with_code_header(
-            crate::daemon::ApiErrorCode::ProfileMismatch,
-            format!(
-                "This Daemon serves profile {served}, not the one you selected; nothing changed"
-            ),
-        )
-    })
+    wrong_profile_for(&host.suggestions_profile(), expected)
+}
+
+fn wrong_profile_for(served: &str, expected: Option<&str>) -> Option<axum::response::Response> {
+    expected
+        .filter(|expected| *expected != served)
+        .map(|_| profile_mismatch(served))
+}
+
+fn profile_mismatch(served: &str) -> axum::response::Response {
+    super::api_error_with_code_header(
+        crate::daemon::ApiErrorCode::ProfileMismatch,
+        format!("This Daemon serves profile {served}, not the one you selected; nothing changed"),
+    )
 }
 
 #[derive(Deserialize)]
@@ -178,7 +184,22 @@ fn find_provider(id: &str) -> Option<Provider> {
     suggestions::providers().into_iter().find(|p| p.id == id)
 }
 
-pub async fn get_suggestions(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+#[derive(Deserialize)]
+pub struct SuggestionsQuery {
+    expected_profile: Option<String>,
+}
+
+pub async fn get_suggestions(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<SuggestionsQuery>,
+) -> impl IntoResponse {
+    suggestions_snapshot(state, query.expected_profile).await
+}
+
+async fn suggestions_snapshot(
+    state: Arc<AppState>,
+    expected_profile: Option<String>,
+) -> axum::response::Response {
     let Some(host) = state.plugin_host.clone() else {
         return Json(json!({
             "providers": [],
@@ -187,9 +208,7 @@ pub async fn get_suggestions(State(state): State<Arc<AppState>>) -> impl IntoRes
         }))
         .into_response();
     };
-    let profile = host.suggestions_profile();
     let refreshing = host.refreshing_suggestions();
-    let reported_profile = profile.clone();
     let live_ids: std::collections::HashSet<String> = {
         let instances = state.instances.read().await;
         instances
@@ -200,23 +219,30 @@ pub async fn get_suggestions(State(state): State<Arc<AppState>>) -> impl IntoRes
     };
     let result = tokio::task::spawn_blocking(move || {
         let providers = suggestions::providers();
-        // Disk reads stay off the store lock.
-        let registered = crate::session::projects::load_merged(&profile)?;
-        let (mut snapshot, mappings, links, presets) =
+        let (profile, mut snapshot, mappings, links, presets) =
             host.with_suggestions_db(|conn, profile| {
-                let mut snapshot = suggestions::snapshot(conn, profile, &providers)?;
-                suggestions::attach_auto(conn, profile, &mut snapshot)?;
-                Ok::<_, anyhow::Error>((
-                    snapshot,
-                    suggestions::load_mappings(conn, profile)?,
-                    suggestions::links(conn, profile, &|id| live_ids.contains(id))?,
-                    suggestions::presets(conn, profile)?,
-                ))
+                if let Some(refused) = wrong_profile_for(profile, expected_profile.as_deref()) {
+                    return Err(refused);
+                }
+                (|| -> anyhow::Result<_> {
+                    let mut snapshot = suggestions::snapshot(conn, profile, &providers)?;
+                    suggestions::attach_auto(conn, profile, &mut snapshot)?;
+                    Ok((
+                        profile.to_owned(),
+                        snapshot,
+                        suggestions::load_mappings(conn, profile)?,
+                        suggestions::links(conn, profile, &|id| live_ids.contains(id))?,
+                        suggestions::presets(conn, profile)?,
+                    ))
+                })()
+                .map_err(internal)
             })?;
-        // Canonicalizing paths hits the filesystem: keep it off the store lock.
+        // Disk reads and path canonicalization stay off the store lock.
+        let registered = crate::session::projects::load_merged(&profile).map_err(internal)?;
         suggestions::attach_projects(&mappings, &mut snapshot, &registered);
         suggestions::attach_presets(&profile, &presets, &registered, &mut snapshot);
-        Ok::<_, anyhow::Error>((snapshot, links))
+        snapshot["profile"] = json!(profile);
+        Ok::<_, axum::response::Response>((snapshot, links))
     })
     .await;
     match result {
@@ -233,12 +259,11 @@ pub async fn get_suggestions(State(state): State<Arc<AppState>>) -> impl IntoRes
             };
             suggestions::attach_started(&mut snapshot, &started);
             suggestions::attach_refreshing(&mut snapshot, &refreshing);
-            snapshot["profile"] = json!(reported_profile);
             snapshot["setup_offered"] = json!(crate::plugin::featured::FeaturedIndex::load()
                 .is_ok_and(|index| index.offers_suggestions()));
             Json(snapshot).into_response()
         }
-        Ok(Err(error)) => internal(error),
+        Ok(Err(refused)) => refused,
         Err(error) => internal(error),
     }
 }
@@ -303,20 +328,35 @@ pub async fn run_suggestion_fix(
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };
+    repair_suggestion(&state, &body).await
+}
+
+async fn repair_suggestion(state: &AppState, body: &ProviderRef) -> axum::response::Response {
     let Some(host) = &state.plugin_host else {
         return unavailable();
     };
-    if let Some(refused) = wrong_profile(host, body.expected_profile.as_deref()) {
-        return refused;
-    }
     if find_provider(&body.provider_id).is_none() {
-        return unknown_provider();
+        // Only this path bypasses the Host's profile guard for a repair.
+        let Some(expected) = body.expected_profile.clone() else {
+            return unknown_provider();
+        };
+        let host = host.clone();
+        return match tokio::task::spawn_blocking(move || wrong_profile(&host, Some(&expected)))
+            .await
+        {
+            Ok(refused) => refused.unwrap_or_else(unknown_provider),
+            Err(error) => internal(error),
+        };
     }
-    match host.run_suggestion_fix(&body.provider_id).await {
-        Ok(Some(notified)) => {
+    match host
+        .run_suggestion_fix(&body.provider_id, body.expected_profile.as_deref())
+        .await
+    {
+        Ok(SuggestionFixOutcome::Notified(notified)) => {
             Json(json!({ "ok": true, "notified": usize::from(notified) })).into_response()
         }
-        Ok(None) => api_error(
+        Ok(SuggestionFixOutcome::ProfileMismatch(served)) => profile_mismatch(&served),
+        Ok(SuggestionFixOutcome::NoFix) => api_error(
             StatusCode::BAD_REQUEST,
             "validation_failed",
             "The provider has no fix for its current error",
@@ -492,24 +532,13 @@ pub async fn update_suggestion_source(
     let Some(host) = state.plugin_host.clone() else {
         return unavailable();
     };
-    if let Some(refused) = wrong_profile(&host, body.expected_profile.as_deref()) {
-        return refused;
-    }
-    let Some(provider) = find_provider(&body.provider_id) else {
-        return unknown_provider();
+    // Discover providers before taking the DB lock, but let a guarded request's
+    // actual profile take precedence over a validation error.
+    let validation = check_declared(find_provider(&body.provider_id), &body.criterion).map(|_| ());
+    let validation = match (body.expected_profile.as_ref(), validation) {
+        (None, Err(refused)) => return refused,
+        (_, validation) => validation,
     };
-    if !provider
-        .spec
-        .sources
-        .iter()
-        .any(|s| s.criterion == body.criterion)
-    {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "validation_failed",
-            "The provider does not declare that criterion",
-        );
-    }
     let stored = {
         let (host, provider_id, criterion) = (
             host.clone(),
@@ -518,23 +547,30 @@ pub async fn update_suggestion_source(
         );
         tokio::task::spawn_blocking(move || {
             host.with_suggestions_db(|conn, profile| {
+                if let Some(refused) = wrong_profile_for(profile, body.expected_profile.as_deref())
+                {
+                    return Err(refused);
+                }
+                validation?;
                 suggestions::set_source(conn, profile, &provider_id, &criterion, body.enabled)
+                    .map_err(internal)?;
+                Ok(profile.to_owned())
             })
         })
         .await
     };
-    match stored {
-        Ok(Ok(())) => {
-            if !body.enabled {
-                crate::telemetry::feature_use::record(
-                    crate::telemetry::feature_use::FeatureUse::SuggestStopKind,
-                );
-            }
-        }
-        Ok(Err(error)) => return internal(error),
+    let profile = match stored {
+        Ok(Ok(profile)) => profile,
+        Ok(Err(refused)) => return refused,
         Err(error) => return internal(error),
+    };
+    if !body.enabled {
+        crate::telemetry::feature_use::record(
+            crate::telemetry::feature_use::FeatureUse::SuggestStopKind,
+        );
     }
-    host.refresh_suggestions(Some(&body.provider_id)).await;
+    host.refresh_suggestions_for_profile(Some(&body.provider_id), &profile)
+        .await;
     Json(json!({
         "provider_id": body.provider_id,
         "criterion": body.criterion,
@@ -650,28 +686,36 @@ pub async fn patch_suggestion_prefs(
     let Some(host) = state.plugin_host.clone() else {
         return unavailable();
     };
-    if let Some(refused) = wrong_profile(&host, patch.expected_profile.as_deref()) {
-        return refused;
-    }
     let result = tokio::task::spawn_blocking({
         let host = host.clone();
         move || {
             let known: Vec<String> = suggestions::providers().into_iter().map(|p| p.id).collect();
             host.with_suggestions_db(|conn, profile| {
-                suggestions::apply_prefs(conn, profile, &known, &patch)
+                if let Some(refused) = wrong_profile_for(profile, patch.expected_profile.as_deref())
+                {
+                    return Err(refused);
+                }
+                match suggestions::apply_prefs(conn, profile, &known, &patch) {
+                    Ok(Ok(refresh_changed)) => Ok(refresh_changed.then(|| profile.to_owned())),
+                    Ok(Err(message)) => Err(api_error(
+                        StatusCode::BAD_REQUEST,
+                        "validation_failed",
+                        message,
+                    )),
+                    Err(error) => Err(internal(error)),
+                }
             })
         }
     })
     .await;
     match result {
-        Ok(Ok(Ok(refresh_changed))) => {
-            if refresh_changed {
-                host.refresh_suggestions(None).await;
+        Ok(Ok(refresh_profile)) => {
+            if let Some(profile) = refresh_profile {
+                host.refresh_suggestions_for_profile(None, &profile).await;
             }
             Json(json!({ "ok": true })).into_response()
         }
-        Ok(Ok(Err(message))) => api_error(StatusCode::BAD_REQUEST, "validation_failed", message),
-        Ok(Err(error)) => internal(error),
+        Ok(Err(refused)) => refused,
         Err(error) => internal(error),
     }
 }
@@ -1762,7 +1806,10 @@ fn check_profile(
     host: &crate::plugin::host::PluginHost,
     expected: Option<&str>,
 ) -> Result<(), DispatchError> {
-    let served = host.suggestions_profile();
+    check_profile_for(&host.suggestions_profile(), expected)
+}
+
+fn check_profile_for(served: &str, expected: Option<&str>) -> Result<(), DispatchError> {
     match expected.filter(|expected| *expected != served) {
         Some(_) => Err(DispatchError::with_kind(
             crate::plugin::protocol::codes::CONFLICT,
@@ -1789,14 +1836,6 @@ struct RefreshParams {
     expected_profile: Option<String>,
     #[serde(default)]
     provider_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProviderParams {
-    #[serde(default)]
-    expected_profile: Option<String>,
-    provider_id: String,
 }
 
 /// Maps an HTTP handler's error body to the worker RPC error shape: the JSON-RPC
@@ -1836,6 +1875,9 @@ fn rpc_internal(error: impl std::fmt::Display) -> DispatchError {
     DispatchError::internal(error.to_string())
 }
 
+/// `suggestions.prefs.set` accepts `provider_move` starting at this manifest API version.
+const PROVIDER_MOVE_API_VERSION: u32 = 76;
+
 pub(super) async fn dispatch_from_worker(
     state: &Arc<AppState>,
     ctx: &PluginRpcContext,
@@ -1852,9 +1894,10 @@ pub(super) async fn dispatch_from_worker(
         "suggestions.get" => {
             let params: ProfileOnly = parse_params(params)?;
             let host = handler(state)?.clone();
-            check_profile(&host, params.expected_profile.as_deref())?;
-            let mut body =
-                response_value(get_suggestions(State(state.clone())).await.into_response()).await?;
+            let mut body = response_value(
+                suggestions_snapshot(state.clone(), params.expected_profile).await,
+            ).await?;
+            let snapshot_profile = body["profile"].as_str().map(str::to_owned);
             let live_ids: std::collections::HashSet<String> = {
                 let instances = state.instances.read().await;
                 instances
@@ -1868,15 +1911,15 @@ pub(super) async fn dispatch_from_worker(
                 let live_ids = live_ids.clone();
                 tokio::task::spawn_blocking(move || {
                     host.with_suggestions_db(|conn, profile| {
-                        Ok::<_, anyhow::Error>((
-                            suggestions::links(conn, profile, &|id| live_ids.contains(id))?,
-                            suggestions::list_mappings(conn, profile)?,
+                        check_profile_for(profile, snapshot_profile.as_deref())?;
+                        Ok::<_, DispatchError>((
+                            suggestions::links(conn, profile, &|id| live_ids.contains(id)).map_err(rpc_internal)?,
+                            suggestions::list_mappings(conn, profile).map_err(rpc_internal)?,
                         ))
                     })
                 })
                 .await
-                .map_err(rpc_internal)?
-                .map_err(rpc_internal)?
+                .map_err(rpc_internal)??
             };
             let (links, mappings) = reads;
             // CityHall hides terminal Sessions; keep their links out too.
@@ -1956,25 +1999,8 @@ pub(super) async fn dispatch_from_worker(
         }
         "suggestions.fix" => {
             write_guard(state)?;
-            let params: ProviderParams = parse_params(params)?;
-            let host = handler(state)?;
-            check_profile(host, params.expected_profile.as_deref())?;
-            let provider_id = params.provider_id.as_str();
-            if find_provider(provider_id).is_none() {
-                return Err(handler_error(
-                    StatusCode::NOT_FOUND,
-                    json!({ "error": "unknown_provider", "message": "No active plugin provides suggestions under that id" }),
-                ));
-            }
-            match handler(state)?.run_suggestion_fix(provider_id).await {
-                Ok(Some(notified)) => Ok(json!({ "ok": true, "notified": usize::from(notified) })),
-                Ok(None) => Err(DispatchError::with_kind(
-                    codes::INVALID_PARAMS,
-                    "validation_failed",
-                    "The provider has no fix for its current error",
-                )),
-                Err(error) => Err(rpc_internal(error)),
-            }
+            let body: ProviderRef = parse_params(params)?;
+            response_value(repair_suggestion(state, &body).await).await
         }
         "suggestions.dismiss" => {
             write_guard(state)?;
@@ -2017,6 +2043,13 @@ pub(super) async fn dispatch_from_worker(
         }
         "suggestions.prefs.set" => {
             write_guard(state)?;
+            if params.get("provider_move").is_some()
+                && crate::plugin::host_api::plugin_api_version(ctx) < PROVIDER_MOVE_API_VERSION
+            {
+                return Err(DispatchError::invalid_params(format!(
+                    "provider_move requires api_version >= {PROVIDER_MOVE_API_VERSION}"
+                )));
+            }
             let patch: suggestions::PrefsPatch = parse_params(params)?;
             response_value(
                 patch_suggestion_prefs(

@@ -19,9 +19,36 @@ impl HomeView {
     /// window passes, so it fades even while the keyboard is idle. Returns true
     /// when a redraw is needed. No-op when the settings overlay isn't open.
     pub fn tick_settings_status(&mut self) -> bool {
-        self.settings_view
+        let Some(view) = self.settings_view.as_mut() else {
+            return false;
+        };
+        let changed = view.tick_status();
+        if view.take_suggestions_change() {
+            self.suggestions_feed.invalidate();
+        }
+        changed
+    }
+
+    /// Leave Settings for a fresh list from the Daemon and Profile it showed.
+    pub(super) fn show_dismissed_from_settings(&mut self) {
+        let profile = self.active_profile.as_deref();
+        let Some(origin) = self
+            .settings_view
             .as_mut()
-            .is_some_and(|view| view.tick_status())
+            .and_then(|view| view.dismissed_origin(profile))
+        else {
+            return;
+        };
+        self.settings_view = None;
+        self.drop_telemetry_ask_if_answered();
+        self.refresh_from_config(crate::tui::home::ConfigRefreshOrigin::Interactive);
+        self.suggestions_feed.open_from_settings(origin);
+        self.suggestions_view = None;
+        self.rebuild_flat_items_keeping_cursor();
+        self.focus_suggestions();
+        if let Some(view) = &mut self.suggestions_view {
+            view.show_dismissed(&self.suggestions_feed);
+        }
     }
 
     /// Tick dialog animations/timers and drain hook progress.

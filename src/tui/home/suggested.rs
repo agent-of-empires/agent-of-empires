@@ -57,6 +57,10 @@ impl HomeView {
     /// The suggestions list lost the keys, so a half-done permanent dismissal ends.
     pub(super) fn unfocus_suggestions(&mut self) {
         self.suggestions_focused = false;
+        if self.suggestions_feed.leave_settings_scope() {
+            self.suggestions_view = None;
+            self.rebuild_flat_items_keeping_cursor();
+        }
         if let Some(view) = &mut self.suggestions_view {
             view.clear_forever_pending();
         }

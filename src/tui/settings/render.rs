@@ -385,7 +385,10 @@ impl SettingsView {
             .split(area);
 
         self.render_categories(frame, layout[0], theme);
-        if self.current_category() == SettingsCategory::PLUGINS {
+        if self.current_category() == SettingsCategory::SUGGESTIONS {
+            self.suggestions
+                .render(frame, layout[1], theme, self.focus == SettingsFocus::Fields);
+        } else if self.current_category() == SettingsCategory::PLUGINS {
             let focused = self.focus == SettingsFocus::Fields;
             let title = self
                 .open_plugin
@@ -1275,6 +1278,10 @@ impl SettingsView {
                     Span::styled(": close list", desc_style),
                 ]
             }
+        } else if self.current_category() == SettingsCategory::SUGGESTIONS
+            && self.focus == SettingsFocus::Fields
+        {
+            vec![Span::styled(self.suggestions.hint(), desc_style)]
         } else if self.current_category() == SettingsCategory::PLUGINS
             && self.focus == SettingsFocus::Fields
             && (self.open_plugin.is_none() || self.plugin_manager.captures_input())
@@ -1438,7 +1445,7 @@ impl SettingsView {
         let inner = block.inner(dialog_area);
         frame.render_widget(block, dialog_area);
 
-        let shortcuts: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        let mut shortcuts: Vec<(&str, Vec<(&str, &str)>)> = vec![
             (
                 "Navigation",
                 vec![
@@ -1482,6 +1489,22 @@ impl SettingsView {
                 ],
             ),
         ];
+        if self.current_category() == SettingsCategory::SUGGESTIONS {
+            shortcuts.retain(|(section, _)| !matches!(*section, "Editing" | "List Editing"));
+            shortcuts.insert(
+                1,
+                (
+                    "Suggestions",
+                    vec![
+                        ("Space", "Turn the selected switch on or off"),
+                        ("Left/Right", "Pick a kind or the refresh interval"),
+                        ("Ctrl+Up/Dn", "Reorder the selected provider"),
+                        ("Enter", "Run a provider's fix"),
+                        ("r", "Reload"),
+                    ],
+                ),
+            );
+        }
 
         let mut lines: Vec<Line> = Vec::new();
 

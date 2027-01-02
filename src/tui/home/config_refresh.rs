@@ -76,6 +76,7 @@ impl HomeView {
         config: crate::session::Config,
         origin: ConfigRefreshOrigin,
     ) {
+        self.suggestions_feed.invalidate();
         self.default_terminal_mode = match config.sandbox.default_terminal_mode {
             DefaultTerminalMode::Host => TerminalMode::Host,
             DefaultTerminalMode::Container => TerminalMode::Container,

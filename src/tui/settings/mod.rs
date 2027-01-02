@@ -3,6 +3,7 @@
 mod fields;
 mod input;
 mod render;
+mod suggestions;
 
 use tui_input::Input;
 
@@ -284,6 +285,9 @@ pub struct SettingsView {
 
     /// The plugin whose settings fill the Plugins pane; `None` shows the list.
     pub(super) open_plugin: Option<String>,
+
+    suggestions: suggestions::SuggestionsSettings,
+    suggestions_waiting: bool,
 }
 
 impl SettingsView {
@@ -365,6 +369,8 @@ impl SettingsView {
             list_hover: Default::default(),
             plugin_manager: crate::tui::dialogs::PluginManagerDialog::embedded(),
             open_plugin: None,
+            suggestions: suggestions::SuggestionsSettings::new(profile),
+            suggestions_waiting: false,
         };
 
         // 0 is the leading section divider; land on the first real Tab.
@@ -377,7 +383,7 @@ impl SettingsView {
     fn categories_for_scope(scope: SettingsScope) -> Vec<CategoryRow> {
         let visible = |id: &str| {
             // Profiles holds only its notice until a Profile's description is on hand.
-            if id == "profiles" {
+            if matches!(id, "profiles" | "suggestions") {
                 return scope == SettingsScope::Profile;
             }
             if scope == SettingsScope::Global {
@@ -455,6 +461,10 @@ impl SettingsView {
             .get(self.selected_category)
             .and_then(|row| row.as_tab());
         self.categories = Self::categories_for_scope(self.scope);
+        if !self.suggestions.available() {
+            self.categories
+                .retain(|row| *row != CategoryRow::Tab(SettingsCategory::SUGGESTIONS));
+        }
         self.selected_category = current
             .and_then(|category| {
                 self.categories
@@ -646,6 +656,7 @@ impl SettingsView {
     /// Switch to a different profile, reloading its config from disk
     pub(super) fn switch_profile(&mut self, new_profile: &str) -> anyhow::Result<()> {
         self.profile = new_profile.to_string();
+        self.suggestions.set_profile(new_profile);
         self.profile_config = load_profile_config(new_profile)?;
         self.baseline_profile = config_to_json(&self.profile_config);
         self.resolved_base = merge_configs(self.global_config.clone(), &self.profile_config);
@@ -793,6 +804,9 @@ impl SettingsView {
         const STEP: u16 = 1;
         if self.has_overlay() {
             return false;
+        }
+        if self.current_category() == SettingsCategory::SUGGESTIONS && self.search_input.is_none() {
+            return self.suggestions.wheel(up);
         }
         if self.search_input.is_some() {
             if up {
@@ -1182,14 +1196,39 @@ impl SettingsView {
     /// toast was cleared so the caller can request a redraw. Errors are sticky
     /// (no expiry) and clear only on the next keypress.
     pub fn tick_status(&mut self) -> bool {
-        // Poll the embedded plugin manager's in-flight discovery / update /
-        // install / uninstall task so its results land without waiting for the
-        // next keypress. A completed lifecycle operation rewrote plugin config
-        // on disk; resync right away so this view's staged copy (and the dirty
-        // marker) never lags a keypress behind.
+        let suggestions_visible = self
+            .categories
+            .contains(&CategoryRow::Tab(SettingsCategory::SUGGESTIONS));
+        let suggestions_changed = self.suggestions.tick();
+        if self.suggestions_waiting && !self.suggestions.write_pending() {
+            self.suggestions_waiting = false;
+            self.error_message = None;
+        }
+        let show_suggestions = self.scope == SettingsScope::Profile && self.suggestions.available();
+        let visibility_changed = suggestions_visible != show_suggestions;
+        if visibility_changed {
+            if !show_suggestions {
+                if let Some((message, expires_at)) = self.suggestions.take_success() {
+                    self.success_message = Some(message);
+                    self.success_message_expires_at = Some(expires_at);
+                }
+            }
+            let category = self.current_category();
+            self.rebuild_categories_for_scope();
+            // Rebuilding resets the field list under an open editor.
+            if self.current_category() != category {
+                self.rebuild_fields();
+            }
+        }
         let plugin_changed = self.plugin_manager.tick();
         if plugin_changed && self.plugin_manager.take_mutated() {
             self.resync_after_plugin_mutation();
+            self.suggestions.reload();
+        }
+        if self.search_input.is_some()
+            && (suggestions_changed || plugin_changed || visibility_changed)
+        {
+            self.refresh_search_hits();
         }
         let toast_changed = match self.success_message_expires_at {
             Some(expires_at) if std::time::Instant::now() >= expires_at => {
@@ -1199,7 +1238,54 @@ impl SettingsView {
             }
             _ => false,
         };
-        plugin_changed || toast_changed
+        plugin_changed || toast_changed || suggestions_changed || visibility_changed
+    }
+
+    /// Keep the owner and selected Profile until the write's outcome is consumed.
+    pub(super) fn guard_suggestion_write(&mut self) -> bool {
+        if !self.suggestions.write_pending() {
+            return false;
+        }
+        self.suggestions_waiting = true;
+        self.error_message =
+            Some("Wait for the suggestion change to finish. Its result will appear here.".into());
+        true
+    }
+
+    pub(in crate::tui) fn take_suggestions_change(&mut self) -> bool {
+        self.suggestions.take_mutated()
+    }
+
+    /// What the input the Suggestions page just handled asks of the screen.
+    fn suggestions_action(&mut self) -> SettingsAction {
+        if !self.suggestions.take_dismissed() || self.guard_suggestion_write() {
+            return SettingsAction::Continue;
+        }
+        if self.has_changes {
+            self.error_message =
+                Some("Save your Settings changes before opening dismissed suggestions.".into());
+            return SettingsAction::Continue;
+        }
+        SettingsAction::ShowDismissed
+    }
+
+    pub(in crate::tui) fn dismissed_origin(
+        &mut self,
+        home_profile: Option<&str>,
+    ) -> Option<super::suggestions::SettingsSuggestionOrigin> {
+        if home_profile.is_some_and(|shown| shown != self.profile) {
+            self.error_message = Some(format!(
+                "The session list shows another Profile. Switch it to {} to see these.",
+                self.profile
+            ));
+            return None;
+        }
+        let origin = self.suggestions.dismissed_origin();
+        if origin.is_none() {
+            self.error_message =
+                Some("Reload Suggestions with r before opening the dismissed list.".into());
+        }
+        origin
     }
 
     /// Open the settings search: the permanent bar becomes the query
@@ -1244,6 +1330,27 @@ impl SettingsView {
         let tokens: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
         let mut scored: Vec<(SearchHit, (u32, bool))> = Vec::new();
         for category in self.categories.iter().filter_map(|r| r.as_tab()) {
+            if category == SettingsCategory::SUGGESTIONS {
+                for (field_ident, field_label, detail) in self.suggestions.search_rows() {
+                    let title = format!("{} {field_label}", category.label());
+                    let full = format!("{title} {detail}");
+                    let Some(score) = fuzzy_settings_score(&query, &title, &full) else {
+                        continue;
+                    };
+                    scored.push((
+                        SearchHit {
+                            category,
+                            plugin_id: None,
+                            field_ident,
+                            field_label,
+                            category_label: category.label(),
+                            value_display: String::new(),
+                        },
+                        (score, false),
+                    ));
+                }
+                continue;
+            }
             let label = category.label().to_lowercase();
             let names_tab = tokens.iter().any(|t| label.starts_with(t.as_str()));
             let fields = fields::build_fields_for_category(
@@ -1286,16 +1393,52 @@ impl SettingsView {
         }
     }
 
+    /// Preserve identity when a background provider update reorders the hits.
+    /// False when the selected target disappeared; Enter must show the new list first.
+    pub(super) fn refresh_search_hits(&mut self) -> bool {
+        self.search_hit_rows.clear();
+        let selected = self
+            .search_hits
+            .get(self.search_selected)
+            .map(|hit| (hit.category, hit.plugin_id.clone(), hit.field_ident.clone()));
+        self.recompute_search_hits();
+        let Some((category, plugin, ident)) = selected else {
+            return true;
+        };
+        if let Some(index) = self.search_hits.iter().position(|hit| {
+            hit.category == category && hit.plugin_id == plugin && hit.field_ident == ident
+        }) {
+            self.search_selected = index;
+            true
+        } else {
+            self.search_selected = 0;
+            false
+        }
+    }
+
     /// Jump to the currently-selected search hit: switch to its
     /// category, rebuild fields for the new category, position the
     /// field cursor on the matching key, and close the popup.
     /// No-op when the hit list is empty (Enter on a query with no
     /// matches stays in search so the user can correct the query).
     pub(super) fn jump_to_selected_search_hit(&mut self) {
+        if self.search_input.is_some() && !self.refresh_search_hits() {
+            return;
+        }
         let Some(hit) = self.search_hits.get(self.search_selected).cloned() else {
             return;
         };
+        if !self.categories.contains(&CategoryRow::Tab(hit.category)) {
+            return;
+        }
         self.select_category(hit.category);
+        if hit.category == SettingsCategory::SUGGESTIONS {
+            self.rebuild_fields();
+            self.suggestions.jump(&hit.field_ident);
+            self.focus = SettingsFocus::Fields;
+            self.close_search();
+            return;
+        }
         match &hit.plugin_id {
             Some(id) => self.open_plugin_settings(id),
             None => self.rebuild_fields(),
@@ -1385,6 +1528,49 @@ fn plugin_enabled_changes(
         }
     }
     changes
+}
+
+#[cfg(test)]
+mod suggestions_search_tests {
+    use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn a_search_jump_cannot_reset_or_toggle_a_hidden_field() {
+        let (_temp, _guard, mut view) = super::test_util::fresh_view();
+        view.scope = SettingsScope::Profile;
+        view.rebuild_categories_for_scope();
+        view.select_category(SettingsCategory::SANDBOX);
+        view.rebuild_fields();
+        view.selected_field = view
+            .fields
+            .iter()
+            .position(|field| field.ident() == "sandbox.enabled_by_default")
+            .unwrap();
+        let before = serde_json::to_value(&view.profile_config).unwrap();
+        view.categories
+            .push(CategoryRow::Tab(SettingsCategory::SUGGESTIONS));
+        view.search_hits = vec![SearchHit {
+            category: SettingsCategory::SUGGESTIONS,
+            plugin_id: None,
+            field_ident: "homepage".into(),
+            field_label: "Show on homepage".into(),
+            category_label: "Suggestions",
+            value_display: String::new(),
+        }];
+        view.jump_to_selected_search_hit();
+        for code in [
+            crossterm::event::KeyCode::Char('r'),
+            crossterm::event::KeyCode::Char(' '),
+        ] {
+            view.handle_key(crossterm::event::KeyEvent::new(
+                code,
+                crossterm::event::KeyModifiers::CONTROL,
+            ));
+        }
+        assert_eq!(serde_json::to_value(&view.profile_config).unwrap(), before);
+        assert!(!view.has_changes);
+    }
 }
 
 #[cfg(test)]

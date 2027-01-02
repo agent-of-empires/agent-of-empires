@@ -39,6 +39,7 @@ impl SettingsCategory {
     pub const PROFILES: Self = Self("profiles");
     pub const SANDBOX: Self = Self("sandbox");
     pub const SKILLS: Self = Self("skills");
+    pub const SUGGESTIONS: Self = Self("suggestions");
     pub const THEME: Self = Self("theme");
     pub const TMUX: Self = Self("tmux");
     pub const TRASH: Self = Self("trash");

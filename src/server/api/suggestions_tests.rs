@@ -38,6 +38,15 @@ fn fixture_with_flags(
     cityhall: bool,
     read_only: bool,
 ) -> Fixture {
+    fixture_with_profile(prior, cityhall, read_only, "default")
+}
+
+fn fixture_with_profile(
+    prior: Vec<crate::session::Instance>,
+    cityhall: bool,
+    read_only: bool,
+    host_profile: &str,
+) -> Fixture {
     let temp = tempfile::tempdir().unwrap();
     let env = crate::session::test_support::EnvGuard::set(&[
         ("XDG_CONFIG_HOME", temp.path().to_path_buf()),
@@ -58,7 +67,7 @@ fn fixture_with_flags(
 
     let host = PluginHost::new(
         &temp.path().join("host"),
-        "default",
+        host_profile,
         None,
         Arc::new(crate::server::runtime::RuntimeWork::default()),
     )
@@ -97,6 +106,17 @@ impl Fixture {
     }
 
     async fn call(&self, method: Method, uri: &str, body: Value) -> (StatusCode, String, Value) {
+        let response = self.response(method, uri, body).await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        let code = body["error"].as_str().unwrap_or_default().to_string();
+        (status, code, body)
+    }
+
+    async fn response(&self, method: Method, uri: &str, body: Value) -> axum::response::Response {
         let mut request = Request::builder()
             .method(method)
             .uri(uri)
@@ -109,14 +129,7 @@ impl Fixture {
                 uid: nix::unistd::geteuid().as_raw(),
             },
         ));
-        let response = self.app.clone().oneshot(request).await.unwrap();
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        let code = body["error"].as_str().unwrap_or_default().to_string();
-        (status, code, body)
+        self.app.clone().oneshot(request).await.unwrap()
     }
 }
 
@@ -485,6 +498,204 @@ async fn a_suggestion_request_for_another_profile_is_refused_untouched() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+fn set_suggestion_test_profile(profile: &str) {
+    crate::session::update_config(|config| config.default_profile = profile.into()).unwrap();
+}
+
+/// Occupy the only blocking thread until the router has started the request.
+async fn switch_profile_during_request(
+    f: &Fixture,
+    method: Method,
+    uri: &str,
+    body: Value,
+) -> axum::response::Response {
+    set_suggestion_test_profile("default");
+    assert_eq!(f.host.suggestions_profile(), "default");
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let blocker = tokio::task::spawn_blocking(move || {
+        started.send(()).unwrap();
+        _ = blocked.recv();
+    });
+    ready.await.unwrap();
+    let mut stale = Box::pin(f.response(method, uri, body));
+    assert!(futures_util::poll!(stale.as_mut()).is_pending());
+    set_suggestion_test_profile("other");
+    release.send(()).unwrap();
+    blocker.await.unwrap();
+    stale.await
+}
+
+async fn assert_profile_conflict(path: &str, refused: axum::response::Response) {
+    use crate::daemon::{ApiErrorCode, ERROR_CODE_HEADER};
+    let code = ApiErrorCode::ProfileMismatch;
+    assert_eq!(refused.status(), StatusCode::CONFLICT, "{path}");
+    assert_eq!(
+        refused.headers()[ERROR_CODE_HEADER],
+        code.as_str(),
+        "{path}"
+    );
+    let (_, body) = super::suggestions::response_json(refused).await.unwrap();
+    assert_eq!(body["error"], code.as_str());
+}
+
+#[test]
+#[serial_test::serial]
+fn settings_actions_check_the_profile_used_by_blocking_work() {
+    const OTHER_PROVIDER_ERROR: &str = "Repair required for the other profile";
+
+    fn provider(body: &Value) -> &Value {
+        body["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|provider| provider["id"] == PROVIDER)
+            .unwrap()
+    }
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let f = fixture_with_profile(Vec::new(), false, false, "");
+            let snapshot = || async {
+                let (status, _, body) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body["profile"], "other");
+                body
+            };
+            set_suggestion_test_profile("default");
+            let (status, _, default) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{default}");
+            assert_eq!(default["profile"], "default");
+            assert!(provider(&default).get("error").is_none());
+
+            set_suggestion_test_profile("other");
+            f.host.with_suggestions_db(|conn, profile| {
+                conn.execute(
+                    "INSERT INTO suggestion_providers (profile, provider_id, error, updated_at) VALUES (?1, ?2, ?3, 1)",
+                    [profile, PROVIDER, OTHER_PROVIDER_ERROR],
+                ).unwrap();
+                conn.execute(
+                    "INSERT INTO suggestion_fixes (profile, provider_id, label, method) VALUES (?1, ?2, 'Repair other', 'suggestions.fix.other')",
+                    [profile, PROVIDER],
+                ).unwrap();
+            });
+            let before = snapshot().await;
+            let mut order = before["prefs"]["provider_order"]
+                .as_array()
+                .unwrap()
+                .clone();
+            let mut patch = json!({
+                "expected_profile": "default",
+                "homepage": false,
+                "sidebar": true,
+                "refresh_minutes": 30,
+                "show_source_ref": false,
+                "provider_move": { "id": order[0], "neighbor": order[1], "after": true },
+                "provider_enabled": { (PROVIDER): true },
+            });
+
+            let mut source = json!({
+                "expected_profile": "default", "provider_id": PROVIDER,
+                "criterion": "assigned", "enabled": false,
+            });
+            let mut repair = json!({ "expected_profile": "default", "provider_id": PROVIDER });
+            for (method, path, body) in [
+                (Method::PATCH, "/api/suggestions/prefs", patch.clone()),
+                (Method::GET, "/api/suggestions?expected_profile=default", Value::Null),
+                (Method::PATCH, "/api/suggestions/sources", source.clone()),
+                (Method::POST, "/api/suggestions/fix", repair.clone()),
+            ] {
+                assert_profile_conflict(path, switch_profile_during_request(&f, method, path, body).await).await;
+            }
+            // A stale request gets a typed conflict even if its target no longer
+            // exists. With the current profile, the same target fails validation.
+            for (method, path, mut body, expected_status, expected_code) in [
+                (
+                    Method::PATCH,
+                    "/api/suggestions/sources",
+                    json!({
+                        "expected_profile": "default", "provider_id": "missing-provider",
+                        "criterion": "assigned", "enabled": false,
+                    }),
+                    StatusCode::NOT_FOUND,
+                    "unknown_provider",
+                ),
+                (
+                    Method::PATCH,
+                    "/api/suggestions/sources",
+                    json!({
+                        "expected_profile": "default", "provider_id": PROVIDER,
+                        "criterion": "missing-criterion", "enabled": false,
+                    }),
+                    StatusCode::BAD_REQUEST,
+                    "validation_failed",
+                ),
+                (
+                    Method::POST,
+                    "/api/suggestions/fix",
+                    json!({ "expected_profile": "default", "provider_id": "missing-provider" }),
+                    StatusCode::NOT_FOUND,
+                    "unknown_provider",
+                ),
+            ] {
+                let refused =
+                    switch_profile_during_request(&f, method.clone(), path, body.clone()).await;
+                assert_profile_conflict(path, refused).await;
+
+                body["expected_profile"] = json!("other");
+                let (status, code, body) = f.call(method, path, body).await;
+                assert_eq!(
+                    (status, code.as_str()),
+                    (expected_status, expected_code),
+                    "{path}: {body}"
+                );
+            }
+            // Legacy reads still work and report the Profile that provided the data.
+            let (status, raced) = super::suggestions::response_json(
+                switch_profile_during_request(&f, Method::GET, "/api/suggestions", Value::Null).await,
+            ).await.unwrap();
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(raced["profile"], "other");
+            assert_eq!(provider(&raced)["error"], OTHER_PROVIDER_ERROR);
+            assert_eq!(raced["providers"], before["providers"]);
+            let after = snapshot().await;
+            assert_eq!(after["prefs"], before["prefs"]);
+            assert_eq!(after["providers"], before["providers"]);
+
+            for (method, path, body) in [
+                (Method::GET, "/api/suggestions?expected_profile=other", Value::Null),
+                (Method::PATCH, "/api/suggestions/sources", {
+                    source["expected_profile"] = json!("other"); source
+                }),
+                (Method::POST, "/api/suggestions/fix", {
+                    repair["expected_profile"] = json!("other"); repair
+                }),
+            ] {
+                let (status, _, body) = f.call(method, path, body).await;
+                assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            }
+            patch["expected_profile"] = json!("other");
+            let (status, _, body) = f.call(Method::PATCH, "/api/suggestions/prefs", patch).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["ok"], true);
+            let after = snapshot().await;
+            order.swap(0, 1);
+            assert_eq!(
+                after["prefs"],
+                json!({
+                    "homepage": false, "sidebar": true, "refresh_minutes": 30,
+                    "show_source_ref": false, "provider_order": order,
+                })
+            );
+            assert_eq!(provider(&after)["enabled"], true);
+            assert_eq!(provider(&after)["sources"][0]["enabled"], false);
+        });
 }
 
 #[tokio::test]
@@ -1878,6 +2089,104 @@ async fn call_rpc(
     params: Value,
 ) -> Result<Value, crate::plugin::host_api::DispatchError> {
     super::suggestions::dispatch_from_worker(state, ctx, method, &params).await
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn worker_rpc_provider_move_requires_api_76_without_changing_legacy_prefs() {
+    use crate::plugin::suggestions_rpc::{CAP_SUGGESTIONS_READ, CAP_SUGGESTIONS_WRITE};
+
+    let f = fixture();
+    let mut ctx = worker_ctx(&[CAP_SUGGESTIONS_READ, CAP_SUGGESTIONS_WRITE]);
+    ctx.plugin_id = PROVIDER.into();
+    let path = crate::plugin::plugins_dir()
+        .unwrap()
+        .join(PROVIDER)
+        .join("aoe-plugin.toml");
+    let manifest = std::fs::read_to_string(&path).unwrap();
+    let snapshot = call_rpc(&f.state, &ctx, "suggestions.get", json!({}))
+        .await
+        .unwrap();
+    let mut order = snapshot["prefs"]["provider_order"]
+        .as_array()
+        .unwrap()
+        .clone();
+    order.reverse();
+    let mut moved = order.clone();
+    moved.swap(0, 1);
+
+    for api_version in [75, 76] {
+        let manifest =
+            manifest.replace("api_version = 23", &format!("api_version = {api_version}"));
+        std::fs::write(&path, &manifest).unwrap();
+        crate::session::update_config(|config| {
+            config
+                .plugins
+                .get_mut(PROVIDER)
+                .unwrap()
+                .grant
+                .as_mut()
+                .unwrap()
+                .manifest_hash = aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes());
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+        let legacy = json!({
+            "expected_profile": "default",
+            "homepage": false,
+            "sidebar": true,
+            "refresh_minutes": 30,
+            "show_source_ref": false,
+            "provider_order": order,
+            "provider_enabled": { (PROVIDER): true },
+        });
+        call_rpc(&f.state, &ctx, "suggestions.prefs.set", legacy)
+            .await
+            .unwrap();
+        let before = call_rpc(&f.state, &ctx, "suggestions.get", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(before["prefs"]["homepage"], false);
+        assert_eq!(before["prefs"]["sidebar"], true);
+        assert_eq!(before["prefs"]["refresh_minutes"], 30);
+        assert_eq!(before["prefs"]["show_source_ref"], false);
+        assert_eq!(before["prefs"]["provider_order"], json!(order));
+        assert_eq!(
+            before["providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|provider| provider["id"] == PROVIDER)
+                .unwrap()["enabled"],
+            true
+        );
+        let patch = json!({
+            "homepage": true,
+            "provider_move": { "id": order[0], "neighbor": order[1], "after": true },
+        });
+        let result = call_rpc(&f.state, &ctx, "suggestions.prefs.set", patch.clone()).await;
+        let after = call_rpc(&f.state, &ctx, "suggestions.get", json!({}))
+            .await
+            .unwrap();
+        if api_version == 75 {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, crate::plugin::protocol::codes::INVALID_PARAMS);
+            assert_eq!(error.message, "provider_move requires api_version >= 76");
+            assert_eq!(after["prefs"], before["prefs"]);
+            assert_eq!(after["providers"], before["providers"]);
+
+            let (status, _, body) = f.call(Method::PATCH, "/api/suggestions/prefs", patch).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let after_http = call_rpc(&f.state, &ctx, "suggestions.get", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(after_http["prefs"]["provider_order"], json!(moved));
+        } else {
+            assert_eq!(result.unwrap()["ok"], true);
+            assert_eq!(after["prefs"]["homepage"], true);
+            assert_eq!(after["prefs"]["provider_order"], json!(moved));
+        }
+    }
 }
 
 #[tokio::test]

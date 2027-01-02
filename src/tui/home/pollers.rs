@@ -78,6 +78,12 @@ impl HomeView {
 
     /// Drains the suggestions worker. True when state changed.
     pub fn apply_suggestions_results(&mut self) -> bool {
+        let left_scope = self
+            .suggestions_feed
+            .settings_scope_conflicts(self.active_profile.as_deref());
+        if left_scope {
+            self.unfocus_suggestions();
+        }
         self.suggestions_feed
             .set_profile(self.active_profile.clone());
         self.suggestions_feed
@@ -142,7 +148,7 @@ impl HomeView {
             }
             None => false,
         };
-        let mut changed = applied || review_closed || blocked_changed;
+        let mut changed = left_scope || applied || review_closed || blocked_changed;
         if let Some(start) = self
             .suggestions_view
             .as_mut()
