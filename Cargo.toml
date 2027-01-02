@@ -9,7 +9,7 @@ let_underscore_must_use = "deny"
 
 [package]
 name = "agent-of-empires"
-version = "1.32.0"
+version = "1.33.0"
 edition = "2021"
 rust-version = "1.95"
 authors = ["Agent of Empires Contributors"]
