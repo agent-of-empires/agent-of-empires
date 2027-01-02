@@ -127,7 +127,10 @@ export const SETTINGS_GROUPS = [
         "id": "skills",
         "label": "Skills",
         "blurb": "Reusable instructions shared with your Agents.",
-        "intro": "Reusable instructions your Agents share, and where each one comes from."
+        "intro": "Reusable instructions your Agents share, and where each one comes from.",
+        "sections": [
+          "skills"
+        ]
       },
       {
         "id": "plugins",

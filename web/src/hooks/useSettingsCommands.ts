@@ -47,7 +47,7 @@ export function useSettingsCommands({ open, readOnly, daemonPlatform, onOpenSett
     const actions: CommandAction[] = [];
     for (const f of schema) {
       if (f.web_write.policy === "local_only" || !fieldShownOn(f, daemonPlatform)) continue;
-      // Bespoke pages (diff, skills, telemetry) are not in the search index but the palette still opens them.
+      // Bespoke pages (diff, telemetry) are not in the search index but the palette still opens them.
       const tab = tabOf(f) ?? pageForTabId(f.section, false);
 
       const sectionValues = (values[f.section] ?? {}) as Record<string, unknown>;

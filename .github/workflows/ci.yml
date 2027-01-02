@@ -298,13 +298,13 @@ jobs:
       - name: Build xtask and workspace member tests
         run: |
           cargo build -p xtask
-          cargo test -p xtask -p aoe-plugin-api -p aoe-daemon-client -p aoe-featured-pins --no-run
+          cargo test -p xtask -p aoe-plugin-api -p aoe-daemon-client -p aoe-featured-pins -p aoe-settings-derive --no-run
       - name: Check skill file references valid CLI commands
         run: cargo xtask check-skill
       # `default-members` holds only the root package and aoe-core, so no other
       # `cargo test` in these workflows reaches these crates (#3479).
       - name: Cargo test (non-default workspace members)
-        run: cargo test -p xtask -p aoe-plugin-api -p aoe-daemon-client -p aoe-featured-pins
+        run: cargo test -p xtask -p aoe-plugin-api -p aoe-daemon-client -p aoe-featured-pins -p aoe-settings-derive
       - name: Check CLI docs are up-to-date
         run: |
           cargo xtask gen-docs
@@ -528,7 +528,10 @@ jobs:
           cache-dependency-path: website/package-lock.json
       - name: Install dependencies
         working-directory: website
-        run: npm install
+        run: npm ci
+      - name: Test docs link rewriting
+        working-directory: website
+        run: node --test scripts/sync-docs-links.test.mjs
       - name: Build
         working-directory: website
         run: npm run build

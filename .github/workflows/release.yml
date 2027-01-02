@@ -145,7 +145,15 @@ jobs:
             found
           ' CHANGELOG.md > release-notes.md
           if ! grep -q '[^[:space:]]' release-notes.md; then
-            echo "No user-facing changes." > release-notes.md
+            case "$VERSION" in
+              nightly-*|*-nightly.*)
+                echo "No user-facing changes." > release-notes.md
+                ;;
+              *)
+                echo "::error::CHANGELOG.md has no notes for ## [${VERSION#v}]. Add this version's release notes before publishing."
+                exit 1
+                ;;
+            esac
           fi
           cat release-notes.md
 
@@ -297,25 +305,67 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    env:
-      CLAWHUB_TOKEN: ${{ secrets.CLAWHUB_TOKEN }}
     steps:
+      - name: Check ClawHub token configuration
+        id: clawhub-token
+        env:
+          CLAWHUB_TOKEN: ${{ secrets.CLAWHUB_TOKEN }}
+        run: |
+          if [ -n "$CLAWHUB_TOKEN" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ env.RELEASE_REF }}
           persist-credentials: false
 
+      # The reader is from the workflow commit; the channel is from the tag.
+      - name: Check out release toolchain reader
+        if: steps.clawhub-token.outputs.configured == 'true'
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .workflow-tools
+          sparse-checkout: /.github/scripts/read-release-toolchain.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Read release toolchain
+        if: steps.clawhub-token.outputs.configured == 'true'
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel="$(python3 -I .workflow-tools/.github/scripts/read-release-toolchain.py rust-toolchain.toml)"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        if: steps.clawhub-token.outputs.configured == 'true'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - name: Check skill before publishing
+        if: steps.clawhub-token.outputs.configured == 'true'
+        env:
+          RUSTUP_TOOLCHAIN: ${{ steps.toolchain.outputs.channel }}
+        run: cargo xtask check-skill
+
       - uses: oven-sh/setup-bun@v2.2.0
-        if: env.CLAWHUB_TOKEN != ''
+        if: steps.clawhub-token.outputs.configured == 'true'
 
       - name: Install clawhub CLI
-        if: env.CLAWHUB_TOKEN != ''
+        if: steps.clawhub-token.outputs.configured == 'true'
         run: |
-          bun install -g clawhub
+          bun install -g clawhub@0.28.3
 
       - name: Publish skill
-        if: env.CLAWHUB_TOKEN != ''
+        if: steps.clawhub-token.outputs.configured == 'true'
         env:
+          CLAWHUB_TOKEN: ${{ secrets.CLAWHUB_TOKEN }}
           VERSION: ${{ needs.release.outputs.version }}
         run: |
           VERSION_NUM="${VERSION#v}"
@@ -327,5 +377,5 @@ jobs:
             --tags latest
 
       - name: Skip notice
-        if: env.CLAWHUB_TOKEN == ''
+        if: steps.clawhub-token.outputs.configured == 'false'
         run: echo "::notice::Skipping ClawHub publish -- CLAWHUB_TOKEN secret not configured"

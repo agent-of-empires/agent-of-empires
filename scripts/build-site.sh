@@ -29,7 +29,7 @@ done
 
 # 2. Build Astro website
 echo "Building Astro website..."
-(cd "$ROOT_DIR/website" && npm install && npm run build)
+(cd "$ROOT_DIR/website" && npm ci && npm run build)
 
 # 3. Copy Astro output to dist/
 echo "Copying website..."

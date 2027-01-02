@@ -404,7 +404,32 @@ pub fn command_name(command: &Commands) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn cli_command_graph_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn completions_generate_for_every_shell() {
+        for shell in [
+            Shell::Bash,
+            Shell::Elvish,
+            Shell::Fish,
+            Shell::PowerShell,
+            Shell::Zsh,
+        ] {
+            let mut command = Cli::command();
+            let mut output = Vec::new();
+            clap_complete::generate(shell, &mut command, "aoe", &mut output);
+            assert!(!output.is_empty(), "{shell:?} completion is empty");
+            assert!(
+                output.windows(3).any(|bytes| bytes == b"aoe"),
+                "{shell:?} completion does not name aoe"
+            );
+        }
+    }
 
     #[test]
     fn explicit_daemon_endpoint_rejects_empty_overrides() {

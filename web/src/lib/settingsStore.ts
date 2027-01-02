@@ -37,7 +37,9 @@ const isMutedPlugins = (section: string, field: string) => section === "web" && 
 
 /** Saved for every profile at once. A list is saved whole, so a stale copy of one would undo other edits. */
 const isGlobal = (section: string, field: string) =>
-  section.startsWith(PLUGIN_PREFIX) || isMutedPlugins(section, field);
+  section.startsWith(PLUGIN_PREFIX) ||
+  isMutedPlugins(section, field) ||
+  (section === "skills" && field === "auto_propagate");
 
 /** Plugin settings live under `plugins.<id>.settings` rather than a section of their own. */
 function readField(settings: Settings, section: string, field: string): unknown {

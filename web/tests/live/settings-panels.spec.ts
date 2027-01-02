@@ -152,6 +152,82 @@ test("skills panel adopts, edits, creates, and deletes skills", async ({ page, s
   expect((await page.request.get(`${serve.baseUrl}/api/skills/aoe-managed/new-skill`)).status()).toBe(404);
 });
 
+test("Skills sharing requires elevation and persists globally across reloads and profiles", async ({
+  servePreauthed,
+  page,
+}) => {
+  const serve = servePreauthed;
+  const headers = authHeaders(serve);
+  const sharing = async (profile: string): Promise<boolean> => {
+    const response = await fetch(`${serve.baseUrl}/api/settings?profile=${profile}`, { headers });
+    expect(response.ok).toBe(true);
+    const settings = (await response.json()) as { skills: { auto_propagate: boolean } };
+    return settings.skills.auto_propagate;
+  };
+  const before = await sharing("default");
+  const control = page.getByRole("switch", { name: "Give skills to each Agent" });
+  await bootDashboard(page, serve, "/settings/skills");
+  await expect(control).toHaveAttribute("aria-checked", String(before));
+  await control.click();
+  await expect(page.getByRole("dialog", { name: "Confirm passphrase" })).toBeVisible();
+  await expect(control).toHaveAttribute("aria-checked", String(before));
+  expect(await sharing("default")).toBe(before);
+
+  await confirmPassphraseElevation(page, serve);
+  // Elevation does not replay a rejected change.
+  expect(await sharing("default")).toBe(before);
+  const created = await fetch(`${serve.baseUrl}/api/profiles`, {
+    method: "POST",
+    headers: { ...headers, "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "work" }),
+  });
+  expect(created.ok).toBe(true);
+  expect(await sharing("work")).toBe(before);
+
+  await control.click();
+  await expect.poll(() => sharing("default")).toBe(!before);
+  await expect.poll(() => sharing("work")).toBe(!before);
+  await expect(control).toHaveAttribute("aria-checked", String(!before));
+  // Reload through the authenticated root: deep document loads lack the binding header.
+  await bootDashboard(page, serve, "/settings/skills");
+  await expect(control).toHaveAttribute("aria-checked", String(!before));
+  expect(await sharing("work")).toBe(!before);
+});
+
+test("read-only Skills retries a failed schema without enabling writes", async ({ serveReadOnly, page }, testInfo) => {
+  testInfo.annotations.push({
+    type: "fault injection",
+    description:
+      "Only the first GET /api/settings/schema returns an injected 503; all other requests use the real read-only daemon.",
+  });
+  await page.route("**/api/settings/schema", (route) => route.fulfill({ status: 503, body: "Schema unavailable" }), {
+    times: 1,
+  });
+  await bootDashboard(page, serveReadOnly, "/settings/skills");
+  await expect(page.getByText("Failed to load settings schema.")).toBeVisible();
+  const retry = page.getByRole("button", { name: "Retry", exact: true });
+  await expect(retry).toBeEnabled();
+  await expect(page.getByRole("button", { name: "+ New skill" })).toBeDisabled();
+  await testInfo.attach("read-only-skills-retry-enabled", {
+    body: await page.screenshot({ fullPage: true, animations: "disabled" }),
+    contentType: "image/png",
+  });
+
+  const recovered = page.waitForResponse(
+    (response) =>
+      response.url().endsWith("/api/settings/schema") && response.request().method() === "GET" && response.ok(),
+  );
+  await retry.click();
+  await recovered;
+  await expect(page.getByText("Failed to load settings schema.")).toBeHidden();
+  await expect(page.getByRole("switch", { name: "Give skills to each Agent" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "+ New skill" })).toBeDisabled();
+  await testInfo.attach("read-only-skills-schema-recovered-writes-disabled", {
+    body: await page.screenshot({ fullPage: true, animations: "disabled" }),
+    contentType: "image/png",
+  });
+});
+
 // The builtin aoe.web needs no install; disabling it at runtime does not stop the running server.
 test.describe("plugins", () => {
   async function webEnabled(handle: ServeHandle): Promise<boolean> {

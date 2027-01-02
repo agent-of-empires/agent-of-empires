@@ -5,7 +5,7 @@ const LEGS = ['web-e2e', 'core-rest', 'bare-core'];
 // The compare API lists at most 300 files.
 const FILE_LIMIT = 300;
 
-// No Rust code, test or build script reads these.
+// Docs and their checks run in the Docs/Website jobs, not the Cargo test legs.
 const isDocs = path => path.startsWith('docs/') || path.startsWith('website/') ||
   path.endsWith('.md');
 // Rust tests read web/src (mirrors, color scan) and web/tests/helpers (the

@@ -1081,7 +1081,28 @@ export function SettingsView({
           </div>
         );
       case "skills":
-        return <SkillsManager readOnly={readOnly || cityhall} />;
+        return (
+          <div className="space-y-6">
+            {!cityhall &&
+              (schemaGuard() ?? (
+                <fieldset
+                  key={focusRequest?.nonce ?? 0}
+                  disabled={readOnly}
+                  className="m-0 min-w-0 max-w-[760px] border-0 p-0"
+                >
+                  <SchemaSection
+                    {...common}
+                    title="Sharing"
+                    description="Make AoE's skills available when an Agent starts."
+                    section="skills"
+                    values={sectionValues("skills")}
+                    loaded={!!settings}
+                  />
+                </fieldset>
+              ))}
+            <SkillsManager readOnly={readOnly || cityhall} />
+          </div>
+        );
       case "speech":
         return (
           <SpeechSetup
@@ -1295,9 +1316,10 @@ export function SettingsView({
                 className="space-y-4">. profileEpoch (not selectedProfile) is used
                 so the mount-time fetchProfiles resolution that flips
                 selectedProfile from its "" seed to the default does not remount
-                mid-interaction and collapse a just-expanded fold. */}
+                mid-interaction and collapse a just-expanded fold. Skills keys
+                only its schema slot on search focus, preserving library drafts. */}
             <fieldset
-              key={`${activeTab}-${profileEpoch}-${focusRequest?.nonce ?? 0}`}
+              key={`${activeTab}-${profileEpoch}-${activeTab === "skills" ? 0 : (focusRequest?.nonce ?? 0)}`}
               disabled={offline}
               className="space-y-5 disabled:opacity-50 border-0 m-0 p-0 min-w-0"
             >

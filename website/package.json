@@ -13,5 +13,11 @@
     "@tailwindcss/vite": "^4.3.5",
     "astro": "^7.4.14",
     "tailwindcss": "^4.2.4"
+  },
+  "devDependencies": {
+    "mdast-util-from-markdown": "2.1.0",
+    "mdast-util-gfm-footnote": "2.1.0",
+    "micromark-extension-gfm-footnote": "2.1.0",
+    "parse5": "8.0.0"
   }
 }

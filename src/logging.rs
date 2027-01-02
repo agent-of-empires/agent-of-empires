@@ -307,13 +307,32 @@ pub fn serve_default_filter() -> String {
         .expect("serve_default sets a level")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LogLevel {
-    Trace,
-    Debug,
-    Info,
-    Warn,
-    Error,
+macro_rules! define_log_levels {
+    ($($variant:ident => $value:literal),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum LogLevel {
+            $($variant),+
+        }
+
+        impl LogLevel {
+            #[cfg(test)]
+            pub(crate) const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $value),+
+                }
+            }
+        }
+    };
+}
+
+define_log_levels! {
+    Trace => "trace",
+    Debug => "debug",
+    Info => "info",
+    Warn => "warn",
+    Error => "error",
 }
 
 impl LogLevel {
@@ -325,16 +344,6 @@ impl LogLevel {
             "warn" | "warning" => Some(Self::Warn),
             "error" => Some(Self::Error),
             _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Trace => "trace",
-            Self::Debug => "debug",
-            Self::Info => "info",
-            Self::Warn => "warn",
-            Self::Error => "error",
         }
     }
 }
