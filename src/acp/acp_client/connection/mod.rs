@@ -1003,7 +1003,7 @@ pub(super) async fn run_connection_task<W, R>(
                 ConnectMode::Resume { acp_session_id, .. } => {
                     Some(SessionId::from(acp_session_id.clone()))
                 }
-                ConnectMode::Fresh => None,
+                ConnectMode::Fresh { .. } => None,
             };
             Arc::new(SessionIngress::new(initial))
         });
@@ -1705,6 +1705,15 @@ async fn report_connection_error(
             .send(Event::Stopped {
                 reason: "rate_limited".into(),
                 initiator: None,
+            })
+            .await;
+    } else if super::errors::is_fork_refusal(e) {
+        _ = event_tx
+            .send(Event::AgentStartupError {
+                message: public_message,
+                cause: Some(StartupCause::ForkRefused),
+                scheduled_wake: false,
+                native_subject: None,
             })
             .await;
     } else {

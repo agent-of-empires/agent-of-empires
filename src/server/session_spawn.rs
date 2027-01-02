@@ -1136,6 +1136,7 @@ pub(crate) async fn spawn_structured_session(
                     .map(Arc::new);
                 let spawn_state = state.clone();
                 let claude_store_pin = response_instance.selected_claude_store_pin();
+                let fork_origin = response_instance.acp_origin.clone();
                 let account = crate::server::acp_reconciler::launch_account(&response_instance);
                 let minted_host_env = Some(response_instance.minted_host_env());
                 service.work.spawn("acp.create_spawn", async move {
@@ -1253,6 +1254,7 @@ pub(crate) async fn spawn_structured_session(
                                     model_config: Default::default(),
                                     stored_acp_session_id,
                                     fork_from,
+                                    fork_origin,
                                     sandbox_continuation:
                                         crate::acp::supervisor::SandboxContinuation::Persisted,
                                     sandbox_info,

@@ -103,7 +103,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::Instrument;
 
-use self::commands::{ClientCmd, ConnectMode, ModeFailure, QueuedClientCmd};
+use self::commands::{ClientCmd, ConnectMode, ForkCheck, ModeFailure, QueuedClientCmd};
 pub use self::connection::ConnectionState;
 use self::connection::{run_connection_task, ConnectionParams, RunnerLink};
 use self::control::{connect_runner_control, wait_runner_registration, ShutdownControlOnDrop};
@@ -118,6 +118,7 @@ use self::runner::spawn_runner_detached;
 use self::runner::take_injected_fresh_handshake_failure;
 use self::spawn::spawn_subprocess;
 use crate::acp::event_sender::{EventSender, SdkEvent};
+use crate::session::capture::store::transcript_layout;
 const CONNECTION_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long a confirmed mode switch waits for the adapter's answer.
 const MODE_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -195,6 +196,7 @@ struct ReattachSpec {
     degraded: bool,
     adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
     state: Arc<SessionState>,
+    sandbox_roots: Option<Box<crate::session::fork::SandboxStoreRoots>>,
 }
 
 #[derive(Clone)]
@@ -659,7 +661,7 @@ impl PendingRunnerConnection {
         native_store: Option<crate::session::ExecutionBinding>,
         runner_exit: Option<RunnerExit>,
     ) -> Result<Self, AcpError> {
-        let newborn = matches!(launch.mode, ConnectMode::Fresh);
+        let newborn = matches!(launch.mode, ConnectMode::Fresh { .. });
         #[cfg(debug_assertions)]
         if newborn && take_injected_fresh_handshake_failure() {
             return Err(AcpError::Spawn(
@@ -1264,40 +1266,87 @@ impl AcpClient {
         if cancellation.is_cancelled() {
             return Err(AcpError::Spawn("launch cancelled before spawning".into()));
         }
-        let launch = |sandbox, native_store: &Option<crate::session::ExecutionBinding>| Launch {
-            projection: Arc::clone(&projection),
-            native_scope: config
-                .launch_lease
-                .as_ref()
-                .and_then(|lease| lease.native_scope().ok().flatten()),
-            mode: ConnectMode::Fresh,
-            session_id: session_id.clone(),
-            cwd: config.cwd.clone(),
-            additional_dirs: config.additional_dirs.clone(),
-            sandbox,
-            profile: launch_profile(&config.agent_key, config.degraded.is_some()),
-            install_binary: config.spec.command.clone(),
-            proxy: config.proxy.clone(),
-            adapter_compat: config.adapter_compat.clone(),
-            source_profile: config.source_profile.clone(),
-            default_effort: config.default_effort.clone(),
-            default_model_config: config.default_model_config.clone(),
-            default_mode: config.default_mode.clone(),
-            default_model: config.default_model.clone(),
-            mcp_servers: config.mcp_servers.clone(),
-            claude_home: native_store
-                .as_ref()
-                .filter(|binding| binding.agent == "claude" && binding.filesystem == "host")
-                .and_then(|binding| binding.stores.first())
-                .cloned(),
-            cancellation: cancellation.clone(),
-            state: state.clone(),
-            logged_subagents: config.logged_subagents.clone(),
-            carried_prompts: config
-                .launch_lease
-                .as_ref()
-                .and_then(|lease| lease.carried_prompts())
-                .unwrap_or_default(),
+        let launch = |sandbox, launched_store: &spawn::LaunchedStore| {
+            projection.observe_conversation_store(
+                launched_store.conversation.clone(),
+                &config.store_agent,
+                launched_store.sandbox_roots.clone(),
+            );
+            Launch {
+                projection: Arc::clone(&projection),
+                native_scope: config
+                    .launch_lease
+                    .as_ref()
+                    .and_then(|lease| lease.native_scope().ok().flatten()),
+                mode: ConnectMode::Fresh {
+                    fork_check: {
+                        let mut parent = config
+                            .fork_origin
+                            .clone()
+                            .filter(|parent| Some(&parent.session_id) == config.fork_from.as_ref());
+                        let staging = config
+                            .fork_staging
+                            .clone()
+                            .map(|check| (check, launched_store.conversation.clone()));
+                        (parent.is_some() || staging.is_some()).then(|| {
+                            let sandboxed = config.sandbox_info.is_some();
+                            let store = if sandboxed {
+                                let source = config.fork_source_store.as_deref().and_then(
+                                    crate::session::capture::canonicalize_allowing_missing_leaf,
+                                );
+                                if source.is_none() {
+                                    if let Some(parent) = &mut parent {
+                                        parent.store = None;
+                                    }
+                                }
+                                source
+                            } else {
+                                launched_store.conversation.clone()
+                            };
+                            let root = store
+                                .as_deref()
+                                .zip(transcript_layout(&config.store_agent))
+                                .map(|(store, layout)| store.join(layout.directory));
+                            Box::new(ForkCheck {
+                                parent,
+                                staging,
+                                store,
+                                root,
+                                sandboxed,
+                                sandbox_binding: launched_store.sandbox_binding.clone(),
+                            })
+                        })
+                    },
+                },
+                session_id: session_id.clone(),
+                cwd: config.cwd.clone(),
+                additional_dirs: config.additional_dirs.clone(),
+                sandbox,
+                profile: launch_profile(&config.agent_key, config.degraded.is_some()),
+                install_binary: config.spec.command.clone(),
+                proxy: config.proxy.clone(),
+                adapter_compat: config.adapter_compat.clone(),
+                source_profile: config.source_profile.clone(),
+                default_effort: config.default_effort.clone(),
+                default_model_config: config.default_model_config.clone(),
+                default_mode: config.default_mode.clone(),
+                default_model: config.default_model.clone(),
+                mcp_servers: config.mcp_servers.clone(),
+                claude_home: launched_store
+                    .native
+                    .as_ref()
+                    .filter(|binding| binding.agent == "claude" && binding.filesystem == "host")
+                    .and_then(|binding| binding.stores.first())
+                    .cloned(),
+                cancellation: cancellation.clone(),
+                state: state.clone(),
+                logged_subagents: config.logged_subagents.clone(),
+                carried_prompts: config
+                    .launch_lease
+                    .as_ref()
+                    .and_then(|lease| lease.carried_prompts())
+                    .unwrap_or_default(),
+            }
         };
 
         if let Some(socket_path) = config.socket_path.clone() {
@@ -1320,13 +1369,13 @@ impl AcpClient {
                 return Err(AcpError::Spawn("launch cancelled before spawning".into()));
             }
             let runner_sandbox = sandbox.as_ref().map(|(handle, _)| handle);
-            let (runner_identity, native_store, runner_exit) =
+            let (runner_identity, launched_store, runner_exit) =
                 spawn_runner_detached(&config, &socket_path, session_id.0.clone(), runner_sandbox)
                     .await?;
             #[cfg(any(test, debug_assertions))]
-            let (sandbox, native_store) = match TEST_LAUNCH_SANDBOX.lock().unwrap().take() {
-                Some(test_sandbox) => (Some(test_sandbox), None),
-                None => (sandbox, native_store),
+            let (sandbox, launched_store) = match TEST_LAUNCH_SANDBOX.lock().unwrap().take() {
+                Some(test_sandbox) => (Some(test_sandbox), spawn::LaunchedStore::default()),
+                None => (sandbox, launched_store),
             };
             #[cfg(any(test, debug_assertions))]
             let gate = { OWNED_REGISTRATION_GATE.lock().unwrap().take() };
@@ -1335,7 +1384,8 @@ impl AcpClient {
                 _ = entered.send(runner_identity);
                 _ = release.await;
             }
-            let launch = launch(sandbox, &native_store);
+            let launch = launch(sandbox, &launched_store);
+            let native_store = launched_store.native;
             let reattach = ReattachSpec {
                 socket_path: socket_path.clone(),
                 expected_owner: runner_identity,
@@ -1349,6 +1399,7 @@ impl AcpClient {
                 degraded: config.degraded.is_some(),
                 adapter_compat: launch.adapter_compat.clone(),
                 state: launch.state.clone(),
+                sandbox_roots: launched_store.sandbox_roots.map(Box::new),
             };
             let mut pending = PendingRunnerConnection::new(
                 socket_path,
@@ -1397,7 +1448,7 @@ impl AcpClient {
         .await
         .map_err(|error| AcpError::Spawn(error.to_string()))?
         .map_err(|error| AcpError::Spawn(error.to_string()))?;
-        let (mut child, native_store, prime_runtime, adapter_lease) = spawn_subprocess(&config)?;
+        let (mut child, launched_store, prime_runtime, adapter_lease) = spawn_subprocess(&config)?;
         let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
         let child = Arc::new(Mutex::new(child));
         let agent = spawn::InProcAgent::hold(adapter_lease, &child);
@@ -1408,7 +1459,7 @@ impl AcpClient {
         let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
             return Err(AcpError::Spawn("agent has no stdio".into()));
         };
-        let launch = launch(sandbox, &native_store);
+        let launch = launch(sandbox, &launched_store);
         let (label, install_binary) = (launch.session_id.0.clone(), launch.install_binary.clone());
         let (read_half, write_half) = tokio::io::split(batch::wrap(stdout, stdin));
         let transport = ByteStreams::new(write_half.compat_write(), read_half.compat());
@@ -1427,7 +1478,7 @@ impl AcpClient {
                 return Err(error);
             }
         }
-        client.native_store = native_store;
+        client.native_store = launched_store.native;
         Ok(client)
     }
 
@@ -1505,6 +1556,7 @@ impl AcpClient {
         launch_lease: Option<crate::acp::runner_lifecycle::Lease>,
         claude_home: Option<PathBuf>,
         native_store: Option<crate::session::ExecutionBinding>,
+        sandbox_roots: Option<crate::session::fork::SandboxStoreRoots>,
         proxy: Option<ProxySpec>,
         degraded: bool,
         adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
@@ -1543,6 +1595,7 @@ impl AcpClient {
             degraded,
             adapter_compat,
             state,
+            sandbox_roots: sandbox_roots.map(Box::new),
         };
         let mode = ConnectMode::Resume {
             acp_session_id: stored_acp_session_id,
@@ -1568,6 +1621,14 @@ impl AcpClient {
         let projection = Arc::new(crate::acp::event_sender::ProjectionState::read_only(
             original,
         ));
+        if let Ok(Some(record)) = crate::process::worker_registry::load(&session_id.0) {
+            Self::restore_conversation_store(
+                &projection,
+                record,
+                spec.expected_owner,
+                spec.sandbox_roots.as_deref(),
+            );
+        }
         if let Some(lease) = &launch_lease {
             lease
                 .retirement()
@@ -1636,6 +1697,29 @@ impl AcpClient {
         .await?;
         client.reattach = Some(Box::new(spec));
         Ok(client)
+    }
+
+    pub(crate) fn restore_conversation_store(
+        projection: &crate::acp::event_sender::ProjectionState,
+        record: crate::process::worker_registry::WorkerRecord,
+        owner: crate::acp::runner_lifecycle::RunnerIdentity,
+        roots: Option<&crate::session::fork::SandboxStoreRoots>,
+    ) {
+        if !owner.owns_record(&record) {
+            return;
+        }
+        // A registered route alone is not proof of the sandbox roots.
+        let roots = roots
+            .filter(|(store, _)| {
+                owner.birth_fingerprint.is_some()
+                    && record.conversation_store.as_deref() == Some(store.path())
+            })
+            .cloned();
+        projection.observe_conversation_store(
+            record.conversation_store,
+            record.store_agent.as_deref().unwrap_or_default(),
+            roots,
+        );
     }
 
     pub fn establishment_projection(

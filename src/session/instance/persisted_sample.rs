@@ -306,11 +306,22 @@ pub(crate) fn instance() -> Value {
         "acp_session_id": "acp",
         "import_pending": true,
         "fork_pending": "parent",
-        "fork_source_store": "/store",
         "terminal_rebind_pending": true,
         "capture_started_at": {"secs_since_epoch": 5_000_000_000_u64, "nanos_since_epoch": 0},
         "pi_session_path": "/pi",
         "retroactive_capture_excludes": [conversation],
+    });
+    row["fork_source_store"] = json!("/store");
+    row["fork_staging_receipt"] = json!({"format": "aoe.fork-staging", "version": 1});
+    row["acp_origin"] = json!({
+        "session_id": "parent", "adapter": "adapter", "store": "/store",
+        "transcript_root": {"path": "/store/projects", "dev": 1, "ino": 2},
+        "sandbox_store": {
+            "source_id": "s", "native_agent": "claude",
+            "attempt_id": "00000000-0000-4000-8000-000000000001",
+            "store_root": {"path": "/store", "dev": 1, "ino": 3},
+        },
+        "other_stores": [{"store": "/store", "transcript_root": {"path": "/store/projects", "dev": 1, "ino": 2}}],
     });
     for part in [rest, rest2, rest3] {
         row.as_object_mut()

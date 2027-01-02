@@ -414,6 +414,7 @@ impl Instance {
             agent_provider,
             import_pending,
             fork_pending,
+            acp_origin,
             agent_name,
         );
         restore_group!(command);
@@ -441,6 +442,10 @@ impl Instance {
             self.detect_as.clone_from(&before.detect_as);
             self.agent_name.clone_from(&before.agent_name);
             self.account_pinned = before.account_pinned;
+            // The swap cleared it; the old account's worker still made this conversation.
+            if self.acp_origin == admitted.acp_origin {
+                self.acp_origin.clone_from(&before.acp_origin);
+            }
             self.prior_tool_session_ids
                 .clone_from(&before.prior_tool_session_ids);
             self.resume_probe_failed_sid
@@ -1054,12 +1059,21 @@ mod tests {
         assert_eq!(row.launch_declaration, before.launch_declaration);
 
         // A failed copy gets its account back although a capture holds the group.
+        before.acp_origin = Some(crate::session::AcpOrigin {
+            session_id: "sid".into(),
+            adapter: None,
+            store: None,
+            transcript_root: None,
+            sandbox_store: None,
+            other_stores: Vec::new(),
+        });
         let mut admitted = admitted;
         admitted.tool = "b".into();
         let mut row = admitted.clone();
         row.agent_session_id = Some("captured".into());
         assert!(row.restore_failed_carry_fields(&before, &admitted));
         assert_eq!(row.tool, before.tool);
+        assert_eq!(row.acp_origin, before.acp_origin);
         assert_eq!(row.agent_session_id.as_deref(), Some("captured"));
     }
 

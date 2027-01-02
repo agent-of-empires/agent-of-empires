@@ -4393,6 +4393,7 @@ impl HomeView {
             return;
         };
         let tool = parent.tool.clone();
+        let source_id = parent.id.clone();
         let parent_ref = parent.fork_parent_ref().map_err(|error| error.to_string());
         let repo_path = if parent.is_structured() {
             parent.repo_path().to_string()
@@ -4460,6 +4461,9 @@ impl HomeView {
             };
             crate::session::ForkSeed::Structured {
                 parent_acp_session_id: acp_id,
+                // The Daemon reads it from the parent's stored row.
+                origin: None,
+                source_id: Some(source_id),
                 source_store: None,
             }
         } else {

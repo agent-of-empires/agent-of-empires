@@ -911,6 +911,8 @@ pub struct SpawnRequest {
     pub stored_acp_session_id: Option<String>,
     /// Parent ACP session id to `session/fork` from.
     pub fork_from: Option<String>,
+    /// `Instance.acp_origin`; compared only when it names `fork_from`.
+    pub fork_origin: Option<crate::session::AcpOrigin>,
     pub sandbox_continuation: SandboxContinuation,
     pub sandbox_info: Option<SandboxInfo>,
     /// `Instance.workspace_info`; a sandboxed workspace container mounts its main repos too.

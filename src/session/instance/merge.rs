@@ -4,6 +4,28 @@
 use super::*;
 
 impl Instance {
+    /// Whether a metadata update still names the same pending fork seed.
+    /// Runtime status and launch generation deliberately do not bind saved bytes.
+    pub(crate) fn same_fork_staging_binding(&self, before: &Self) -> bool {
+        self.fork_pending == before.fork_pending
+            && self.acp_origin == before.acp_origin
+            && self.fork_source_store == before.fork_source_store
+            && self.tool == before.tool
+            && self.agent_name == before.agent_name
+            && self.runtime == before.runtime
+            && self
+                .sandbox_info
+                .as_ref()
+                .map(|sandbox| (sandbox.enabled, &sandbox.container_name))
+                == before
+                    .sandbox_info
+                    .as_ref()
+                    .map(|sandbox| (sandbox.enabled, &sandbox.container_name))
+            && self.project_path == before.project_path
+            && self.resume_intent == before.resume_intent
+            && self.resume_binding == before.resume_binding
+    }
+
     pub fn inherit_runtime(&mut self, mut prior: Self, preserve_errors: bool) {
         if preserve_errors {
             self.last_error = prior.last_error.take();
@@ -389,6 +411,9 @@ impl Instance {
         self.agent_provider = None;
         self.import_pending = None;
         self.fork_pending = None;
+        self.fork_staging_receipt = None;
+        self.fork_source_store = None;
+        self.acp_origin = None;
 
         self.agent_name = None;
     }
@@ -420,6 +445,11 @@ impl Instance {
     /// the agent (`launched`, as [`crate::session::conversation_carry::launched_account`]
     /// decides from the configuration). That name goes, unless it is the incoming tool itself.
     pub fn swap_account_from(&mut self, new_tool: &str, launched: bool) {
+        // The carry copies the conversation to the incoming account's store, which the next
+        // worker records. A pending fork still needs its parent's.
+        if (launched || new_tool != self.tool) && self.fork_pending.is_none() {
+            self.acp_origin = None;
+        }
         if self.agent_name.as_deref() == Some(self.tool.as_str())
             || (launched && self.agent_name.as_deref() != Some(new_tool))
         {
@@ -1419,6 +1449,29 @@ mod tests {
         );
         inst.swap_account("claude-2");
         assert!(inst.prior_tool_session_ids.contains_key("claude-2"));
+    }
+
+    #[test]
+    fn swap_account_drops_the_origin_unless_a_fork_still_needs_its_parents() {
+        for (fork, tool, launched, kept) in [
+            (false, "claude-2", false, false),
+            (false, "claude", true, false),
+            (false, "claude", false, true),
+            (true, "claude-2", false, true),
+        ] {
+            let mut inst = tool_instance("claude", "/p");
+            inst.fork_pending = fork.then(|| "sid".into());
+            inst.acp_origin = Some(crate::session::AcpOrigin {
+                session_id: "sid".into(),
+                adapter: None,
+                store: Some("/store".into()),
+                transcript_root: None,
+                sandbox_store: None,
+                other_stores: Vec::new(),
+            });
+            inst.swap_account_from(tool, launched);
+            assert_eq!(inst.acp_origin.is_some(), kept, "{fork} {tool} {launched}");
+        }
     }
 
     #[test]

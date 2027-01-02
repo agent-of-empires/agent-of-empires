@@ -7,7 +7,7 @@ use super::resolve_command::{on_agent_path, resolve_agent_command, Unresolved};
 use super::session_sandbox::{build_sandbox_docker_argv, SessionSandbox};
 use super::spawn::{
     apply_claude_store_route, apply_env_filter, host_environment_denyreason, prepend_path_dirs,
-    ProxySpec, SpawnConfig,
+    LaunchedStore, ProxySpec, SpawnConfig,
 };
 #[cfg(any(test, debug_assertions))]
 use crate::process::runner::test_support::managed_runner::ManagedRunnerCommand;
@@ -318,7 +318,7 @@ pub(super) fn spawn_runner_detached<'a>(
 
 type DetachedRunner = (
     crate::acp::runner_lifecycle::RunnerIdentity,
-    Option<crate::session::ExecutionBinding>,
+    LaunchedStore,
     tokio::sync::watch::Receiver<Option<String>>,
 );
 
@@ -358,11 +358,21 @@ async fn poll_runner_spawn(
     // resolution is skipped: the container's own PATH resolves the binary.
     let sandbox_argv = match (&config.sandbox_info, session_sandbox) {
         (Some(sandbox), Some(handle)) => {
-            let argv = build_sandbox_docker_argv(
-                config,
-                sandbox,
-                handle.container_workdir.to_string_lossy().as_ref(),
-            )?;
+            let owned_config = config.clone();
+            let workdir = handle.container_workdir.clone();
+            // Await proof cleanup even when the lease is cancelled; birth rechecks it below.
+            let argv = tokio::task::spawn_blocking(move || {
+                build_sandbox_docker_argv(
+                    &owned_config,
+                    owned_config
+                        .sandbox_info
+                        .as_ref()
+                        .expect("sandbox selected"),
+                    workdir.to_string_lossy().as_ref(),
+                )
+            })
+            .await
+            .map_err(|error| AcpError::Spawn(format!("prepare sandbox runner: {error}")))??;
             info!(
                 target: "acp.protocol.spawn",
                 session = %session_id,
@@ -424,6 +434,14 @@ async fn poll_runner_spawn(
             (None, None) => (config.spec.command.clone(), Vec::new()),
         };
     super::spawn::prepend_to_configured_path(&mut host_environment, &extra_path_dirs);
+    if let Some(binding) = sandbox_argv
+        .as_ref()
+        .and_then(|argv| argv.store_binding.as_ref())
+    {
+        let transport = binding.runtime.command(&[]);
+        host_environment
+            .retain(|(key, _)| !transport.get_envs().any(|(name, _)| name == key.as_str()));
+    }
 
     if let Some(proxy) = &config.proxy {
         let (id, command) = (proxy.plugin_id.clone(), proxy.command.clone());
@@ -541,6 +559,23 @@ async fn poll_runner_spawn(
     if let Some(path) = &launch_config {
         cmd.arg("--proxy-launch-config").arg(path);
     }
+    // The runner inherits this env when it spawns the agent, so one filter
+    // pass covers both. AOE_TOKEN is stripped here and reaches neither.
+    cmd.env_clear();
+    apply_env_filter(cmd.as_std_mut(), config, &[], inherited);
+    apply_claude_store_route(cmd.as_std_mut(), config);
+    let launched_store = LaunchedStore::of(
+        config,
+        cmd.as_std(),
+        &host_environment,
+        sandbox_argv.as_ref(),
+    );
+    if let Some(store) = &launched_store.conversation {
+        cmd.arg("--conversation-store").arg(store);
+    }
+    if !config.store_agent.is_empty() {
+        cmd.arg("--store-agent").arg(&config.store_agent);
+    }
     let explicit_version_dir = || {
         if sandbox_argv.is_some() {
             return None;
@@ -567,11 +602,6 @@ async fn poll_runner_spawn(
     };
     cmd.args(agent_argv(config.proxy.as_ref(), command, args));
 
-    // The runner inherits this env when it spawns the agent, so one filter
-    // pass covers both. AOE_TOKEN is stripped here and reaches neither.
-    cmd.env_clear();
-    apply_env_filter(cmd.as_std_mut(), config, &[], inherited);
-    apply_claude_store_route(cmd.as_std_mut(), config);
     #[cfg(debug_assertions)]
     if let Ok(interval) = std::env::var("AOE_ACP_WATCHDOG_POLL_MS") {
         cmd.env("AOE_ACP_WATCHDOG_POLL_MS", interval);
@@ -592,6 +622,18 @@ async fn poll_runner_spawn(
         // them on the runner, which is docker's parent.
         for (key, value) in &s.inherit_env {
             cmd.env(key, value);
+        }
+        if let Some(binding) = &s.store_binding {
+            for (key, value) in binding.runtime.command(&[]).get_envs() {
+                match value {
+                    Some(value) => {
+                        cmd.env(key, value);
+                    }
+                    None => {
+                        cmd.env_remove(key);
+                    }
+                }
+            }
         }
     } else if let Some(dir) = &config.artifact_dir {
         // On the host, so point at the host dir; the sandbox path exports the
@@ -656,8 +698,6 @@ async fn poll_runner_spawn(
         cmd.env("PATH", prepend_path_dirs(&current, &extra_path_dirs));
     }
 
-    // Reads the runner env, so it runs before the scope wrapper adds its own.
-    let native_store = super::spawn::native_store_snapshot(config, cmd.as_std(), &host_environment);
     // Darwin audit tokens identify an execution, not an exec-stable birth.
     // Start the real libtest runner directly so the lease cannot attest a
     // shell trampoline instead of the executable that registers the worker.
@@ -774,7 +814,7 @@ async fn poll_runner_spawn(
     })
     .await
     .map_err(|error| AcpError::Spawn(error.to_string()))?;
-    Ok((identity, native_store, exited_rx))
+    Ok((identity, launched_store, exited_rx))
 }
 
 #[cfg(test)]
@@ -877,6 +917,162 @@ mod tests {
             error.to_string().contains("not approved as it is on disk"),
             "{error}"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn sandbox_proof_yields_and_cancelled_launch_waits_for_cleanup_without_birth() {
+        use crate::acp::runner_lifecycle::{LifecycleTable, ResumeKind};
+        use crate::session::environment::shell_escape;
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        use std::time::Duration;
+
+        let fixture = super::super::session_sandbox::StoreRuntimeFixture::new();
+        let root = fixture.root.path();
+        let program = &fixture.binding.runtime.program;
+        let _path = crate::session::test_support::path_prepended(program.parent().unwrap());
+        let _env = EnvGuard::set(&[("DOCKER_HOST", "unix:///var/run/docker.sock")])
+            .and_unset(&["DOCKER_CONTEXT", "CLAUDE_CONFIG_DIR"]);
+        let original = program.with_extension("ungated");
+        std::fs::rename(program, &original).unwrap();
+        std::fs::write(
+            program,
+            format!(
+                "#!/bin/sh\nroot={}\ncase \"$1\" in\nexec)\n  if [ ! -e \"$root/proof-finished\" ]; then\n    printf x > \"$root/entered\"\n    read _ < \"$root/release\"\n  fi;;\nesac\n{} \"$@\"\nstatus=$?\n[ \"$1\" != exec ] || printf '%s' \"$status\" > \"$root/proof-finished\"\nexit \"$status\"\n",
+                shell_escape(&root.to_string_lossy()),
+                shell_escape(&original.to_string_lossy()),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let pipes = ["entered", "release"].map(|name| {
+            let path = root.join(name);
+            nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .unwrap()
+        });
+        // SAFETY: the owned File keeps this nonblocking fd open and unchanged until deregistration.
+        let entered =
+            unsafe { tokio::io::unix::AsyncFd::register(pipes[0].try_clone().unwrap()).unwrap() };
+        let mut release = pipes[1].try_clone().unwrap();
+        let runner = root.join("runner");
+        std::fs::write(
+            &runner,
+            format!(
+                "#!/bin/sh\nprintf born > {}\n",
+                shell_escape(&root.join("child-launched").to_string_lossy())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sandbox = crate::session::SandboxInfo {
+            enabled: true,
+            provider: None,
+            image: "fixture".into(),
+            container_name: "reused-name".into(),
+            container_id: Some("selected-id".into()),
+            container_workdir: Some("/workspace".into()),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            workspace_root_identity: None,
+        };
+        let handle = SessionSandbox {
+            container_name: sandbox.container_name.clone(),
+            container_workdir: "/workspace".into(),
+            sandbox_info: sandbox.clone(),
+            source_profile: None,
+            config_path: root.into(),
+        };
+        let mut config = super::super::test_helpers::env_test_spawn_config(root.into());
+        config.sandbox_info = Some(sandbox);
+        config.fork_from = Some("receipt-parent".into());
+        config.fork_staging = Some(fixture.staging.clone());
+        config.sandbox_store = Some(fixture.actual.clone());
+        let lease = LifecycleTable::new(1)
+            .admit("proof-cancel", ResumeKind::Spawn)
+            .unwrap();
+        config.launch_lease = Some(lease.clone());
+        let socket = root.join("runner.sock");
+        let mut spawning = Box::pin(TEST_RUNNER.scope(
+            TestRunner::Executable(runner.clone()),
+            spawn_runner_detached(&config, &socket, "proof-cancel".into(), Some(&handle)),
+        ));
+        let unrelated = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let mut ready = entered.readable().await.unwrap();
+                    if let Ok(result) = ready.try_io(|inner| {
+                        let mut file = inner.get_ref();
+                        file.read_exact(&mut [0])
+                    }) {
+                        result.unwrap();
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            lease.cancellation().cancel();
+        });
+        tokio::select! {
+            _ = &mut spawning => panic!("launch completed while the proof was gated"),
+            result = unrelated => result.unwrap(),
+        }
+        assert!(futures_util::poll!(&mut spawning).is_pending());
+        assert!(!root.join("proof-finished").exists());
+        release.write_all(b"go\n").unwrap();
+        let error = spawning
+            .await
+            .err()
+            .expect("cancellation must prevent birth");
+        assert!(
+            matches!(&error, AcpError::Spawn(message) if message.ends_with("launch cancelled before physical spawn")),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(root.join("proof-finished")).unwrap(), b"0");
+        assert!(!root.join("child-launched").exists());
+        assert!(std::fs::read_dir(fixture.actual.join("projects"))
+            .unwrap()
+            .all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".aoe-store-proof-")));
+
+        // The identical preparation must also permit a fresh leased birth.
+        let control_lease = LifecycleTable::new(1)
+            .admit("proof-control", ResumeKind::Spawn)
+            .unwrap();
+        config.launch_lease = Some(control_lease.clone());
+        let (identity, _, mut exited) = TEST_RUNNER
+            .scope(
+                TestRunner::Executable(runner),
+                spawn_runner_detached(&config, &socket, "proof-control".into(), Some(&handle)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(control_lease.spawned_runner(), Some(identity));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), control_lease.attest_runner())
+                .await
+                .unwrap()
+        );
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            exited.wait_for(|status| status.is_some()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(exited.borrow().as_deref(), Some("exit status: 0"));
+        assert_eq!(std::fs::read(root.join("child-launched")).unwrap(), b"born");
     }
 
     fn env_bin() -> String {

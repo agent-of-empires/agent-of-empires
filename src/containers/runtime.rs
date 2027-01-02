@@ -524,16 +524,51 @@ impl ContainerRuntime {
 
     /// Read actual runtime configuration, not desired create arguments.
     pub(crate) fn inspect_container(&self, name_or_id: &str) -> Result<Option<InspectedContainer>> {
-        let mut command = self.base.command();
+        self.inspect_container_using(name_or_id, || self.base.command())
+            .map(|(inspected, _)| Some(inspected))
+    }
+
+    pub(crate) fn inspect_container_for_store(
+        &self,
+        name_or_id: &str,
+        execution: &super::execution::RuntimeExecutionSnapshot,
+    ) -> Result<(InspectedContainer, Vec<String>)> {
+        let (inspected, value) =
+            self.inspect_container_using(name_or_id, || execution.command(&[]))?;
+        let environment_path = match self.kind {
+            RuntimeKind::Docker | RuntimeKind::Podman => "/0/Config/Env",
+            RuntimeKind::AppleContainer => "/0/configuration/initProcess/environment",
+        };
+        let environment: Vec<String> = value
+            .pointer(environment_path)
+            .and_then(Value::as_array)
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| entry.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .ok_or_else(|| {
+                DockerError::InspectFailed("container environment is unavailable".into())
+            })?;
+        Ok((inspected, environment))
+    }
+
+    fn inspect_container_using(
+        &self,
+        name_or_id: &str,
+        command: impl Fn() -> Command,
+    ) -> Result<(InspectedContainer, Value)> {
+        let mut inspect = command();
         match self.kind {
             RuntimeKind::Docker | RuntimeKind::Podman => {
-                command.args(["container", "inspect", name_or_id]);
+                inspect.args(["container", "inspect", name_or_id]);
             }
             RuntimeKind::AppleContainer => {
-                command.args(["inspect", name_or_id]);
+                inspect.args(["inspect", name_or_id]);
             }
         }
-        let output = self.base.probe_output(&mut command)?;
+        let output = self.base.probe_output(&mut inspect)?;
         if !output.status.success() {
             return Err(DockerError::InspectFailed(
                 String::from_utf8_lossy(&output.stderr).trim().to_owned(),
@@ -547,9 +582,9 @@ impl ContainerRuntime {
         };
         if matches!(self.kind, RuntimeKind::Docker | RuntimeKind::Podman) {
             Self::resolve_docker_volume_mounts(&mut inspected, |name| {
-                let mut command = self.base.command();
-                command.args(["volume", "inspect", name]);
-                let output = self.base.probe_output(&mut command)?;
+                let mut inspect = command();
+                inspect.args(["volume", "inspect", name]);
+                let output = self.base.probe_output(&mut inspect)?;
                 if !output.status.success() {
                     return Err(DockerError::InspectFailed(
                         String::from_utf8_lossy(&output.stderr).trim().to_owned(),
@@ -559,7 +594,7 @@ impl ContainerRuntime {
                     .map_err(|error| DockerError::InspectFailed(error.to_string()))
             })?;
         }
-        Ok(Some(inspected))
+        Ok((inspected, value))
     }
 
     fn parse_inspected_container(value: &Value) -> Result<InspectedContainer> {

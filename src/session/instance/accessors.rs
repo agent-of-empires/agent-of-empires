@@ -164,7 +164,9 @@ impl Instance {
             acp_establishment: None,
             import_pending: None,
             fork_pending: None,
+            acp_origin: None,
             fork_source_store: None,
+            fork_staging_receipt: None,
             terminal_rebind_pending: false,
             acp_load_session_capable: None,
             last_error_check: None,
@@ -1378,6 +1380,13 @@ impl Instance {
             pi_session_path: None,
             minted_launch: None,
         })
+    }
+
+    /// The recorded origin of the ACP conversation `sid`.
+    pub fn acp_origin_of(&self, sid: &str) -> Option<&crate::session::AcpOrigin> {
+        self.acp_origin
+            .as_ref()
+            .filter(|origin| origin.session_id == sid)
     }
 
     pub fn selected_claude_conversation(&self) -> Option<(&str, &ExecutionBinding)> {

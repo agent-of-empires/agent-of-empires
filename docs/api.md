@@ -1383,15 +1383,38 @@ source's conversation when its agent first starts. Leave `sandbox`,
 `sandbox_image`, `extra_env` and `hook_env` out: `"sandbox": true` is accepted,
 while `"sandbox": false` or any of the other three returns `400
 fork_unsupported`. So do a `tool` other than the source's, a source whose
-sandbox store hasn't moved to its own folder yet or whose conversation is
-waiting to be reset, an agent whose integration names no conversation file, and
+sandbox store hasn't moved to its own folder yet, whose conversation is waiting
+to be reset, or whose actual sandbox store AoE couldn't verify, an agent whose
+integration names no conversation file, and
 a plugin's own adapter or adapter arguments without a user `agent_acp_cmd`. A
 fork of a host session runs on the host, and `"sandbox": true` on it returns `400 fork_unsupported`. For
 `fork_from`, the source is on the host when any session on the host records the
 conversation, and otherwise it is the recording session with the lowest ID whose
-store is ready. An ID no session records counts as on the host, so the fork is
+store is ready and verified. Starting the source session in its sandbox can
+establish that evidence; a legacy store path alone is not enough. An ID no
+session records counts as on the host, so the fork is
 accepted and fails when the agent starts if the host does not have that
 conversation.
+
+A Structured view fork also fails when the agent starts if its adapter differs
+from the one the source session last ran with, or its folder's transcript
+directory (`projects` for Claude) is not the one recorded for that session,
+while the recorded path still exists; it stays pending, so starting it again
+after the setup is put back forks the conversation. A host source with no such
+record is not checked. For a sandboxed
+fork, the folder compared is the source sandbox's folder that the conversation is
+copied from, fixed when the fork is made, so a refused one is deleted and forked
+again. If the sandbox environment or mounts hide the verified copy from the
+worker, AoE refuses the fork.
+`fork_source_id` names the session row picked for a Structured `fork_from`, which
+several rows can share: the fork takes that row's record. It returns
+`409 fork_source_unavailable` when that row no longer holds the conversation, or without
+`fork_source_id` when the rows it compares recorded different setups. Without it, sandboxed
+rows are not compared when a host row holds the conversation, and when every holder is
+sandboxed only the one with the lowest id that is ready to copy is compared.
+If the forked conversation later fails to load, the child keeps its selected
+conversation ID, even if its transcript was deleted. A new conversation needs
+an explicit [Start fresh](structured-view.md) recovery choice.
 
 A Terminal view fork of a sandboxed Claude session with `"sandbox": true` is
 sandboxed, with the source's image, extra env and hook env. Leave

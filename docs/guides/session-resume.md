@@ -311,6 +311,22 @@ A Claude terminal fork stopped before its first prompt forks from the parent aga
 
 A Structured view fork of a sandboxed session, from the TUI, the dashboard or the API, runs in its own sandbox with the source's image, extra env and hook env. Before the agent first starts, AoE copies the source's conversation, up to its last complete line, into the fork's store. When only a sandbox can read that file, a short-lived container with no network reads it, with Docker or Podman. A failed copy fails the start with the reason. Long tool results that Claude saved to separate files are not copied. A Structured view fork can't move a conversation between the host and a sandbox.
 
+AoE must have verified the selected parent's conversation store and transcript
+folder from inside that parent's sandbox. A saved conversation ID, current
+configuration, or reconnecting to a running worker does not supply that proof.
+If AoE cannot verify the selected parent's store, it refuses the fork without
+changing the parent conversation or copying from a guessed store.
+
+For an older parent that lacks this proof, keep its existing conversation
+selected and leave its original sandbox and store in place. Run
+`aoe acp restart <parent-session-id>` to restart the Structured worker (or start
+it if stopped) without resetting the conversation. The worker loads the saved
+conversation with ACP `session/load`. Once that load succeeds and AoE records
+the verified store and transcript folder, retry **Fork session** on the parent.
+If the load fails or the store still cannot be verified, leave the original
+conversation in place and check its sandbox and store routing. Do not use
+**Clear** or **Start fresh** as a way to make the existing conversation forkable.
+
 A Terminal view fork of a sandboxed Claude session can run in its own sandbox too, from the TUI, the API with `"sandbox": true`, or `aoe add --fork-from`. It takes the source's image, extra env and hook env, and gets the conversation the same way, before Claude starts. It has to stay in the source session's folder, without a worktree or a scratch folder. It is refused while the source's sandbox hasn't moved to its own folder or its conversation is waiting to be reset, and when the conversation isn't stored on this machine. If the copy fails, the TUI and the API create no session, and `aoe add` keeps the fork so you can start it again. Turn the sandbox off in the TUI, or leave `sandbox` out of the API request, to fork into a host session instead. That also uses a short-lived container when only a sandbox can read the file.
 
 In Terminal view, the only other agent that can fork into a sandbox is Prime Agent. See [Common managed resume and fork refusals](#common-managed-resume-and-fork-refusals).

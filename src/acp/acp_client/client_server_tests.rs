@@ -1613,7 +1613,6 @@ done
 }
 mod reset {
     use crate::acp::acp_client::session_identity::RequestPolicy;
-    use crate::server::managed::with_managed;
     use agent_client_protocol::v1::schema::SessionId;
     use std::sync::Arc;
 
@@ -1848,8 +1847,14 @@ mod reset {
 
     use crate::acp::acp_client::commands::ClientCmd;
     use crate::acp::acp_client::test_helpers::reset_fake_spawn_config;
+    use crate::acp::acp_client::SpawnConfig;
+    use crate::acp::establishment::{AcpEstablishment, EstablishmentTarget};
     use crate::acp::state::Event;
-    use crate::server::managed::{ManagedClient as AcpClient, ManagedScope};
+    use crate::server::managed::{
+        with_managed, ManagedClient as AcpClient, ManagedScope, NativePeer,
+    };
+    use crate::session::{Instance, Storage};
+    use serde_json::json;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
     use tokio::sync::oneshot;
@@ -3142,6 +3147,330 @@ done
     })).await;
     }
 
+    const BINDING_PARENT: &str = "binding-parent";
+    const BINDING_CHILD: &str = "binding-child";
+    const BINDING_ADAPTER: &str = "@agentclientprotocol/claude-agent-acp";
+
+    fn fork_binding_peer(
+        scope: &mut ManagedScope,
+        project: &Path,
+        store: &Path,
+        adapter: &'static str,
+        target: EstablishmentTarget,
+        new_sid: &'static str,
+    ) -> (SpawnConfig, NativePeer) {
+        let (mut config, native) = scope.native_peer(project.into(), "claude", "claude", move |request| {
+            let id = &request["id"];
+            Some(match request["method"].as_str().unwrap() {
+                "initialize" => json!({"jsonrpc": "2.0", "id": id, "result": {
+                    "protocolVersion": 1,
+                    "agentInfo": {"name": adapter, "version": crate::acp::agent_compat::CLAUDE_AGENT_ACP_MIN_VERSION},
+                    "agentCapabilities": {"loadSession": true, "sessionCapabilities": {"fork": {}}}
+                }}),
+                // Always allow New at the peer, so retention cannot pass because New would fail.
+                "session/new" => json!({"jsonrpc": "2.0", "id": id, "result": {"sessionId": new_sid}}),
+                method @ ("session/fork" | "session/load") => {
+                    assert!(target.accepts_request(method, &request["params"]), "{request}");
+                    if method == "session/fork" {
+                        json!({"jsonrpc": "2.0", "id": id, "result": {"sessionId": BINDING_CHILD}})
+                    } else {
+                        json!({"jsonrpc": "2.0", "id": id, "error": {
+                            "code": -32603, "message": "fixture could not load the deleted child"
+                        }})
+                    }
+                }
+                method => panic!("unexpected binding fixture RPC: {method}"),
+            })
+        });
+        // Supply actual launch input, not a synthetic parent origin or store receipt.
+        config
+            .host_environment
+            .push(("CLAUDE_CONFIG_DIR".into(), store.to_str().unwrap().into()));
+        (config, native)
+    }
+
+    fn binding_row(id: &str) -> Instance {
+        Storage::open_unwatched("test")
+            .unwrap()
+            .load_instances_complete()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == id)
+            .expect("durable managed row")
+    }
+
+    async fn assert_binding_assignment(
+        scope: &ManagedScope,
+        client: &mut AcpClient,
+        target: EstablishmentTarget,
+        sid: &str,
+        store: &Path,
+    ) -> Instance {
+        let events = events_until(client, |event| {
+            matches!(
+                event,
+                Event::AcpSessionAssigned { .. } | Event::AgentStartupError { .. }
+            )
+        })
+        .await;
+        assert!(
+            matches!(events.last(), Some(Event::AcpSessionAssigned {
+            acp_session_id, connection_ready: true, ..
+        }) if acp_session_id == sid),
+            "{events:?}"
+        );
+        client.ready().await;
+        let projection = client.establishment_projection().unwrap();
+        let receipt = projection
+            .receipt_snapshot()
+            .expect("attested Native receipt");
+        let applied = projection.applied().expect("Applied Native postimage");
+        assert_eq!(receipt.attempt.target, target);
+        assert_eq!(receipt.session_id(), Some(sid));
+        assert_eq!(client.lease.spawned_runner(), Some(receipt.owner));
+        assert_eq!(applied.attempt_id, receipt.attempt.id);
+        assert_eq!(applied.choice.acp_session_id.as_deref(), Some(sid));
+        scope
+            .state
+            .acp_event_store
+            .establishment_seal(&receipt)
+            .unwrap();
+        let expected_origin = crate::acp::state::NativeEventOrigin::owned_attempt(
+            &receipt.attempt,
+            Some(receipt.owner),
+        )
+        .expect("assignment belongs to the actual attempt and producer");
+        let replay = scope
+            .state
+            .acp_event_store
+            .replay_from(&client.id, 0)
+            .unwrap();
+        assert!(
+            replay.iter().any(|stored| {
+                matches!(stored.event.as_ref(), Event::AcpSessionAssigned {
+                acp_session_id, connection_ready: true, ..
+            } if acp_session_id == sid)
+                    && stored.metadata.native_origin == Some(expected_origin)
+            }),
+            "no replayed assignment for the attested attempt: {sid}"
+        );
+
+        let row = binding_row(&client.id);
+        assert_eq!(row.acp_session_id.as_deref(), Some(sid));
+        assert_eq!(
+            row.acp_establishment,
+            Some(AcpEstablishment::Applied {
+                attempt_id: applied.attempt_id
+            })
+        );
+        let origin = row
+            .acp_origin
+            .as_ref()
+            .expect("the Applied row records its launch origin");
+        assert_eq!(origin.session_id, sid);
+        assert_eq!(origin.adapter.as_deref(), Some(BINDING_ADAPTER));
+        assert_eq!(origin.store.as_deref(), Some(store));
+        assert_eq!(
+            origin.transcript_root,
+            crate::session::capture::store::DirId::leading_to(&store.join("projects"))
+        );
+        row
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_fork_is_held_to_the_adapter_and_store_of_its_parent() {
+        with_managed(|scope| {
+            Box::pin(async move {
+                const FOREIGN_ADAPTER: &str = "fixture-foreign-connector";
+                let project = scope.tempdir();
+                let stores = scope.tempdir();
+                let used = stores.path().join("used-account");
+                let foreign = stores.path().join("foreign-account");
+                std::fs::create_dir_all(used.join("projects")).unwrap();
+                std::fs::create_dir_all(foreign.join("projects")).unwrap();
+                let fork_target = EstablishmentTarget::Fork { session_id: BINDING_PARENT.into() };
+                for (label, store, adapter, refusal) in [
+                    ("same-binding", &used, BINDING_ADAPTER, None),
+                    ("foreign-store", &foreign, BINDING_ADAPTER, foreign.to_str()),
+                    ("foreign-adapter", &used, FOREIGN_ADAPTER, Some("this fork uses fixture-foreign-connector")),
+                ] {
+                    let (config, parent_native) = fork_binding_peer(
+                        scope, project.path(), &used, BINDING_ADAPTER,
+                        EstablishmentTarget::New, BINDING_PARENT,
+                    );
+                    let mut parent = Box::pin(scope.spawn(config, format!("{label}-parent")))
+                        .await.unwrap();
+                    let parent_row = assert_binding_assignment(
+                        scope, &mut parent, EstablishmentTarget::New, BINDING_PARENT, &used,
+                    ).await;
+                    assert_eq!(parent_native.requests(), ["initialize", "session/new"]);
+                    let (config, native) = fork_binding_peer(
+                        scope, project.path(), store, adapter, fork_target.clone(), "unexpected-new",
+                    );
+                    let mut child = Box::pin(scope.fork_after(parent, config, label)).await;
+                    if let Some(text) = refusal {
+                        let events = events_until(&mut child, |event| {
+                            matches!(event, Event::AgentStartupError { .. } | Event::AcpSessionAssigned { .. })
+                        }).await;
+                        assert!(matches!(events.last(), Some(Event::AgentStartupError {
+                            message, cause: Some(crate::acp::state::StartupCause::ForkRefused), ..
+                        }) if message.contains(text)), "{label}: {events:?}");
+                        assert_eq!(native.requests(), ["initialize"], "{label}: no Fork, Load or New");
+                        let row = binding_row(&child.id);
+                        assert!(matches!(&row.acp_establishment, Some(AcpEstablishment::Blocked { attempt, .. })
+                            if attempt.target == fork_target), "{label}: {:?}", row.acp_establishment);
+                        assert!(row.acp_session_id.is_none(), "{label}: must not assign a child");
+                        assert_eq!(row.fork_pending.as_deref(), Some(BINDING_PARENT));
+                        assert_eq!(row.acp_origin, parent_row.acp_origin, "{label}: retains the parent binding");
+                    } else {
+                        let row = assert_binding_assignment(
+                            scope, &mut child, fork_target.clone(), BINDING_CHILD, &used,
+                        ).await;
+                        assert!(row.fork_pending.is_none());
+                        assert_eq!(native.requests(), ["initialize", "session/fork"]);
+                    }
+                    let retained_parent = binding_row(&parent_row.id);
+                    assert_eq!(retained_parent.acp_session_id.as_deref(), Some(BINDING_PARENT));
+                    assert_eq!(retained_parent.acp_origin, parent_row.acp_origin);
+                    child.shutdown().await.unwrap();
+                    scope.finish_conversation_case().await;
+                }
+            })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_load_of_a_deleted_fork_child_requires_explicit_fresh() {
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+            routing::post,
+            Router,
+        };
+        use tower::ServiceExt;
+
+        with_managed(|scope| {
+            Box::pin(async move {
+                let project = scope.tempdir();
+                let store_dir = scope.tempdir();
+                let store = store_dir.path();
+                let layout = crate::session::capture::store::transcript_layout("claude").unwrap();
+                let transcript = crate::session::capture::store::transcript_path(
+                    layout, store, project.path().to_str().unwrap(), BINDING_CHILD,
+                );
+                std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+                std::fs::write(&transcript, b"").unwrap();
+
+                let (config, _) = fork_binding_peer(
+                    scope, project.path(), store, BINDING_ADAPTER,
+                    EstablishmentTarget::New, BINDING_PARENT,
+                );
+                let parent = Box::pin(scope.spawn(config, "deleted-child-parent")).await.unwrap();
+                let fork_target = EstablishmentTarget::Fork { session_id: BINDING_PARENT.into() };
+                let (config, _) = fork_binding_peer(
+                    scope, project.path(), store, BINDING_ADAPTER, fork_target.clone(), "unexpected-new",
+                );
+                let mut child = Box::pin(scope.fork_after(parent, config, "deleted-child")).await;
+                assert_binding_assignment(scope, &mut child, fork_target, BINDING_CHILD, store).await;
+                let id = child.id.clone();
+                child.stop_session().await;
+
+                let target = EstablishmentTarget::Load { session_id: BINDING_CHILD.into(), import: false };
+                let (load_id, mut load_requested) = tokio::sync::mpsc::unbounded_channel();
+                let expected = target.clone();
+                let (mut config, native) = scope.native_peer(project.path().into(), "claude", "claude", move |request| {
+                    match request["method"].as_str().unwrap() {
+                        "initialize" => Some(json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "protocolVersion":1,"agentCapabilities":{"loadSession":true}
+                        }})),
+                        "session/load" => {
+                            assert!(expected.accepts_request("session/load", &request["params"]));
+                            load_id.send(request["id"].clone()).unwrap();
+                            None
+                        }
+                        method => panic!("unexpected resumed fork operation: {method}"),
+                    }
+                });
+                config.host_environment.push(("CLAUDE_CONFIG_DIR".into(), store.to_str().unwrap().into()));
+                let mut resumed = Box::pin(scope.resume_stopped(&id, config)).await;
+                let load = tokio::time::timeout(Duration::from_secs(10), load_requested.recv()).await.unwrap().unwrap();
+                let says = |text| json!({"jsonrpc":"2.0","method":"session/update","params":{
+                    "sessionId":BINDING_CHILD,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}
+                }});
+                native.send(says("fork child replay")).await;
+                native.send(json!({"jsonrpc":"2.0","id":load,"result":{}})).await;
+                let selected = assert_binding_assignment(scope, &mut resumed, target.clone(), BINDING_CHILD, store).await;
+                native.send(says("fork child continued without a prompt")).await;
+                events_until(&mut resumed, |event| matches!(event, Event::AgentMessageChunk { text, .. }
+                    if text == "fork child continued without a prompt")).await;
+                let history = scope.state.acp_event_store.replay_from(&id, 0).unwrap();
+                assert!(!history.iter().any(|frame| matches!(frame.event.as_ref(), Event::AgentMessageChunk { text, .. }
+                    if text == "fork child replay")));
+                assert_eq!(native.requests(), ["initialize", "session/load"]);
+                resumed.stop_session().await;
+
+                std::fs::remove_file(&transcript).unwrap();
+                assert!(!transcript.exists(), "delete the selected child's transcript before Load");
+                let (config, load_native) = fork_binding_peer(
+                    scope, project.path(), store, BINDING_ADAPTER, target.clone(), "unexpected-new",
+                );
+                let mut failed = Box::pin(scope.resume_stopped(&id, config)).await;
+                let events = events_until(&mut failed, |event| {
+                    matches!(event, Event::AgentStartupError { .. } | Event::AcpSessionAssigned { .. })
+                }).await;
+                assert!(matches!(events.last(), Some(Event::AgentStartupError { message, .. })
+                    if message.contains("fixture could not load the deleted child")), "{events:?}");
+                let blocked = binding_row(&id);
+                assert!(matches!(&blocked.acp_establishment, Some(AcpEstablishment::Blocked { attempt, .. })
+                    if attempt.target == target), "{:?}", blocked.acp_establishment);
+                assert_eq!(blocked.selected_acp_target().unwrap(), target);
+                assert_eq!(blocked.acp_session_id.as_deref(), Some(BINDING_CHILD));
+                assert_eq!(blocked.acp_origin, selected.acp_origin);
+                assert_eq!(load_native.requests(), ["initialize", "session/load"]);
+
+                // Take the revision from the dashboard's qualified observation, then submit
+                // explicit Fresh to the real handler without naming its private extractor type.
+                let state = scope.state.clone();
+                let service = &state.session_service;
+                let reduced = service.fold_control_state(&id).await.unwrap();
+                let observation = service.native_control_observation(
+                    &id, reduced.native_availability, reduced.native_control_seq,
+                ).await;
+                let (availability, revision) = service.settle_native_control_observation(&id, observation).await;
+                assert!(!availability.ready);
+                let revision = revision.expect("the blocked Load offers explicit Fresh");
+                let (config, fresh_native) = fork_binding_peer(
+                    scope, project.path(), store, BINDING_ADAPTER,
+                    EstablishmentTarget::New, "fresh-after-deletion",
+                );
+                let fresh_events = scope.bind_external_launch(&id, config);
+                let response = Router::new()
+                    .route("/api/sessions/{id}/acp/restart", post(crate::server::api::restart_acp))
+                    .with_state(state)
+                    .oneshot(Request::post(format!("/api/sessions/{id}/acp/restart"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"recovery": {"action": "fresh", "revision": revision}}).to_string()))
+                        .unwrap())
+                    .await.unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+                assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+                let mut fresh = scope.observe_external_resume(id, fresh_events).await;
+                assert_ne!(fresh.lease.spawned_runner(), failed.lease.spawned_runner());
+                assert_binding_assignment(
+                    scope, &mut fresh, EstablishmentTarget::New, "fresh-after-deletion", store,
+                ).await;
+                assert_eq!(fresh_native.requests(), ["initialize", "session/new"]);
+                assert_eq!(load_native.requests(), ["initialize", "session/load"]);
+                fresh.shutdown().await.unwrap();
+            })
+        })
+        .await;
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn unavailable_resume_stays_durably_blocked_without_replacement() {
@@ -3258,6 +3587,16 @@ done
                 position(|event| matches!(event, Event::AgentStartupError { .. })).is_some(),
                 !succeeds, "{name}"
             );
+            if fork {
+                let startup_error = events.iter().find_map(|event| match event {
+                    Event::AgentStartupError { message, .. } => Some(message.as_str()),
+                    _ => None,
+                });
+                assert!(
+                    startup_error.is_some_and(|message| message.contains("connector can't fork")),
+                    "{name}: {startup_error:?}"
+                );
+            }
             assert_eq!(position(|event| matches!(event, Event::Stopped { .. })).is_some(), succeeds, "{name}");
             assert!(!events.iter().any(|event| matches!(event, Event::SessionContextReset { .. } | Event::SessionCleared)), "{name}");
 

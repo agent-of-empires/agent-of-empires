@@ -24,7 +24,7 @@ use super::super::spawn::ProxySpec;
 use super::command_loop::Session;
 use super::notifications::{now_ms, Shared};
 use super::ReadyTx;
-use crate::acp::acp_client::commands::{ConnectMode, QueuedClientCmd};
+use crate::acp::acp_client::commands::{ConnectMode, ForkCheck, QueuedClientCmd};
 use crate::acp::acp_client::config_options::{
     apply_config_default, config_option_failure_event, config_options_event, model_config_values,
     modes_available_event, thought_level_config_id, ConfigOptionDispatchPurpose, SessionChannels,
@@ -32,7 +32,9 @@ use crate::acp::acp_client::config_options::{
 use crate::acp::acp_client::control::{
     establish_session, DaemonControlClient, EstablishmentApplication,
 };
-use crate::acp::acp_client::errors::{acp_internal_error, AcpError, IncompatibleAgentError};
+use crate::acp::acp_client::errors::{
+    acp_internal_error, fork_refusal, AcpError, IncompatibleAgentError,
+};
 use crate::acp::acp_client::handshake::build_initialize_request;
 use crate::acp::acp_client::lifecycle::LifecycleEnvelope;
 use crate::acp::acp_client::rate_limit::clear_captured_rejections;
@@ -40,6 +42,10 @@ use crate::acp::acp_client::session_identity::ordered_native_request;
 
 /// Fully silent grace after reattaching to an in-flight turn.
 const RESUME_IDLE_GRACE_DEFAULT: Duration = Duration::from_secs(30);
+
+const FORK_UNSUPPORTED: &str = "This fork did not start because the agent's connector can't fork \
+     conversations. The original session is unchanged. Update the connector, or set the agent's \
+     Structured view command to one that can fork, then start this session again.";
 
 /// Debug builds honor `AOE_RESUME_IDLE_GRACE_MS`, clamped to at least 100ms.
 fn resume_idle_grace() -> Duration {
@@ -154,6 +160,70 @@ fn vet_initialize(
     Ok(hello)
 }
 
+/// Holds the original `session/fork` until this worker's adapter, store and staged bytes match
+/// what the parent conversation was made with.
+async fn check_fork(
+    check: Option<Box<ForkCheck>>,
+    adapter: Option<&str>,
+    label: &str,
+) -> Result<(), agent_client_protocol::Error> {
+    let Some(check) = check else {
+        return Ok(());
+    };
+    if let Some(message) = check.parent.as_ref().and_then(|parent| {
+        parent.refusal(
+            adapter,
+            check.store.as_deref(),
+            check.root.as_deref(),
+            check.sandboxed,
+        )
+    }) {
+        warn!(
+            target: "acp.protocol",
+            session = %label,
+            parent = ?check.parent,
+            adapter,
+            store = ?check.store,
+            "fork source does not match this worker"
+        );
+        return Err(fork_refusal(message));
+    }
+    let sandboxed = check.sandboxed;
+    let binding = check.sandbox_binding;
+    let staging = check.staging;
+    match tokio::task::spawn_blocking(move || {
+        let actual_store = if sandboxed {
+            let staging = &staging
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("sandbox staging receipt is unavailable"))?
+                .0;
+            Some(
+                binding
+                    .ok_or_else(|| anyhow::anyhow!("sandbox store binding is unavailable"))?
+                    .verify(staging)?,
+            )
+        } else {
+            None
+        };
+        if let Some((staging, store)) = staging {
+            if sandboxed {
+                anyhow::ensure!(actual_store == store, "sandbox conversation store changed");
+            }
+            staging.verify_store(store.as_deref())?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        result => {
+            warn!(target: "acp.protocol", session = %label, error = ?result,
+                "staged fork transcript could not be verified");
+            Err(fork_refusal(crate::session::fork_staging::REFUSAL_MESSAGE))
+        }
+    }
+}
+
 /// `Ok(None)` when the agent failed the compatibility check; the typed error
 /// already went out on `ready_tx`.
 pub(super) async fn establish(
@@ -171,7 +241,7 @@ pub(super) async fn establish(
     // A new adapter process may never report, so an earlier process's
     // identity must not carry over. Cleared before `initialize`, so nothing
     // the new process sends can precede it; a reattach keeps its report.
-    if matches!(ctx.mode, ConnectMode::Fresh) {
+    if matches!(ctx.mode, ConnectMode::Fresh { .. }) {
         shared.emit(Event::AuthStatusUpdated { status: None }).await;
     }
     let initialized = async {
@@ -200,7 +270,7 @@ pub(super) async fn establish(
     let init = match initialized {
         Ok(init) => init,
         Err(error) => {
-            if matches!(ctx.mode, ConnectMode::Fresh) {
+            if matches!(ctx.mode, ConnectMode::Fresh { .. }) {
                 shared
                     .event_tx
                     .close_establishment(Some(
@@ -231,7 +301,7 @@ pub(super) async fn establish(
     ) {
         Ok(hello) => hello,
         Err(error) => {
-            if matches!(ctx.mode, ConnectMode::Fresh) {
+            if matches!(ctx.mode, ConnectMode::Fresh { .. }) {
                 shared
                     .event_tx
                     .close_establishment(Some(
@@ -245,6 +315,10 @@ pub(super) async fn establish(
             return Ok(None);
         }
     };
+    let adapter_name = init.agent_info.as_ref().map(|info| info.name.clone());
+    if let Some(control) = ctx.control.as_ref() {
+        control.projection.observe_adapter(adapter_name.clone());
+    }
     let proxied = hello.is_some();
     let handled = hello
         .map(|hello| hello.handles.into_iter().collect())
@@ -298,7 +372,7 @@ pub(super) async fn establish(
         };
         _ = tx.send(readiness);
     }
-    if matches!(&ctx.mode, ConnectMode::Fresh) {
+    if matches!(&ctx.mode, ConnectMode::Fresh { .. }) {
         let _guard = shared.ingress.fence.write().await;
         let replay = shared.ingress.finish(None)?;
         shared.apply_replay(replay).await;
@@ -326,7 +400,7 @@ pub(super) async fn establish(
             live_recovery,
             ..
         } => (*in_flight_turn && !*unsuccessful_main, *live_recovery),
-        ConnectMode::Fresh => (false, None),
+        ConnectMode::Fresh { .. } => (false, None),
     };
     shared.adopted_turn_active.store(
         adopted_turn && shared.connection_state.loss().is_none(),
@@ -369,9 +443,11 @@ pub(super) async fn establish(
         ConnectMode::Resume { acp_session_id, .. } => {
             session.resume(acp_session_id, live_recovery).await?
         }
-        ConnectMode::Fresh => {
+        ConnectMode::Fresh { fork_check } => {
             session
                 .fresh(
+                    fork_check,
+                    adapter_name.as_deref(),
                     init.agent_capabilities.session_capabilities.fork.is_some(),
                     load_session_capable,
                     mcp_servers,
@@ -490,6 +566,8 @@ impl Session {
 
     async fn fresh(
         &mut self,
+        fork_check: Option<Box<ForkCheck>>,
+        adapter: Option<&str>,
         fork_capable: bool,
         load_capable: bool,
         mcp_servers: Vec<McpServer>,
@@ -516,9 +594,7 @@ impl Session {
         let response = match &attempt.target {
             EstablishmentTarget::Fork { .. } if !fork_capable => {
                 failure = Some(EstablishmentBlockReason::NotIssued);
-                Err(acp_internal_error(
-                    "the selected agent does not support session/fork".into(),
-                ))
+                Err(fork_refusal(FORK_UNSUPPORTED))
             }
             EstablishmentTarget::Load { .. } if !load_capable => {
                 failure = Some(EstablishmentBlockReason::NotIssued);
@@ -527,13 +603,22 @@ impl Session {
                 ))
             }
             EstablishmentTarget::Fork { session_id } => {
-                let req = ForkSessionRequest::new(session_id.clone(), self.agent_cwd.clone())
-                    .mcp_servers(mcp_servers);
-                establish_session::<ForkSessionResponse>(control, "session/fork", &req)
-                    .await
-                    .map(|response: ForkSessionResponse| {
-                        (response.session_id, response.modes, response.config_options)
-                    })
+                match check_fork(fork_check, adapter, &self.shared.session_label).await {
+                    Ok(()) => {
+                        let req =
+                            ForkSessionRequest::new(session_id.clone(), self.agent_cwd.clone())
+                                .mcp_servers(mcp_servers);
+                        establish_session::<ForkSessionResponse>(control, "session/fork", &req)
+                            .await
+                            .map(|response: ForkSessionResponse| {
+                                (response.session_id, response.modes, response.config_options)
+                            })
+                    }
+                    Err(error) => {
+                        failure = Some(EstablishmentBlockReason::NotIssued);
+                        Err(error)
+                    }
+                }
             }
             EstablishmentTarget::Load { session_id, import } => {
                 self.shared
@@ -937,6 +1022,44 @@ impl Session {
 mod tests {
     use super::*;
     use crate::acp::acp_client::ProxyFailurePolicy;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn final_fork_gate_reinspects_selected_sandbox_before_fork() {
+        let fixture = crate::acp::acp_client::session_sandbox::StoreRuntimeFixture::new();
+        let launched = fixture.launch();
+        assert_eq!(
+            launched.conversation_store,
+            Some(std::fs::canonicalize(&fixture.actual).unwrap())
+        );
+        let check = || {
+            Some(Box::new(ForkCheck {
+                parent: None,
+                staging: Some((fixture.staging.clone(), launched.conversation_store.clone())),
+                store: None,
+                root: None,
+                sandboxed: true,
+                sandbox_binding: launched.store_binding.clone(),
+            }))
+        };
+        assert!(check_fork(check(), None, "test").await.is_ok());
+        let old_mount = fixture.root.path().join("renamed-live-mount");
+        std::fs::create_dir_all(old_mount.join("original")).unwrap();
+        let relative = "original/receipt-parent.jsonl";
+        let current = fixture.actual.join("projects").join(relative);
+        std::fs::copy(&current, old_mount.join(relative)).unwrap();
+        std::fs::write(
+            fixture.root.path().join("visible-directory"),
+            old_mount.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(current).unwrap(),
+            std::fs::read(old_mount.join(relative)).unwrap()
+        );
+        fixture.staging.verify_store(Some(&fixture.actual)).unwrap();
+        assert!(check_fork(check(), None, "test").await.is_err());
+    }
 
     #[test]
     fn a_proxied_adapter_is_held_to_its_declared_compat_not_its_command_policy() {

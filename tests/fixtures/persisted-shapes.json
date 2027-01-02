@@ -448,6 +448,36 @@
       "acp_model_config": {
         "k": "string"
       },
+      "acp_origin": {
+        "adapter": "string",
+        "other_stores": [
+          {
+            "store": "string",
+            "transcript_root": {
+              "dev": "number",
+              "ino": "number",
+              "path": "string"
+            }
+          }
+        ],
+        "sandbox_store": {
+          "attempt_id": "string",
+          "native_agent": "string",
+          "source_id": "string",
+          "store_root": {
+            "dev": "number",
+            "ino": "number",
+            "path": "string"
+          }
+        },
+        "session_id": "string",
+        "store": "string",
+        "transcript_root": {
+          "dev": "number",
+          "ino": "number",
+          "path": "string"
+        }
+      },
       "acp_session_id": "string",
       "active_execution": {
         "binding": {
@@ -564,6 +594,10 @@
       "first_launch_names_agent": "boolean",
       "fork_pending": "string",
       "fork_source_store": "string",
+      "fork_staging_receipt": {
+        "format": "string",
+        "version": "number"
+      },
       "group_path": "string",
       "hidden_at": "string",
       "host_terminal_takeover_owner": "string",
@@ -1929,6 +1963,8 @@
       "agent_key": "string",
       "agent_name": "string",
       "build_version": "string",
+      "store_agent": "string",
+      "conversation_store": "string",
       "cwd": "string",
       "degraded": "string",
       "detached_at": "number",

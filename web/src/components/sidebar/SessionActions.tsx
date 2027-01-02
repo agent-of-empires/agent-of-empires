@@ -411,6 +411,7 @@ function buildRowActions(
         view: "structured",
         profile: s.profile || undefined,
         fork_from: s.acp_session_id!,
+        fork_source_id: s.id,
         sandbox: s.is_sandboxed || undefined,
       });
       if (result.ok && result.session) requestOpenSession(result.session.id);

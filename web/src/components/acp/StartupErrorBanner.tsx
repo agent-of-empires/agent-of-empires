@@ -261,7 +261,9 @@ export function StartupErrorBanner({
   const loginRequired = login !== null;
   // The refusal says what to change; the adapter and credentials remediation does not apply.
   const loginUnsupported = cause?.kind === "sandbox_login_unsupported";
-  const loginCase = loginRequired || loginUnsupported;
+  const forkRefused = cause?.kind === "fork_refused";
+  // The message is the whole explanation.
+  const messageOnly = loginRequired || loginUnsupported || forkRefused;
   const unreadableConfig = cause?.kind === "sandbox_config_unreadable";
   const [info, setInfo] = useState<AgentInstallInfo | null>(null);
   const [infoRequest, setInfoRequest] = useState(0);
@@ -314,7 +316,7 @@ export function StartupErrorBanner({
     ) : null;
   const launchRefused =
     refusalCode === "worker_capacity_full" || refusalCode === "agent_not_allowed" || refusalCode === "sandbox_required";
-  const specific = loginCase
+  const specific = messageOnly
     ? null
     : (pinned ??
       (launchRefused ? message : null) ??
@@ -327,7 +329,7 @@ export function StartupErrorBanner({
         retryHere,
       ));
   const notFound = ADAPTER_NOT_FOUND.test(message);
-  const canInstall = retryHere && !loginCase && !specific && info?.install_allowed === true && info.npm_installable;
+  const canInstall = retryHere && !messageOnly && !specific && info?.install_allowed === true && info.npm_installable;
   const busy = retryState === "retrying" || install.state === "installing";
 
   const retry = async () => {
@@ -415,7 +417,7 @@ export function StartupErrorBanner({
           </div>
         )}
         <div className="mt-1 text-meta text-text-secondary">
-          {loginCase ? (
+          {messageOnly ? (
             <pre className="whitespace-pre-wrap font-sans">{message}</pre>
           ) : (
             (specific ??
@@ -438,13 +440,16 @@ export function StartupErrorBanner({
           )}
         </div>
       </div>
-      {!loginCase && !specific && !canInstall && (
+      {!messageOnly && !specific && !canInstall && (
         <InstallSteps info={info} notFound={notFound} retryAfter={retryAfter} />
       )}
       {(retryHere || loginRequired) && (
         <RecoveryActionRow
           primary={loginRequired ? loginAction : canInstall ? installAction : retryAction}
-          secondary={[...(canInstall || (loginRequired && retryHere) ? [retryAction] : []), ...switchAction]}
+          secondary={[
+            ...(canInstall || (loginRequired && retryHere) ? [retryAction] : []),
+            ...(forkRefused ? [] : switchAction),
+          ]}
           install={install}
         />
       )}

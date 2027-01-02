@@ -3,14 +3,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, screen } from "@testing-library/react";
 
+import { OPEN_SESSION_EVENT } from "../../lib/sessionRoute";
+import { reportError } from "../../lib/toastBus";
 import type { SessionResponse } from "../../lib/types";
-import { firstRequest, makeSession, makeWorkspace, openRowMenu, stubFetch } from "./fixtures";
+import { firstRequest, jsonResponse, makeSession, makeWorkspace, openRowMenu, stubFetch } from "./fixtures";
+
+vi.mock("../../lib/toastBus", () => ({ reportError: vi.fn(), reportInfo: vi.fn() }));
 
 const forkable = { view: "structured", acp_session_id: "acp-parent", acp_can_fork: true } as const;
 const ws = (over: Partial<SessionResponse>) => makeWorkspace("w", [makeSession(over)]);
 
 let fetchSpy: ReturnType<typeof stubFetch>;
 beforeEach(() => {
+  vi.mocked(reportError).mockClear();
   fetchSpy = stubFetch();
 });
 afterEach(() => {
@@ -26,7 +31,14 @@ describe("SessionRow Fork session", () => {
     expect(firstRequest(fetchSpy)).toEqual({
       url: "/api/sessions",
       method: "POST",
-      body: { path: "/repo", tool: "claude", view: "structured", profile: "work", fork_from: "acp-parent-42" },
+      body: {
+        path: "/repo",
+        tool: "claude",
+        view: "structured",
+        profile: "work",
+        fork_from: "acp-parent-42",
+        fork_source_id: "s1",
+      },
     });
   });
 
@@ -35,5 +47,21 @@ describe("SessionRow Fork session", () => {
     fireEvent.click(screen.getByTestId("sidebar-context-menu-fork"));
     await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalled());
     expect(firstRequest(fetchSpy).body).toMatchObject({ sandbox: true });
+  });
+
+  it("reports a refused fork create without opening a child session", async () => {
+    const message = "The source session is no longer available to fork.";
+    fetchSpy.mockResolvedValueOnce(jsonResponse({ message }, 409));
+    const onOpenSession = vi.fn();
+    window.addEventListener(OPEN_SESSION_EVENT, onOpenSession);
+    try {
+      openRowMenu(ws(forkable));
+      fireEvent.click(screen.getByTestId("sidebar-context-menu-fork"));
+      await vi.waitFor(() => expect(reportError).toHaveBeenCalledWith(message));
+      expect(firstRequest(fetchSpy)).toMatchObject({ url: "/api/sessions", method: "POST" });
+      expect(onOpenSession).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener(OPEN_SESSION_EVENT, onOpenSession);
+    }
   });
 });

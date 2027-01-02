@@ -353,7 +353,10 @@ impl ClientCmd {
 /// Transport mode; the original lifecycle attempt owns conversation selection.
 #[derive(Debug, Clone)]
 pub(super) enum ConnectMode {
-    Fresh,
+    Fresh {
+        /// What a fork must match before its original request is sent.
+        fork_check: Option<Box<ForkCheck>>,
+    },
     Resume {
         acp_session_id: String,
         in_flight_turn: bool,
@@ -362,4 +365,21 @@ pub(super) enum ConnectMode {
         /// Once confirmed, replay and silence belong to the runner's live turn.
         live_recovery: Option<tokio::time::Instant>,
     },
+}
+
+/// What a fork must match before it is sent.
+#[derive(Debug, Clone)]
+pub(super) struct ForkCheck {
+    pub(super) parent: Option<crate::session::AcpOrigin>,
+    pub(super) staging: Option<(
+        crate::session::fork_staging::ForkStagingCheck,
+        Option<std::path::PathBuf>,
+    )>,
+    /// The store the parent conversation is read from: this launch's, or the one a sandboxed
+    /// fork was copied from.
+    pub(super) store: Option<std::path::PathBuf>,
+    /// The declared transcript directory of `store`.
+    pub(super) root: Option<std::path::PathBuf>,
+    pub(super) sandboxed: bool,
+    pub(super) sandbox_binding: Option<super::session_sandbox::SandboxStoreBinding>,
 }

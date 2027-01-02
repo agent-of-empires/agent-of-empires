@@ -5635,6 +5635,7 @@ struct AccountIdentity {
     agent_session_binding: Option<crate::session::ConversationBinding>,
     resume_binding: Option<crate::session::ConversationBinding>,
     acp_establishment: Option<crate::acp::establishment::AcpEstablishment>,
+    acp_origin: Option<crate::session::AcpOrigin>,
 }
 
 impl AccountIdentity {
@@ -5647,6 +5648,7 @@ impl AccountIdentity {
             agent_session_binding: row.agent_session_binding.clone(),
             resume_binding: row.resume_binding.clone(),
             acp_establishment: row.acp_establishment.clone(),
+            acp_origin: row.acp_origin.clone(),
         }
     }
 }
@@ -5775,6 +5777,7 @@ async fn restore_account(
                 row.agent_session_binding = before.agent_session_binding;
                 row.resume_binding = before.resume_binding;
                 row.acp_establishment = before.acp_establishment;
+                row.acp_origin = before.acp_origin;
             }
             Ok(())
         })

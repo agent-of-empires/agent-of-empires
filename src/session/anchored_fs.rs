@@ -583,6 +583,25 @@ impl AnchoredDir {
         })
     }
 
+    /// Resolve a user-managed link only at the selected directory root. Components before
+    /// that root and every later walk beneath the returned handle remain no-follow.
+    pub(crate) fn child_reference(&self, relative: &Path) -> Result<Self> {
+        if relative.as_os_str().is_empty() {
+            return Ok(Self {
+                root: self.root.clone(),
+                fd: self.fd.try_clone()?,
+            });
+        }
+        let (parent, leaf) = self.open_parent(relative)?;
+        let fd = open_dir_or_path(OFlag::O_DIRECTORY | OFlag::O_CLOEXEC, &|flags| {
+            openat(&parent, leaf.as_os_str(), flags, Mode::empty())
+        })?;
+        Ok(Self {
+            root: self.root.join(relative),
+            fd,
+        })
+    }
+
     pub(crate) fn create_child(&self, relative: &Path) -> Result<Self> {
         Ok(Self {
             root: self.root.join(relative),
@@ -593,6 +612,33 @@ impl AnchoredDir {
     pub(crate) fn identity(&self) -> Result<(libc::dev_t, libc::ino_t)> {
         let stat = fstat(&self.fd)?;
         Ok((stat.st_dev, stat.st_ino))
+    }
+
+    /// Metadata from the retained descriptor, never a second pathname lookup.
+    pub(crate) fn metadata(&self) -> Result<std::fs::Metadata> {
+        Ok(File::from(self.fd.try_clone()?).metadata()?)
+    }
+
+    /// Require the declared root still to reach the directory held open here.
+    pub(crate) fn require_current(&self) -> Result<()> {
+        let current = Self::open_traversal(&self.root.canonicalize()?)?;
+        anyhow::ensure!(
+            self.identity()? == current.identity()?,
+            "anchored root changed"
+        );
+        Ok(())
+    }
+
+    /// Bind an opened regular file back to its no-follow directory entry.
+    pub(crate) fn require_current_file(&self, relative: &Path, file: &File) -> Result<()> {
+        let (parent, leaf) = self.open_parent(relative)?;
+        let entry = fstatat(&parent, leaf.as_os_str(), AtFlags::AT_SYMLINK_NOFOLLOW)?;
+        let held = fstat(file)?;
+        anyhow::ensure!(
+            same_inode(&entry, &held) && entry.st_mode & libc::S_IFMT == libc::S_IFREG,
+            "anchored file entry changed"
+        );
+        Ok(())
     }
 
     pub(crate) fn created(&self) -> Option<std::time::SystemTime> {

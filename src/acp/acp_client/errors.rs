@@ -8,6 +8,8 @@ use thiserror::Error;
 pub enum AcpError {
     #[error("agent spawn failed: {0}")]
     Spawn(String),
+    #[error("{0}")]
+    ForkRefused(String),
     /// The agent refused to start for want of a login.
     #[error("agent spawn failed: {0}")]
     AuthRequired(String),
@@ -125,6 +127,7 @@ impl AcpError {
         use crate::acp::state::StartupCause;
         Some(match self {
             AcpError::AuthRequired(_) => StartupCause::AuthRequired,
+            AcpError::ForkRefused(_) => StartupCause::ForkRefused,
             AcpError::AgentCliMissing { agent, .. } => StartupCause::AgentCliMissing {
                 agent: agent.clone(),
             },
@@ -305,6 +308,18 @@ pub(super) fn acp_internal_error(message: String) -> agent_client_protocol::Erro
     let mut err = agent_client_protocol::Error::internal_error();
     err.message = message;
     err
+}
+
+const FORK_REFUSED: &str = "aoeForkRefused";
+
+/// A handshake error whose message is the whole explanation the user needs.
+pub(super) fn fork_refusal(message: impl Into<String>) -> agent_client_protocol::Error {
+    acp_internal_error(message.into()).data(serde_json::json!({ FORK_REFUSED: true }))
+}
+
+pub(super) fn is_fork_refusal(error: &agent_client_protocol::Error) -> bool {
+    let data = error.data.as_ref();
+    data.is_some_and(|data| data.get(FORK_REFUSED).is_some())
 }
 
 /// `message` is primary; only a direct string `data.details` supplements it.

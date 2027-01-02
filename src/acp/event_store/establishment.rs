@@ -905,6 +905,45 @@ impl EventStore {
         storage: &crate::session::Storage,
         owner: &crate::acp::runner_lifecycle::RunnerIdentity,
     ) -> Result<Option<crate::session::ExecutionBinding>> {
+        Ok(self.certified_attach_receipt(row, storage, owner)?.store)
+    }
+
+    pub(crate) fn certified_reattach_store(
+        &self,
+        row: &crate::session::Instance,
+        storage: &crate::session::Storage,
+        record: &crate::process::worker_registry::WorkerRecord,
+    ) -> Result<(
+        Option<crate::session::ExecutionBinding>,
+        Option<crate::session::fork::SandboxStoreRoots>,
+    )> {
+        let owner = crate::acp::runner_lifecycle::RunnerIdentity::from_record(record);
+        let receipt = self.certified_attach_receipt(row, storage, &owner)?;
+        let roots = (row.is_sandboxed() && row.id == record.session_id)
+            .then(|| {
+                let origin = row.acp_origin_of(receipt.session_id()?)?;
+                let proof = origin.sandbox_store.as_ref()?;
+                if proof.source_id != row.id || proof.attempt_id != receipt.attempt.id {
+                    return None;
+                }
+                let agent = record.store_agent.as_deref()?;
+                let agent = crate::acp::agent_profiles::resolve(agent)
+                    .native_config_agent
+                    .unwrap_or(agent);
+                let (store, transcript) =
+                    origin.attested_sandbox_roots(agent, record.conversation_store.as_deref()?)?;
+                Some((store.clone(), transcript.clone()))
+            })
+            .flatten();
+        Ok((receipt.store, roots))
+    }
+
+    fn certified_attach_receipt(
+        &self,
+        row: &crate::session::Instance,
+        storage: &crate::session::Storage,
+        owner: &crate::acp::runner_lifecycle::RunnerIdentity,
+    ) -> Result<NativeEstablishmentReceipt> {
         use crate::acp::establishment::{
             AcpEstablishment, AuthorityPhase, EstablishmentOrigin, EstablishmentTarget,
         };
@@ -952,7 +991,7 @@ impl EventStore {
             }
             _ => return Err(EstablishmentRefusal::Unconfirmed.into()),
         }
-        Ok(receipt.store.clone())
+        Ok(seal.0.receipt)
     }
 
     fn read_establishment_seal(&self, session_id: &str) -> Result<EstablishmentSeal> {

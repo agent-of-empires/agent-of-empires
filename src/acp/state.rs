@@ -408,6 +408,8 @@ pub enum StartupCause {
     },
     /// The container runtime cannot run the sandbox login; the setting or the runtime has to change.
     SandboxLoginUnsupported,
+    /// AoE did not start a fork; the message says why.
+    ForkRefused,
     /// The Daemon's user can't open `path`, a folder of the sandbox's config.
     SandboxConfigUnreadable {
         path: String,
@@ -527,6 +529,7 @@ impl StartupCause {
             Self::SandboxLoginRequired { tool: None, .. }
             | Self::ContainerMissing
             | Self::SandboxLoginUnsupported
+            | Self::ForkRefused
             | Self::Unknown => None,
         }
     }

@@ -1,5 +1,6 @@
 //! An agent's native conversation store and the transcripts in it, from its declared `store`.
 
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -110,6 +111,108 @@ pub fn transcript_name(layout: TranscriptLayout, session_id: &str) -> Result<Str
         "invalid conversation id {session_id:?}"
     );
     Ok(format!("{session_id}{}", layout.suffix))
+}
+
+/// A directory as it was: a retargeted link, a swapped mount or a new folder differs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DirId {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl DirId {
+    /// Where `path` leads, with the identity of the directory there. The identity is zero
+    /// before it exists. A dangling link does not say where it will lead.
+    pub fn leading_to(path: &Path) -> Option<Self> {
+        if path.is_symlink() && !path.exists() {
+            return None;
+        }
+        Self::of(path).or_else(|| {
+            Some(Self {
+                path: super::canonicalize_allowing_missing_leaf(path)?,
+                ..Self::default()
+            })
+        })
+    }
+
+    /// Identity of the handle actually used for a proof-bearing read.
+    pub(crate) fn from_anchor(root: &AnchoredDir) -> Result<Self> {
+        let (dev, ino) = root.identity()?;
+        #[cfg(target_os = "macos")]
+        let dev = dev as u64;
+        anyhow::ensure!(ino != 0, "directory has no observable identity");
+        let path = root.path().canonicalize()?;
+        root.require_current()?;
+        Ok(Self { path, dev, ino })
+    }
+
+    /// A helper identity is useful only when the host can compare both actual handles.
+    pub(crate) fn from_helper(root: &AnchoredDir, dev: u64, ino: u64) -> Result<Self> {
+        let actual = Self::from_anchor(root)?;
+        anyhow::ensure!(
+            ino != 0 && (actual.dev, actual.ino) == (dev, ino),
+            "helper and host directory identities are incomparable"
+        );
+        Ok(actual)
+    }
+
+    pub(crate) fn fork_seed_parts(&self) -> (&Path, u64, u64) {
+        (&self.path, self.dev, self.ino)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether the directory was there to identify, rather than only its path.
+    pub(crate) fn observed(&self) -> bool {
+        self.ino != 0
+    }
+
+    /// Whether two records name the same directory, without consulting the filesystem.
+    pub(crate) fn same_directory(&self, other: &Self) -> bool {
+        if self.ino == 0 || other.ino == 0 {
+            return self.path == other.path;
+        }
+        self.ino == other.ino && (self.dev == other.dev || self.path == other.path)
+    }
+
+    /// Whether `path` is this directory, however reached: not another one under the same
+    /// name. A reboot may renumber the device, so there the recorded path also counts.
+    pub fn is_at(&self, path: &Path) -> bool {
+        let same_path = || path.canonicalize().is_ok_and(|path| path == self.path);
+        if self.ino == 0 {
+            return same_path();
+        }
+        std::fs::metadata(path)
+            .is_ok_and(|found| found.ino() == self.ino && (found.dev() == self.dev || same_path()))
+    }
+
+    fn of(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path)
+            .ok()
+            .filter(|found| found.is_dir())?;
+        Some(Self {
+            path: std::fs::canonicalize(path).ok()?,
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        })
+    }
+}
+
+/// Whether `store` holds `session_id`'s file under any working directory. A look that can't
+/// tell counts as not there.
+pub fn holds_transcript(layout: TranscriptLayout, store: &Path, session_id: &str) -> bool {
+    let Ok(leaf) = transcript_name(layout, session_id) else {
+        return false;
+    };
+    std::fs::read_dir(store.join(layout.directory)).is_ok_and(|entries| {
+        entries
+            .take(PROJECT_DIR_SCAN_MAX)
+            .flatten()
+            .any(|entry| entry.path().join(&leaf).is_file())
+    })
 }
 
 /// Each working directory's path to a transcript, and what is there, as

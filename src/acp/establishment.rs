@@ -3673,6 +3673,8 @@ impl Instance {
         let choice = &postimage.choice.choice;
         self.acp_session_id = postimage.choice.acp_session_id.clone();
         self.fork_pending = None;
+        self.fork_staging_receipt = None;
+        self.fork_source_store = None;
         self.import_pending = None;
         self.set_agent_conversation(
             choice.session_id.clone(),
