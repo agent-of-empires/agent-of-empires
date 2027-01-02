@@ -782,6 +782,12 @@ pub async fn lock_for_startup(
         crate::daemon::lifecycle::Transaction::acquire().await?
     };
     let status = tokio::task::spawn_blocking(daemon_status).await?;
+    if args.attach_if_running
+        && !matches!(status, DaemonStatus::Verified(pid) if pid != std::process::id())
+        && crate::cli::service::service_blocks_unmanaged_start()?
+    {
+        bail!(SERVICE_OWNS_DAEMON);
+    }
     if let DaemonStatus::Verified(pid) = status {
         if args.attach_if_running && pid != std::process::id() {
             return Ok(None);
@@ -1813,6 +1819,8 @@ fn web_start_guard_skips_core_and_lifecycle_commands() {
 #[error("Local daemon autostart is disabled; start one with `aoe serve --core-only`")]
 pub(crate) struct LocalAutostartDisabled;
 
+const SERVICE_OWNS_DAEMON: &str = "The aoe login service is installed, so aoe did not start a separate Daemon. Its Daemon is not running. Run `aoe service install` to activate a staged install, or check `aoe service status` and `aoe logs`.";
+
 async fn wait_for_service_daemon() -> Result<u32> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
@@ -1823,11 +1831,7 @@ async fn wait_for_service_daemon() -> Result<u32> {
             }
             DaemonStatus::Absent => {
                 if tokio::time::Instant::now() >= deadline {
-                    bail!(
-                        "The aoe login service is installed, so aoe did not start a separate Daemon. \
-                         Its Daemon is not running. Run `aoe service install` to activate a staged \
-                         install, or check `aoe service status` and `aoe logs`."
-                    );
+                    bail!(SERVICE_OWNS_DAEMON);
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
@@ -1875,7 +1879,7 @@ pub(crate) async fn ensure_local_daemon(
         None
     };
     let service_installed = if existing.is_none() {
-        crate::cli::service::service_installed()?
+        crate::cli::service::service_blocks_unmanaged_start()?
     } else {
         false
     };
@@ -3545,6 +3549,18 @@ fn bail_foreign_pid(pid: i32) -> Result<()> {
 #[tracing::instrument(target = "serve.shutdown", skip_all)]
 pub(crate) async fn stop_daemon() -> Result<()> {
     let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
+    match crate::cli::service::service_owns_running_daemon() {
+        Ok(true) => bail!(
+            "This Daemon is managed by the aoe login service. Stop it with `aoe service uninstall` or your service manager."
+        ),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(target: "serve.shutdown", %error, "could not read the service record");
+            bail!(
+                "Could not check whether a login service manages the Daemon. The Daemon was left running. Check `aoe service status`, then try again."
+            );
+        }
+    }
     stop_daemon_locked(&transaction, AfterStop::Nothing, true).await
 }
 
@@ -5973,7 +5989,7 @@ mod tests {
         // visible to a Client that reads it before the lock.
         let reservation = crate::daemon::lifecycle::Transaction::acquire().await?;
         let client =
-            tokio::spawn(async { crate::cli::serve::ensure_local_daemon(Some(""), true).await });
+            tokio::spawn(async { crate::cli::serve::ensure_local_daemon(Some(""), false).await });
         tokio::task::yield_now().await;
         let platform = if cfg!(target_os = "macos") {
             "launchd"
@@ -5996,7 +6012,7 @@ mod tests {
                 "name": "aoe.service",
                 "unit_path": "/tmp/aoe.service",
                 "binary": "/tmp/aoe",
-                "supervised": true,
+                "supervised": false,
             })
             .to_string(),
         )?;
@@ -6006,7 +6022,10 @@ mod tests {
         );
         drop(reservation);
         let error = client.await?.unwrap_err().to_string();
-        assert!(error.contains("login service is installed"), "{error}");
+        assert!(
+            error.contains("Local daemon autostart is disabled"),
+            "{error}"
+        );
         Ok(())
     }
 

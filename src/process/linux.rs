@@ -369,6 +369,16 @@ pub mod service {
             }
         }
 
+        fn job_owned_by_manager(&self, name: &str) -> Result<bool> {
+            match self.active_state(name)?.as_str() {
+                "active" | "activating" | "reloading" | "deactivating" => Ok(true),
+                "inactive" | "failed" => Ok(false),
+                state => bail!(
+                    "unexpected ActiveState {state:?} for {name}; cannot determine whether the job is owned"
+                ),
+            }
+        }
+
         fn scheduled_at_login(&self, name: &str, _unit_path: &Path) -> Result<bool> {
             let output = self
                 .runner

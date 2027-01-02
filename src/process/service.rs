@@ -148,6 +148,12 @@ pub trait ServiceBackend {
     fn stop_and_disable(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()>;
     fn reload(&self) -> Result<()>;
     fn is_active(&self, name: &str) -> Result<bool>;
+    /// Whether the manager still owns the job, whether it is running,
+    /// starting, or loaded but stopped. False only when the job is stopped and
+    /// no longer owned, which lets a manual Daemon start and stop freely.
+    fn job_owned_by_manager(&self, name: &str) -> Result<bool> {
+        self.is_active(name)
+    }
     /// Whether the manager could still start this definition at login or on its
     /// next action. A fresh install that cannot start must release its
     /// supervision reservation.

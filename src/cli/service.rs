@@ -503,6 +503,9 @@ fn install_with_reserved(
         core_only,
     };
     backend.check_job_origin(&name, &unit_path, args.adopt)?;
+    let earlier_supervised = existing_record
+        .as_ref()
+        .is_some_and(|record| record.supervised);
     let rendered = backend.render(&definition);
     let record = ServiceRecord {
         schema: RECORD_SCHEMA,
@@ -743,6 +746,8 @@ fn status_command(
     args: &StatusArgs,
 ) -> Result<()> {
     let status = status_with(backend, paths, profile, default_profile)?;
+    let supervised = read_record(&paths.record_path(), backend, paths.namespace)?
+        .is_some_and(|record| record.supervised);
     if args.json {
         println!(
             "{}",
@@ -752,6 +757,7 @@ fn status_command(
                 "unit_path": status.unit_path.display().to_string(),
                 "installed": status.installed,
                 "active": status.active,
+                "supervised": supervised,
             })
         );
     } else if status.installed || status.active {
@@ -893,9 +899,9 @@ fn login_service_core_only() -> Result<bool> {
 }
 
 /// Whether a managed login service owns the Daemon lifecycle for this build
-/// namespace. Clients must not start an unmanaged Daemon while the service
-/// manager owns it; a staged `--no-start` definition is outside the manager's
-/// load path and does not block local reads.
+/// namespace. A staged `--no-start` definition is outside the manager's load
+/// path and does not block local reads.
+#[cfg(test)]
 pub(crate) fn service_installed() -> Result<bool> {
     let paths = ServicePaths::from_env()?;
     let backend = backend()?;
@@ -903,6 +909,49 @@ pub(crate) fn service_installed() -> Result<bool> {
         read_record(&paths.record_path(), &*backend, paths.namespace)?
             .is_some_and(|record| record.supervised),
     )
+}
+
+/// Whether the manager currently owns a running Daemon: a supervised record
+/// exists and the manager still owns its job. Stop refuses only in this case,
+/// so a Daemon started manually after the manager stopped its job can be
+/// stopped with `aoe serve --stop` or `aoe killall`.
+pub(crate) fn service_owns_running_daemon() -> Result<bool> {
+    let paths = ServicePaths::from_env()?;
+    let backend = backend()?;
+    service_owns_running_daemon_with(&*backend, &paths)
+}
+
+fn service_owns_running_daemon_with(
+    backend: &dyn ServiceBackend,
+    paths: &ServicePaths,
+) -> Result<bool> {
+    let Some(record) = read_record(&paths.record_path(), backend, paths.namespace)? else {
+        return Ok(false);
+    };
+    Ok(record.supervised && backend.job_owned_by_manager(&record.name)?)
+}
+
+/// Whether a Client must not start an unmanaged Daemon: a supervised record
+/// blocks while the manager still owns its job. A staged `--no-start`
+/// definition is outside the manager's load path and does not block, and after
+/// the manager stops its job a manual start is allowed and Stop allows it too.
+pub(crate) fn service_blocks_unmanaged_start() -> Result<bool> {
+    let paths = ServicePaths::from_env()?;
+    let backend = backend()?;
+    service_blocks_unmanaged_start_with(&*backend, &paths)
+}
+
+fn service_blocks_unmanaged_start_with(
+    backend: &dyn ServiceBackend,
+    paths: &ServicePaths,
+) -> Result<bool> {
+    let Some(record) = read_record(&paths.record_path(), backend, paths.namespace)? else {
+        return Ok(false);
+    };
+    if !record.supervised {
+        return Ok(false);
+    }
+    backend.job_owned_by_manager(&record.name)
 }
 
 /// Refuse a profile rename while a login service definition or staged install
@@ -1905,9 +1954,8 @@ mod tests {
         assert!(!paths.home.join("fake-units").exists());
     }
 
-    #[tokio::test(start_paused = true)]
-    #[serial_test::serial]
-    async fn staged_install_binds_manager_start_to_supervision() {
+    #[test]
+    fn staged_install_binds_manager_start_to_supervision() {
         let home = tempfile::tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(home.path());
         let app_dir = crate::session::get_app_dir().unwrap();
@@ -1927,14 +1975,9 @@ mod tests {
         };
         write_record(&app_dir.join(RECORD_FILE), &record).unwrap();
         assert!(!service_installed().unwrap());
+        assert!(!service_blocks_unmanaged_start().unwrap());
         bind_running_supervision_with(Some(&name)).unwrap();
         assert!(service_installed().unwrap());
-        let client = tokio::spawn(crate::cli::serve::ensure_local_daemon(Some(""), true));
-        tokio::task::yield_now().await;
-        tokio::time::advance(std::time::Duration::from_secs(31)).await;
-        tokio::task::yield_now().await;
-        let error = client.await.unwrap().unwrap_err().to_string();
-        assert!(error.contains("login service is installed"), "{error}");
     }
 
     #[test]
@@ -2084,6 +2127,42 @@ mod tests {
             rendered.contains(&format!("xdg={}", home.display())),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn manager_stop_allows_a_manual_launch_and_its_stop() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, _) = setup(temp.path());
+        let backend = FakeBackend::new();
+        let record = ServiceRecord {
+            schema: RECORD_SCHEMA,
+            platform: backend.platform_name().to_string(),
+            namespace: BuildNamespace::Release.as_str().to_string(),
+            profile: "main".to_string(),
+            is_default_profile: true,
+            name: "fake-release-default".to_string(),
+            unit_path: temp.path().join("unit"),
+            binary: temp.path().join("aoe"),
+            supervised: true,
+        };
+        write_record(&paths.record_path(), &record).unwrap();
+        // The manager stopped its job: a manual Daemon may start and Stop.
+        assert!(!service_blocks_unmanaged_start_with(&backend, &paths).unwrap());
+        assert!(!service_owns_running_daemon_with(&backend, &paths).unwrap());
+        // While the manager owns the job, admission and Stop both refuse.
+        backend.active.set(true);
+        assert!(service_blocks_unmanaged_start_with(&backend, &paths).unwrap());
+        assert!(service_owns_running_daemon_with(&backend, &paths).unwrap());
+        // A staged record lives outside the manager load path and does not
+        // block a local Daemon or make Stop refuse.
+        backend.active.set(false);
+        let staged = ServiceRecord {
+            supervised: false,
+            ..record
+        };
+        write_record(&paths.record_path(), &staged).unwrap();
+        assert!(!service_blocks_unmanaged_start_with(&backend, &paths).unwrap());
+        assert!(!service_owns_running_daemon_with(&backend, &paths).unwrap());
     }
 
     #[test]
