@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type RefObject } from "react";
 import { type LucideIcon } from "lucide-react";
 import { DropdownMenu, MenuItem, MenuSeparator } from "./ContextMenu";
 import { StrokeIcon } from "./icons";
@@ -47,6 +47,51 @@ interface Props {
 /** How long the live region stays blank before a repeated note is restored, so it is announced again. */
 export const REPEAT_ANNOUNCE_GAP_MS = 100;
 
+const GAP_PX = 8;
+/** One row with the menu's padding and border: with less room above the composer, the menu covers part of it. */
+const MIN_ROOM_PX = 58;
+
+/** Measures how tall a phone's menu can be and still end above the composer, or the screen's edge without one. */
+function useRoomAboveComposer(ref: RefObject<HTMLElement | null>, open: boolean, items: OverflowItem[]) {
+  useLayoutEffect(() => {
+    const menu = ref.current;
+    if (!open || !menu) return;
+    const viewport = window.visualViewport;
+    let watched: Element | undefined;
+    const fit = () => {
+      // Kept views and an open file leave composers mounted but not shown.
+      const composer = [...document.querySelectorAll("[data-composer-bar]")].find(
+        (el) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden",
+      );
+      // A /clear remounts it. Observing the same one again would report it again, every frame.
+      if (composer && composer !== watched) sizes.observe((watched = composer), { box: "border-box" });
+      const inset = parseFloat(getComputedStyle(menu).getPropertyValue("--safe-area-bottom")) || 0;
+      const visible = viewport ? viewport.offsetTop + viewport.height : window.innerHeight;
+      const top = menu.getBoundingClientRect().top + GAP_PX;
+      const screen = visible - inset - top;
+      const above = composer ? Math.max(MIN_ROOM_PX, composer.getBoundingClientRect().top - top) : screen;
+      menu.style.setProperty("--menu-room", `${Math.max(0, Math.min(screen, above))}px`);
+    };
+    const sizes = new ResizeObserver(fit);
+    fit();
+    // A lazy or new view mounts its composer under an open menu, which no size change reports.
+    const mounts = new MutationObserver(() => {
+      // A streaming terminal mutates all the time: with no composer at all, do nothing.
+      if (!watched?.isConnected && document.querySelector("[data-composer-bar]")) fit();
+    });
+    mounts.observe(document.body, { childList: true, subtree: true });
+    viewport?.addEventListener("resize", fit);
+    viewport?.addEventListener("scroll", fit);
+    return () => {
+      sizes.disconnect();
+      mounts.disconnect();
+      viewport?.removeEventListener("resize", fit);
+      viewport?.removeEventListener("scroll", fit);
+    };
+    // The items change with the Session, which may show another kept view's composer.
+  }, [ref, open, items]);
+}
+
 export function OverflowMenu({ items, phoneFloating = false, openOn, label = "More options" }: Props) {
   const [open, setOpen] = useState(false);
   // The kept-open item last tapped: the detail last announced (at first, the one tapped), what was said, and the note
@@ -77,6 +122,7 @@ export function OverflowMenu({ items, phoneFloating = false, openOn, label = "Mo
   const ref = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  useRoomAboveComposer(menuRef, open && phoneFloating, items);
   // A focused item can leave while the menu is open, as when a plugin withdraws its link; focus stays in the menu.
   const focusedItem = useRef<EventTarget & Element>(null);
   useLayoutEffect(() => {
@@ -85,7 +131,7 @@ export function OverflowMenu({ items, phoneFloating = false, openOn, label = "Mo
     if (document.activeElement && document.activeElement !== document.body) return;
     menuRef.current?.querySelector<HTMLElement>('[role^="menuitem"]')?.focus();
   });
-  // Only the sidebar's opens inside a scrolling list.
+  // Only the sidebar's opens inside a scrolling list, whose end then takes over from the composer.
   useFitInList(menuRef, open && phoneFloating);
 
   useEffect(() => {
@@ -161,7 +207,7 @@ export function OverflowMenu({ items, phoneFloating = false, openOn, label = "Mo
           phoneGlass={phoneFloating}
           className={`absolute right-0 top-full mt-1 min-w-[180px] z-50 ${
             phoneFloating
-              ? "max-md:mt-2 max-md:min-w-[min(240px,calc(100vw-1.5rem))] max-md:max-w-[calc(100vw-1.5rem)] max-md:max-h-[calc(100dvh-7rem)]"
+              ? "max-md:mt-2 max-md:min-w-[min(240px,calc(100vw-1.5rem))] max-md:max-w-[calc(100vw-1.5rem)] max-md:max-h-(--menu-room)"
               : ""
           }`}
         >
