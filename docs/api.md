@@ -46,9 +46,20 @@ encrypts with; otherwise it is `null`. If it is not the device's own key, send t
 again. `POST /api/push/unsubscribe` takes `endpoint` and optionally the subscription's `keys`. With them a
 device can end its notifications also after its login or access token changed.
 
-`subscribe`, `unsubscribe` and `test` answer `400` for an address that aoe does not store: a web address
-that is not `https`, or one whose host is a loopback, private or link-local IP. `unsubscribe` still removes
-the caller's own subscription when it already holds such an address.
+`subscribe` and `test` answer `400` for an address that aoe does not accept, such as a web address
+that is not `https` or has a loopback, private or link-local IP as its host. `unsubscribe` checks for
+cleanup before rejecting an unsupported address. It can remove a subscription that matches the
+caller or the supplied keys, or clear an ownerless retired marker if no subscription exists for
+that address. This also applies to old addresses that can no longer be registered.
+
+| Unsubscribe response | Meaning |
+| --- | --- |
+| `204 No Content` | Removed a matching subscription or cleared an ownerless retired marker. |
+| `400 Bad Request` | The address is unsupported and neither was removed. |
+| `403 Forbidden` | The address is supported, but no matching subscription or retired marker was removed. |
+| `404 Not Found` | Push subscriptions are unavailable. |
+| `409 Conflict` | The request lacks the browser ownership required by the endpoint. |
+| `500 Internal Server Error` | The subscription store reported an error. |
 
 ## Device sign-in
 
