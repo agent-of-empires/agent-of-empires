@@ -62,7 +62,7 @@ pub(super) struct PendingLegacyToolPreparation {
     intent: PaneIntent,
     adoption: crate::session::LegacyToolAdoption,
     profile_filter: Option<String>,
-    view_mode: ViewMode,
+    view_mode: PaneView,
     terminal_mode: TerminalMode,
 }
 
@@ -71,7 +71,7 @@ pub(super) struct PendingNativeAttachment {
     pane: NativePane,
     profile_filter: Option<String>,
     source_profile: String,
-    view_mode: ViewMode,
+    view_mode: PaneView,
     terminal_mode: TerminalMode,
     pub(super) intent: PaneIntent,
     size: Option<(u16, u16)>,

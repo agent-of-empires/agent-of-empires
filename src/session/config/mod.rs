@@ -472,19 +472,19 @@ fn default_show_spans() -> bool {
 #[setting_section(name = "acp", category = "Acp")]
 pub struct AcpConfig {
     /// Whether the structured view is offered, and which view new sessions
-    /// open in. `off` hides the structured option everywhere: the new-session
-    /// dialog and wizard, and switching a terminal session into it.
-    /// `terminal` and `structured` offer it on every surface and preselect that
-    /// view; the toggle still wins per session. Opening structured sessions and
-    /// switching one back to a terminal are never gated. A structured session
-    /// runs the ACP adapter, so it never registers with Claude's Remote Control
-    /// app (#3517).
+    /// open in. `off` hides the structured option in the web wizard, the CLI
+    /// and switching a terminal session into it. The TUI new-session dialog
+    /// always creates a terminal session except a structured fork.
+    /// `terminal` and `structured` preselect that view; the per-session choice
+    /// still wins. Opening structured sessions and switching one back to a
+    /// terminal are never gated. A structured session runs the ACP adapter, so
+    /// it never registers with Claude's Remote Control app (#3517).
     #[serde(default)]
     #[setting(
         label = "New Sessions open in",
         widget = "select",
         options = "auto:Auto,off:Off,terminal:Terminal view,structured:Structured view",
-        summary = "Auto preselects Structured view for new Sessions in the Web dashboard and Terminal view in the terminal app. Off removes Structured view from the new Session dialog and the view switch; you can still switch a Structured view Session to Terminal view."
+        summary = "Auto preselects Structured view in the Web dashboard and Terminal view in the TUI and CLI. Off removes Structured view from the web wizard and the view switch; you can still switch a Structured view Session to Terminal view."
     )]
     pub structured_view: StructuredView,
     /// Agent names that open a new Session in Structured view whatever
@@ -1871,15 +1871,15 @@ pub struct SessionConfig {
     )]
     pub show_activity_age: bool,
 
-    /// Show the `[structured]` badge on Structured view rows in the TUI
-    /// session list. Hiding it returns that width to the title and plugin row
-    /// badges; the row still opens the Structured view.
+    /// Show the `[Web]` badge on worker-runtime rows in the TUI session list.
+    /// Hiding it returns that width to the title and plugin row badges; the row
+    /// still points at the Web dashboard.
     #[serde(default = "default_true")]
     #[setting(
-        label = "Show Structured view badge",
+        label = "Show Web badge",
         widget = "toggle",
         tui_only,
-        summary = "The [structured] marker on Structured view rows in the session list."
+        summary = "The [Web] marker on worker-runtime rows in the session list."
     )]
     pub show_structured_badge: bool,
 

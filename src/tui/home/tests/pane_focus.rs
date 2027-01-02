@@ -11,7 +11,7 @@ use crate::tui::session_feed::{CapturedRequest, SessionFeedResult, SessionReques
 use crossterm::event::{MouseButton, MouseEventKind};
 
 /// A drawn split whose agent and terminal both run, in `mode`.
-fn running_split(mode: ViewMode) -> (TestEnv, crate::tmux::SessionCacheGuard) {
+fn running_split(mode: PaneView) -> (TestEnv, crate::tmux::SessionCacheGuard) {
     let cache = crate::tmux::SessionCacheGuard::capture();
     let (mut env, agent, term) = split_env(false, true);
     cache.force_present(&[&agent, &term]);
@@ -51,8 +51,8 @@ fn a_click_focuses_a_running_pane_and_starts_nothing_else() {
     fn set(view: &mut HomeView, id: &str, change: fn(&mut Instance)) {
         view.mutate_instance(id, change);
     }
-    let (agent, shell) = (ViewMode::Structured, ViewMode::Terminal);
-    let cases: [(&str, &ViewMode, bool, bool, Setup); 13] = [
+    let (agent, shell) = (PaneView::Agent, PaneView::Terminal);
+    let cases: [(&str, &PaneView, bool, bool, Setup); 13] = [
         ("focused half", &agent, false, true, |_, _| {}),
         ("other half", &agent, true, true, |_, _| {}),
         ("agent from the terminal", &shell, false, true, |_, _| {}),
@@ -120,7 +120,7 @@ fn a_click_focuses_a_running_pane_and_starts_nothing_else() {
 #[test]
 #[serial]
 fn a_shift_press_a_drag_and_a_moved_selection_do_not_focus() {
-    let (mut env, _cache) = running_split(ViewMode::Structured);
+    let (mut env, _cache) = running_split(PaneView::Agent);
     let view = &mut env.view;
     let _sent = view.session_feed.capture_request_driver_for_test();
     let (col, row) = cell_in(view, false);
@@ -235,7 +235,7 @@ fn a_click_and_an_opening_of_the_same_pane_ask_one_after_the_other() {
         ("the opening, then the click", false, Some(2), "qz"),
     ];
     for (name, click_first, first_pid, typed) in cases {
-        let (mut env, _cache) = running_split(ViewMode::Terminal);
+        let (mut env, _cache) = running_split(PaneView::Terminal);
         let view = &mut env.view;
         let mut sent = view.session_feed.capture_request_driver_for_test();
         let mut asked = || {
@@ -301,7 +301,7 @@ fn a_click_and_an_opening_of_the_same_pane_ask_one_after_the_other() {
 #[test]
 #[serial]
 fn a_click_does_not_drop_a_message_waiting_for_its_pane() {
-    let (mut env, _cache) = running_split(ViewMode::Structured);
+    let (mut env, _cache) = running_split(PaneView::Agent);
     let view = &mut env.view;
     let _sent = view.session_feed.capture_request_driver_for_test();
     let id = view.selected_session.clone().unwrap();
@@ -320,7 +320,7 @@ fn a_click_does_not_drop_a_message_waiting_for_its_pane() {
 #[serial]
 fn input_typed_before_the_clicked_pane_is_ready_is_only_for_that_pane() {
     let clicked = || {
-        let (mut env, cache) = running_split(ViewMode::Structured);
+        let (mut env, cache) = running_split(PaneView::Agent);
         let sent = env.view.session_feed.capture_request_driver_for_test();
         let cell = cell_in(&env.view, true);
         press(&mut env.view, KeyModifiers::NONE, cell);
@@ -358,7 +358,7 @@ fn input_typed_before_the_clicked_pane_is_ready_is_only_for_that_pane() {
 #[serial]
 fn a_click_in_the_other_pane_waits_for_the_first_request() {
     for answer in ["prepared", "refused", "started, then refused"] {
-        let (mut env, _cache) = running_split(ViewMode::Structured);
+        let (mut env, _cache) = running_split(PaneView::Agent);
         let view = &mut env.view;
         let mut sent = view.session_feed.capture_request_driver_for_test();
         let id = view.selected_session.clone().unwrap();

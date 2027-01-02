@@ -2,10 +2,10 @@
 //!
 //! A terminal session gets the exact keystrokes a human would type, without
 //! attaching: AoE never parses pane content to detect or validate the prompt,
-//! and the user has already seen it on the pane. A structured session resolves
-//! the daemon-reported approval nonce through ACP, showing the tool, target
-//! and destructive flag from its projection. Allow Always is offered whenever
-//! the agent's mapping has it, and always on the ACP path.
+//! and the user has already seen it on the pane. A plugin integration prompt
+//! resolves the daemon-reported approval nonce through the plugin API. Allow
+//! Always is offered whenever the agent's mapping has it, and always on the
+//! integration path.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::prelude::*;
@@ -48,11 +48,6 @@ pub enum PermissionResponseChoice {
 
 enum ApprovalDetail {
     Integration(String),
-    Structured {
-        tool_name: String,
-        target: String,
-        destructive: bool,
-    },
 }
 
 struct TitleWindow {
@@ -141,45 +136,6 @@ impl PermissionResponseDialog {
         dialog
     }
 
-    /// Show the ACP tool, target and destructive flag before resolving its request.
-    pub fn structured(
-        session_title: &str,
-        tool_name: &str,
-        target: &str,
-        destructive: bool,
-    ) -> Self {
-        Self::build(
-            session_title,
-            true,
-            Some(ApprovalDetail::Structured {
-                tool_name: tool_name.to_owned(),
-                target: target.to_owned(),
-                destructive,
-            }),
-        )
-    }
-
-    /// A wake retry for the decision already accepted, so only that choice is offered.
-    pub fn structured_retry(
-        session_title: &str,
-        tool_name: &str,
-        target: &str,
-        destructive: bool,
-        accepted: &str,
-    ) -> Self {
-        let mut dialog = Self::build(
-            session_title,
-            false,
-            Some(ApprovalDetail::Structured {
-                tool_name: tool_name.to_owned(),
-                target: target.to_owned(),
-                destructive,
-            }),
-        );
-        dialog.choices = retry_choices(accepted);
-        dialog
-    }
-
     fn offers(&self, choice: PermissionResponseChoice) -> bool {
         self.choices.iter().any(|(_, offered)| *offered == choice)
     }
@@ -257,8 +213,8 @@ impl PermissionResponseDialog {
                 self.focused = super::cycle_focus(self.focused, self.choices.len(), false);
                 DialogResult::Continue
             }
-            // a/d mirror structured_view/input.rs; A offered only when the
-            // agent has allow_always, and a retry offers only its accepted choice.
+            // A offered only when the agent has allow_always, and a retry offers
+            // only its accepted choice.
             KeyCode::Char('a') if self.offers(PermissionResponseChoice::Allow) => {
                 DialogResult::Submit(PermissionResponseChoice::Allow)
             }
@@ -303,24 +259,6 @@ impl PermissionResponseDialog {
                 can_page_title = window.has_more || window.start > 0;
                 header_lines.push(Line::from(Span::styled(
                     window.text,
-                    Style::default().fg(theme.text),
-                )));
-            }
-            Some(ApprovalDetail::Structured {
-                tool_name,
-                target,
-                destructive,
-            }) => {
-                let warning = if *destructive { "destructive: " } else { "" };
-                header_lines.push(Line::from(vec![
-                    Span::styled(warning, Style::default().fg(theme.error).bold()),
-                    Span::styled(
-                        truncate_to_width(tool_name, width.saturating_sub(warning.len())),
-                        Style::default().fg(theme.text),
-                    ),
-                ]));
-                header_lines.push(Line::from(Span::styled(
-                    truncate_to_width(target, width),
                     Style::default().fg(theme.text),
                 )));
             }
@@ -445,38 +383,6 @@ mod tests {
     }
 
     #[test]
-    fn a_wake_retry_offers_only_its_accepted_choice() {
-        let mut retry =
-            PermissionResponseDialog::structured_retry("test", "Bash", "echo hi", false, "Deny");
-        assert_eq!(retry.choices.len(), 1);
-        assert_eq!(retry.choices[0].1, PermissionResponseChoice::Deny);
-        assert!(matches!(
-            retry.handle_key(key(KeyCode::Char('a'))),
-            DialogResult::Continue
-        ));
-        assert!(matches!(
-            retry.handle_key(key(KeyCode::Char('d'))),
-            DialogResult::Submit(PermissionResponseChoice::Deny)
-        ));
-        assert!(matches!(
-            retry.handle_key(key(KeyCode::Enter)),
-            DialogResult::Submit(PermissionResponseChoice::Deny)
-        ));
-
-        let mut retry =
-            PermissionResponseDialog::structured_retry("test", "Bash", "echo hi", false, "Allow");
-        assert_eq!(retry.choices.len(), 1);
-        assert!(matches!(
-            retry.handle_key(key(KeyCode::Char('d'))),
-            DialogResult::Continue
-        ));
-        assert!(matches!(
-            retry.handle_key(key(KeyCode::Enter)),
-            DialogResult::Submit(PermissionResponseChoice::Allow)
-        ));
-    }
-
-    #[test]
     fn an_integration_wake_retry_offers_only_its_accepted_choice() {
         let mut retry =
             PermissionResponseDialog::integration_retry("test", "Run command?", "AllowAlways");
@@ -505,44 +411,6 @@ mod tests {
             d.handle_key(key(KeyCode::Enter)),
             DialogResult::Submit(PermissionResponseChoice::Deny)
         ));
-    }
-
-    #[test]
-    fn the_approval_context_survives_labels_too_long_for_the_dialog() {
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-
-        let theme = crate::tui::styles::load_theme_with_mode("empire", false);
-        let long_title = "session-one ".repeat(30);
-        let long_tool = "Bash".repeat(30);
-        let long_target = format!("rm -rf build/{}", "deep/".repeat(40));
-        for (title, tool, target) in [
-            ("session-one", "Bash", "rm -rf build"),
-            (long_title.as_str(), "Bash", long_target.as_str()),
-            ("session-one", long_tool.as_str(), "rm -rf build"),
-        ] {
-            let mut dialog = PermissionResponseDialog::structured(title, tool, target, true);
-            let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
-            terminal
-                .draw(|f| dialog.render(f, f.area(), &theme))
-                .unwrap();
-            let out: String = terminal
-                .backend()
-                .buffer()
-                .content()
-                .iter()
-                .map(|cell| cell.symbol())
-                .collect();
-            for context in [
-                "session-one",
-                "Bash",
-                "rm -rf build",
-                "destructive",
-                "[Allow]",
-            ] {
-                assert!(out.contains(context), "missing {context:?}:\n{out}");
-            }
-        }
     }
 
     #[test]

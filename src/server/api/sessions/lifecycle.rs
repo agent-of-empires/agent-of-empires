@@ -1740,7 +1740,7 @@ pub(crate) fn lifecycle_rejection(
         Some(LifecycleTargetError::SurfaceUnavailable) => {
             return Some(crate::server::api::api_error_with_code_header(
                 ApiErrorCode::SurfaceUnavailable,
-                "This Session runs in Structured view only and has no terminal. Open it in the Web dashboard, or run `aoe acp attach -- <id>`. Nothing changed.",
+                "This Session runs in Structured view only and has no terminal. Open it in the Web dashboard. Nothing changed.",
             ))
         }
         Some(LifecycleTargetError::TerminalTargetStale) => {

@@ -116,7 +116,7 @@ fn stop_in_terminal_view_does_not_target_agent_session() {
     env.view.selected_session = Some(id.clone());
 
     // Agent view: Stop arms the agent-session stop and opens its confirm.
-    env.view.view_mode = ViewMode::Structured;
+    env.view.view_mode = PaneView::Agent;
     env.view.stop_selected();
     assert_eq!(
         env.view.confirm_dialog.as_ref().map(|d| d.action()),
@@ -134,7 +134,7 @@ fn stop_in_terminal_view_does_not_target_agent_session() {
     // Terminal view: Stop must never touch the agent session. With no live terminal the
     // kill path no-ops, but the invariant is that no agent stop was armed and the confirm
     // never opened.
-    env.view.view_mode = ViewMode::Terminal;
+    env.view.view_mode = PaneView::Terminal;
     env.view.stop_selected();
     assert!(
         env.view.pending_stop_session.is_none(),
@@ -148,7 +148,7 @@ fn stop_in_terminal_view_does_not_target_agent_session() {
 
     // Tool view: same invariant, Stop routes to the tool-kill path and never
     // arms an agent stop.
-    env.view.view_mode = ViewMode::Tool("lazygit".to_string());
+    env.view.view_mode = PaneView::Tool("lazygit".to_string());
     env.view.stop_selected();
     assert!(
         env.view.pending_stop_session.is_none(),
@@ -165,7 +165,7 @@ fn stop_in_terminal_view_does_not_target_agent_session() {
 #[serial]
 fn second_stop_key_press_confirms_the_stop() {
     for (strict, stop_key) in [(false, 'x'), (true, 'X')] {
-        for mode in [ViewMode::Structured, ViewMode::Terminal] {
+        for mode in [PaneView::Agent, PaneView::Terminal] {
             let mut env = create_test_env_with_sessions(1);
             env.view.strict_hotkeys = strict;
             let id = env.view.instance_at(0).id.clone();
@@ -190,7 +190,7 @@ fn second_stop_key_press_confirms_the_stop() {
             assert_eq!(env.view.handle_key(key(KeyCode::Char('j')), None), None);
             assert!(env.view.confirm_dialog.is_some(), "strict={strict}");
             let expected =
-                (env.view.view_mode == ViewMode::Structured).then_some(Action::StopSession(id));
+                (env.view.view_mode == PaneView::Agent).then_some(Action::StopSession(id));
             assert_eq!(
                 env.view.handle_key(key(KeyCode::Char(stop_key)), None),
                 expected
@@ -426,7 +426,7 @@ fn untargeted_paste_survives_trash_and_enters_the_next_runnable_composer_once() 
     assert!(env.view.send_message_dialog.is_none());
     assert_eq!(env.view.pending_paste.as_deref(), Some("saved dictation"));
     env.view.select_session_by_id(&live);
-    env.view.view_mode = crate::tui::home::ViewMode::Terminal;
+    env.view.view_mode = crate::tui::home::PaneView::Terminal;
     env.view.handle_key(key(KeyCode::Char('m')), None);
     let mut composer = env
         .view

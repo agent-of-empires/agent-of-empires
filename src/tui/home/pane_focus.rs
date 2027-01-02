@@ -7,7 +7,7 @@ use super::input::mouse_target;
 use super::live_send::{self, LiveSendTarget};
 use super::panes::PaneIntent;
 use super::plugin_pages::{PageIntent, PageKey};
-use super::{HomeView, TerminalMode, ViewMode};
+use super::{HomeView, PaneView, TerminalMode};
 use crate::plugin::ui_state::TerminalPageState;
 use crate::session::{LegacyToolObservation, PanePresence, Status};
 use crate::tui::dialogs::InfoDialog;
@@ -38,7 +38,7 @@ pub(super) struct Held {
 #[derive(PartialEq, Eq)]
 pub(super) struct PreviewView {
     owner: Option<String>,
-    mode: ViewMode,
+    mode: PaneView,
     terminal: Option<TerminalMode>,
 }
 
@@ -88,10 +88,10 @@ impl HomeView {
                     return None;
                 }
                 let target = match &self.view_mode {
-                    ViewMode::Terminal if other_half => LiveSendTarget::Agent,
-                    ViewMode::Structured if !other_half => LiveSendTarget::Agent,
-                    ViewMode::Structured | ViewMode::Terminal => self.paired_terminal_target(inst),
-                    ViewMode::Tool(name) => LiveSendTarget::Tool(name.clone()),
+                    PaneView::Terminal if other_half => LiveSendTarget::Agent,
+                    PaneView::Agent if !other_half => LiveSendTarget::Agent,
+                    PaneView::Agent | PaneView::Terminal => self.paired_terminal_target(inst),
+                    PaneView::Tool(name) => LiveSendTarget::Tool(name.clone()),
                 };
                 // An agent still coming up, or one that reported an error, can have a running pane.
                 let runs = if target == LiveSendTarget::Agent {

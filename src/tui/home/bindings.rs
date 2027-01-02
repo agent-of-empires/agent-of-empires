@@ -25,7 +25,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::keybinds::{self, Keymap};
-use super::ViewMode;
+use super::PaneView;
 use crate::tui::dialogs::PaletteGroup;
 
 /// The sandbox image cancel prompt's confirming key, with no modifiers. Not configurable and not
@@ -322,7 +322,7 @@ pub struct Binding {
 
 /// Runtime state the guards consult.
 pub struct Ctx {
-    pub view_mode: ViewMode,
+    pub view_mode: PaneView,
     pub has_search: bool,
     /// True when the cursor sits on a session row rather than a group or suggestion header.
     pub session_selected: bool,
@@ -348,7 +348,7 @@ fn chord_matches(c: &Chord, key: &KeyEvent) -> bool {
 fn context_holds(context: Context, ctx: &Ctx) -> bool {
     match context {
         Context::Always => true,
-        Context::TerminalView => ctx.view_mode == ViewMode::Terminal,
+        Context::TerminalView => ctx.view_mode == PaneView::Terminal,
         Context::SessionSelected => ctx.session_selected,
         Context::SearchActive => ctx.has_search,
         Context::ProjectGroupSelected => ctx.project_group_selected,
@@ -1543,7 +1543,7 @@ mod tests {
 
     fn ctx() -> Ctx {
         Ctx {
-            view_mode: ViewMode::Structured,
+            view_mode: PaneView::Agent,
             has_search: false,
             session_selected: true,
             project_group_selected: false,

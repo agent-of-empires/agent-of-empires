@@ -23,8 +23,6 @@ pub(super) enum ApprovalResolution {
 }
 
 pub(super) struct ApprovalResult {
-    pub session_id: String,
-    pub nonce: String,
     pub resolution: ApprovalResolution,
 }
 
@@ -45,11 +43,7 @@ async fn resolve(request: ApprovalRequest) -> ApprovalResult {
         },
         Err(error) => ApprovalResolution::Failed(error.to_string()),
     };
-    ApprovalResult {
-        session_id,
-        nonce,
-        resolution,
-    }
+    ApprovalResult { resolution }
 }
 
 /// Background worker for resolving approval choices from the home view.
@@ -73,8 +67,6 @@ impl StructuredApprovalPoller {
                 match runtime.as_ref() {
                     Ok(runtime) => runtime.block_on(resolve(request)),
                     Err(_) => ApprovalResult {
-                        session_id: request.session_id,
-                        nonce: request.nonce,
                         resolution: ApprovalResolution::Failed(
                             "Cannot start the structured approval worker.".to_string(),
                         ),

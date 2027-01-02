@@ -1,6 +1,6 @@
 # Structured View
 
-The **structured view** renders agent state as plans, tool-call cards, diffs and approvals instead of terminal output. It is the web dashboard's default view and is also available in the native TUI, with mobile and multi-pane desktop layouts.
+The **structured view** renders agent state as plans, tool-call cards, diffs and approvals instead of terminal output. It is the web dashboard's default view, with mobile and multi-pane desktop layouts. The native TUI is terminal-only and lists worker-runtime sessions as Web-only.
 
 AoE is the client of the [Agent Client Protocol](https://agentclientprotocol.com/) (ACP), and the agent is the server. ACP-capable agents can use structured view or terminal view per session. That choice is saved in the Session's `runtime` field, separate from the surface each Client draws. The adapter that speaks ACP for an agent is called its **connector** on the dashboard. An agent without an adapter runs in the terminal view, but where its integration records finished turns for the Daemon, those turns still render as cards on a device that asks for them; see [Interface](structured-view/interface.md).
 
@@ -121,7 +121,7 @@ without overwriting values you set, and prints the Pi CLI and companion plugin s
 See [Structured View Quickstart](structured-view/quickstart.md) for the flag list and undo
 instructions.
 
-In the web dashboard, create a session and choose an ACP-capable agent; **Structured** defaults on. In the TUI dialog the default is terminal view; tick Structured there. Set `acp.structured_view` to `terminal` to preselect terminal view, or `off` to hide the option. To keep one Agent in structured view while the others stay terminal, set `acp.structured_view = "terminal"` and name it in `acp.structured_view_agents`, for example `structured_view_agents = ["omp"]`. The CLI takes the same default; to opt in for a single session use:
+In the web dashboard, create a session and choose an ACP-capable agent; **Structured** defaults on. The TUI dialog has no Structured choice: a TUI create is a terminal session, except a fork of a structured view conversation, which keeps structured view. An agent that can only run in Structured view is refused there and names the Web dashboard. Set `acp.structured_view` to `terminal` to preselect terminal view, or `off` to hide the option. To keep one Agent in structured view while the others stay terminal, set `acp.structured_view = "terminal"` and name it in `acp.structured_view_agents`, for example `structured_view_agents = ["omp"]`. The CLI takes the same default; to opt in for a single session use:
 
 ```bash
 aoe acp doctor
@@ -130,7 +130,7 @@ aoe add . --agent codex --model gpt-5
 aoe add . --agent codex --effort high
 ```
 
-`--agent` implies structured view and refuses an uninstalled adapter with an install hint. `--structured-view` without `--agent` can fall back to terminal view with a warning. If you decline the repository hooks needed to find the adapter, creation is refused instead. The TUI and the web dashboard refuse such a session with the same hint before anything is created. The web wizard also disables Structured view ahead of time, saying the Agent's ACP adapter isn't installed where the Daemon runs and offering its install command (or, for an adapter aoe installs, that the Agent isn't ready and `aoe acp doctor` says why), when the server reports that the selected Profile and project would refuse it (counting both their hooks), Sandbox is off and there is no command override. Until the server answers for a newly chosen project, Structured view stays available for an agent that is ACP-capable without the repository, and the create's own check decides; an agent that only the repository's `agent_detect_as` makes ACP-capable shows Structured view as unavailable until the answer arrives. An adapter aoe pins counts as installed when the agent CLI it drives is found, since a Session start installs aoe's copy; with `acp.auto_install_adapters` off, aoe's copy must already be installed. Any other adapter counts as installed when aoe finds it, when it is on the PATH set by [`environment`](guides/configuration.md#host-environment), or when a `before_session` hook is configured, or an `on_create` or `on_launch` hook will run first (the profile's, or the repository's unless this create skips it), since any of them may set PATH or install the adapter. A relative PATH entry is searched from the session's directory; for a new worktree or scratch session, which doesn't exist yet when the check runs, it counts. Sandboxed sessions skip the check, since the adapter runs inside the container, whose image must bundle it.
+`--agent` implies structured view and refuses an uninstalled adapter with an install hint. `--structured-view` without `--agent` can fall back to terminal view with a warning. If you decline the repository hooks needed to find the adapter, creation is refused instead. The web dashboard refuses such a session with the same hint before anything is created. A TUI create that resolves to a worker-only runtime is refused and names the Web dashboard. The web wizard also disables Structured view ahead of time, saying the Agent's ACP adapter isn't installed where the Daemon runs and offering its install command (or, for an adapter aoe installs, that the Agent isn't ready and `aoe acp doctor` says why), when the server reports that the selected Profile and project would refuse it (counting both their hooks), Sandbox is off and there is no command override. Until the server answers for a newly chosen project, Structured view stays available for an agent that is ACP-capable without the repository, and the create's own check decides; an agent that only the repository's `agent_detect_as` makes ACP-capable shows Structured view as unavailable until the answer arrives. An adapter aoe pins counts as installed when the agent CLI it drives is found, since a Session start installs aoe's copy; with `acp.auto_install_adapters` off, aoe's copy must already be installed. Any other adapter counts as installed when aoe finds it, when it is on the PATH set by [`environment`](guides/configuration.md#host-environment), or when a `before_session` hook is configured, or an `on_create` or `on_launch` hook will run first (the profile's, or the repository's unless this create skips it), since any of them may set PATH or install the adapter. A relative PATH entry is searched from the session's directory; for a new worktree or scratch session, which doesn't exist yet when the check runs, it counts. Sandboxed sessions skip the check, since the adapter runs inside the container, whose image must bundle it.
 
 ## Requirements
 
@@ -154,9 +154,10 @@ It exits 0 when Node and at least one agent are usable, 1 when neither is, and 2
 
 ## Choosing the view per session
 
-- **Web wizard and TUI dialog:** `acp.structured_view = "auto"` defaults to structured in the web wizard and terminal in the TUI. Set it to `terminal` or `structured` to preselect that view in both, or `off` to hide the option. `off` still hides structured view for every Agent, above this list; otherwise `acp.structured_view_agents` names Agents that default to structured in place of `auto` or `terminal`, so pairing it with `acp.structured_view = "terminal"` keeps OMP structured while the rest stay terminal. The per-session choice wins, and switching the Agent in the dialog updates the toggle until you set it yourself.
+- **Web wizard:** `acp.structured_view = "auto"` defaults to structured in the web wizard. Set it to `terminal` or `structured` to preselect that view, or `off` to hide the option. `off` still hides structured view for every Agent, above this list; otherwise `acp.structured_view_agents` names Agents that default to structured in place of `auto` or `terminal`, so pairing it with `acp.structured_view = "terminal"` keeps OMP structured while the rest stay terminal. The per-session choice wins.
+- **TUI dialog:** creates a terminal session, whatever `acp.structured_view` says; a fork of a structured view conversation keeps structured view. An agent that can only run in Structured view (an ACP adapter with no terminal command) is refused there and names the Web dashboard.
 - **CLI and MCP:** `aoe add` and the MCP `create_session` tool open the Agent's configured default view, the same list first and then `acp.structured_view`, falling back to terminal for an Agent that cannot run structured view. `--structured-view`, `--terminal-view` or `--agent` (and an explicit MCP `view`) still win.
-- Either way, an existing active session can switch views: the web sidebar's right-click menu or the session header menu (**Show structured view on this device** / **Show terminal on this device** where the Session's runtime serves the surface, and **Switch to structured view…** / **Switch to terminal…** where it does not) and the TUI's right-click context menu (requires a healthy runtime; archived, trashed, and still-creating rows are excluded until they leave that state). Where the Session's runtime already serves the requested surface, the web action changes only this browser's surface choice and leaves the Session's runtime alone, so another device keeps its own view. Where the requested surface is not served (a worker runtime has no terminal, or a pane runtime has no transcript feed for cards), the web action opens the runtime-conversion dialog, which names the effect on other clients, and both surfaces confirm first. The worktree, open files, and commits are always preserved. For a **claude** session, the conversation is kept in both directions only when AoE can resolve a shared native store. A terminal switch whose store cannot be resolved, or which the structured worker does not share, is refused with HTTP 409 and `set-session-id --store` recovery guidance. A switch that chooses `conversation: fresh` (the web dialog's start-fresh choice) starts a new conversation instead. A switch that sends the plan the dialog showed (`expected`) is refused with 409 `plan_changed` when the plan has changed since, so the dialog asks again. Every other agent starts fresh on the target surface, unless the session already has a stored conversation that Terminal view can resume: it resumes that one, and the check reports it as `earlier_conversation`. A stored conversation the Terminal launch cannot resume (a sandboxed copilot session, for example) starts fresh, and the check reports `agent_not_resumable`. A stored conversation the launch cannot attest (a Codex thread with no verifiable rollout, for example) refuses a switch without `conversation: fresh` with 409 `resume_unverifiable` while the session stays in structured view; restore the agent's store, or run `aoe session set-session-id <session> ""` to start fresh. The web dialog offers the start-fresh choice, and a switch with `conversation: fresh` starts a new conversation. A session whose command or arguments carry the agent's own session flag (`--resume <id>`, for example) lets that flag pick the conversation. A switch that also chooses a conversation is refused with 409 `command_selects_conversation`, and one where AoE also holds a conversation for the session with 409 `command_selector_conflict`; remove the flag to switch. A switch owed from before that refusal ends in Terminal view with the session in Error: restart it with the flag removed, or run `aoe session set-session-id <session> ""` and restart it to run its command as written. A switch to terminal view of a sandboxed session whose container cannot start is refused with 409 `sandbox_start_failed` and the session stays in structured view; sandbox login, hook and lifecycle failures keep their own codes. A fresh start against a stopped sandbox is refused with 409 `sandboxed`: start the container first, then switch. A switch that adopts a terminal pane that is already live launches nothing, so no container is set up. When a pending agent switch finds the previous agent's container running under the same name, the destination's container is built after the switch instead, and a failure there leaves the session in terminal view with the error in its startup banner. Fix the cause and restart the session, or switch back to structured view.
+- Either way, an existing active session can switch views: the web sidebar's right-click menu or the session header menu (**Show structured view on this device** / **Show terminal on this device** where the Session's runtime serves the surface, and **Switch to structured view…** / **Switch to terminal…** where it does not) . Where the Session's runtime already serves the requested surface, the web action changes only this browser's surface choice and leaves the Session's runtime alone, so another device keeps its own view. Where the requested surface is not served (a worker runtime has no terminal, or a pane runtime has no transcript feed for cards), the web action opens the runtime-conversion dialog, which names the effect on other clients, and the dialog confirms first. The worktree, open files, and commits are always preserved. For a **claude** session, the conversation is kept in both directions only when AoE can resolve a shared native store. A terminal switch whose store cannot be resolved, or which the structured worker does not share, is refused with HTTP 409 and `set-session-id --store` recovery guidance. A switch that chooses `conversation: fresh` (the web dialog's start-fresh choice) starts a new conversation instead. A switch that sends the plan the dialog showed (`expected`) is refused with 409 `plan_changed` when the plan has changed since, so the dialog asks again. Every other agent starts fresh on the target surface, unless the session already has a stored conversation that Terminal view can resume: it resumes that one, and the check reports it as `earlier_conversation`. A stored conversation the Terminal launch cannot resume (a sandboxed copilot session, for example) starts fresh, and the check reports `agent_not_resumable`. A stored conversation the launch cannot attest (a Codex thread with no verifiable rollout, for example) refuses a switch without `conversation: fresh` with 409 `resume_unverifiable` while the session stays in structured view; restore the agent's store, or run `aoe session set-session-id <session> ""` to start fresh. The web dialog offers the start-fresh choice, and a switch with `conversation: fresh` starts a new conversation. A session whose command or arguments carry the agent's own session flag (`--resume <id>`, for example) lets that flag pick the conversation. A switch that also chooses a conversation is refused with 409 `command_selects_conversation`, and one where AoE also holds a conversation for the session with 409 `command_selector_conflict`; remove the flag to switch. A switch owed from before that refusal ends in Terminal view with the session in Error: restart it with the flag removed, or run `aoe session set-session-id <session> ""` and restart it to run its command as written. A switch to terminal view of a sandboxed session whose container cannot start is refused with 409 `sandbox_start_failed` and the session stays in structured view; sandbox login, hook and lifecycle failures keep their own codes. A fresh start against a stopped sandbox is refused with 409 `sandboxed`: start the container first, then switch. A switch that adopts a terminal pane that is already live launches nothing, so no container is set up. When a pending agent switch finds the previous agent's container running under the same name, the destination's container is built after the switch instead, and a failure there leaves the session in terminal view with the error in its startup banner. Fix the cause and restart the session, or switch back to structured view.
 
 If the agent cannot resume a prior conversation, AoE does not silently replace it or resend a prompt. Recorded terminal context and an explicitly selected conversation count as prior context. Reattaching to the same live conversation does not add a reset.
 
@@ -175,69 +176,15 @@ See the [local Daemon workflow](guides/web-dashboard.md#starting-the-server) for
 In the native TUI, wrapping and copying keep Unicode grapheme clusters intact
 across ANSI style changes. A cluster uses its first code point's style.
 
-### Inspecting Trash in the TUI
+### Trash in the TUI
 
-Select a session in the expanded **Trash** section to read its retained ACP
-transcript. Inspection never starts an agent or prepares a terminal or tool pane,
-regardless of the session's current view or click preference.
+The TUI has no structured transcript reader. A trashed worker-runtime Session shows a read-only placeholder that points to the Web dashboard. Restore and permanent deletion remain separate management actions shown in the footer and the command palette.
 
-Scroll with the mouse wheel. Without reader focus, use **Earlier/Later** in the
-footer or **Shift+PageUp/PageDown**. Press **Enter** to focus the reader and use
-**Up/Down**, **PageUp/PageDown**, and **Home/End**. Drag over text to copy it.
-**Esc** returns to the session list. Restore and permanent deletion remain
-separate management actions shown in the footer.
+Dialogs close when their target session changes or disappears. Trash context menus reject actions if their original session, profile, lifecycle generation, or runtime epoch changes. Restore and permanent deletion never target a replacement selection.
 
-Opening **System Health** releases reader keyboard focus. Press **Enter** to
-return to the selected Trash transcript.
+An unfinished Trash transition offers **Retry Trash** in the TUI context menu and web Trash controls. A fresh owner remains busy; an unverified retained checkout can still prevent completion. Retry is an explicit management action. The TUI command palette exposes Restore and Retry Trash using the same lifecycle-gated actions as the context menu. Opening Trash confirmation captures its runtime epoch; a daemon replacement invalidates the confirmation. Trash remains read-only. Web recovery lists unfinished members of mixed live/Trash workspaces separately and never retries or restores a live sibling. Restore receipts keep their native revision so a late older Retry cannot replace the restored row.
 
-Tool arguments, structured changes, and retained text output are shown without
-the active view's preview limits, including successful calls. Scroll and drag to
-copy their full retained text. Media stays represented by descriptive placeholders.
-Text retained before a media-only completion remains readable beside those
-placeholders.
-Unfinished text snapshots remain readable even when their start or completion
-event is unavailable. They are labeled **completion unavailable**, not marked
-successful or stopped. Wrapping and copy preserve painted Unicode graphemes.
-
-The reader refreshes available content automatically, including replacements or
-backfills that leave sequence bounds unchanged, and preserves focus and scroll
-position. Read failures keep the last loaded content visible with an error.
-Content, size, or theme changes clear the previous text selection.
-
-Retained reads use one complete history snapshot. If stored history changes,
-including an append, the reader rejects mixed content and retries while keeping
-the last readable view. An incomplete but unchanged history does not repeatedly
-reload. See [retained history internals](development/internals/structured-view.md#retained-history-consistency)
-for the storage and migration contract.
-
-Dialogs close when their target session changes or disappears. Trash context
-menus reject actions if their original session, profile, lifecycle generation,
-or runtime epoch changes. Restore and permanent deletion never target a
-replacement selection.
-
-An unfinished Trash transition offers **Retry Trash** in the TUI context menu and
-web Trash controls. A fresh owner remains busy; an unverified retained checkout
-can still prevent completion. Retry is an explicit management action, never part
-of opening the transcript.
-The TUI command palette exposes Restore and Retry Trash using
-the same lifecycle-gated actions as the context menu. Opening Trash confirmation
-captures its runtime epoch; a daemon replacement invalidates the confirmation.
-Trash remains read-only without discarding untargeted pending composer paste.
-Web recovery lists unfinished members of mixed live/Trash workspaces separately.
-It never retries or restores a live sibling. Restore receipts keep their native
-revision so a late older Retry cannot replace the restored row.
-
-If Retry cannot verify the checkout, keep the record in Trash and inspect its
-retained history read-only. There is no record-only removal action. A fresh
-runtime, profile, or lifecycle generation requires fresh recovery consent.
-
-The reader shows retained ACP history, including events
-recorded before a switch to terminal view. Missing or unreadable event ranges
-trigger a global incomplete-history warning, even when no readable transcript
-rows remain. The reader does not import native agent history files: their formats
-and availability vary by agent and execution environment.
-Missing content and read failures are shown without restarting the agent.
-Destroyed tmux scrollback cannot be recovered by this reader.
+If Retry cannot verify the checkout, keep the record in Trash and inspect its retained history read-only. There is no record-only removal action. A fresh runtime, profile, or lifecycle generation requires fresh recovery consent.
 
 ### Launch command and session naming
 
@@ -283,10 +230,10 @@ Set `AOE_DAEMON_URL` (and optionally `AOE_DAEMON_TOKEN`) to point at a remote `a
 
 ```sh
 AOE_DAEMON_URL=https://aoe.example.com AOE_DAEMON_TOKEN=… aoe   # remote session picker
-aoe acp attach <session_id> --daemon-url https://aoe.example.com
+# open the remote Daemon's Web dashboard for a structured view session
 ```
 
-`AOE_DAEMON_URL` selects that Daemon for the TUI, `aoe serve --status` and Daemon-backed ACP commands. The TUI shows a remote session picker; tmux attach, `aoe stop`, file editing and worker recovery still need the original machine or SSH. Unset the variable to select the local endpoint again.
+`AOE_DAEMON_URL` selects that Daemon for the TUI, `aoe serve --status` and Daemon-backed ACP commands. The TUI shows a remote session picker for terminal sessions and lists worker-runtime sessions as Web-only; open the remote Daemon's Web dashboard for structured view. tmux attach, `aoe stop`, file editing and worker recovery still need the original machine or SSH. Unset the variable to select the local endpoint again.
 
 The remote picker uses bearer authentication only. Credentials require HTTPS outside loopback; an authenticated plaintext remote HTTP endpoint is refused. Runtime CLI reads alone permit non-loopback HTTP without credentials, and pin `localhost` to loopback without DNS. See [runtime CLI reads](api.md#runtime-cli-reads) for endpoint and fallback rules.
 
@@ -307,7 +254,7 @@ These `aoe acp` commands operate against the same daemon. Targeted conversation 
 | `aoe acp cancel <id>` | Cancel the in-flight prompt |
 | `aoe acp set-option <id> <config_id> <value>` | Set a model, mode or effort option on a running session |
 | `aoe acp tail <id>` | Stream broadcast frames as JSON lines |
-| `aoe acp attach <id>` | Open the TUI structured view for this session |
+| `aoe acp attach <id>` | Refuses and points at the Web dashboard; structured view is no longer in the TUI |
 | `aoe acp stop` / `kill` / `restart` / `logs` / `switch-agent` | Worker management |
 | `aoe acp recover <id> --confirm-prime-stopped` | Retire an identifiable missing-route Prime record after operator-confirmed native shutdown |
 | `aoe acp recover <id> --confirm-worker-stopped` | Retire malformed or unattested legacy ownership after external shutdown confirmation |

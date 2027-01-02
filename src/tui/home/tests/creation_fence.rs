@@ -68,7 +68,7 @@ fn session_actions_refuse_the_creating_stub() {
     } = setup_creation_test_env();
     // Structured view so a delete would otherwise open its dialog here, making
     // the refusal the fence's doing rather than the view-mode guard's.
-    view.view_mode = ViewMode::Structured;
+    view.view_mode = PaneView::Agent;
     // The wizard refuses without a runtime that can take the creation, so drive
     // the feed's command lane the way a connected daemon would.
     let _driver = view.session_feed.command_driver_for_test();
@@ -912,7 +912,7 @@ fn a_paste_over_the_setup_failed_dialog_goes_nowhere() {
             .expect("the running row");
         view.update_selected();
         // The terminal target needs no live tmux pane, so a stray paste would open compose.
-        view.view_mode = crate::tui::home::ViewMode::Terminal;
+        view.view_mode = crate::tui::home::PaneView::Terminal;
         if settings_on_top {
             view.settings_view =
                 Some(crate::tui::settings::SettingsView::new("default", None).unwrap());

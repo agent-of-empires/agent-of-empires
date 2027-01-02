@@ -697,7 +697,7 @@ async fn unsnooze_session(profile: &str, args: SessionIdArgs) -> Result<()> {
 }
 
 /// Maps the Daemon refusals these commands can hit that carry no readable wording.
-fn refusal(error: DaemonClientError, identifier: &str) -> anyhow::Error {
+fn refusal(error: DaemonClientError, _identifier: &str) -> anyhow::Error {
     match error {
         DaemonClientError::Status {
             code: Some(ApiErrorCode::SessionTrashed),
@@ -707,11 +707,9 @@ fn refusal(error: DaemonClientError, identifier: &str) -> anyhow::Error {
             code: Some(ApiErrorCode::SurfaceUnavailable),
             ..
         } => {
-            let id = super::terminal_text(identifier);
             anyhow::anyhow!(
                 "This Session runs in Structured view only and has no terminal. Open it in the \
-                 Web dashboard, or run `aoe acp attach -- {}`. Nothing changed.",
-                shell_words::quote(&id),
+                 Web dashboard. Nothing changed."
             )
         }
         DaemonClientError::Status {

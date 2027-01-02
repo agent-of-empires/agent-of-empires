@@ -4,23 +4,6 @@
 use super::*;
 
 impl HomeView {
-    /// Drop the mounted structured preview, keeping its composer text as the
-    /// row's draft so a refused or unsent prompt outlives the preview.
-    /// Returns whether a preview was mounted.
-    pub(in crate::tui) fn close_structured_preview(&mut self) -> bool {
-        let Some(mut view) = self.structured_preview.take() else {
-            return false;
-        };
-        let held = view.take_held_draft();
-        if !held.text.trim().is_empty() {
-            self.pending_paste_for_structured_view
-                .entry(view.session_id().to_owned())
-                .or_default()
-                .push_draft(held);
-        }
-        true
-    }
-
     pub fn new(
         active_profile: Option<String>,
         available_tools: AvailableTools,
@@ -76,7 +59,7 @@ impl HomeView {
         } else {
             0
         };
-        let view_mode = ViewMode::default();
+        let view_mode = PaneView::default();
 
         let disk_watch = DiskWatchState {
             dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -114,6 +97,8 @@ impl HomeView {
             selected_group: None,
             selected_group_profile: None,
             view_mode,
+            structured_approval_poller: crate::tui::approval_poller::StructuredApprovalPoller::new(
+            ),
             show_last_prompt: false,
             last_prompt_cache: None,
             last_prompt_slot: last_prompt::new_slot(),
@@ -252,7 +237,6 @@ impl HomeView {
             passive_fleet_armed: None,
             preview_pane_pending: None,
             pending_paste: None,
-            pending_paste_for_structured_view: HashMap::new(),
             pending_attach_after_warning: None,
             refused_send: None,
             send_drafts: HashMap::new(),
@@ -262,12 +246,6 @@ impl HomeView {
             pending_image_pull: None,
             hidden_pull: None,
             confirm_checked: Vec::new(),
-            pending_switch_view_session: None,
-            structured_preview: None,
-            structured_preview_pending: false,
-            retained_preview: None,
-            retained_focus: None,
-            retained_scroll_offset: 0,
             pending_force_remove_session: None,
             pending_trash_session: None,
             pending_dialog_click_action: None,
@@ -297,11 +275,7 @@ impl HomeView {
             system_health_discovered: user_config
                 .as_ref()
                 .is_some_and(|config| config.app_state.used_system_health),
-            structured_pending_approvals: HashMap::new(),
             integration_pending_approvals: HashMap::new(),
-            structured_subagents: HashMap::new(),
-            structured_approval_poller: crate::tui::approval_poller::StructuredApprovalPoller::new(
-            ),
             session_feed: crate::tui::session_feed::SessionFeed::new(),
             pending_namespace_intent: None,
             namespace_unknown_message: None,
@@ -312,7 +286,6 @@ impl HomeView {
             restart_in_flight: std::collections::HashSet::new(),
             fresh_restart_in_flight: HashMap::new(),
             pending_creation: None,
-            structured_transcript_painted: false,
             creating_hook_progress: HashMap::new(),
             creating_stub_id: None,
             pending_archive_cursor: None,

@@ -8,9 +8,9 @@ use tui_input::Input;
 use super::bindings::{self, ActionId};
 use super::plugin_pages::{PageIntent, PageKey};
 use super::{
-    live_send, DragKind, HomeView, MessageIntent, NamespaceIntent, PendingExtensionDecision,
-    PendingExtensionOffer, PermissionResponseTarget, PreviewSelection, StopIntent, TerminalMode,
-    ViewMode,
+    live_send, DragKind, HomeView, MessageIntent, NamespaceIntent, PaneView,
+    PendingExtensionDecision, PendingExtensionOffer, PermissionResponseTarget, PreviewSelection,
+    StopIntent, TerminalMode,
 };
 use crate::plugin::ui_state::TerminalPageState;
 use crate::session::config::repo_config;
@@ -33,6 +33,9 @@ use crate::tui::responsive;
 use crate::tui::session_state::SessionState;
 use crate::tui::settings::{SettingsAction, SettingsView};
 use crate::tui::suggestions::SuggestionsAction;
+
+/// What the TUI tells a user who tries to open a worker-runtime Session.
+pub(crate) const STRUCTURED_VIEW_IS_IN_WEB: &str = "Structured view is in the Web dashboard.";
 
 /// Empty Trash checkbox keys.
 const EMPTY_TRASH_FORCE_FAILED: &str = "force_failed";
@@ -426,21 +429,6 @@ impl HomeView {
             .is_some_and(|inst| inst.is_trashed())
     }
 
-    pub(in crate::tui) fn retained_reader_focused(&self) -> bool {
-        self.selected_session
-            .as_deref()
-            .and_then(|id| self.get_instance(id))
-            .is_some_and(|inst| {
-                inst.is_trashed()
-                    && self
-                        .retained_focus
-                        .as_ref()
-                        .is_some_and(|(id, generation)| {
-                            id == &inst.id && *generation == inst.lifecycle_generation
-                        })
-            })
-    }
-
     fn selected_dialog_target(&self) -> Option<super::SessionDialogTarget> {
         let instance = self.get_instance(self.selected_session.as_deref()?)?;
         Some(super::SessionDialogTarget {
@@ -772,11 +760,11 @@ impl HomeView {
             self.cancel_native_attachment();
             self.exit_live_send_if_active();
             self.view_mode = if toggle_current
-                && matches!(&self.view_mode, ViewMode::Tool(current) if current == &tool_name)
+                && matches!(&self.view_mode, PaneView::Tool(current) if current == &tool_name)
             {
-                ViewMode::Structured
+                PaneView::Agent
             } else {
-                ViewMode::Tool(tool_name)
+                PaneView::Tool(tool_name)
             };
             self.preview_scroll_offset = 0;
             self.tool_preview_cache = super::PreviewCache::default();
@@ -793,15 +781,15 @@ impl HomeView {
 
         if !background {
             if toggle_current
-                && matches!(&self.view_mode, ViewMode::Tool(current) if current == &tool_name)
+                && matches!(&self.view_mode, PaneView::Tool(current) if current == &tool_name)
             {
                 // The pending native preparation was bound to the mode being
                 // left, so its lease must not outlive it.
                 self.cancel_native_attachment();
-                self.view_mode = ViewMode::Structured;
+                self.view_mode = PaneView::Agent;
                 return None;
             } else {
-                self.view_mode = ViewMode::Tool(tool_name.clone());
+                self.view_mode = PaneView::Tool(tool_name.clone());
                 self.preview_scroll_offset = 0;
                 self.tool_preview_cache = super::PreviewCache::default();
             }
@@ -1046,7 +1034,7 @@ impl HomeView {
     }
 
     fn seed_preview_scroll_from_view(&mut self) {
-        if matches!(self.view_mode, ViewMode::Terminal)
+        if matches!(self.view_mode, PaneView::Terminal)
             && self.live_send.is_none()
             && self.preview_scroll_offset == 0
             && !self.preview_explicit_tail
@@ -1257,11 +1245,7 @@ impl HomeView {
                 // lines up from the newest, the top `offset + height - 1`. Deriving it
                 // from the offset rather than the stale `total_lines` keeps it correct
                 // before the next capture.
-                let offset = if self.selected_is_trashed() {
-                    self.retained_scroll_offset
-                } else {
-                    self.preview_scroll_offset as usize
-                };
+                let offset = self.preview_scroll_offset as usize;
                 let from_bottom = if at_top {
                     offset + (pane.height as usize).saturating_sub(1)
                 } else {
@@ -1290,17 +1274,7 @@ impl HomeView {
     /// the `handle_scroll_*` routing along.
     fn scroll_preview_offset(&mut self, delta: i32) -> bool {
         if self.selected_is_trashed() {
-            let max = self
-                .preview_text_view
-                .total_lines
-                .saturating_sub(self.preview_visible_rows);
-            let new = self
-                .retained_scroll_offset
-                .saturating_add_signed(delta as isize)
-                .min(max);
-            let changed = new != self.retained_scroll_offset;
-            self.retained_scroll_offset = new;
-            return changed;
+            return false;
         }
         // Use the rendered output-body height the per-frame clamp uses
         // (`clamp_scroll_to_capture`), not `dimensions.1 - 1`, which over-counts the max
@@ -1385,31 +1359,7 @@ impl HomeView {
         if width == 0 || view.total_lines == 0 {
             return None;
         }
-        // Retained copy borrows the painted projection; live previews rebuild their line source.
-        let retained = self
-            .selected_session
-            .as_deref()
-            .and_then(|id| self.get_instance(id))
-            .filter(|inst| inst.is_trashed());
-        let structured_lines = if retained.is_none() {
-            self.structured_preview
-                .as_ref()
-                .filter(|_| self.structured_transcript_painted)
-                .map(|view| view.selection_text(width))
-        } else {
-            None
-        };
-        let lines = if let Some(inst) = retained {
-            self.retained_preview
-                .as_ref()
-                .filter(|view| view.matches(inst))?
-                .rendered_text(width)?
-        } else {
-            match structured_lines.as_ref() {
-                Some(text) => text,
-                None => self.active_preview_cache().parsed_text.as_ref()?,
-            }
-        };
+        let lines = self.active_preview_cache().parsed_text.as_ref()?;
         // Resolve `from_bottom` distances against the same `total_lines` the renderer used
         // this frame, so the copied range matches the painted highlight cell for cell.
         let ((start_col, start_line), (end_col, end_line)) = sel.ordered_abs(view);
@@ -1676,10 +1626,6 @@ impl HomeView {
                 None
             }
             "pull_sandbox_image" => self.pending_image_pull.take().map(Action::SpawnImagePull),
-            "switch_view" => self
-                .pending_switch_view_session
-                .take()
-                .map(Action::SwitchSessionView),
             "quit_during_creation" => Some(Action::Quit),
             "quit" => Some(Action::Quit),
             _ => None,
@@ -2463,33 +2409,6 @@ impl HomeView {
         self.clear_preview_selection();
         self.end_hover_preview();
         self.enforce_trash_read_only();
-        if self.retained_reader_focused() && !self.has_non_live_send_overlay() {
-            match key.code {
-                KeyCode::Esc => {
-                    self.retained_focus = None;
-                }
-                KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.retained_focus = None;
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    self.scroll_preview_offset(1);
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    self.scroll_preview_offset(-1);
-                }
-                KeyCode::PageUp => {
-                    self.scroll_preview_offset(i32::from(PAGE_STEP));
-                }
-                KeyCode::PageDown => {
-                    self.scroll_preview_offset(-i32::from(PAGE_STEP));
-                }
-                KeyCode::Home => self.retained_scroll_offset = usize::MAX,
-                KeyCode::End => self.retained_scroll_offset = 0,
-                _ => {}
-            }
-            return None;
-        }
-
         // Handle serve view (full-screen takeover)
         if let Some(ref mut serve) = self.serve_view {
             match serve.handle_key(key) {
@@ -3496,9 +3415,6 @@ impl HomeView {
                                     &agent,
                                 );
                             }
-                            PermissionResponseTarget::Structured { session_id, nonce } => {
-                                self.resolve_structured_approval(session_id, nonce, choice);
-                            }
                             PermissionResponseTarget::Integration {
                                 session_id,
                                 snapshot,
@@ -3645,9 +3561,9 @@ impl HomeView {
                 self.search_query = Input::default();
                 return None;
             }
-            KeyCode::Esc if matches!(self.view_mode, ViewMode::Tool(_)) => {
+            KeyCode::Esc if matches!(self.view_mode, PaneView::Tool(_)) => {
                 self.cancel_native_attachment();
-                self.view_mode = ViewMode::Structured;
+                self.view_mode = PaneView::Agent;
                 return None;
             }
             _ => {}
@@ -3891,15 +3807,6 @@ impl HomeView {
                 if self.focus_suggestions_pane() || self.activate_plugin_page(PageIntent::Attach) {
                     return None;
                 }
-                // A structured view has no pane to attach, so the press opens it the way
-                // `Activate` does, which also dismisses System Health over its composer.
-                if self
-                    .selected_session
-                    .as_deref()
-                    .is_some_and(|id| self.structured_view_selected(id))
-                {
-                    return self.activate_selected_session();
-                }
                 return self.tab_attach_action();
             }
             ActionId::ResolveIndeterminate => {
@@ -3916,9 +3823,9 @@ impl HomeView {
                 self.help_scroll = 0;
             }
             ActionId::ToolPicker => {
-                if matches!(self.view_mode, ViewMode::Tool(_)) {
+                if matches!(self.view_mode, PaneView::Tool(_)) {
                     self.cancel_native_attachment();
-                    self.view_mode = ViewMode::Structured;
+                    self.view_mode = PaneView::Agent;
                 } else if self.has_tool_targets() {
                     self.open_tool_picker();
                 }
@@ -3950,27 +3857,11 @@ impl HomeView {
                 // prepared for.
                 self.cancel_native_attachment();
                 self.view_mode = match self.view_mode {
-                    ViewMode::Structured => ViewMode::Terminal,
-                    ViewMode::Terminal | ViewMode::Tool(_) => ViewMode::Structured,
+                    PaneView::Agent => PaneView::Terminal,
+                    PaneView::Terminal | PaneView::Tool(_) => PaneView::Agent,
                 };
             }
-            ActionId::SendMessage => {
-                if let Some(id) = self.selected_structured_session() {
-                    // Drain pending_paste into the structured composer so buffered
-                    // paste or dictation is not lost when the legacy dialog is bypassed.
-                    // Drafts are keyed by target session, so a second paste appends and a
-                    // draft for another target stays put.
-                    if let Some(buf) = self.pending_paste.take() {
-                        self.pending_paste_for_structured_view
-                            .entry(id.clone())
-                            .or_default()
-                            .push_str(&buf);
-                    }
-                    self.exit_live_send_if_active();
-                    return Some(Action::OpenStructuredView(id));
-                }
-                self.open_send_message_dialog()
-            }
+            ActionId::SendMessage => self.open_send_message_dialog(),
             ActionId::RespondToPermission => self.open_permission_response_dialog(),
             ActionId::Stop => self.stop_selected(),
             ActionId::Delete => self.open_delete_for_selected(),
@@ -4214,107 +4105,7 @@ impl HomeView {
         }
     }
 
-    /// Whether the session's persisted view can be switched, and which it renders now:
-    /// `Some(is_structured)` when the context menu should offer a switch. A structured
-    /// session can always go back to a terminal; a terminal one can go structured only
-    /// when its tool is ACP-capable and `acp.structured_view` is not `off`, the same
-    /// gate as the new-session toggle. Archived, trashed and mid-lifecycle rows are
-    /// excluded: their agent is deliberately stopped and the swap would boot a worker
-    /// behind the parked state.
-    pub(super) fn session_switch_view_target(&self, id: &str) -> Option<bool> {
-        let inst = self.get_instance(id)?;
-        if inst.is_archived()
-            || inst.is_trashed()
-            || matches!(inst.status, Status::Creating | Status::Deleting)
-        {
-            return None;
-        }
-        if inst.is_structured() {
-            return Some(true);
-        }
-        let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
-            &inst.source_profile,
-            inst.repo_config_path(),
-        );
-        // The reverse direction stays available regardless, so a session can always get out.
-        (config.acp.structured_view.is_offered()
-            && crate::session::builder::structured::tool_acp_capable(&inst.tool, &config))
-        .then_some(false)
-    }
-
-    /// Confirm before flipping the selected session's view: enabling structured view
-    /// destroys the tmux scrollback, and disabling destroys the ACP transcript unless the
-    /// pairing is CLI-resumable, where the conversation continues via `--resume`
-    /// and the copy says so (#2252). The id is stashed because `ConfirmDialog` carries
-    /// only an action string.
-    pub(super) fn prompt_switch_view_for_selected(&mut self) {
-        let Some(id) = self.selected_session.clone() else {
-            return;
-        };
-        let Some(to_structured) = self.session_switch_view_target(&id).map(|s| !s) else {
-            return;
-        };
-        // Mirrors the backend gate (agents::acp_transcript_cli_resumable). See #2252.
-        let keeps_context = self.get_instance(&id).is_some_and(|inst| {
-            let registry = crate::acp::AgentRegistry::with_defaults();
-            let agent = inst.effective_acp_agent();
-            if to_structured {
-                inst.acp_transcript_cli_resumable(&registry, &agent)
-            } else {
-                inst.terminal_resumes_acp_transcript(&registry, &agent)
-            }
-        });
-        let (title, body) = if to_structured && keeps_context {
-            (
-                "Switch to structured view",
-                "Switch this session to the structured view? The tmux pane and its \
-                 scrollback are cleared, but the conversation continues in structured \
-                 view when it has a saved transcript, otherwise it starts fresh; the \
-                 agent restarts under the aoe serve daemon (a local one is started if \
-                 none is running).",
-            )
-        } else if to_structured {
-            (
-                "Switch to structured view",
-                "Switch this session to the structured view? The tmux pane and its \
-                 scrollback are destroyed; the agent restarts under the aoe serve \
-                 daemon (a local one is started if none is running) with a fresh \
-                 conversation.",
-            )
-        } else if keeps_context {
-            (
-                "Switch to terminal",
-                "Switch this session back to a tmux terminal? The conversation \
-                 continues in the terminal when it can be resumed with `--resume`, \
-                 otherwise the agent starts fresh; the structured view is closed.",
-            )
-        } else {
-            (
-                "Switch to terminal",
-                "Switch this session back to a tmux terminal? The structured \
-                 conversation is closed; the agent restarts in a fresh terminal pane.",
-            )
-        };
-        self.pending_switch_view_session = Some(id);
-        self.confirm_dialog = Some(ConfirmDialog::new(title, body, "switch_view"));
-    }
-
-    /// The selected session's id when it is a previewable structured row: not mid
-    /// create/delete and not parked in archive or trash, which render their own
-    /// placeholders. Drives preview-on-select and the active-view liveness check.
-    pub(in crate::tui) fn selected_structured_session(&self) -> Option<String> {
-        let id = self.selected_session.clone()?;
-        let inst = self.get_instance(&id)?;
-        let previewable = inst.is_structured()
-            && !matches!(inst.status, Status::Creating | Status::Deleting)
-            && !inst.is_archived()
-            && !inst.is_trashed();
-        previewable.then_some(id)
-    }
-
-    /// Leave live-send mode if active, restoring pane sizing. The embedded structured
-    /// view opens through this: both modes route keystrokes away from the home view and
-    /// paint the preview pane, so they cannot coexist.
+    /// Leave live-send mode if active, restoring pane sizing.
     pub(in crate::tui) fn exit_live_send_if_active(&mut self) {
         if let Some(state) = self.live_send.clone() {
             self.exit_live_send_and_restore_sizing(&state);
@@ -4607,16 +4398,16 @@ impl HomeView {
         // Stop targets what the user is looking at: the paired terminal in Terminal view,
         // the tool session in Tool view. Only Agent view stops the agent session itself.
         match &self.view_mode {
-            ViewMode::Terminal => {
+            PaneView::Terminal => {
                 self.stop_terminal_selected();
                 return;
             }
-            ViewMode::Tool(tool_name) => {
+            PaneView::Tool(tool_name) => {
                 let tool_name = tool_name.clone();
                 self.stop_tool_selected(&tool_name);
                 return;
             }
-            ViewMode::Structured => {}
+            PaneView::Agent => {}
         }
         if let Some(session_id) = &self.selected_session {
             let recovery = self
@@ -5464,11 +5255,9 @@ impl HomeView {
                     .into_iter()
                     .map(|(href, label)| {
                         let is_absolute = crate::util::is_http_url(&href);
-                        let target = crate::tui::structured_view::dashboard_href::resolve_href(
-                            origin.as_deref(),
-                            &href,
-                        )
-                        .map_err(|error| error.to_string());
+                        let target =
+                            crate::tui::dashboard_href::resolve_href(origin.as_deref(), &href)
+                                .map_err(|error| error.to_string());
                         PluginLinkOption {
                             label,
                             target,
@@ -5545,13 +5334,17 @@ impl HomeView {
         self.update_selected();
     }
 
-    /// What `Enter` and a double-click do on the selected session: live mode, or the native
-    /// view of a structured session. `None` for in-flight sessions and with nothing selected.
+    /// What `Enter` and a double-click do on the selected session: live mode.
+    /// `None` for trashed, in-flight, worker-runtime sessions, and with nothing selected.
     pub(super) fn activate_selected_session(&mut self) -> Option<Action> {
         self.system_health_open = false;
         let id = self.selected_session.clone()?;
-        if let Some(inst) = self.get_instance(&id).filter(|inst| inst.is_trashed()) {
-            self.retained_focus = Some((id, inst.lifecycle_generation));
+        let inst = self.get_instance(&id)?;
+        if inst.is_trashed() {
+            return None;
+        }
+        if inst.is_structured() {
+            self.flash_status(STRUCTURED_VIEW_IS_IN_WEB);
             return None;
         }
         self.start_live_send()
@@ -5567,12 +5360,14 @@ impl HomeView {
             if matches!(inst.status, Status::Deleting | Status::Creating) {
                 return None;
             }
-            // A structured agent pane is refused by Tab before this helper; its
-            // auxiliary terminal/tool views still have daemon-owned tmux targets.
+            if inst.is_structured() {
+                self.flash_status(STRUCTURED_VIEW_IS_IN_WEB);
+                return None;
+            }
         }
         match self.view_mode {
-            ViewMode::Structured => Some(Action::AttachSession(id)),
-            ViewMode::Terminal => {
+            PaneView::Agent => Some(Action::AttachSession(id)),
+            PaneView::Terminal => {
                 let terminal_mode = if let Some(inst) = self.get_instance(&id) {
                     if inst.is_sandboxed() {
                         self.get_terminal_mode(&id)
@@ -5584,7 +5379,7 @@ impl HomeView {
                 };
                 Some(Action::AttachTerminal(id, terminal_mode))
             }
-            ViewMode::Tool(ref tool_name) => Some(Action::AttachToolSession(id, tool_name.clone())),
+            PaneView::Tool(ref tool_name) => Some(Action::AttachToolSession(id, tool_name.clone())),
         }
     }
 
@@ -5631,9 +5426,6 @@ impl HomeView {
             }
             if self.selected_session != prev_session {
                 self.live_takeover = None;
-                self.retained_preview = None;
-                self.retained_focus = None;
-                self.retained_scroll_offset = 0;
                 self.system_health_open = false;
                 self.preview_scroll_offset = 0;
                 // A finalized preview selection pins to the previous pane's cells, so
@@ -6448,32 +6240,18 @@ impl HomeView {
                     super::Item::Session { id, .. } => self.session_can_fork(id),
                     _ => false,
                 };
-                // View switching mirrors the web sidebar's per-session
-                // switch action: offered when a structured session can go
-                // back to a terminal, or a terminal session's tool is
-                // ACP-capable. The swap runs through the daemon.
-                let switch_view = match &self.flat_items[idx] {
-                    super::Item::Session { id, .. } => self.session_switch_view_target(id),
-                    _ => None,
-                };
-                let menu = ContextMenuDialog::for_session(
-                    anchor,
-                    is_archived,
-                    snooze,
-                    unread,
-                    can_fork,
-                    switch_view,
-                )
-                .with_recovery(
-                    self.selected_session
-                        .as_deref()
-                        .and_then(|id| self.session_feed.applied_session(id))
-                        .and_then(|row| row.recovery.as_ref()),
-                    self.session_feed.current_observation_applied(),
-                    self.selected_session
-                        .as_deref()
-                        .is_some_and(|id| self.session_feed.can_submit(id)),
-                );
+                let menu =
+                    ContextMenuDialog::for_session(anchor, is_archived, snooze, unread, can_fork)
+                        .with_recovery(
+                            self.selected_session
+                                .as_deref()
+                                .and_then(|id| self.session_feed.applied_session(id))
+                                .and_then(|row| row.recovery.as_ref()),
+                            self.session_feed.current_observation_applied(),
+                            self.selected_session
+                                .as_deref()
+                                .is_some_and(|id| self.session_feed.can_submit(id)),
+                        );
                 match &self.flat_items[idx] {
                     super::Item::Session { id, .. } => match self.get_instance(id) {
                         Some(inst) => {
@@ -6632,7 +6410,7 @@ impl HomeView {
                 });
                 if allowed {
                     self.exit_live_send_if_active();
-                    self.view_mode = ViewMode::Structured;
+                    self.view_mode = PaneView::Agent;
                     if !self.sidebar_collapsed {
                         self.toggle_sidebar_collapsed();
                     }
@@ -6652,7 +6430,7 @@ impl HomeView {
                             .is_some_and(|recovery| recovery.actions.stop)
                 });
                 if allowed {
-                    self.view_mode = ViewMode::Structured;
+                    self.view_mode = PaneView::Agent;
                     self.stop_selected();
                 } else {
                     self.flash_status("Current recovery does not offer Stop");
@@ -6708,7 +6486,6 @@ impl HomeView {
                     }
                 }
             }
-            ContextMenuAction::SwitchView => self.prompt_switch_view_for_selected(),
             ContextMenuAction::OpenSortPicker => self.show_sort_picker(),
             ContextMenuAction::AddProject => self.open_add_project_for_selected(),
             ContextMenuAction::OpenGroupPicker => self.show_group_picker(),
@@ -6917,11 +6694,6 @@ impl HomeView {
             .is_some_and(|tip| tip.id == crate::tips::SHORTCUT_BAR_TIP_ID)
             || self.has_dialog()
             || self.is_creation_pending()
-            || self.structured_preview_pending
-            || self
-                .structured_preview
-                .as_ref()
-                .is_some_and(|view| view.is_active())
             || self.pending_paste.is_some()
         {
             return false;
@@ -7162,12 +6934,8 @@ impl HomeView {
     /// groups can't be deleted, and the Trash header offers to empty the trash. Shared by
     /// the keys and the context menu.
     pub(super) fn open_delete_for_selected(&mut self) {
-        if self.view_mode == ViewMode::Terminal && !self.selected_is_trashed() {
-            let hint = if self.strict_hotkeys {
-                "Terminals cannot be deleted directly. Switch to Structured View (press Shift+T) and delete the agent session instead."
-            } else {
-                "Terminals cannot be deleted directly. Switch to Structured View (press 't') and delete the agent session instead."
-            };
+        if self.view_mode == PaneView::Terminal && !self.selected_is_trashed() {
+            let hint = "Terminals cannot be deleted directly. Switch to the agent view and delete the agent session instead.";
             self.info_dialog = Some(InfoDialog::new("Cannot Delete Terminal", hint));
             return;
         }
@@ -7420,9 +7188,13 @@ impl HomeView {
                 let shelved = self
                     .get_instance(&id)
                     .is_some_and(|inst| inst.is_archived() || inst.is_trashed());
-                // A structured row opens its native view only from the keyboard or a
-                // double-click.
-                let enter = if shelved || self.structured_view_selected(&id) {
+                let structured = self
+                    .get_instance(&id)
+                    .is_some_and(|inst| inst.is_structured());
+                if structured {
+                    self.flash_status(STRUCTURED_VIEW_IS_IN_WEB);
+                }
+                let enter = if shelved || structured {
                     None
                 } else {
                     self.start_live_send()
@@ -7493,7 +7265,7 @@ impl HomeView {
         // `active_preview_cache` is the tmux capture while `preview_text_view` may come from
         // the transcript's geometry; resolving one against the other opens a URL from
         // another session's output. `paint_preview_links` skips the same case.
-        if self.selected_is_trashed() || self.structured_transcript_painted {
+        if self.selected_is_trashed() {
             return None;
         }
         let view = self.preview_text_view;
@@ -7810,7 +7582,7 @@ impl HomeView {
         self.seed_preview_scroll_from_view();
         self.preview_click_seed = None;
         if self.preview_scroll_offset == 0 {
-            if matches!(self.view_mode, ViewMode::Terminal) && self.live_send.is_none() {
+            if matches!(self.view_mode, PaneView::Terminal) && self.live_send.is_none() {
                 let changed = !self.preview_explicit_tail;
                 self.preview_explicit_tail = true;
                 return changed;
@@ -7991,8 +7763,8 @@ impl HomeView {
     ///
     /// Still a no-op on group headers, empty lists and Creating rows, and on a session
     /// that is already the live-send target, so clicking the same row twice does not
-    /// re-run ensure_pane_ready or drop the live worker. A structured session in
-    /// Structured view has no pane to relay into, so this opens its view instead.
+    /// re-run ensure_pane_ready or drop the live worker. A worker-runtime session has no
+    /// terminal pane, so the TUI refuses it and points at the Web dashboard.
     pub(super) fn start_live_send(&mut self) -> Option<Action> {
         let id = self.selected_session.clone()?;
         let inst = self.get_instance(&id)?;
@@ -8002,14 +7774,9 @@ impl HomeView {
         if matches!(inst.status, Status::Creating | Status::Deleting) {
             return None;
         }
-        // A structured agent has no pane to relay keystrokes into, so its live form
-        // is the native view: the chord attaches the way Enter does.
-        if self.structured_view_selected(&id) {
-            self.exit_live_send_if_active();
-            // The native view replaces whatever the preview showed, so the health
-            // panel must not stay painted over the composer it focuses.
-            self.system_health_open = false;
-            return Some(Action::OpenStructuredView(id));
+        if inst.is_structured() {
+            self.flash_status(STRUCTURED_VIEW_IS_IN_WEB);
+            return None;
         }
         if self
             .live_send
@@ -8022,20 +7789,11 @@ impl HomeView {
         // pane, Terminal view to the paired host or container terminal so 'm'/Tab compose
         // against the shell on screen, Tool view to the named tool's pane.
         self.pending_live_send_target = match &self.view_mode {
-            ViewMode::Structured => live_send::LiveSendTarget::Agent,
-            ViewMode::Terminal => self.paired_terminal_target(inst),
-            ViewMode::Tool(name) => live_send::LiveSendTarget::Tool(name.clone()),
+            PaneView::Agent => live_send::LiveSendTarget::Agent,
+            PaneView::Terminal => self.paired_terminal_target(inst),
+            PaneView::Tool(name) => live_send::LiveSendTarget::Tool(name.clone()),
         };
         Some(Action::EnterLiveSend(id))
-    }
-
-    /// Whether `id` is a structured session with the native structured view on
-    /// screen, where live send has no pane to relay into.
-    pub(super) fn structured_view_selected(&self, id: &str) -> bool {
-        matches!(self.view_mode, ViewMode::Structured)
-            && self
-                .get_instance(id)
-                .is_some_and(|inst| inst.is_structured())
     }
 
     /// The paired terminal live send reaches for `inst`: the container shell when a
@@ -8453,13 +8211,7 @@ impl HomeView {
     pub(super) fn note_live_takeover(&mut self, taken: live_send::TakenLive) {
         if !self.show_shortcut_bar {
             let label = taken.taker.label();
-            let structured =
-                (taken.session_id.as_deref()).is_some_and(|id| self.structured_view_selected(id));
-            let key = if structured {
-                String::new()
-            } else {
-                bindings::label(ActionId::Activate, self.strict_hotkeys)
-            };
+            let key = bindings::label(ActionId::Activate, self.strict_hotkeys);
             self.flash_status(if key.is_empty() {
                 label.to_string()
             } else {
@@ -8476,10 +8228,10 @@ impl HomeView {
     /// the CLI's question on the pane they are looking at, which is why there is no
     /// `Status::Waiting` gate.
     ///
-    /// Structured sessions have no pane to have looked at, so the dialog carries the tool
-    /// name, target and destructive flag from the daemon's `pending_approvals`. The nonce
-    /// is captured at open time, not re-read on the keypress, so a poll tick between open
-    /// and submit cannot retarget the answer (a stale nonce 404s instead).
+    /// A worker-runtime session has no terminal surface in the TUI, so the dialog is
+    /// refused with a pointer to the Web dashboard. Integration prompts carry their title
+    /// from the approved provider snapshot; the nonce is captured at open time, so a poll
+    /// tick between open and submit cannot retarget the answer.
     fn open_permission_response_dialog(&mut self) {
         let Some(id) = self.selected_session.clone() else {
             return;
@@ -8498,51 +8250,7 @@ impl HomeView {
         let title = inst.title.clone();
         let tool = inst.tool.clone();
         if inst.is_structured() {
-            let Some(approval) = self
-                .structured_pending_approvals
-                .get(&id)
-                .and_then(|approvals| approvals.first())
-                .cloned()
-            else {
-                self.info_dialog = Some(InfoDialog::new(
-                    "No Pending Approval",
-                    "The daemon has no pending approval for this session.",
-                ));
-                return;
-            };
-            // A choice list is answers, not allow/deny: the generic dialog has no labels
-            // to show and its Allow would answer the agent's first option. Send the user
-            // where the choices are rendered.
-            if approval.choice {
-                self.info_dialog = Some(InfoDialog::new(
-                    "Answer in the Structured View",
-                    "This request offers several answers, not allow/deny. Open the structured view to pick one.",
-                ));
-                return;
-            }
-            self.session_dialog_target = self.selected_dialog_target();
-            let dialog = match (approval.retry, approval.accepted_decision.as_deref()) {
-                (true, Some(accepted)) => {
-                    crate::tui::dialogs::PermissionResponseDialog::structured_retry(
-                        &title,
-                        &approval.tool_name,
-                        &approval.target,
-                        approval.destructive,
-                        accepted,
-                    )
-                }
-                _ => crate::tui::dialogs::PermissionResponseDialog::structured(
-                    &title,
-                    &approval.tool_name,
-                    &approval.target,
-                    approval.destructive,
-                ),
-            };
-            self.permission_response_dialog = Some(dialog);
-            self.pending_permission_response = Some(PermissionResponseTarget::Structured {
-                session_id: id,
-                nonce: approval.nonce,
-            });
+            self.flash_status(STRUCTURED_VIEW_IS_IN_WEB);
             return;
         }
         // Reply-enabled integrations fail closed instead of falling through to terminal keys.
@@ -8666,6 +8374,16 @@ impl HomeView {
     /// No-op when no running session is targetable. Honors `view_mode`: in Terminal view
     /// it targets the paired terminal pane, so 'm' composes for the shell on screen.
     fn open_send_message_dialog(&mut self) {
+        if let Some(inst) = self
+            .selected_session
+            .as_deref()
+            .and_then(|id| self.get_instance(id))
+        {
+            if inst.is_structured() && !inst.is_trashed() {
+                self.flash_status(STRUCTURED_VIEW_IS_IN_WEB);
+                return;
+            }
+        }
         let Some((id, title, target)) = self.resolve_send_target() else {
             return;
         };
@@ -8694,13 +8412,13 @@ impl HomeView {
         self.send_message_dialog = Some(dialog);
     }
 
-    /// Compose target for the current view: agent in Structured view, the paired
-    /// host/container terminal in Terminal view. Tool view has no clean target (the tool
+    /// Compose target for the current view: the agent pane in the agent view, the paired
+    /// host/container terminal in the terminal view. Tool view has no clean target (the tool
     /// owns the pane), so it falls through to Agent for the historical capture path.
     pub(super) fn current_send_target(&self) -> live_send::LiveSendTarget {
         match &self.view_mode {
-            ViewMode::Structured => live_send::LiveSendTarget::Agent,
-            ViewMode::Terminal => {
+            PaneView::Agent => live_send::LiveSendTarget::Agent,
+            PaneView::Terminal => {
                 if let Some(id) = self.selected_session.as_deref() {
                     if let Some(inst) = self.get_instance(id) {
                         if inst.is_sandboxed()
@@ -8712,7 +8430,7 @@ impl HomeView {
                 }
                 live_send::LiveSendTarget::Terminal
             }
-            ViewMode::Tool(_) => live_send::LiveSendTarget::Agent,
+            PaneView::Tool(_) => live_send::LiveSendTarget::Agent,
         }
     }
 

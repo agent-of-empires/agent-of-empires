@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use ratatui::layout::Rect;
 
 use super::preview::PreviewCache;
-use super::{live_send::LiveCaptureWorker, HomeView, ViewMode};
+use super::{live_send::LiveCaptureWorker, HomeView, PaneView};
 use crate::session::{Instance, Item, PanePresence, Status};
 
 /// Long enough that crossing the list shows nothing on the way.
@@ -117,10 +117,6 @@ impl HomeView {
         self.live_send.is_none()
             && !self.has_non_live_send_overlay()
             && !self.system_health_open
-            && !self
-                .structured_preview
-                .as_ref()
-                .is_some_and(|view| view.is_active())
             && self.selected_session.as_deref() != Some(id)
             && self.get_instance(id).is_some()
     }
@@ -147,14 +143,14 @@ impl HomeView {
             return Note("Creating", "This session is being created.");
         }
         let running = match self.view_mode {
-            ViewMode::Structured if inst.is_structured() => {
+            PaneView::Agent if inst.is_structured() => {
                 return Note(
                     "Structured view",
-                    "This session is a transcript. Click its row to read it.",
+                    "Structured view is in the Web dashboard.",
                 );
             }
-            ViewMode::Structured => inst.status != Status::Stopped,
-            ViewMode::Terminal | ViewMode::Tool(_) => matches!(
+            PaneView::Agent => inst.status != Status::Stopped,
+            PaneView::Terminal | PaneView::Tool(_) => matches!(
                 self.auxiliary_presence_for_view(inst),
                 PanePresence::Alive | PanePresence::Dead
             ),

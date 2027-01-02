@@ -330,8 +330,7 @@ pub struct PromptAttachmentUpload {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PromptRequest {
     pub text: String,
-    /// `#[serde(default)]` so text-only clients (and the TUI structured view
-    /// verb) keep working unchanged.
+    /// `#[serde(default)]` so text-only clients keep working unchanged.
     #[serde(default)]
     pub attachments: Vec<PromptAttachmentUpload>,
     /// Optional client-minted stable id for this prompt, threaded into the

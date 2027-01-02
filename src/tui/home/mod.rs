@@ -12,7 +12,7 @@ mod file_watch_tests;
 mod hover_preview;
 pub(crate) use icons::get_indent;
 pub(in crate::tui) mod icons;
-mod input;
+pub(crate) mod input;
 pub(crate) mod keybinds;
 mod last_prompt;
 mod layout;
@@ -70,7 +70,6 @@ use super::dialogs::{
 };
 use super::diff::DiffView;
 use super::settings::SettingsView;
-use super::structured_view::PromptDraft;
 
 use self::icons::{
     ICON_ARCHIVED_SECTION, ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED,
@@ -130,10 +129,6 @@ pub(super) enum PermissionResponseTarget {
         session_id: String,
         agent: crate::plugin::agent_integration::DeclaredAgent,
     },
-    Structured {
-        session_id: String,
-        nonce: String,
-    },
     Integration {
         session_id: String,
         snapshot: aoe_plugin_api::agent_integration::AgentIntegrationSnapshot,
@@ -151,9 +146,9 @@ pub(super) enum StopIntent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum ViewMode {
+pub enum PaneView {
     #[default]
-    Structured,
+    Agent,
     Terminal,
     Tool(String),
 }
@@ -260,91 +255,6 @@ pub(super) struct PassiveSynced {
     pub(super) adopted_at: std::time::Instant,
 }
 
-/// Keys typed while a row's mount connects, kept in submit order. Each Enter
-/// freezes the segment before it, so editing can only reach the draft after the
-/// last one.
-#[derive(Default)]
-pub(super) struct PendingStructuredInput {
-    completed: Vec<PromptDraft>,
-    draft: PromptDraft,
-}
-
-impl PendingStructuredInput {
-    pub(super) fn push_draft(&mut self, draft: PromptDraft) {
-        self.draft.append(draft, "");
-    }
-
-    pub(super) fn push_str(&mut self, text: &str) {
-        if !text.is_empty() {
-            self.draft.text.push_str(text);
-            self.draft.id = None;
-        }
-    }
-
-    pub(super) fn backspace(&mut self) {
-        if self.draft.text.pop().is_some() {
-            self.draft.id = None;
-        }
-    }
-
-    /// An empty Enter submits nothing, matching the composer it replays into,
-    /// which trims the text before it decides.
-    pub(super) fn submit(&mut self) {
-        if !self.draft.text.trim().is_empty() {
-            self.completed.push(std::mem::take(&mut self.draft));
-        }
-    }
-
-    pub(super) fn has_draft(&self) -> bool {
-        !self.draft.text.is_empty()
-    }
-
-    pub(super) fn take_draft(&mut self) -> PromptDraft {
-        std::mem::take(&mut self.draft)
-    }
-
-    pub(super) fn has_completed(&self) -> bool {
-        !self.completed.is_empty()
-    }
-
-    pub(super) fn into_parts(self) -> (Vec<PromptDraft>, PromptDraft) {
-        (self.completed, self.draft)
-    }
-
-    #[cfg(test)]
-    pub(super) fn from_parts(completed: Vec<String>, draft: String) -> Self {
-        Self {
-            completed: completed
-                .into_iter()
-                .map(|text| PromptDraft { text, id: None })
-                .collect(),
-            draft: PromptDraft {
-                text: draft,
-                id: None,
-            },
-        }
-    }
-
-    /// Every buffered prompt, one per line, the way the replay types them into
-    /// the composer.
-    #[cfg(test)]
-    pub(super) fn text(&self) -> String {
-        let mut text = self
-            .completed
-            .iter()
-            .map(|prompt| prompt.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if !self.draft.text.is_empty() {
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(&self.draft.text);
-        }
-        text
-    }
-}
-
 pub(in crate::tui) struct ReadyNativeAttachment {
     pub id: String,
     pub tmux_name: String,
@@ -389,7 +299,7 @@ pub struct HomeView {
     pub(super) selected_session: Option<String>,
     pub(super) selected_group: Option<String>,
     pub(super) selected_group_profile: Option<String>,
-    pub(super) view_mode: ViewMode,
+    pub(super) view_mode: PaneView,
     /// Whether the terminal-view last-prompt footer (toggled with `Ctrl+L`) is on.
     pub(super) show_last_prompt: bool,
     /// Latest last-prompt scrape adopted for rendering. Module-private: only the
@@ -552,9 +462,8 @@ pub struct HomeView {
     /// Resize only when geometry repeats on two refreshes, so a one-frame toast can't resize the agent twice.
     pub(super) preview_pane_pending: Option<(String, u16, u16)>,
     hover_preview: hover_preview::HoverPreview,
+    pub(super) structured_approval_poller: super::approval_poller::StructuredApprovalPoller,
     pub(super) pending_paste: Option<String>,
-    /// Input for a row whose mount is still connecting, split at each Enter.
-    pub(super) pending_paste_for_structured_view: HashMap<String, PendingStructuredInput>,
     pub(super) pending_attach_after_warning: Option<String>,
     /// A send refused at delivery, reopened with its text once its refusal is dismissed:
     /// the session, target, title and message.
@@ -570,18 +479,7 @@ pub struct HomeView {
     pub(crate) hidden_pull: Option<crate::containers::pull_progress::ProgressSnapshot>,
     /// Checkbox keys the last submitted confirm dialog had checked.
     pub(super) confirm_checked: Vec<&'static str>,
-    pub(super) pending_switch_view_session: Option<String>,
 
-    pub(in crate::tui) structured_preview:
-        Option<crate::tui::structured_view::embedded::EmbeddedView>,
-    pub(in crate::tui) structured_preview_pending: bool,
-    pub(in crate::tui) retained_preview:
-        Option<crate::tui::structured_view::embedded::RetainedView>,
-    pub(in crate::tui) retained_focus: Option<(String, u64)>,
-    pub(in crate::tui) retained_scroll_offset: usize,
-    /// The last frame painted the mounted structured transcript into the preview, so
-    /// `preview_text_view` maps transcript rows rather than the tmux capture.
-    pub(super) structured_transcript_painted: bool,
     /// Exact canonical purge owner captured when Force Remove confirmation opens.
     pub(super) pending_force_remove_session: Option<(String, std::num::NonZeroU64)>,
     pub(super) pending_trash_session: Option<TrashDialogTarget>,
@@ -621,27 +519,17 @@ pub struct HomeView {
     pending_namespace_intent: Option<NamespaceIntent>,
     namespace_unknown_message: Option<String>,
     runtime_outcome_messages: Vec<String>,
-    pub(super) structured_pending_approvals: HashMap<String, Vec<crate::daemon::PendingApproval>>,
     /// Pending approvals for pane runtimes, which answer through the integration
     /// dialog and need its `accepted_decision`/`retry` metadata.
     pub(super) integration_pending_approvals: HashMap<String, Vec<crate::daemon::PendingApproval>>,
-    /// Display-only child rows under a structured session's row, with the
-    /// session's total subagent count, by session id.
-    pub(super) structured_subagents: HashMap<String, (Vec<crate::daemon::SubagentSummary>, usize)>,
-    pub(super) structured_approval_poller: super::approval_poller::StructuredApprovalPoller,
 
     // Daemon start reservations: the daemon runs the start and its canonical
     // snapshot drives the row; see `apply_restart_results`.
     /// Sessions awaiting a daemon start snapshot (see `apply_restart_results`).
     pub(super) restart_in_flight: std::collections::HashSet<String>,
     // Keep pre-Fresh input separate until a definite rejection allows restoring it.
-    pub(super) fresh_restart_in_flight: HashMap<
-        String,
-        (
-            crate::tui::session_feed::MutationConfirmation,
-            Option<PendingStructuredInput>,
-        ),
-    >,
+    pub(super) fresh_restart_in_flight:
+        HashMap<String, crate::tui::session_feed::MutationConfirmation>,
 
     /// The creation this view submitted to the daemon and still displays. The
     /// daemon owns provisioning, hooks, and the committed row.

@@ -154,7 +154,7 @@ async fn delete_selected_refused_during_restart() {
     env.view.selected_session = Some(id.clone());
     env.view.restart_in_flight.insert(id.clone());
     disable_delete_to_trash();
-    env.view.view_mode = ViewMode::Structured;
+    env.view.view_mode = PaneView::Agent;
     env.view.open_delete_for_selected();
 
     let before = payload_bytes("test");
@@ -574,9 +574,9 @@ fn paint_never_forks_tmux_even_with_empty_absent_or_expired_caches() {
     let pane_guard = crate::tmux::PaneMetaCacheGuard::capture();
 
     let modes = [
-        ViewMode::Structured,
-        ViewMode::Terminal,
-        ViewMode::Tool("lazygit".to_string()),
+        PaneView::Agent,
+        PaneView::Terminal,
+        PaneView::Tool("lazygit".to_string()),
     ];
     for mode in modes {
         env.view.view_mode = mode.clone();

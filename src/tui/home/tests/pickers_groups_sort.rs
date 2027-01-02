@@ -673,16 +673,16 @@ fn test_terminal_view_keys() {
 
     let env = create_test_env_with_sessions(1);
     let mut view = env.view;
-    assert_eq!(view.view_mode, ViewMode::Structured);
+    assert_eq!(view.view_mode, PaneView::Agent);
     let action = view.handle_key(key(KeyCode::Char('T')), None);
     assert!(matches!(action, Some(Action::AttachTerminal(_, _))));
-    assert_eq!(view.view_mode, ViewMode::Structured);
+    assert_eq!(view.view_mode, PaneView::Agent);
 
     view.handle_key(key(KeyCode::Char('t')), None);
-    assert_eq!(view.view_mode, ViewMode::Terminal);
+    assert_eq!(view.view_mode, PaneView::Terminal);
     let action = view.handle_key(key(KeyCode::Char('T')), None);
     assert!(matches!(action, Some(Action::AttachTerminal(_, _))));
-    assert_eq!(view.view_mode, ViewMode::Terminal);
+    assert_eq!(view.view_mode, PaneView::Terminal);
 
     assert!(view.info_dialog.is_none());
     view.handle_key(key(KeyCode::Char('d')), None);
@@ -691,7 +691,7 @@ fn test_terminal_view_keys() {
     view.info_dialog = None;
 
     view.handle_key(key(KeyCode::Char('t')), None);
-    assert_eq!(view.view_mode, ViewMode::Structured);
+    assert_eq!(view.view_mode, PaneView::Agent);
 }
 
 #[test]
@@ -711,7 +711,7 @@ fn switching_view_retargets_capture_worker_pane() {
     );
 
     view.handle_key(key(KeyCode::Char('t')), None);
-    assert_eq!(view.view_mode, ViewMode::Terminal);
+    assert_eq!(view.view_mode, PaneView::Terminal);
     let terminal_pane = view.displayed_pane_tmux_name();
     assert!(terminal_pane.is_some());
     assert_ne!(
