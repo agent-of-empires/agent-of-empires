@@ -1,24 +1,57 @@
-import { useLayoutEffect, useRef } from "react";
+import { useId, useLayoutEffect, useRef, type RefObject } from "react";
 import type { PluginPage } from "../../lib/api";
 import { countText } from "../../lib/countText";
+import { usePagePlace } from "../../lib/pagePlace";
 import { usePluginPages, usePluginUiEntries } from "../../lib/pluginUiContext";
-import { inSidebar, listedPluginPages, pageCount, pageName, pluginPagePath } from "../../lib/pluginPages";
+import {
+  inSidebar,
+  listedPluginPages,
+  pageCount,
+  pageName,
+  pageRowPath,
+  pageRows,
+  pluginPagePath,
+  type PageRow,
+} from "../../lib/pluginPages";
 import { sessionRowChromeClass } from "../../lib/sessionRowChrome";
 import { requestNavigate } from "../../lib/sessionRoute";
 import { CornerCount } from "../CornerCount";
+import { FoldChevron } from "../icons";
 import { PluginIdentityIcon } from "../settings/PluginIdentityIcon";
 import { COUNT_PILL, NAV_ROW, NAV_ROW_IDLE } from "../sidebar/styles";
+import { usePersistedFlag } from "../usePersistedFlag";
 
-/** A page's icon and name in a row, in the waiting colour while its count waits for you, as a waiting Session's title. */
-export function PageRowTitle({ page, iconClass = "size-4" }: { page: PluginPage; iconClass?: string }) {
-  const waiting = pageCount(usePluginUiEntries(), page) !== null;
+/** An icon, a name and a count in a row, in the waiting colour while the count waits for you, as a waiting Session's
+ *  title. */
+function RowFace({
+  icon,
+  title,
+  count,
+  note,
+  iconClass = "size-4",
+}: {
+  icon?: string | null;
+  title: string;
+  count: number;
+  /** Shown in the count's place while there is none. */
+  note?: string;
+  iconClass?: string;
+}) {
   return (
     <>
-      <PluginIdentityIcon icon={page.icon} className={`${iconClass} ${waiting ? "text-status-waiting-text" : ""}`} />
-      <span className={`truncate ${waiting ? "text-status-waiting-text font-semibold" : ""}`}>{page.title}</span>
-      <PageRowCount page={page} />
+      <PluginIdentityIcon icon={icon} className={`${iconClass} ${count ? "text-status-waiting-text" : ""}`} />
+      <span className={`truncate ${count ? "text-status-waiting-text font-semibold" : ""}`}>{title}</span>
+      {count ? (
+        <RowCount count={count} />
+      ) : (
+        note && <span className="ml-auto min-w-0 max-w-[50%] truncate text-text-muted">{note}</span>
+      )}
     </>
   );
+}
+
+export function PageRowTitle({ page }: { page: PluginPage }) {
+  return <RowFace icon={page.icon} title={page.title} count={pageCount(usePluginUiEntries(), page)?.count ?? 0} />;
 }
 
 /** The page's icon with its count on the corner, where a control shows no title. `waitingClass` is the waiting colour
@@ -34,11 +67,8 @@ function PageIconCount({ page, waitingClass }: { page: PluginPage; waitingClass:
   );
 }
 
-/** The page's count at the end of a row, as a Group header counts what waits for you. Decorative: the row's name
- *  carries it. */
-export function PageRowCount({ page }: { page: PluginPage }) {
-  const count = pageCount(usePluginUiEntries(), page);
-  if (!count) return null;
+/** The count at the end of a row, as a Group header counts what waits for you. Decorative: the row's name carries it. */
+function RowCount({ count }: { count: number }) {
   return (
     // The tint's text is stepped for the sidebar's colour, so that lies under it on a hovered or open row too.
     <span
@@ -47,7 +77,7 @@ export function PageRowCount({ page }: { page: PluginPage }) {
       className="ml-auto shrink-0 flex rounded-full bg-surface-950"
     >
       <span className={`${COUNT_PILL} font-mono bg-status-waiting-count text-status-waiting-count-text`}>
-        {countText(count.count)}
+        {countText(count)}
       </span>
     </span>
   );
@@ -126,6 +156,131 @@ export function PluginPageButton({
   );
 }
 
+/** How a page's row and the rows under it look beside a wide screen's page, and in a phone's drawer. */
+interface RowLook {
+  row: string;
+  idle: string;
+  icon: string;
+  fold: string;
+  indent: string;
+}
+
+const SIDEBAR_LOOK: RowLook = {
+  row: NAV_ROW,
+  idle: NAV_ROW_IDLE,
+  icon: "size-4",
+  fold: "size-8 rounded-md",
+  indent: "pl-7",
+};
+
+const DRAWER_LOOK: RowLook = {
+  row: "w-full h-11 shrink-0 px-2 flex items-center gap-3 rounded-xl text-[15px] cursor-pointer active:bg-surface-800 transition-colors",
+  idle: "text-text-secondary",
+  icon: "size-[18px]",
+  fold: "size-11 rounded-xl",
+  indent: "pl-9",
+};
+
+const rowClass = (look: RowLook, current: boolean) =>
+  `${look.row} ${current ? sessionRowChromeClass(true, false) : look.idle}`;
+
+/** A page's row, and under it the rows its pushed state lists, which the arrow folds away. */
+function PageRowGroup({
+  page,
+  look,
+  groupRef,
+  buttonRef,
+}: {
+  page: PluginPage;
+  look: RowLook;
+  groupRef?: RefObject<HTMLDivElement | null>;
+  buttonRef?: RefObject<HTMLButtonElement | null>;
+}) {
+  const entries = usePluginUiEntries();
+  const place = usePagePlace();
+  const rowsId = useId();
+  const path = pluginPagePath(page);
+  const [unfolded, toggle] = usePersistedFlag(`aoe-sidebar-page-rows-expanded:${path}`, true);
+  const rows = pageRows(entries, page);
+  const shown = unfolded ? rows : [];
+  const open = window.location.pathname === path;
+  const marked = open ? shown.find((row) => row.link === place) : undefined;
+  // Each row says what waits in it; the page's own count stands for them once they are out of sight.
+  const count = shown.some((row) => row.count) ? null : pageCount(entries, page);
+  const name = count ? pageName(entries, page) : page.title;
+  return (
+    <div ref={groupRef} className="shrink-0 flex flex-col gap-0.5 max-md:gap-0">
+      <div className="flex items-center">
+        <div className="min-w-0 flex-1">
+          <button
+            ref={buttonRef}
+            type="button"
+            // In a phone's drawer navigating also closes it (App's navigate listener).
+            onClick={() => requestNavigate(path)}
+            className={rowClass(look, open && !marked)}
+            aria-label={name !== page.title ? name : undefined}
+            aria-current={open && !marked ? "page" : undefined}
+            title={name !== page.title ? name : undefined}
+          >
+            <RowFace icon={page.icon} title={page.title} count={count?.count ?? 0} iconClass={look.icon} />
+          </button>
+        </div>
+        {rows.length > 0 && (
+          <button
+            type="button"
+            onClick={toggle}
+            aria-label={`${page.title} rows`}
+            aria-expanded={unfolded}
+            aria-controls={rowsId}
+            className={`${look.fold} shrink-0 flex items-center justify-center text-text-dim hover:text-text-secondary hover:bg-surface-800/60 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500`}
+          >
+            <FoldChevron className={`transition-transform duration-75 ${unfolded ? "" : "-rotate-90"}`} />
+          </button>
+        )}
+      </div>
+      {rows.length > 0 && (
+        <div
+          id={rowsId}
+          role="group"
+          aria-label={page.title}
+          hidden={!unfolded}
+          className="flex flex-col gap-0.5 max-md:gap-0"
+        >
+          {shown.map((row) => (
+            <UnderRow key={row.link} page={page} row={row} look={look} current={row === marked} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function UnderRow({
+  page,
+  row: { link, title, icon, count = 0, label },
+  look,
+  current,
+}: {
+  page: PluginPage;
+  row: PageRow;
+  look: RowLook;
+  current: boolean;
+}) {
+  const words = label || (count ? String(count) : "");
+  return (
+    <button
+      type="button"
+      onClick={() => requestNavigate(pageRowPath(page, link))}
+      className={`${rowClass(look, current)} ${look.indent}`}
+      aria-label={words ? `${title}, ${words}` : undefined}
+      aria-current={current ? "page" : undefined}
+      title={words ? `${title}, ${words}` : title}
+    >
+      <RowFace icon={icon} title={title} count={count} note={label} iconClass={look.icon} />
+    </button>
+  );
+}
+
 function SidebarPageRow({
   page,
   compact,
@@ -139,34 +294,38 @@ function SidebarPageRow({
 }) {
   const path = pluginPagePath(page);
   const name = pageName(usePluginUiEntries(), page);
-  const ref = useRef<HTMLButtonElement | null>(null);
-  // Hiding the sidebar remounts this row. Blur before arming: the row would still hold focus, and takeHandoff
-  // leaves a control that holds it. The header button takes the handoff in its layout effect, after this cleanup.
+  const groupRef = useRef<HTMLDivElement | null>(null);
+  const buttonRef = useRef<HTMLButtonElement | null>(null);
+  // Hiding the sidebar remounts this row. Blur before arming: the row, or one under it, would still hold focus, and
+  // takeHandoff leaves a control that holds it. The header button takes the handoff in its layout effect, after this
+  // cleanup.
   useLayoutEffect(() => {
-    const el = ref.current;
+    const el = groupRef.current ?? buttonRef.current;
     return () => {
-      if (!el || document.activeElement !== el) return;
-      el.blur();
+      const held = document.activeElement;
+      if (!el?.contains(held)) return;
+      (held as HTMLElement).blur();
       armHandoff(path, "header");
     };
-  }, [path]);
+  }, [path, compact]);
   // Runs after the header button's unmount cleanup has armed this row.
   useLayoutEffect(() => {
     if (!visible) return;
-    takeHandoff(path, "sidebar", ref.current);
+    takeHandoff(path, "sidebar", buttonRef.current);
   }, [visible, path]);
 
+  if (!compact) return <PageRowGroup page={page} look={SIDEBAR_LOOK} groupRef={groupRef} buttonRef={buttonRef} />;
   return (
     <button
-      ref={ref}
+      ref={buttonRef}
       type="button"
       onClick={() => requestNavigate(path)}
-      className={`${NAV_ROW} ${current ? sessionRowChromeClass(true, false) : NAV_ROW_IDLE} ${compact ? "justify-center" : ""}`}
-      aria-label={compact || name !== page.title ? name : undefined}
+      className={`${rowClass(SIDEBAR_LOOK, current)} justify-center`}
+      aria-label={name}
       aria-current={current ? "page" : undefined}
-      title={compact || name !== page.title ? name : undefined}
+      title={name}
     >
-      {compact ? <PageIconCount page={page} waitingClass="text-status-waiting-text" /> : <PageRowTitle page={page} />}
+      <PageIconCount page={page} waitingClass="text-status-waiting-text" />
     </button>
   );
 }
@@ -188,7 +347,7 @@ export function PluginPageSidebarRows({
   return (
     <nav
       aria-label="Plugin pages"
-      className={`max-md:hidden flex max-h-[30dvh] shrink-0 flex-col gap-0.5 overflow-y-auto border-t border-surface-700/40 pt-2 ${
+      className={`max-md:hidden flex max-h-[35dvh] shrink-0 flex-col gap-0.5 overflow-y-auto border-t border-surface-700/40 pt-2 ${
         compact ? "px-1" : "px-2"
       }`}
     >
@@ -209,26 +368,6 @@ export function PluginPageSidebarRows({
   );
 }
 
-function DrawerPageRow({ page }: { page: PluginPage }) {
-  const path = pluginPagePath(page);
-  const current = window.location.pathname === path;
-  const name = pageName(usePluginUiEntries(), page);
-  return (
-    <button
-      type="button"
-      // Navigating closes the drawer (App's navigate listener).
-      onClick={() => requestNavigate(path)}
-      className={`w-full h-11 shrink-0 px-2 flex items-center gap-3 rounded-xl text-[15px] cursor-pointer active:bg-surface-800 transition-colors ${
-        current ? sessionRowChromeClass(true, false) : "text-text-secondary"
-      }`}
-      aria-label={name !== page.title ? name : undefined}
-      aria-current={current ? "page" : undefined}
-    >
-      <PageRowTitle page={page} iconClass="size-[18px]" />
-    </button>
-  );
-}
-
 /** A phone's drawer lists every plugin page above its footer controls. The rows scroll by themselves, so many pages
  *  leave room for the Sessions. */
 export function PluginPageDrawerRows() {
@@ -236,13 +375,13 @@ export function PluginPageDrawerRows() {
 
   if (!pages.length) return null;
   return (
-    // 3rem less than its share, for the server switcher under it.
+    // Half the height less the drawer's other controls: six rows on a phone, one on the shortest screen.
     <nav
       aria-label="Plugin pages"
-      className="flex max-h-[max(2.75rem,30dvh_-_3rem)] w-full flex-col overflow-y-auto overscroll-contain"
+      className="flex max-h-[max(2.75rem,50dvh_-_9.5rem)] w-full flex-col overflow-y-auto overscroll-contain"
     >
       {pages.map((page) => (
-        <DrawerPageRow key={pluginPagePath(page)} page={page} />
+        <PageRowGroup key={pluginPagePath(page)} page={page} look={DRAWER_LOOK} />
       ))}
     </nav>
   );

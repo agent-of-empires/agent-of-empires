@@ -3845,6 +3845,24 @@
       "notes": "The aoe.count of a page's pushed state shows on its sidebar row, drawer row and header button while the page is closed, and on the icon on the compact rail. A malformed one shows nothing. The open page's own read of the state updates it at once."
     },
     {
+      "id": "plugins.page-rows",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/plugin-page-rows.spec.ts",
+        "src/components/plugin/__tests__/PluginPageButtons.test.tsx",
+        "src/components/plugin/__tests__/PluginPageView.test.tsx",
+        "src/lib/__tests__/pluginPages.test.tsx"
+      ],
+      "components": [
+        "web/src/components/plugin/PluginPageButtons.tsx",
+        "web/src/components/plugin/PluginPageView.tsx",
+        "web/src/lib/pluginPages.tsx",
+        "web/src/lib/pagePlace.ts"
+      ],
+      "notes": "The aoe.rows of a page's pushed state are drawn under its row in the sidebar and a phone's drawer. The marked row follows what the page names as selected, else the address; a row keeps ?session= and brings the page back from behind a maximized session; the page's own row returns to its start, also without a link in the address. Folded, kept over a reload, the page's row stands for the marked one. At 390x844 the page's row and five under it show whole with the Sessions reachable, also read-only and in CityHall. Vitest: a bad row or list, two pages with rows, names, the folded count, and the compact rail without rows."
+    },
+    {
       "id": "plugins.pages",
       "kind": "mocked-playwright",
       "risk": "high",
