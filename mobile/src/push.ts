@@ -1,6 +1,6 @@
 import { requireOptionalNativeModule } from "expo";
 import type { NotificationResponse } from "expo-notifications";
-import { onlyNewTaps, type PushPhone, type Tapped } from "./pushCalls.ts";
+import { onlyNewTaps, resolveAction, type ActionTapped, type PushPhone, type Tapped } from "./pushCalls.ts";
 
 interface AoePush extends Pick<PushPhone, "load" | "create" | "rename" | "forget" | "clearCount" | "setCount"> {
   /** Whether the build may get notifications (app.config.ts). */
@@ -8,6 +8,8 @@ interface AoePush extends Pick<PushPhone, "load" | "create" | "rename" | "forget
   /** Which computer sent it, and the address inside, read again from the encrypted message: anyone who learns the
    *  phone's address with Expo could send the rest. */
   open(data: object): Promise<Tapped | null>;
+  /** The signed capability for the choice the user pressed, read from the same encrypted message. */
+  action(data: object, identifier: string): Promise<ActionTapped | null>;
 }
 
 const native = requireOptionalNativeModule<AoePush>("AoePush");
@@ -37,12 +39,24 @@ function makePush(native: AoePush) {
   const onTap = (tapped: (from: Tapped) => void) => {
     const { addNotificationResponseReceivedListener, clearLastNotificationResponse, getLastNotificationResponse } =
       expo();
-    const open = ({ notification }: NotificationResponse) => {
+    const open = ({ notification, actionIdentifier, userText }: NotificationResponse) => {
       clearLastNotificationResponse();
       if (!isNew(notification)) return;
+      const data = notification.request.content.data ?? {};
+      if (actionIdentifier === expo().DEFAULT_ACTION_IDENTIFIER) {
+        native
+          .open(data)
+          .then((from) => from && tapped(from))
+          .catch(() => {});
+        return;
+      }
       native
-        .open(notification.request.content.data ?? {})
-        .then((from) => from && tapped(from))
+        .action(data, actionIdentifier)
+        .then(async (action) => {
+          if (!action) return;
+          if (await resolveAction(action, userText)) return;
+          tapped({ origin: action.origin, url: action.url });
+        })
         .catch(() => {});
     };
     const later = addNotificationResponseReceivedListener(open);

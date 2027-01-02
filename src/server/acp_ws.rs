@@ -1641,6 +1641,8 @@ fn approval_actions(
                 action: action.to_string(),
                 title: title.to_string(),
                 token,
+                input: false,
+                placeholder: None,
             })
         })
         .collect()
@@ -1865,6 +1867,8 @@ fn question_actions(
             action: format!("answer-{index}"),
             title,
             token,
+            input: false,
+            placeholder: None,
         });
     }
     actions
@@ -5575,7 +5579,7 @@ mod tests {
             .push
             .as_ref()
             .and_then(|push| push.verify_action(token))
-            .map(|payload| payload.into_request())
+            .and_then(|payload| payload.into_request())
     }
 
     #[test]

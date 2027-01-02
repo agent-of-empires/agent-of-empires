@@ -8,7 +8,7 @@ const PUSH_PACKAGES = ["aoe-push", "expo-notifications", "expo-application"];
 /** It adds the notification part to the project; its own native code is for widgets. */
 const NEVER_LINKED = ["@bacons/apple-targets"];
 
-const SHARED = ["PushKeys.swift", "PushCount.swift", "PushStore.swift"];
+const SHARED = ["PushKeys.swift", "PushCount.swift", "PushActions.swift", "PushStore.swift"];
 
 /** The app's files that its notification part needs as well. It is built apart from the app's packages. */
 function shareSources(root: string) {

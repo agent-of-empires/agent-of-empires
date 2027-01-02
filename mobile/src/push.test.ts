@@ -17,6 +17,7 @@ import {
   forgetPush,
   onlyNewTaps,
   pageCount,
+  resolveAction,
   tapTarget,
   type PushPhone,
   type StoredSubscription,
@@ -223,6 +224,29 @@ test("the dashboard's card shows only where notifications can be turned on, and 
   assert.equal(load(true), undefined);
   stored.set("aoe-install-banner-dismissed", "1");
   assert.equal(load(true), "1", "dismissed by the person");
+});
+
+test("a notification choice sends its signed token, with typed text for a reply, and reports refusal", async () => {
+  const asks: [string, { body: string }][] = [];
+  let status = 204;
+  const ask = async (url: string, init: { body: string }) => (asks.push([url, init]), { ok: status < 300, status });
+  const action = { origin: HOME.origin, token: "signed" };
+  assert.equal(await resolveAction(action, undefined, ask), true);
+  assert.equal(asks[0]?.[0], `${HOME.origin}/api/push/action`);
+  assert.deepEqual(JSON.parse(asks[0]![1].body), { token: "signed" });
+  assert.equal(await resolveAction(action, "Approve it", ask), true);
+  assert.deepEqual(JSON.parse(asks[1]![1].body), { token: "signed", text: "Approve it" });
+  // A 200 is a sign-in proxy page, not the daemon's accepted answer.
+  status = 200;
+  assert.equal(await resolveAction(action, undefined, ask), false);
+  status = 409;
+  assert.equal(await resolveAction(action, undefined, ask), false);
+  assert.equal(
+    await resolveAction(action, undefined, async () => {
+      throw new Error("offline");
+    }),
+    false,
+  );
 });
 
 test("a tapped notification opens the computer its keys belong to, at the address inside", () => {

@@ -991,6 +991,14 @@ pub struct PushState {
     shown: std::sync::Mutex<HashMap<String, Shown>>,
     /// When each device's pushes that show nothing were sent, for `MAX_WITHDRAWALS`.
     silent: std::sync::Mutex<HashMap<String, Vec<i64>>>,
+    /// Per plugin notification tag, the latest `seq` sent and the one the worker answered.
+    plugin_prompts: tokio::sync::Mutex<HashMap<String, PluginPrompt>>,
+}
+
+#[derive(Default)]
+struct PluginPrompt {
+    latest: i64,
+    answered: Option<i64>,
 }
 
 #[derive(Default)]
@@ -1027,15 +1035,25 @@ pub const VAPID_SUBJECT: &str = "https://github.com/agent-of-empires/agent-of-em
 /// Persisted subscription store file inside the app directory.
 pub const SUBSCRIPTIONS_FILE: &str = "push.subscriptions.json";
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// A response button a notification offers, so it can be handled without opening the
 /// dashboard.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushAction {
     /// Stable identifier the service worker reports back (`allow`, `deny`, `answer`).
     pub action: String,
     pub title: String,
     /// Signed capability for this one approval or answer.
     pub token: String,
+    /// A text-input action: the device shows a field and sends what was typed with the token.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub input: bool,
+    /// Placeholder text for a text-input action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
 }
 
 /// Covers a notification answered while it is still on screen, and stays inside the
@@ -1092,36 +1110,66 @@ pub enum ActionPayload {
         registration: String,
         exp: i64,
     },
+    /// A choice or text input of a plugin notification: `plugin.notify.action` reaches the
+    /// plugin's worker with the plugin's own `tag` and this `action`.
+    Plugin {
+        plugin: String,
+        tag: String,
+        action: String,
+        /// The `seq` of the notification that showed this button. A press on a replaced or
+        /// cleared notification is refused.
+        seq: i64,
+        /// The action asks for typed text, which the POST body carries.
+        #[serde(default)]
+        input: bool,
+        device: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
+        registration: String,
+        exp: i64,
+    },
 }
 
 impl ActionPayload {
-    pub fn session(&self) -> &str {
+    /// The Session an approval or answer is for; `None` for a plugin notification.
+    pub fn session(&self) -> Option<&str> {
         match self {
-            Self::Approval { session, .. } | Self::Answer { session, .. } => session,
+            Self::Approval { session, .. } | Self::Answer { session, .. } => Some(session),
+            Self::Plugin { .. } => None,
         }
     }
 
     pub fn device(&self) -> &str {
         match self {
-            Self::Approval { device, .. } | Self::Answer { device, .. } => device,
+            Self::Approval { device, .. }
+            | Self::Answer { device, .. }
+            | Self::Plugin { device, .. } => device,
         }
     }
 
     pub fn login(&self) -> Option<&str> {
         match self {
-            Self::Approval { login, .. } | Self::Answer { login, .. } => login.as_deref(),
+            Self::Approval { login, .. }
+            | Self::Answer { login, .. }
+            | Self::Plugin { login, .. } => login.as_deref(),
         }
     }
 
     pub fn owner(&self) -> Option<&str> {
         match self {
-            Self::Approval { owner, .. } | Self::Answer { owner, .. } => owner.as_deref(),
+            Self::Approval { owner, .. }
+            | Self::Answer { owner, .. }
+            | Self::Plugin { owner, .. } => owner.as_deref(),
         }
     }
 
     pub fn registration(&self) -> &str {
         match self {
-            Self::Approval { registration, .. } | Self::Answer { registration, .. } => registration,
+            Self::Approval { registration, .. }
+            | Self::Answer { registration, .. }
+            | Self::Plugin { registration, .. } => registration,
         }
     }
 }
@@ -1143,28 +1191,30 @@ pub enum ActionRequest {
 }
 
 impl ActionPayload {
-    pub fn into_request(self) -> ActionRequest {
+    /// The agent supervisor request an approval or answer token stands for.
+    pub fn into_request(self) -> Option<ActionRequest> {
         match self {
             Self::Approval {
                 nonce,
                 decision,
                 option_id,
                 ..
-            } => ActionRequest::Permission {
+            } => Some(ActionRequest::Permission {
                 nonce,
                 decision,
                 option_id,
-            },
+            }),
             Self::Answer {
                 nonce,
                 field,
                 value,
                 ..
-            } => ActionRequest::Answer {
+            } => Some(ActionRequest::Answer {
                 nonce,
                 field,
                 value,
-            },
+            }),
+            Self::Plugin { .. } => None,
         }
     }
 }
@@ -1190,7 +1240,9 @@ impl PushState {
         let payload: ActionPayload =
             serde_json::from_slice(&base64_url_decode(encoded).ok()?).ok()?;
         let exp = match &payload {
-            ActionPayload::Approval { exp, .. } | ActionPayload::Answer { exp, .. } => *exp,
+            ActionPayload::Approval { exp, .. }
+            | ActionPayload::Answer { exp, .. }
+            | ActionPayload::Plugin { exp, .. } => *exp,
         };
         (exp >= Timestamp::now().as_unix_secs()).then_some(payload)
     }
@@ -1210,6 +1262,7 @@ impl PushState {
             auto_stops: Default::default(),
             shown: Default::default(),
             silent: Default::default(),
+            plugin_prompts: Default::default(),
         })
     }
 
@@ -1222,6 +1275,17 @@ impl PushState {
 
     /// Marks the stop the idle stop is saving for `session_id`. The session's next status change
     /// takes the mark.
+    /// Records the `seq` of a plugin notification or clear for `tag`. An answer to any earlier
+    /// notification of that tag is then stale.
+    pub(super) async fn note_plugin_prompt(&self, tag: &str, seq: i64) {
+        let mut prompts = self.plugin_prompts.lock().await;
+        let prompt = prompts.entry(tag.to_string()).or_default();
+        if seq >= prompt.latest {
+            prompt.latest = seq;
+            prompt.answered = None;
+        }
+    }
+
     pub(super) fn expect_auto_stop(&self, session_id: &str) {
         let mut marks = self.auto_stops.lock().unwrap_or_else(|e| e.into_inner());
         marks.insert(session_id.to_string());
@@ -2507,11 +2571,18 @@ pub struct UnsubscribeBody {
 }
 
 /// Body accepted by POST /api/push/action: the signed capability carried by one
-/// notification button.
+/// notification button, with the typed text for a text-input action.
 #[derive(Deserialize)]
 pub struct ActionBody {
     pub token: String,
+    #[serde(default)]
+    pub text: Option<String>,
 }
+
+/// Most characters a plugin notification's text reply may carry.
+const MAX_PLUGIN_REPLY_CHARS: usize = 2000;
+/// The worker notification a plugin gets when a device answers one of its notifications.
+const PLUGIN_NOTIFICATION_ACTION_METHOD: &str = "plugin.notify.action";
 
 #[derive(Serialize)]
 pub struct TestResult {
@@ -2983,8 +3054,17 @@ pub async fn action(
     if !may_act {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let session = payload.session().to_string();
-    let outcome = match payload.into_request() {
+    if matches!(payload, ActionPayload::Plugin { .. }) {
+        return resolve_plugin_action(&state, push, body.text.as_deref(), &payload).await;
+    }
+    let session = payload
+        .session()
+        .expect("approval and answer tokens carry a session")
+        .to_string();
+    let outcome = match payload
+        .into_request()
+        .expect("approval and answer tokens map to a request")
+    {
         ActionRequest::Permission {
             nonce,
             decision,
@@ -3036,6 +3116,92 @@ pub async fn action(
             tracing::warn!(target: "push.action", session = %session, error = %error, "notification action failed");
             StatusCode::BAD_GATEWAY.into_response()
         }
+    }
+}
+
+/// Forward one verified plugin notification response to the plugin's worker. The worker acts on
+/// the method it knows and ignores the rest; a failure opens the notification's link instead.
+async fn resolve_plugin_action(
+    state: &std::sync::Arc<AppState>,
+    push: &PushState,
+    text: Option<&str>,
+    payload: &ActionPayload,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let ActionPayload::Plugin {
+        plugin,
+        tag,
+        action,
+        seq,
+        input,
+        ..
+    } = payload
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if state.cityhall_mode {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let reply = if *input {
+        let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
+            return (StatusCode::BAD_REQUEST, "a text reply is required").into_response();
+        };
+        if text.chars().count() > MAX_PLUGIN_REPLY_CHARS {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "a text reply is at most 2000 characters",
+            )
+                .into_response();
+        }
+        Some(text.to_string())
+    } else {
+        None
+    };
+    let Some(host) = state.plugin_host.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let may_notify = crate::plugin::registry().get(plugin).is_some_and(|p| {
+        p.active()
+            && p.manifest
+                .capabilities
+                .iter()
+                .any(|c| c.as_str() == crate::plugin::host_api::CAP_NOTIFICATIONS)
+    });
+    if !may_notify {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mut params = serde_json::json!({ "tag": tag, "action": action });
+    if let Some(text) = reply {
+        params["text"] = serde_json::Value::String(text);
+    }
+    let mut prompts = push.plugin_prompts.lock().await;
+    let prompt = prompts.get_mut(&format!("plugin:{plugin}:{tag}"));
+    if prompt
+        .as_ref()
+        .is_some_and(|p| *seq < p.latest || p.answered == Some(*seq))
+    {
+        return (
+            StatusCode::CONFLICT,
+            "this notification was replaced or already answered",
+        )
+            .into_response();
+    }
+    if host
+        .notify_worker(plugin, PLUGIN_NOTIFICATION_ACTION_METHOD, params)
+        .await
+    {
+        if let Some(prompt) = prompt {
+            prompt.answered = Some(*seq);
+        }
+        tracing::info!(
+            target: "push.action",
+            plugin = %plugin,
+            action = %action,
+            "plugin notification action resolved"
+        );
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
     }
 }
 
@@ -3144,6 +3310,29 @@ mod tests {
                 registration,
                 exp,
             },
+            ActionPayload::Plugin {
+                plugin,
+                tag,
+                action,
+                seq,
+                input,
+                device,
+                owner,
+                registration,
+                exp,
+                ..
+            } => ActionPayload::Plugin {
+                plugin,
+                tag,
+                action,
+                seq,
+                input,
+                device,
+                login,
+                owner,
+                registration,
+                exp,
+            },
         }
     }
 
@@ -3158,6 +3347,21 @@ mod tests {
             owner: Some(owner_binding(&[0u8; 32])),
             registration: registration_binding(TEST_REGISTRATION),
             exp,
+        }
+    }
+
+    fn plugin_payload(device: &str, action: &str, seq: i64, input: bool) -> ActionPayload {
+        ActionPayload::Plugin {
+            plugin: "acme.desks".into(),
+            tag: "c-1".into(),
+            action: action.into(),
+            seq,
+            input,
+            device: device.into(),
+            login: None,
+            owner: Some(owner_binding(&[0u8; 32])),
+            registration: registration_binding(TEST_REGISTRATION),
+            exp: Timestamp::now().as_unix_secs() + 60,
         }
     }
 
@@ -3207,6 +3411,17 @@ mod tests {
             .sign_action(&answer_payload("d-1", Timestamp::now().as_unix_secs() - 1))
             .unwrap();
         assert_eq!(state.verify_action(&expired), None);
+
+        let plugin = plugin_payload("d-1", "reply", 7, true);
+        let token = state.sign_action(&plugin).unwrap();
+        assert_eq!(state.verify_action(&token), Some(plugin));
+        assert_eq!(
+            state
+                .verify_action(&token)
+                .and_then(ActionPayload::into_request),
+            None,
+            "a plugin action is not an agent request"
+        );
     }
 
     #[test]
@@ -3215,7 +3430,9 @@ mod tests {
         let answer = answer_payload("d-1", Timestamp::now().as_unix_secs() + 60);
         let token = state.sign_action(&answer).unwrap();
         assert_eq!(
-            state.verify_action(&token).map(ActionPayload::into_request),
+            state
+                .verify_action(&token)
+                .and_then(ActionPayload::into_request),
             Some(ActionRequest::Answer {
                 nonce: "n-2".into(),
                 field: "question_0".into(),
@@ -3229,7 +3446,9 @@ mod tests {
         let (_dir, state) = push_state();
         let token = state.sign_action(&approval_payload("d-1")).unwrap();
         assert_eq!(
-            state.verify_action(&token).map(ActionPayload::into_request),
+            state
+                .verify_action(&token)
+                .and_then(ActionPayload::into_request),
             Some(ActionRequest::Permission {
                 nonce: "n-1".into(),
                 decision: ApprovalDecisionWire::Allow,
@@ -3312,11 +3531,20 @@ mod tests {
     }
 
     async fn post_action(state: Arc<crate::server::state::AppState>, token: &str) -> StatusCode {
+        post_action_reply(state, token, None).await
+    }
+
+    async fn post_action_reply(
+        state: Arc<crate::server::state::AppState>,
+        token: &str,
+        text: Option<&str>,
+    ) -> StatusCode {
         use axum::response::IntoResponse;
         action(
             State(state),
             Ok(Json(ActionBody {
                 token: token.to_string(),
+                text: text.map(str::to_string),
             })),
         )
         .await
@@ -5324,5 +5552,176 @@ mod tests {
             .copied()
             .unwrap_or(0);
         assert!(rev >= 5, "dirty revision moved backwards: {rev}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn action_forwards_a_plugin_choice_and_text_reply_to_its_worker() {
+        use crate::plugin::worker_requests::WorkerInput;
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let dir = tempfile::tempdir().unwrap();
+        crate::session::test_support::install_agent_plugin(
+            "acme.desks",
+            "id = \"acme.desks\"\nname = \"Desks\"\nversion = \"1.0.0\"\napi_version = 1\ncapabilities = [\"notifications\"]\n",
+        );
+        let manifest_hash = crate::plugin::registry()
+            .get("acme.desks")
+            .unwrap()
+            .manifest_hash
+            .clone();
+        let state = action_state(dir.path(), |state| {
+            state.plugin_host = Some(
+                crate::plugin::host::PluginHost::new(
+                    &crate::session::get_app_dir().unwrap(),
+                    "default",
+                    None,
+                    state.runtime.work.clone(),
+                )
+                .unwrap(),
+            );
+        });
+        let host = state.plugin_host.clone().unwrap();
+        let mut stdin = host
+            .register_test_inbound("acme.desks", &manifest_hash)
+            .await;
+        let push = state.push.clone().unwrap();
+        push.store
+            .upsert(subscription("https://p/a", None))
+            .await
+            .unwrap();
+        let device = device_id("https://p/a");
+        let choice = push
+            .sign_action(&plugin_payload(&device, "ship", 7, false))
+            .unwrap();
+        let reply = push
+            .sign_action(&plugin_payload(&device, "reply", 7, true))
+            .unwrap();
+        async fn recv_frame(
+            stdin: &mut tokio::sync::mpsc::UnboundedReceiver<WorkerInput>,
+        ) -> serde_json::Value {
+            match stdin.recv().await.unwrap() {
+                WorkerInput::Reliable(line) => {
+                    serde_json::from_str::<serde_json::Value>(&line).unwrap()
+                }
+                _ => panic!("expected a reliable frame"),
+            }
+        }
+
+        assert_eq!(
+            post_action(state.clone(), &choice).await,
+            StatusCode::NO_CONTENT
+        );
+        let frame = recv_frame(&mut stdin).await;
+        assert_eq!(frame["method"], "plugin.notify.action");
+        assert_eq!(
+            frame["params"],
+            serde_json::json!({"tag": "c-1", "action": "ship"})
+        );
+
+        let long = "x".repeat(MAX_PLUGIN_REPLY_CHARS + 1);
+        for (text, status) in [
+            (None, StatusCode::BAD_REQUEST),
+            (Some("   "), StatusCode::BAD_REQUEST),
+            (Some(long.as_str()), StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            assert_eq!(
+                post_action_reply(state.clone(), &reply, text).await,
+                status,
+                "{text:?}"
+            );
+            assert!(stdin.try_recv().is_err(), "{text:?}");
+        }
+        assert_eq!(
+            post_action_reply(state.clone(), &reply, Some("Approve it")).await,
+            StatusCode::NO_CONTENT
+        );
+        let frame = recv_frame(&mut stdin).await;
+        assert_eq!(
+            frame["params"],
+            serde_json::json!({"tag": "c-1", "action": "reply", "text": "Approve it"})
+        );
+
+        crate::plugin::install::set_enabled("acme.desks", false).unwrap();
+        assert_eq!(
+            post_action(state.clone(), &choice).await,
+            StatusCode::NOT_FOUND
+        );
+        assert!(stdin.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn action_refuses_a_replaced_cleared_or_already_answered_notification() {
+        use crate::plugin::worker_requests::WorkerInput;
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let dir = tempfile::tempdir().unwrap();
+        crate::session::test_support::install_agent_plugin(
+            "acme.desks",
+            "id = \"acme.desks\"\nname = \"Desks\"\nversion = \"1.0.0\"\napi_version = 1\ncapabilities = [\"notifications\"]\n",
+        );
+        let manifest_hash = crate::plugin::registry()
+            .get("acme.desks")
+            .unwrap()
+            .manifest_hash
+            .clone();
+        let state = action_state(dir.path(), |state| {
+            state.plugin_host = Some(
+                crate::plugin::host::PluginHost::new(
+                    &crate::session::get_app_dir().unwrap(),
+                    "default",
+                    None,
+                    state.runtime.work.clone(),
+                )
+                .unwrap(),
+            );
+        });
+        let host = state.plugin_host.clone().unwrap();
+        let mut stdin = host
+            .register_test_inbound("acme.desks", &manifest_hash)
+            .await;
+        let push = state.push.clone().unwrap();
+        push.store
+            .upsert(subscription("https://p/a", None))
+            .await
+            .unwrap();
+        let device = device_id("https://p/a");
+        let tag = "plugin:acme.desks:c-1";
+        let old = push
+            .sign_action(&plugin_payload(&device, "ship", 1, false))
+            .unwrap();
+        let new = push
+            .sign_action(&plugin_payload(&device, "ship", 2, false))
+            .unwrap();
+
+        // A newer notification of the same tag replaces the old prompt.
+        push.note_plugin_prompt(tag, 1).await;
+        push.note_plugin_prompt(tag, 2).await;
+        assert_eq!(post_action(state.clone(), &old).await, StatusCode::CONFLICT);
+        assert!(stdin.try_recv().is_err());
+
+        // The same answer from another device gets only the first copy.
+        assert_eq!(
+            post_action(state.clone(), &new).await,
+            StatusCode::NO_CONTENT
+        );
+        assert!(matches!(
+            stdin.recv().await.unwrap(),
+            WorkerInput::Reliable(_)
+        ));
+        assert_eq!(post_action(state.clone(), &new).await, StatusCode::CONFLICT);
+        assert!(stdin.try_recv().is_err());
+
+        // A clear retires the prompt; a newer notification opens a new one.
+        push.note_plugin_prompt(tag, 3).await;
+        assert_eq!(post_action(state.clone(), &new).await, StatusCode::CONFLICT);
+        push.note_plugin_prompt(tag, 4).await;
+        let fresh = push
+            .sign_action(&plugin_payload(&device, "ship", 4, false))
+            .unwrap();
+        assert_eq!(post_action(state, &fresh).await, StatusCode::NO_CONTENT);
     }
 }

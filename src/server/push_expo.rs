@@ -27,7 +27,7 @@ const SERVICE: &str = "http://127.0.0.1:1";
 
 /// Largest content whose encrypted form still fits the 4,096 bytes Apple allows a message,
 /// next to the neutral text and what Expo adds.
-const MAX_CONTENT_BYTES: usize = 2_500;
+pub(super) const MAX_CONTENT_BYTES: usize = 2_500;
 
 /// Expo asks senders to wait a few seconds before they try again.
 #[cfg(not(test))]

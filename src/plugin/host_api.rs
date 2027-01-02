@@ -10,7 +10,9 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 use crate::events::{self, Order, Schema, SeqBound};
-use crate::plugin::phone_push::{PhonePush, PhonePushes, PushTarget};
+use crate::plugin::phone_push::{
+    PhonePush, PhonePushes, PushActionSpec, PushReplySpec, PushTarget,
+};
 use crate::plugin::protocol::codes;
 use crate::plugin::suggestions;
 use crate::plugin::ui_state::{
@@ -1462,18 +1464,25 @@ fn ui_notify(
             .ok_or_else(|| DispatchError::invalid_params("toast must be a boolean"))?,
     };
     let link = notify_link_path(ctx, params.get("link"))?;
-    let push = push_tag(params.get("push"))?.map(|tag| {
-        let target = match (&link, &session_id) {
-            (Some(path), _) => PushTarget::Page(path.clone()),
-            (None, Some(id)) => PushTarget::Session(id.clone()),
-            (None, None) => PushTarget::Dashboard,
-        };
-        PhonePush {
-            toast,
-            session_id: session_id.clone(),
-            ..PhonePush::new(&ctx.plugin_id, tag, &title, body.as_deref(), target)
+    let push = match params.get("push") {
+        None | Some(Value::Null) => None,
+        Some(push) => {
+            let tag = push_tag(Some(push))?.expect("a push object has a tag");
+            let response = push_response(push)?;
+            let target = match (&link, &session_id) {
+                (Some(path), _) => PushTarget::Page(path.clone()),
+                (None, Some(id)) => PushTarget::Session(id.clone()),
+                (None, None) => PushTarget::Dashboard,
+            };
+            Some(PhonePush {
+                toast,
+                session_id: session_id.clone(),
+                actions: response.actions,
+                reply: response.reply,
+                ..PhonePush::new(&ctx.plugin_id, tag, &title, body.as_deref(), target)
+            })
         }
-    });
+    };
     let mut reply = if toast {
         let seq = state
             .ui
@@ -1540,6 +1549,9 @@ fn push_tag(push: Option<&Value>) -> Result<Option<&str>, DispatchError> {
         None | Some(Value::Null) => return Ok(None),
         Some(push) => push,
     };
+    if !push.is_object() {
+        return Err(DispatchError::invalid_params("push must be an object"));
+    }
     let tag = str_param(push, "tag")?;
     if !aoe_plugin_api::deep_link_value_ok(tag) {
         return Err(DispatchError::invalid_params(
@@ -1547,6 +1559,126 @@ fn push_tag(push: Option<&Value>) -> Result<Option<&str>, DispatchError> {
         ));
     }
     Ok(Some(tag))
+}
+
+/// The id of the text-input action a notification offers, reserved from `push.actions`.
+const PUSH_REPLY_ACTION: &str = "reply";
+const MAX_PUSH_ACTIONS: usize = 4;
+const MAX_PUSH_ACTION_TITLE_CHARS: usize = 32;
+const MAX_PUSH_PLACEHOLDER_CHARS: usize = 64;
+
+#[derive(Default)]
+struct PushResponse {
+    actions: Vec<PushActionSpec>,
+    reply: Option<PushReplySpec>,
+}
+
+/// A short single-line label for a notification button or text field.
+fn push_label(text: &str, field: &str, max: usize) -> Result<String, DispatchError> {
+    if text.chars().any(|c| c.is_control()) {
+        return Err(DispatchError::invalid_params(format!(
+            "{field} must not contain control characters"
+        )));
+    }
+    let label = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if label.is_empty() || label.chars().count() > max {
+        return Err(DispatchError::invalid_params(format!(
+            "{field} must be 1 to {max} characters"
+        )));
+    }
+    Ok(label)
+}
+
+/// The response choices and text input of a notification's `push` object.
+fn push_response(push: &Value) -> Result<PushResponse, DispatchError> {
+    let mut response = PushResponse::default();
+    if let Some(actions) = push.get("actions") {
+        let list = actions
+            .as_array()
+            .ok_or_else(|| DispatchError::invalid_params("push.actions must be a list"))?;
+        if list.len() > MAX_PUSH_ACTIONS {
+            return Err(DispatchError::invalid_params(format!(
+                "push.actions allows at most {MAX_PUSH_ACTIONS} choices"
+            )));
+        }
+        for (i, item) in list.iter().enumerate() {
+            if !item.is_object() {
+                return Err(DispatchError::invalid_params(format!(
+                    "push.actions[{i}] must be an object"
+                )));
+            }
+            let action = str_param(item, "action")?;
+            if action.is_empty()
+                || action.chars().count() > 32
+                || !action
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                return Err(DispatchError::invalid_params(format!(
+                    "push.actions[{i}].action must be 1 to 32 characters of letters, digits, - _"
+                )));
+            }
+            if action == PUSH_REPLY_ACTION {
+                return Err(DispatchError::invalid_params(format!(
+                    "push.actions[{i}].action \"{PUSH_REPLY_ACTION}\" is reserved for the text input"
+                )));
+            }
+            if response.actions.iter().any(|a| a.action == action) {
+                return Err(DispatchError::invalid_params(format!(
+                    "push.actions[{i}].action {action:?} is used twice"
+                )));
+            }
+            let title = push_label(
+                str_param(item, "title")?,
+                &format!("push.actions[{i}].title"),
+                MAX_PUSH_ACTION_TITLE_CHARS,
+            )?;
+            if response.actions.iter().any(|a| a.title == title) {
+                return Err(DispatchError::invalid_params(format!(
+                    "push.actions[{i}].title {title:?} is used twice"
+                )));
+            }
+            response.actions.push(PushActionSpec {
+                action: action.to_string(),
+                title,
+            });
+        }
+    }
+    if let Some(reply) = push.get("reply") {
+        if !reply.is_object() {
+            return Err(DispatchError::invalid_params(
+                "push.reply must be an object",
+            ));
+        }
+        let title = match reply.get("title") {
+            None | Some(Value::Null) => "Reply".to_string(),
+            Some(_) => push_label(
+                optional_str_param(reply, "title")?.unwrap_or_default(),
+                "push.reply.title",
+                MAX_PUSH_ACTION_TITLE_CHARS,
+            )?,
+        };
+        if response.actions.iter().any(|a| a.title == title) {
+            return Err(DispatchError::invalid_params(format!(
+                "push.reply.title {title:?} is used twice"
+            )));
+        }
+        let placeholder = match reply.get("placeholder") {
+            None | Some(Value::Null) => "Write a reply".to_string(),
+            Some(_) => push_label(
+                optional_str_param(reply, "placeholder")?.unwrap_or_default(),
+                "push.reply.placeholder",
+                MAX_PUSH_PLACEHOLDER_CHARS,
+            )?,
+        };
+        response.reply = Some(PushReplySpec { title, placeholder });
+    }
+    if response.actions.len() + usize::from(response.reply.is_some()) > MAX_PUSH_ACTIONS {
+        return Err(DispatchError::invalid_params(format!(
+            "push allows at most {MAX_PUSH_ACTIONS} choices and a text input together"
+        )));
+    }
+    Ok(response)
 }
 
 /// The dashboard path for a notification `link` `{ page, value }`: an opted-in page of the plugin.
@@ -2485,6 +2617,89 @@ pub(crate) mod tests {
             last["seq"].as_u64().unwrap(),
             "over the cap the message still shows in aoe"
         );
+    }
+
+    #[test]
+    fn ui_notify_push_carries_choices_and_a_text_reply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state(tmp.path());
+        let c = ui_ctx(&state, &[CAP_NOTIFICATIONS], UiSlot::Notification, "n");
+        let mut sent = state.phone_pushes();
+        let notify = |push: Value| {
+            dispatch(
+                &state,
+                &c,
+                "ui.notify",
+                &json!({"title": "Ship it?", "toast": false, "push": push}),
+            )
+        };
+
+        let queued = notify(json!({
+            "tag": "c-1",
+            "actions": [
+                {"action": "ship", "title": "  Ship   it "},
+                {"action": "hold", "title": "Hold"}
+            ],
+            "reply": {"title": "Comment", "placeholder": "Say why"}
+        }))
+        .unwrap();
+        assert_eq!(queued["push"], json!("queued"));
+        let push = sent.try_recv().unwrap();
+        assert_eq!(push.actions.len(), 2);
+        assert_eq!(
+            (
+                push.actions[0].action.as_str(),
+                push.actions[0].title.as_str()
+            ),
+            ("ship", "Ship it")
+        );
+        assert_eq!(
+            push.reply,
+            Some(PushReplySpec {
+                title: "Comment".into(),
+                placeholder: "Say why".into(),
+            })
+        );
+
+        notify(json!({"tag": "c-2", "reply": {}})).unwrap();
+        assert_eq!(
+            sent.try_recv().unwrap().reply,
+            Some(PushReplySpec {
+                title: "Reply".into(),
+                placeholder: "Write a reply".into(),
+            })
+        );
+
+        let shown = state.ui_snapshot().notifications.len();
+        let too_many = json!({
+            "tag": "c-3",
+            "actions": [
+                {"action": "a", "title": "A"},
+                {"action": "b", "title": "B"},
+                {"action": "c", "title": "C"},
+                {"action": "d", "title": "D"}
+            ],
+            "reply": {}
+        });
+        for bad in [
+            json!({"tag": "t", "actions": "ship"}),
+            json!({"tag": "t", "actions": [{"action": "ship"}]}),
+            json!({"tag": "t", "actions": [{"action": "reply", "title": "Send"}]}),
+            json!({"tag": "t", "actions": [{"action": "a b", "title": "A"}]}),
+            json!({"tag": "t", "actions": [{"action": "a", "title": "A"}, {"action": "a", "title": "B"}]}),
+            json!({"tag": "t", "actions": [{"action": "a", "title": "A"}, {"action": "b", "title": "A"}]}),
+            json!({"tag": "t", "actions": [{"action": "a", "title": "Reply"}], "reply": {}}),
+            json!({"tag": "t", "actions": [{"action": "a", "title": "Comment"}], "reply": {"title": "Comment"}}),
+            json!({"tag": "t", "actions": [{"action": "a", "title": "x".repeat(33)}]}),
+            json!({"tag": "t", "reply": "yes"}),
+            json!({"tag": "t", "reply": {"title": "x".repeat(33)}}),
+            too_many,
+        ] {
+            let err = notify(bad.clone()).unwrap_err();
+            assert_eq!(err.code, codes::INVALID_PARAMS, "{bad}");
+            assert!(sent.try_recv().is_err(), "{bad}");
+        }
+        assert_eq!(state.ui_snapshot().notifications.len(), shown);
     }
 
     #[test]

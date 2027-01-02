@@ -15,6 +15,8 @@ let package = Package(
   platforms: [.macOS(.v13), .iOS(.v16)],
   dependencies: packages,
   targets: [
-    .target(name: "AoePush", dependencies: crypto, path: "ios", sources: ["PushKeys.swift", "PushCount.swift"]),
+    .target(
+      name: "AoePush", dependencies: crypto, path: "ios",
+      sources: ["PushKeys.swift", "PushCount.swift", "PushActions.swift"]),
     .testTarget(name: "AoePushTests", dependencies: ["AoePush"], path: "tests", resources: [.copy("message.json")]),
   ])

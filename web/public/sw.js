@@ -262,12 +262,26 @@ self.addEventListener("push", (event) => {
   const title = payload.title || "Agent of Empires";
   recordSeq(tag, payload.seq);
 
-  // Inline response buttons (approval allow/deny, a two-option question). The token
-  // stays in data so a click can resolve it without opening the dashboard.
+  // Inline response buttons (approval allow/deny, a two-option question, plugin replies). The
+  // token stays in data so a click can resolve it without opening the dashboard. Show either the
+  // whole set or none: with more than the browser's Notification.maxActions, the rest would be
+  // silently dropped, so fall back to tap-to-open.
   const actions = Array.isArray(payload.actions) ? payload.actions : [];
+  const maxActions =
+    typeof Notification !== "undefined" && Number.isInteger(Notification.maxActions)
+      ? Notification.maxActions
+      : actions.length;
+  const shownActions = actions.length <= maxActions ? actions : [];
+  // Own data properties: ids like __proto__, constructor or toString must not hit the prototype.
   const actionTokens = {};
-  for (const action of actions) {
-    if (action && action.action && action.token) actionTokens[action.action] = action.token;
+  const actionInputs = {};
+  const keep = (map, key, value) =>
+    Object.defineProperty(map, key, { value, enumerable: true, writable: true, configurable: true });
+  for (const action of shownActions) {
+    if (action && typeof action.action === "string" && action.action && action.token) {
+      keep(actionTokens, action.action, action.token);
+      if (action.input === true) keep(actionInputs, action.action, true);
+    }
   }
   const options = {
     body: payload.body || "",
@@ -275,12 +289,18 @@ self.addEventListener("push", (event) => {
     renotify: true,
     // Store tag + seq so a later "clear" push can match this notification
     // and the seq guard can avoid closing it if a newer one supersedes it.
-    data: { url: tapUrl(payload), tag: payload.tag, seq: payload.seq, actions: actionTokens },
+    data: {
+      url: tapUrl(payload),
+      tag: payload.tag,
+      seq: payload.seq,
+      actions: actionTokens,
+      inputs: actionInputs,
+    },
     icon: "/icon-192.png",
     badge: "/icon-192.png",
   };
-  if (actions.length) {
-    options.actions = actions.map((action) => ({ action: action.action, title: action.title }));
+  if (shownActions.length) {
+    options.actions = shownActions.map((action) => ({ action: action.action, title: action.title }));
   }
 
   event.waitUntil(
@@ -417,8 +437,14 @@ self.addEventListener("notificationclick", (event) => {
   const data = event.notification.data || {};
   event.notification.close();
   const target = data.url || "/";
-  const token = event.action && data.actions && data.actions[event.action];
+  const own = (map, key) => !!map && Object.prototype.hasOwnProperty.call(map, key);
+  const token = event.action && own(data.actions, event.action) ? data.actions[event.action] : undefined;
   if (token) {
+    // Browsers have no field in a notification action, so typed text needs the page.
+    if (own(data.inputs, event.action) && data.inputs[event.action] === true) {
+      event.waitUntil(openTarget(dashboardSessionUrl(target)));
+      return;
+    }
     event.waitUntil(resolveAction(token, target));
     return;
   }

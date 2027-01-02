@@ -47,6 +47,14 @@ public class AoePushModule: Module {
       guard let message = PushStore.open(data) else { return nil }
       return ["origin": message.record.origin, "url": message.text?.url].compactMapValues { $0 }
     }
+
+    // The signed capability for the choice the user pressed, read from the encrypted message.
+    AsyncFunction("action") { (data: [String: Any], identifier: String) -> [String: String]? in
+      guard let message = PushStore.open(data), let text = message.text,
+        let action = text.actions?.first(where: { $0.action == identifier })
+      else { return nil }
+      return ["origin": message.record.origin, "url": text.url, "token": action.token].compactMapValues { $0 }
+    }
   }
 
   private static func subscription(_ record: PushRecord) throws -> [String: String] {

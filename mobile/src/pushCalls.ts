@@ -104,6 +104,36 @@ export interface Tapped {
   url?: string;
 }
 
+/** A choice or typed reply on a notification, with the signed capability for the server. */
+export interface ActionTapped extends Tapped {
+  token: string;
+}
+
+type Ask = (
+  url: string,
+  init: { method: "POST"; headers: { "Content-Type": string }; body: string },
+) => Promise<{ ok: boolean; status: number }>;
+
+/** Answers on the server without opening the app. False when refused, so the caller opens the page. */
+export async function resolveAction(
+  action: ActionTapped,
+  text: string | undefined,
+  ask: Ask = (url, init) => fetch(url, init),
+): Promise<boolean> {
+  const body = text === undefined ? { token: action.token } : { token: action.token, text };
+  try {
+    const response = await ask(`${action.origin}/api/push/action`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    // Only the daemon's 204 means the worker took the answer. A 200 may be a sign-in page.
+    return response.status === 204;
+  } catch {
+    return false;
+  }
+}
+
 /** Tells a new tap from one already seen: the tap that started the app can also reach the listener. The identifier
  *  alone is not enough, as every message of a session has the same one. */
 export function onlyNewTaps() {

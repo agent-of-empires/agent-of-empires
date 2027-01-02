@@ -9,7 +9,7 @@ const swSource = readFileSync(swPath, "utf8");
 
 type Handler = (event: unknown) => void;
 
-function loadSw() {
+function loadSw(notification: { maxActions?: number } = {}) {
   const handlers = new Map<string, Handler[]>();
   const showNotification = vi.fn();
   const getNotifications = vi.fn().mockResolvedValue([]);
@@ -32,6 +32,7 @@ function loadSw() {
     URL,
     console,
     fetch,
+    Notification: notification,
     // Resolved at call time so a test can install fake timers.
     setTimeout: (fn: () => void, ms: number) => globalThis.setTimeout(fn, ms),
     caches: { keys: vi.fn(), delete: vi.fn() },
@@ -270,10 +271,11 @@ describe("service worker notification click with focus-mode windows", () => {
     url: string,
     action: string,
     actions: Record<string, string>,
+    inputs: Record<string, boolean> = {},
   ) {
     const pending: Promise<unknown>[] = [];
     const event = {
-      notification: { close: vi.fn(), data: { url, actions } },
+      notification: { close: vi.fn(), data: { url, actions, inputs } },
       action,
       waitUntil: (p: Promise<unknown>) => pending.push(Promise.resolve(p)),
     };
@@ -299,6 +301,123 @@ describe("service worker notification click with focus-mode windows", () => {
       { action: "deny", title: "Deny" },
     ]);
     expect(options.data.actions).toEqual({ allow: "allow-token", deny: "deny-token" });
+  });
+
+  it("opens the target for a text-input action because a notification has no text field", async () => {
+    const { handlers, showNotification, fetch, matchAll, openWindow } = loadSw();
+    await dispatchPush(handlers, {
+      kind: "notify",
+      title: "Ship it?",
+      tag: "plugin:acme.desks:c-1",
+      seq: 1,
+      url: "https://aoe.test/plugins/acme.desks/desk?link=c-1",
+      actions: [
+        { action: "ship", title: "Ship it", token: "ship-token" },
+        { action: "reply", title: "Comment", token: "reply-token", input: true, placeholder: "Say why" },
+      ],
+    });
+    const [, options] = showNotification.mock.calls[0];
+    expect(options.actions).toEqual([
+      { action: "ship", title: "Ship it" },
+      { action: "reply", title: "Comment" },
+    ]);
+    expect(options.data.actions).toEqual({ ship: "ship-token", reply: "reply-token" });
+    expect(options.data.inputs).toEqual({ reply: true });
+
+    matchAll.mockResolvedValue([]);
+    await clickAction(
+      handlers,
+      "https://aoe.test/plugins/acme.desks/desk?link=c-1",
+      "reply",
+      { reply: "reply-token" },
+      { reply: true },
+    );
+    expect(fetch).not.toHaveBeenCalled();
+    expect(openWindow).toHaveBeenCalledWith("https://aoe.test/plugins/acme.desks/desk?link=c-1");
+  });
+
+  it("stores tokens as own properties and only treats an own true input flag as a text reply", async () => {
+    const { handlers, showNotification, fetch, openWindow } = loadSw();
+    await dispatchPush(handlers, {
+      kind: "notify",
+      title: "Ship it?",
+      tag: "plugin:acme.desks:c-1",
+      seq: 1,
+      url: "https://aoe.test/plugins/acme.desks/desk?link=c-1",
+      actions: [
+        { action: "constructor", title: "Ship it", token: "ship-token" },
+        { action: "__proto__", title: "Hold", token: "hold-token" },
+        { action: "reply", title: "Comment", token: "reply-token", input: true },
+      ],
+    });
+    const [, options] = showNotification.mock.calls[0];
+    expect(Object.prototype.hasOwnProperty.call(options.data.actions, "__proto__")).toBe(true);
+    expect(options.data.actions.__proto__).toBe("hold-token");
+    expect(Object.prototype.hasOwnProperty.call(options.data.actions, "constructor")).toBe(true);
+    expect(options.data.actions.constructor).toBe("ship-token");
+
+    const clickStored = async (action: string) => {
+      const pending: Promise<unknown>[] = [];
+      const event = {
+        notification: { close: vi.fn(), data: options.data },
+        action,
+        waitUntil: (p: Promise<unknown>) => pending.push(Promise.resolve(p)),
+      };
+      for (const fn of handlers.get("notificationclick") ?? []) fn(event);
+      await Promise.all(pending);
+    };
+    await clickStored("constructor");
+    expect(fetch).toHaveBeenCalledWith(
+      "/api/push/action",
+      expect.objectContaining({ method: "POST", body: JSON.stringify({ token: "ship-token" }) }),
+    );
+    expect(openWindow).not.toHaveBeenCalled();
+
+    await clickStored("__proto__");
+    expect(fetch).toHaveBeenLastCalledWith(
+      "/api/push/action",
+      expect.objectContaining({ body: JSON.stringify({ token: "hold-token" }) }),
+    );
+    expect(openWindow).not.toHaveBeenCalled();
+
+    await clickStored("reply");
+    expect(openWindow).toHaveBeenCalledWith("https://aoe.test/plugins/acme.desks/desk?link=c-1&push=1");
+  });
+
+  it("falls back to tap-to-open when the browser shows fewer actions than the notification offers", async () => {
+    const three = [
+      { action: "ship", title: "Ship it", token: "ship-token" },
+      { action: "hold", title: "Hold", token: "hold-token" },
+      { action: "reply", title: "Comment", token: "reply-token", input: true },
+    ];
+    const payload = {
+      kind: "notify",
+      title: "Ship it?",
+      tag: "plugin:acme.desks:c-1",
+      seq: 1,
+      url: "https://aoe.test/plugins/acme.desks/desk?link=c-1",
+      actions: three,
+    };
+    const { handlers, showNotification, matchAll, openWindow } = loadSw({ maxActions: 2 });
+    await dispatchPush(handlers, payload);
+    const [, options] = showNotification.mock.calls[0];
+    expect(options.actions).toBeUndefined();
+    expect(options.data.actions).toEqual({});
+
+    matchAll.mockResolvedValue([]);
+    const pending: Promise<unknown>[] = [];
+    const event = {
+      notification: { close: vi.fn(), data: options.data },
+      waitUntil: (p: Promise<unknown>) => pending.push(Promise.resolve(p)),
+    };
+    for (const fn of handlers.get("notificationclick") ?? []) fn(event);
+    await Promise.all(pending);
+    expect(openWindow).toHaveBeenCalledWith("https://aoe.test/plugins/acme.desks/desk?link=c-1&push=1");
+
+    // Two actions still fit under the limit.
+    const two = loadSw({ maxActions: 2 });
+    await dispatchPush(two.handlers, { ...payload, actions: three.slice(0, 2) });
+    expect(two.showNotification.mock.calls[0][1].actions).toHaveLength(2);
   });
 
   it("resolves an action button through the daemon without opening a window", async () => {

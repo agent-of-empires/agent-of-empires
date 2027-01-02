@@ -10,9 +10,10 @@ final class NotificationService: UNNotificationServiceExtension {
     content.title = "aoe"
     content.body = "You have a new notification"
     content.sound = .default
-    defer { show(content) }
     // Expo passes `data` on as `body`.
-    guard let message = PushStore.open(request.content.userInfo["body"] as? [String: Any]) else { return }
+    guard let message = PushStore.open(request.content.userInfo["body"] as? [String: Any]) else {
+      return show(content)
+    }
     // The app opens it once more after a tap.
     content.userInfo = request.content.userInfo
     if let text = message.text {
@@ -24,5 +25,12 @@ final class NotificationService: UNNotificationServiceExtension {
       try? PushStore.setCount(count, origin: message.record.origin)
       content.badge = PushStore.total().map { NSNumber(value: $0) }
     }
+    // The category must be registered before the notification is shown, or iOS hides its actions.
+    if let text = message.text, let category = PushActions.category(for: text) {
+      content.categoryIdentifier = category.identifier
+      PushActions.register(category) { show(content) }
+      return
+    }
+    show(content)
   }
 }

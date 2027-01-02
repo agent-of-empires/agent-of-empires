@@ -1621,7 +1621,32 @@ Choosing a result opens the page with its `link`. In the terminal app, a page wi
 
 The reply is `{ "seq", "push" }`, without `seq` for `"toast": false`, with `push` being `"queued"` or `"rate_limited"`. `"queued"` does not promise delivery: nothing is sent while the user has aoe in front of them (unless `toast` is `false`), when they turned notifications off or [silenced the plugin](push-notifications.md#plugins), in CityHall mode, or when `session_id` names a hidden session (even with `toast` `false`). Hide holds back only the push, so a toast still shows. The plugin is not told which. A malformed `push` is `invalid_params`.
 
-A host before API 51 ignores `push` and only shows the message, so a plugin that can live with that does not have to raise its `api_version`. The same goes for `toast`, which a host before API 56 ignores.
+A push can offer response choices and a text input:
+
+```json
+{
+  "title": "Ship the release?",
+  "body": "Two checks are red.",
+  "link": { "page": "desk", "value": "card-123" },
+  "push": {
+    "tag": "card-123",
+    "actions": [
+      { "action": "ship", "title": "Ship it" },
+      { "action": "hold", "title": "Hold" }
+    ],
+    "reply": { "title": "Comment", "placeholder": "Say why" }
+  }
+}
+```
+
+- `actions` is a list of `{ action, title }` choices. `action` is 1 to 32 characters of `A-Z a-z 0-9 - _`; `title` is 1 to 32 single-line characters, after collapsing whitespace. Ids and titles are each distinct, and `reply` is reserved for the text input. The reply's title, also when it is the default `Reply`, must differ from every choice title. `actions` and `reply` count at most 4 together.
+- `reply` adds a text input. `title` (default `Reply`) is 1 to 32 characters and `placeholder` (default `Write a reply`) is 1 to 64.
+- A choice or text reply reaches the plugin's worker as a host notification `plugin.notify.action` with `{ tag, action, text? }`. `tag` is the plugin's own tag, before the host adds its prefix; `action` is the chosen id, or `reply` for the text input; `text` is the nonblank reply, at most 2000 characters. The worker acts on the choice and retracts the notification with `ui.notify.clear` and the same `push.tag`.
+- Each notification is one prompt. The daemon accepts only the first answer to it: a press on a notification that a newer `ui.notify` with the same tag replaced, that `ui.notify.clear` retracted, or that another device already answered is refused, and the device opens the notification's link instead. A delayed press on an older notification therefore never reaches the worker as the new prompt. `ui.notify.clear` does not reach Expo, so a retracted notification can stay on an iPhone's Lock Screen; its answer is still refused while the daemon remembers the clear.
+- Choices and text input are left off a clear, in read-only or CityHall mode, when `web.notify_inline_actions` is off, and on a passphrase daemon for a device without a login binding. When the whole message with its signed choices would exceed the transport limit (4 KiB for Web Push, 2500 bytes for Expo), every choice and the text input are left off and a tap opens the link, so no option is shown but disabled. If the plugin is not active or its worker is not running, the action is refused and the device opens the notification's link instead.
+- Browsers show the choices as notification buttons and send the chosen token with `POST /api/push/action`. They show them only when the browser supports notification actions and can display the whole set within its `Notification.maxActions`; otherwise the notification has no buttons and a tap opens the link. They have no field in a notification action for typed text, so pressing the text input opens the link. The iPhone app shows both choices and a text field and sends the reply the same way.
+
+A host before API 51 ignores `push` and only shows the message, so a plugin that can live with that does not have to raise its `api_version`. The same goes for `toast`, which a host before API 56 ignores, and for `actions` and `reply`, which a host before API 76 ignores. A worker that acts on a response needs API 76.
 
 `ui.notify.clear` retracts a notification that an earlier `ui.notify` with the same `push.tag` showed on the user's devices, once the underlying item was handled. It takes a required `push: { "tag" }` (the same tag, 1 to 128 characters of `A-Z a-z 0-9 - _ . ~`) and an optional `session_id`; without `session_id` the clear targets every subscribed device, otherwise it still reaches all subscribers. The reply is `{ "push" }` with `"queued"` or `"rate_limited"`, sharing the same 10-in-10-minutes quota as `ui.notify` but counted on its own. It needs the `notifications` capability, is gated by CityHall mode, and is not sent to Expo or to Apple endpoints, whose push service revokes subscriptions after silent deliveries. A host before API 75 does not implement `ui.notify.clear`.
 

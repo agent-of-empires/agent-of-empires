@@ -7,7 +7,11 @@ use serde::Serialize;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::Semaphore;
 
-use super::push::{build_push_url, deliver_while, live_subscriptions, PushState, Subscription};
+use super::push::{
+    build_push_url, deliver_while, device_id, live_subscriptions, owner_binding,
+    registration_binding, ActionPayload, PushAction, PushState, Subscription,
+    ACTION_TOKEN_TTL_SECS,
+};
 use super::push_send::{build_client, PushPayload, PUSH_TTL_SECS};
 use super::state::WebWatch;
 use super::AppState;
@@ -20,6 +24,10 @@ const IN_USE_WINDOW: Duration = Duration::from_secs(30);
 /// Sends at once. Apart from the Sessions' budget, so a busy plugin never holds up their pushes.
 const SEND_CONCURRENCY: usize = 4;
 
+/// Largest serialized payload a Web Push message may carry: the 4096-byte body limit less the
+/// aes128gcm overhead (salt, record size, key, tag and padding).
+const WEB_PUSH_MAX_PAYLOAD_BYTES: usize = 4096 - 103;
+
 /// What a device gets.
 #[derive(Serialize)]
 struct Message {
@@ -29,6 +37,9 @@ struct Message {
     seq: i64,
     /// False keeps the service worker from showing it as a toast in a focused window.
     toast: bool,
+    /// Signed response choices and text input for this device.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    actions: Vec<PushAction>,
 }
 
 /// WebKit 18.4+ may show a payload with this marker itself and open its `navigate` URL, without running the
@@ -75,14 +86,24 @@ fn tap_url(url: &str, seq: i64) -> String {
     format!("{url}&push={seq}")
 }
 
+/// Largest serialized message this device's transport accepts.
+fn payload_limit(sub: &Subscription) -> usize {
+    if super::push_expo::token(&sub.endpoint).is_some() {
+        super::push_expo::MAX_CONTENT_BYTES
+    } else {
+        WEB_PUSH_MAX_PAYLOAD_BYTES
+    }
+}
+
 /// The push body for one device. Apple opens a plugin link itself; every other case keeps the worker's path.
 fn body(sub: &Subscription, message: &Message) -> serde_json::Value {
     let payload = &message.payload;
     if payload.kind.as_deref() == Some("clear") {
         return serde_json::to_value(message).expect("a message serializes");
     }
-    let declarative =
-        crate::server::push::is_apple_endpoint(&sub.endpoint) && payload.url.contains("?link=");
+    let declarative = crate::server::push::is_apple_endpoint(&sub.endpoint)
+        && payload.url.contains("?link=")
+        && message.actions.is_empty();
     if !declarative {
         return serde_json::to_value(message).expect("a message serializes");
     }
@@ -201,6 +222,7 @@ async fn messages(
     request: &PhonePush,
     seq: i64,
 ) -> Vec<(Subscription, Message)> {
+    push.note_plugin_prompt(&request.tag, seq).await;
     if request.clear {
         return clear_messages(state, push, request, seq).await;
     }
@@ -235,6 +257,7 @@ async fn clear_messages(
                     payload,
                     seq,
                     toast: request.toast,
+                    actions: Vec::new(),
                 },
             )
         })
@@ -284,16 +307,85 @@ async fn notify_messages(
                 session_id: session_id.clone(),
             };
             let toast = request.toast;
-            Some((
-                sub,
-                Message {
-                    payload,
-                    seq,
-                    toast,
-                },
-            ))
+            let mut message = Message {
+                payload,
+                seq,
+                toast,
+                actions: signed_actions(state, push, request, &sub, seq),
+            };
+            // The whole message shares one budget: drop every button rather than lose one or
+            // overflow the transport. The tap link stays.
+            if !message.actions.is_empty()
+                && serde_json::to_vec(&body(&sub, &message))
+                    .is_ok_and(|bytes| bytes.len() > payload_limit(&sub))
+            {
+                message.actions.clear();
+            }
+            Some((sub, message))
         })
         .collect()
+}
+
+/// The response choices and text input this device may use for `request`. All or none: a
+/// partial set of choices would hide an option, and an oversized token would break the push.
+fn signed_actions(
+    state: &AppState,
+    push: &PushState,
+    request: &PhonePush,
+    sub: &Subscription,
+    seq: i64,
+) -> Vec<PushAction> {
+    if request.clear
+        || (request.actions.is_empty() && request.reply.is_none())
+        || state.read_only
+        || !state.web_config.notify_inline_actions
+        || state.cityhall_mode
+        // A passphrase daemon trusts only a device bound to the login that registered it.
+        || (state.login_manager.is_enabled() && sub.login.is_none())
+    {
+        return Vec::new();
+    }
+    let exp = crate::time::Timestamp::now().as_unix_secs() + ACTION_TOKEN_TTL_SECS;
+    let token = |action: &str, input: bool| {
+        push.sign_action(&ActionPayload::Plugin {
+            plugin: request.plugin_id.clone(),
+            tag: request.raw_tag.clone(),
+            action: action.to_string(),
+            seq,
+            input,
+            device: device_id(&sub.endpoint),
+            login: sub.login.clone(),
+            owner: Some(owner_binding(&sub.owner_token_hash)),
+            registration: registration_binding(&sub.registration),
+            exp,
+        })
+    };
+    let mut actions =
+        Vec::with_capacity(request.actions.len() + usize::from(request.reply.is_some()));
+    for spec in &request.actions {
+        let Some(token) = token(&spec.action, false) else {
+            return Vec::new();
+        };
+        actions.push(PushAction {
+            action: spec.action.clone(),
+            title: spec.title.clone(),
+            token,
+            input: false,
+            placeholder: None,
+        });
+    }
+    if let Some(reply) = &request.reply {
+        if let Some(token) = token("reply", true) {
+            actions.push(PushAction {
+                action: "reply".to_string(),
+                title: reply.title.clone(),
+                token,
+                input: true,
+                placeholder: Some(reply.placeholder.clone()),
+            });
+        }
+    }
+    actions
 }
 
 /// Why `request` stays in aoe, if it does.
@@ -356,6 +448,7 @@ async fn held_back(state: &AppState, request: &PhonePush) -> Option<&'static str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin::phone_push::{PushActionSpec, PushReplySpec};
     use crate::server::login::LoginManager;
     use crate::server::state::WebPresenceKey;
     use crate::server::test_support::{build_test_app_state, build_test_app_state_configured};
@@ -601,6 +694,60 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn choices_are_dropped_when_the_whole_message_exceeds_its_transport() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (_guard, state, push, _) = daemon().await;
+        install(r#"["notifications"]"#);
+        for endpoint in [
+            "https://fcm.googleapis.com/fcm/send/x",
+            "expo:ExponentPushToken[example]",
+        ] {
+            let device = sub(endpoint);
+            push.store.upsert(device.clone()).await.unwrap();
+            let limit = payload_limit(&device);
+            let send = |body: String| {
+                let request = PhonePush {
+                    body,
+                    ..actionable()
+                };
+                let (state, push, endpoint) = (&state, &push, &device);
+                async move {
+                    messages(state, push, &request, 7)
+                        .await
+                        .into_iter()
+                        .find(|(s, _)| s.endpoint == endpoint.endpoint)
+                        .unwrap()
+                        .1
+                }
+            };
+            let small = send("Two checks.".into()).await;
+            assert_eq!(small.actions.len(), 3, "{endpoint}");
+
+            // Find the smallest body that pushes the serialized message over the limit.
+            let mut kept = None;
+            let mut dropped = None;
+            for n in (0..=1500).step_by(20) {
+                let message = send("😀".repeat(n)).await;
+                if message.actions.is_empty() {
+                    dropped = Some((n, message));
+                    break;
+                }
+                kept = Some((n, message));
+            }
+            let (_n, message) = kept.expect("a small message keeps its buttons");
+            let bytes = serde_json::to_vec(&body(&device, &message)).unwrap();
+            assert!(bytes.len() <= limit, "{endpoint}: {}", bytes.len());
+            assert!(bytes.len() + 80 > limit, "{endpoint}: {}", bytes.len());
+            let (_n, message) = dropped.expect("a large message drops its buttons");
+            assert!(message.actions.is_empty(), "{endpoint}");
+            assert!(message.payload.url.contains("link="), "{endpoint}");
+            let bytes = serde_json::to_vec(&body(&device, &message)).unwrap();
+            assert!(bytes.len() <= limit, "{endpoint}: {}", bytes.len());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn what_changes_while_a_send_waits_still_holds_it_back() {
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let (_guard, state, push, _) = daemon().await;
@@ -730,6 +877,128 @@ mod tests {
         for (case, configure) in modes {
             let state = build_test_app_state_configured(Vec::new(), configure);
             assert!(held_back(&state, &page()).await.is_some(), "{case}");
+        }
+    }
+
+    fn actionable() -> PhonePush {
+        PhonePush {
+            actions: vec![
+                PushActionSpec {
+                    action: "ship".into(),
+                    title: "Ship it".into(),
+                },
+                PushActionSpec {
+                    action: "hold".into(),
+                    title: "Hold".into(),
+                },
+            ],
+            reply: Some(PushReplySpec {
+                title: "Comment".into(),
+                placeholder: "Say why".into(),
+            }),
+            ..page()
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_plugin_notification_signs_each_choice_and_text_input_for_the_device() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (_guard, state, push, _) = daemon().await;
+        install(r#"["notifications"]"#);
+        let sent = messages(&state, &push, &actionable(), 7).await;
+        let (subscription, message) = &sent[0];
+        assert_eq!(message.actions.len(), 3);
+        assert_eq!(
+            (
+                message.actions[0].action.as_str(),
+                message.actions[0].title.as_str()
+            ),
+            ("ship", "Ship it")
+        );
+        assert!(!message.actions[0].input && message.actions[0].placeholder.is_none());
+        let reply = &message.actions[2];
+        assert_eq!((reply.action.as_str(), reply.input), ("reply", true));
+        assert_eq!(reply.placeholder.as_deref(), Some("Say why"));
+        for (i, action) in message.actions.iter().enumerate() {
+            let (verified, exp) = match push.verify_action(&action.token).unwrap() {
+                payload @ ActionPayload::Plugin { exp, .. } => (payload, exp),
+                other => panic!("not a plugin action: {other:?}"),
+            };
+            assert_eq!(
+                verified,
+                ActionPayload::Plugin {
+                    plugin: "acme.desks".into(),
+                    tag: "c-1".into(),
+                    action: action.action.clone(),
+                    seq: 7,
+                    input: i == 2,
+                    device: crate::server::push::device_id(&subscription.endpoint),
+                    login: None,
+                    owner: Some(owner_binding(&[1; 32])),
+                    registration: registration_binding("reg-1"),
+                    exp,
+                }
+            );
+        }
+        let json = serde_json::to_value(message).unwrap();
+        assert_eq!(json["actions"][0].get("input"), None);
+        assert_eq!(json["actions"][0].get("placeholder"), None);
+        assert_eq!(json["actions"][2]["input"], true);
+        assert_eq!(json["actions"][2]["placeholder"], "Say why");
+
+        // Actions need the service worker, so an Apple plugin link goes as a regular push.
+        let apple = body(&sub("https://web.push.apple.com/Q"), message);
+        assert!(apple.get("web_push").is_none(), "{apple}");
+        assert_eq!(apple["actions"][0]["action"], "ship");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn choices_are_left_out_when_the_device_cannot_or_must_not_answer() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (_guard, state, push, _) = daemon().await;
+        install(r#"["notifications"]"#);
+        assert!(!messages(&state, &push, &actionable(), 1).await[0]
+            .1
+            .actions
+            .is_empty());
+
+        let clear = PhonePush {
+            clear: true,
+            ..actionable()
+        };
+        assert!(messages(&state, &push, &clear, 1).await[0]
+            .1
+            .actions
+            .is_empty());
+
+        let no_actions = PhonePush {
+            actions: Vec::new(),
+            ..page()
+        };
+        assert!(messages(&state, &push, &no_actions, 1).await[0]
+            .1
+            .actions
+            .is_empty());
+
+        let changes: [(&str, fn(&mut AppState)); 3] = [
+            ("inline actions off", |s| {
+                s.web_config.notify_inline_actions = false
+            }),
+            ("read-only", |s| s.read_only = true),
+            ("CityHall", |s| s.cityhall_mode = true),
+        ];
+        for (case, configure) in changes {
+            let state = build_test_app_state_configured(Vec::new(), configure);
+            let push = PushState::init(&crate::session::get_app_dir().unwrap()).unwrap();
+            push.store
+                .upsert(sub("https://push.example/a"))
+                .await
+                .unwrap();
+            let sent = messages(&state, &push, &actionable(), 1).await;
+            assert_eq!(sent.len(), 1, "{case}");
+            assert!(sent[0].1.actions.is_empty(), "{case}");
         }
     }
 }
