@@ -101,6 +101,8 @@ pub struct ServiceDefinition {
     pub xdg_config_home: Option<String>,
     /// Whether the manager starts the job automatically at login.
     pub run_at_load: bool,
+    /// Whether the configured launch mode runs without the Web dashboard.
+    pub core_only: bool,
 }
 
 pub trait ServiceBackend {

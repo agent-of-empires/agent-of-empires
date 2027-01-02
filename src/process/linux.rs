@@ -84,6 +84,9 @@ pub mod service {
         args.push("serve".to_string());
         args.push("--foreground".to_string());
         args.push("--no-open".to_string());
+        if definition.core_only {
+            args.push("--core-only".to_string());
+        }
         args
     }
 
@@ -431,6 +434,7 @@ pub mod service {
                 path_env: Some("/usr/local/bin:/usr/bin:/bin".to_string()),
                 xdg_config_home: None,
                 run_at_load: true,
+                core_only: false,
             }
         }
 
@@ -703,6 +707,24 @@ pub(super) fn supervisor_signals() -> super::SupervisorSignals {
         container_init: std::process::id() == 1,
         ..Default::default()
     }
+}
+
+pub(super) fn own_service_name() -> Option<String> {
+    if !super::systemd::notify::requested() {
+        return None;
+    }
+    let parent = std::os::unix::process::parent_id();
+    let by_manager = parent == 1
+        || std::env::var("MANAGERPID")
+            .ok()
+            .and_then(|pid| pid.parse::<u32>().ok())
+            == Some(parent);
+    if !by_manager {
+        return None;
+    }
+    fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|cgroup| super::systemd::unit_from_cgroup(&cgroup))
 }
 
 /// Mount points of this mount namespace; an error when `/proc` is unavailable.

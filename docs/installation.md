@@ -98,8 +98,8 @@ If an upgrade stops at a schema or Daemon check, see [Upgrades and recovery](upg
 
 On macOS and Linux, `aoe` can run its Daemon as a login service: a launchd
 agent on macOS, a systemd user unit on Linux. The service runs
-`aoe serve --foreground --no-open` at login and does not restart on its own
-when it exits. It always passes `-p <profile>` for the profile installed, so a
+`aoe serve --foreground --no-open` at login (with `--core-only` when the Web
+dashboard is disabled) and does not restart on its own when it exits. It always passes `-p <profile>` for the profile installed, so a
 later change to the default profile does not retarget the service. Debug builds
 use a separate name and do not replace the release service.
 

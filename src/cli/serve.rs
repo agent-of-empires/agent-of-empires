@@ -778,6 +778,9 @@ pub async fn lock_for_startup(
     } else {
         crate::daemon::lifecycle::Transaction::acquire().await?
     };
+    // A manager-started Daemon owns this profile's lifecycle from its first
+    // start, including when the install was staged with --no-start.
+    crate::cli::service::bind_running_supervision();
     let status = tokio::task::spawn_blocking(daemon_status).await?;
     if args.attach_if_running
         && !matches!(status, DaemonStatus::Verified(pid) if pid != std::process::id())
@@ -1771,7 +1774,7 @@ async fn fetch_cityhall_bundle(url: &str, token: &str) -> Result<String> {
 }
 
 /// Whether global configuration disables the registered Web plugin.
-fn web_disabled(config: &crate::session::Config) -> bool {
+pub(crate) fn web_disabled(config: &crate::session::Config) -> bool {
     config
         .plugins
         .get("aoe.web")
@@ -1836,22 +1839,11 @@ async fn wait_for_service_daemon() -> Result<u32> {
     }
 }
 
-/// `None` selects read acquisition; `Some` preserves native profile admission.
-pub(crate) async fn ensure_local_daemon(
-    native_profile: Option<&str>,
-    allow_start: bool,
-) -> Result<(crate::daemon::DaemonEndpoint, Option<u32>)> {
-    use clap::Parser;
-    let mut transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
-    let service_installed = crate::cli::service::service_installed()?;
-    if service_installed && allow_start {
-        // Release the lifecycle lock so the manager's Daemon can acquire it
-        // and become the verified owner.
-        drop(transaction);
-        wait_for_service_daemon().await?;
-        transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
-    }
-    let existing = match daemon_status() {
+/// The verified owner already serving, without consulting the service record.
+async fn existing_daemon_for_attachment(
+    transaction: &crate::daemon::lifecycle::Transaction,
+) -> Result<Option<u32>> {
+    match daemon_status() {
         DaemonStatus::Verified(pid) => {
             if transaction.try_lifetime()?.is_some() {
                 return Err(pin_protocol_skew(
@@ -1859,19 +1851,44 @@ pub(crate) async fn ensure_local_daemon(
                     Some(pid),
                 ));
             }
-            Some(pid)
+            Ok(Some(pid))
         }
         DaemonStatus::Unverified => {
             bail!("Cannot verify the existing daemon; refusing local runtime startup")
         }
-        DaemonStatus::Absent if service_installed && allow_start => {
-            bail!(
+        DaemonStatus::Absent => Ok(None),
+    }
+}
+
+/// `None` selects read acquisition; `Some` preserves native profile admission.
+pub(crate) async fn ensure_local_daemon(
+    native_profile: Option<&str>,
+    allow_start: bool,
+) -> Result<(crate::daemon::DaemonEndpoint, Option<u32>)> {
+    use clap::Parser;
+    let mut transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
+    // A verified owner is attachable even when the service record is damaged;
+    // only the spawn path consults the record and its supervision reservation.
+    let mut existing = existing_daemon_for_attachment(&transaction).await?;
+    let service_installed = if existing.is_none() {
+        crate::cli::service::service_installed()?
+    } else {
+        false
+    };
+    if service_installed && allow_start {
+        // Release the lifecycle lock so the manager's Daemon can acquire it
+        // and become the verified owner.
+        drop(transaction);
+        wait_for_service_daemon().await?;
+        transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
+        existing = match existing_daemon_for_attachment(&transaction).await? {
+            Some(pid) => Some(pid),
+            None => bail!(
                 "The aoe login service is installed but its Daemon stopped before it could \
                  answer. Check `aoe service status` and `aoe logs`."
-            )
-        }
-        DaemonStatus::Absent => None,
-    };
+            ),
+        };
+    }
     let started = if existing.is_none() {
         anyhow::ensure!(allow_start, LocalAutostartDisabled);
         let transaction = tokio::task::spawn_blocking(move || {
