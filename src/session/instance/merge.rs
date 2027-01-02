@@ -1466,6 +1466,7 @@ mod tests {
                 adapter: None,
                 store: Some("/store".into()),
                 transcript_root: None,
+                sandbox_store: None,
                 other_stores: Vec::new(),
             });
             inst.swap_account_from(tool, launched);

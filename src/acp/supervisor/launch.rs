@@ -5846,6 +5846,24 @@ time.sleep(60)
 
     const FORK_SID: &str = "11111111-2222-3333-4444-555555555555";
 
+    fn test_fork_source_origin(store: &std::path::Path) -> Option<crate::session::AcpOrigin> {
+        use crate::session::capture::store::DirId;
+        let store = store.canonicalize().ok()?;
+        Some(crate::session::AcpOrigin {
+            session_id: FORK_SID.into(),
+            adapter: Some("claude".into()),
+            transcript_root: DirId::leading_to(&store.join("projects")),
+            sandbox_store: Some(Box::new(crate::session::fork::AttestedSandboxStore {
+                source_id: "parent-row".into(),
+                attempt_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+                native_agent: "claude".into(),
+                store_root: DirId::leading_to(&store)?,
+            })),
+            store: Some(store),
+            other_stores: Vec::new(),
+        })
+    }
+
     fn store_pending_fork(id: &str, source_store: &std::path::Path) -> (SpawnRequest, PathBuf) {
         let mut request = spawn_request(id);
         request.tool = "claude".into();
@@ -5857,7 +5875,12 @@ time.sleep(60)
         storage
             .update(|rows, _| {
                 rows[0].fork_pending = Some(FORK_SID.into());
-                rows[0].fork_source_store = Some(source_store.to_path_buf());
+                let origin = test_fork_source_origin(source_store);
+                rows[0].fork_source_store = origin
+                    .as_ref()
+                    .and_then(|origin| origin.store.clone())
+                    .or_else(|| Some(source_store.to_path_buf()));
+                rows[0].acp_origin = origin;
                 Ok(())
             })
             .unwrap();
@@ -5892,7 +5915,10 @@ time.sleep(60)
 
         assert_eq!(config.fork_from.as_deref(), Some(FORK_SID));
         // The record compares against the copy source; this launch writes to its own store.
-        assert_eq!(config.fork_source_store.as_deref(), Some(source.as_path()));
+        assert_eq!(
+            config.fork_source_store,
+            Some(source.canonicalize().unwrap())
+        );
         assert_eq!(
             config.sandbox_store,
             crate::session::capture::canonicalize_allowing_missing_leaf(&child)
@@ -5920,22 +5946,7 @@ time.sleep(60)
         };
         write("original\n");
         let (request, child) = store_pending_fork("fork-child", &source);
-        let origin = crate::session::AcpOrigin {
-            session_id: FORK_SID.into(),
-            adapter: Some("adapter".into()),
-            store: Some(source.clone()),
-            transcript_root: crate::session::capture::store::DirId::leading_to(
-                &source.join("projects"),
-            ),
-            other_stores: Vec::new(),
-        };
-        crate::session::Storage::new_unwatched("")
-            .unwrap()
-            .update(|rows, _| {
-                rows[0].acp_origin = Some(origin.clone());
-                Ok(())
-            })
-            .unwrap();
+        let origin = test_fork_source_origin(&source).unwrap();
         std::fs::create_dir_all(child.join("projects/p")).unwrap();
         std::fs::write(child.join(&relative), "unproven\n").unwrap();
         std::fs::rename(source.join("projects"), source.join("aside")).unwrap();
@@ -5983,6 +5994,8 @@ time.sleep(60)
         use crate::acp::establishment::EstablishmentTarget;
         use crate::acp::state::StartupCause;
         use crate::process::runner::test_support::managed_runner::{self, RunnerInspection};
+        use crate::session::{environment::shell_escape, test_support::EnvGuard, Storage};
+        use std::os::unix::fs::{symlink, PermissionsExt};
 
         let thread = std::thread::current();
         let test_name = thread.name().expect("managed libtest name");
@@ -5990,51 +6003,134 @@ time.sleep(60)
             return;
         }
 
+        const ADAPTER: &str = "@agentclientprotocol/claude-agent-acp";
+        const CONTAINER_ID: &str =
+            "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
         let (_home, temp) = isolate_home();
+        let python = which::which("python3").expect("Python for the fixture ACP peer");
+        let runtime_bin = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        symlink(runtime_bin.path(), &bin).unwrap();
+        let endpoint = format!("unix://{}/docker.sock", temp.path().display());
+        // Keep runtime lookup closed, including during row setup and if the stub cannot execute.
+        // The short alias keeps the only PATH component independent of TMPDIR spelling.
+        let _runtime = EnvGuard::set(&[("PATH", &bin)])
+            .and_set("DOCKER_HOST", &endpoint)
+            .and_unset(&[
+                "DOCKER_CONTEXT",
+                "DOCKER_TLS",
+                "DOCKER_TLS_VERIFY",
+                "DOCKER_CERT_PATH",
+            ]);
+
         let source = temp.path().join("source");
         let relative = format!("projects/p/{FORK_SID}.jsonl");
         std::fs::create_dir_all(source.join("projects/p")).unwrap();
-        std::fs::write(source.join(&relative), "original\n").unwrap();
+        let source_transcript = source.join(&relative);
+        std::fs::write(&source_transcript, b"original\n").unwrap();
         let id = "fork-child";
-        let (request, child) = store_pending_fork(id, &source);
+        let (mut request, child) = store_pending_fork(id, &source);
+        let sandbox = request.sandbox_info.as_mut().unwrap();
+        sandbox.container_id = Some(CONTAINER_ID.into());
+        let storage = Storage::new_unwatched(request.source_profile.as_deref().unwrap()).unwrap();
+        storage
+            .update(|rows, _| {
+                rows[0].sandbox_info = Some(sandbox.clone());
+                // The connector identity is not the native store's agent name (`claude`).
+                rows[0].acp_origin.as_mut().unwrap().adapter = Some(ADAPTER.into());
+                Ok(())
+            })
+            .unwrap();
+        let pending = storage.load().unwrap().remove(0);
+        let origin = pending.acp_origin.clone().unwrap();
         let staged = child.join(&relative);
-        let worker_store = if mutate {
-            child.clone()
-        } else {
-            // Same transcript bytes in a distinct directory do not bind this worker to the receipt.
-            let stale = temp.path().join("stale");
+        let stale = temp.path().join("stale");
+        if !mutate {
             std::fs::create_dir_all(stale.join("projects/p")).unwrap();
-            std::fs::copy(source.join(&relative), stale.join(&relative)).unwrap();
-            stale
-        };
-        let script = temp.path().join("agent.py");
-        let requests = temp.path().join("requests");
-        let expected_store =
-            crate::session::capture::canonicalize_allowing_missing_leaf(&worker_store).unwrap();
-        let launched_store = Arc::new(std::sync::Mutex::new(None));
-        let observed_store = Arc::clone(&launched_store);
+            std::fs::copy(&source_transcript, stale.join(&relative)).unwrap();
+        }
+        let script = temp.path().join("docker.py");
+        let trace = temp.path().join("launch-trace");
+        std::fs::write(
+            temp.path().join("fixture.json"),
+            serde_json::json!({
+                "id": CONTAINER_ID, "endpoint": endpoint, "adapter": ADAPTER,
+                "workdir": sandbox.container_workdir, "child": child, "stale": stale,
+                "relative": relative, "mutate": mutate,
+            })
+            .to_string(),
+        )
+        .unwrap();
         std::fs::write(
             &script,
             r#"
 import json, os, sys
 from pathlib import Path
 
-relative, store, capture, mutate = sys.argv[1:]
+root = Path(__file__).parent
+fixture = json.loads((root / 'fixture.json').read_text())
+selected = fixture['id']
+assert os.environ['DOCKER_HOST'] == fixture['endpoint']
+child, stale = Path(fixture['child']), Path(fixture['stale'])
+switched = root / 'stale-is-visible'
+args = sys.argv[1:]
+
+def record(event):
+    with (root / 'launch-trace').open('a') as log:
+        print(event, file=log)
+
+if args == ['container', 'inspect', selected]:
+    # Inspect keeps reporting the same bind and exact container, even after its live view drifts.
+    record('inspect')
+    print(json.dumps([{'Id': selected, 'State': {'Running': True},
+                       'Config': {'Env': ['HOME=/root']},
+                       'Mounts': [{'Type': 'bind', 'Source': str(child),
+                                   'Destination': '/root/.claude', 'RW': True}]}]))
+    sys.exit(0)
+
+if args[:6] == ['exec', selected, '/bin/sh', '-c', 'head -c 64 "$1"', 'aoe-store-proof']:
+    guest = Path(args[6])
+    assert len(args) == 7 and guest.parent == Path('/root/.claude/projects')
+    assert guest.name.startswith('.aoe-store-proof-')
+    visible = stale if switched.exists() else child
+    try:
+        with (visible / 'projects' / guest.name).open('rb') as nonce:
+            data = nonce.read(64)
+    except FileNotFoundError:
+        if visible == stale:
+            record('stale nonce missing')
+        raise
+    record('child nonce read' if visible == child else 'stale nonce read')
+    sys.stdout.buffer.write(data)
+    sys.exit(0)
+
+# Only the managed runner's exec may run the ACP stand-in. The fixture models the store
+# route above, not forwarding unrelated guest environment values or simulating a daemon.
+assert args[:4] == ['exec', '-i', '-w', fixture['workdir']]
+assert args[-2:] == [selected, 'fixture-acp']
+options = args[4:-2]
+assert len(options) % 2 == 0 and all(flag in ('--env-file', '-e') for flag in options[::2])
+assert not switched.exists()
+record('adapter exec')
 for line in sys.stdin:
     request = json.loads(line)
     method = request['method']
-    with open(capture, 'a') as log:
-        print(method, file=log)
+    record(f'rpc {method}')
     if 'id' not in request:
         continue
     if method == 'initialize':
-        assert os.path.samefile(os.environ['CLAUDE_CONFIG_DIR'], store)
-        transcript = Path(os.environ['CLAUDE_CONFIG_DIR']) / relative
-        assert transcript.read_text() == 'original\n'
-        if mutate == 'true':
-            transcript.write_text('changed\n')
+        transcript = child / fixture['relative']
+        assert transcript.read_bytes() == b'original\n'
+        if fixture['mutate']:
+            transcript.write_bytes(b'changed\n')
+            record('child bytes changed')
+        else:
+            assert not child.samefile(stale)
+            assert (stale / fixture['relative']).read_bytes() == transcript.read_bytes()
+            switched.touch(exist_ok=False)
+            record('stale now visible')
         result = {'protocolVersion': 1,
-                  'agentInfo': {'name': '@agentclientprotocol/claude-agent-acp', 'version': '2.0.0'},
+                  'agentInfo': {'name': fixture['adapter'], 'version': '2.0.0'},
                   'agentCapabilities': {'sessionCapabilities': {'fork': {}}}}
     else:
         # If an establishment RPC slips through, log it and return a valid result.
@@ -6043,14 +6139,22 @@ for line in sys.stdin:
 "#,
         )
         .unwrap();
-        let args = vec![
-            "-u".into(),
-            script.to_string_lossy().into_owned(),
-            relative,
-            worker_store.to_string_lossy().into_owned(),
-            requests.to_string_lossy().into_owned(),
-            mutate.to_string(),
-        ];
+        let docker = bin.join("docker");
+        std::fs::write(
+            &docker,
+            format!(
+                "#!/bin/sh\nexec {} -I {} \"$@\"\n",
+                shell_escape(python.to_str().unwrap()),
+                shell_escape(script.to_str().unwrap()),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let expected_store =
+            crate::session::capture::canonicalize_allowing_missing_leaf(&child).unwrap();
+        let launched_store = Arc::new(std::sync::Mutex::new(None));
+        let observed_store = Arc::clone(&launched_store);
+        let runtime_path = bin.to_str().unwrap().to_owned();
         let (runner, _) = RunnerInspection::prepare(temp.path(), test_name);
         let launcher: super::super::Launcher = Arc::new(move |mut config, id| {
             let lease = config.launch_lease.as_ref().expect("original lease");
@@ -6061,6 +6165,17 @@ for line in sys.stdin:
                     session_id: FORK_SID.into(),
                 }
             );
+            assert_eq!(config.fork_source_store.as_deref(), origin.store.as_deref());
+            assert_eq!(config.fork_origin.as_ref(), Some(&origin));
+            assert_eq!(
+                config
+                    .sandbox_info
+                    .as_ref()
+                    .unwrap()
+                    .container_id
+                    .as_deref(),
+                Some(CONTAINER_ID),
+            );
             config
                 .fork_staging
                 .as_ref()
@@ -6068,15 +6183,14 @@ for line in sys.stdin:
                 .verify_store(Some(&child))
                 .unwrap();
 
-            // Use a host fixture instead of Docker. The receipt and durable Fork stay intact;
-            // the production launcher must derive the worker-visible store from its environment.
-            config.sandbox_info = None;
+            // Replace just the adapter. The launcher must still inspect, prove and exec
+            // the selected sandbox while comparing parent provenance against the source.
             config.admitted = None;
             config.proxy = None;
             config.adapter_compat = None;
             config.spec = crate::acp::agent_registry::AgentSpec {
-                command: "python3".into(),
-                args: args.clone(),
+                command: "fixture-acp".into(),
+                args: Vec::new(),
                 description: "staged fork fixture".into(),
                 env_allowlist: None,
                 plugin_env: None,
@@ -6084,10 +6198,7 @@ for line in sys.stdin:
             };
             overlay_env(
                 &mut config.host_environment,
-                vec![(
-                    "CLAUDE_CONFIG_DIR".into(),
-                    worker_store.to_string_lossy().into_owned(),
-                )],
+                vec![("PATH".into(), runtime_path.clone())],
             );
             let runner = runner.clone();
             let observed_store = Arc::clone(&observed_store);
@@ -6129,11 +6240,8 @@ for line in sys.stdin:
         } else {
             None
         };
-        let row = crate::session::Storage::new_unwatched("")
-            .unwrap()
-            .load()
-            .unwrap()
-            .remove(0);
+        let trace_at_refusal = std::fs::read_to_string(&trace);
+        let rows = storage.load();
         supervisor
             .shutdown(id)
             .await
@@ -6156,16 +6264,44 @@ for line in sys.stdin:
                 crate::session::fork_staging::REFUSAL_MESSAGE.into(),
             )),
         );
-        let requests = std::fs::read_to_string(requests).unwrap();
-        assert_eq!(requests.lines().next(), Some("initialize"));
-        assert!(
-            !requests
-                .lines()
-                .any(|method| matches!(method, "session/fork" | "session/new" | "session/load")),
-            "refusal must not dispatch any establishment RPC: {requests}"
+        let mut expected = vec![
+            "inspect",
+            "child nonce read",
+            "adapter exec",
+            "rpc initialize",
+        ];
+        if mutate {
+            // The final inspect runs, but rechecking the staged bytes fails before a new nonce.
+            expected.extend(["child bytes changed", "inspect"]);
+        } else {
+            expected.extend(["stale now visible", "inspect", "stale nonce missing"]);
+            assert_eq!(std::fs::read(stale.join(&relative)).unwrap(), b"original\n");
+        }
+        let trace_at_refusal = trace_at_refusal.expect("runtime trace at startup refusal");
+        assert_eq!(
+            trace_at_refusal.lines().collect::<Vec<_>>(),
+            expected,
+            "initial proof and the fault-specific final check must precede the refusal",
         );
+        let trace = std::fs::read_to_string(trace).unwrap();
+        let mut methods = trace.lines().filter_map(|line| line.strip_prefix("rpc "));
+        assert_eq!(methods.next(), Some("initialize"));
+        assert!(
+            !methods
+                .any(|method| matches!(method, "session/fork" | "session/new" | "session/load")),
+            "refusal must not dispatch any establishment RPC: {trace}"
+        );
+        let rows = rows.unwrap();
+        let [row] = rows.as_slice() else {
+            panic!("the same pending fork must be the only row");
+        };
+        assert_eq!(row.id, pending.id);
+        assert_eq!(row.created_at, pending.created_at);
+        assert_eq!(row.acp_origin, pending.acp_origin);
+        assert_eq!(row.fork_source_store, pending.fork_source_store);
         assert_eq!(row.acp_session_id, None);
         assert_eq!(row.fork_pending.as_deref(), Some(FORK_SID));
+        assert_eq!(std::fs::read(source_transcript).unwrap(), b"original\n");
     }
 
     #[tokio::test]

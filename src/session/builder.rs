@@ -2913,6 +2913,7 @@ mod tests {
             adapter: Some("adapter".into()),
             store: Some("/store".into()),
             transcript_root: None,
+            sandbox_store: None,
             other_stores: Vec::new(),
         };
         let params = InstanceParams {

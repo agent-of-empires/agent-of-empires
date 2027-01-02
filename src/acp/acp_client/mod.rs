@@ -1269,6 +1269,7 @@ impl AcpClient {
             projection.observe_conversation_store(
                 launched_store.conversation.clone(),
                 &config.store_agent,
+                launched_store.sandbox_roots.clone(),
             );
             Launch {
                 projection: Arc::clone(&projection),
@@ -1371,9 +1372,9 @@ impl AcpClient {
                 spawn_runner_detached(&config, &socket_path, session_id.0.clone(), runner_sandbox)
                     .await?;
             #[cfg(any(test, debug_assertions))]
-            let (sandbox, native_store) = match TEST_LAUNCH_SANDBOX.lock().unwrap().take() {
-                Some(test_sandbox) => (Some(test_sandbox), None),
-                None => (sandbox, native_store),
+            let (sandbox, launched_store) = match TEST_LAUNCH_SANDBOX.lock().unwrap().take() {
+                Some(test_sandbox) => (Some(test_sandbox), spawn::LaunchedStore::default()),
+                None => (sandbox, launched_store),
             };
             #[cfg(any(test, debug_assertions))]
             let gate = { OWNED_REGISTRATION_GATE.lock().unwrap().take() };
@@ -1628,6 +1629,7 @@ impl AcpClient {
             projection.observe_conversation_store(
                 record.conversation_store,
                 record.store_agent.as_deref().unwrap_or_default(),
+                None,
             );
         }
         if let Some(lease) = &launch_lease {

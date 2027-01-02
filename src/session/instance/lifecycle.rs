@@ -1064,6 +1064,7 @@ mod tests {
             adapter: None,
             store: None,
             transcript_root: None,
+            sandbox_store: None,
             other_stores: Vec::new(),
         });
         let mut admitted = admitted;

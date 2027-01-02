@@ -184,6 +184,10 @@ impl ForkStagingCheck {
             "fork launch generation changed"
         );
         ensure!(
+            row.acp_origin == self.origin,
+            "fork source attestation changed"
+        );
+        ensure!(
             seed(
                 row,
                 &self.profile,
@@ -448,16 +452,12 @@ fn seed(
     );
     let layout = transcript_layout(agent).context("fork layout unavailable")?;
     transcript_name(layout, parent)?;
+    attested_source(row.acp_origin.as_ref(), parent, agent, source)?;
     ensure!(
         row.sandbox_info.as_ref().is_some_and(|info| info.enabled),
         "fork is no longer sandboxed"
     );
-    ensure!(
-        row.acp_origin
-            .as_ref()
-            .is_none_or(|origin| origin.session_id == parent),
-        "fork origin no longer names parent"
-    );
+    // The independently checked attestation is not part of the frozen v1 seed projection.
     let projection = json!({
         "format": "aoe.fork-seed", "version": 1,
         "profile": profile, "child_session_id": child, "parent_acp_id": parent,
@@ -568,6 +568,17 @@ fn verify_binding(receipt: &Receipt, check: &ForkStagingCheck) -> Result<()> {
             )?)),
         "receipt filename does not name parent"
     );
+    let (store, root) = attested_source(
+        check.origin.as_ref(),
+        &check.parent_id,
+        &check.native_agent,
+        &check.source_store,
+    )?;
+    ensure!(
+        store.same_directory(&receipt.source.store_root)
+            && root.same_directory(&receipt.source.transcript_root),
+        "receipt differs from the attested parent store"
+    );
     for source in [&receipt.source.store_root, &receipt.source.transcript_root] {
         for destination in [
             &receipt.destination.store_root,
@@ -579,36 +590,40 @@ fn verify_binding(receipt: &Receipt, check: &ForkStagingCheck) -> Result<()> {
     Ok(())
 }
 
-fn validate_origin(
-    row: &Instance,
-    source: &DirId,
-    root: &DirId,
-    layout: TranscriptLayout,
-) -> Result<()> {
-    if let Some(origin) = &row.acp_origin {
-        // Compare every known observed root, including one retained under a weak primary.
-        let observed = origin
-            .recorded_stores()
-            .any(|(_, id)| id.is_some_and(|id| id.observed()));
-        for (path, recorded) in origin.recorded_stores() {
-            if let Some(recorded) = recorded.filter(|recorded| recorded.observed()) {
-                ensure!(
-                    recorded.same_directory(root),
-                    "source differs from recorded transcript root"
-                );
-            } else {
-                let same = path.canonicalize().is_ok_and(|path| path == source.path());
-                // A weak historical alias cannot veto a strong matching root. If no observed
-                // root exists, the declared source store itself must still match.
-                let shared_root = path
-                    .join(layout.directory)
-                    .canonicalize()
-                    .is_ok_and(|path| path == root.path());
-                ensure!(
-                    same || shared_root || observed,
-                    "source differs from recorded store"
-                );
-            }
+fn attested_source<'a>(
+    origin: Option<&'a super::AcpOrigin>,
+    parent: &str,
+    agent: &str,
+    store: &Path,
+) -> Result<(&'a DirId, &'a DirId)> {
+    origin
+        .filter(|origin| origin.session_id == parent)
+        .and_then(|origin| origin.attested_sandbox_roots(agent, store))
+        .context("no attested store for the selected parent")
+}
+
+fn validate_origin(row: &Instance, source: &DirId, root: &DirId) -> Result<()> {
+    // `seed` already matched this origin to the exact conversation, store and declared layout.
+    let origin = row.acp_origin.as_ref().context("no parent origin")?;
+    let proof = origin
+        .sandbox_store
+        .as_ref()
+        .context("no attested parent store")?;
+    let recorded_root = origin
+        .transcript_root
+        .as_ref()
+        .context("no attested parent transcript root")?;
+    ensure!(
+        proof.store_root.same_directory(source) && recorded_root.same_directory(root),
+        "source differs from the attested parent store"
+    );
+    // Historical path-only aliases cannot weaken the selected, attested pair.
+    for (_, recorded) in origin.recorded_stores() {
+        if let Some(recorded) = recorded.filter(|recorded| recorded.observed()) {
+            ensure!(
+                recorded.same_directory(root),
+                "source differs from recorded transcript root"
+            );
         }
     }
     Ok(())
@@ -638,7 +653,7 @@ fn verify_source_now(row: &Instance, path: &Path, receipt: &Receipt) -> Result<(
         receipt.source.transcript_root.same_directory(&current),
         "live source transcript root changed"
     );
-    validate_origin(row, &actual, &current, layout)?;
+    validate_origin(row, &actual, &current)?;
     Ok(())
 }
 
@@ -785,7 +800,7 @@ fn capture(
             std::io::Seek::rewind(output)?;
             let sandbox = row.sandbox_info.as_ref().context("fork sandbox missing")?;
             let source = read_proven_through_helper(source_path, &sandbox.image, layout, parent)?;
-            validate_origin(row, &source.isolation.store, &source.isolation.root, layout)?;
+            validate_origin(row, &source.isolation.store, &source.isolation.root)?;
             let lines = complete_lines(source.file, source.length)?;
             let hashed = hash_reader(lines, Some(output), cancellation)?;
             Ok((
@@ -814,7 +829,7 @@ fn capture_direct(
     let root = store.child_reference(Path::new(layout.directory))?;
     let store_id = DirId::from_anchor(&store)?;
     let root_id = DirId::from_anchor(&root)?;
-    validate_origin(row, &store_id, &root_id, layout)?;
+    validate_origin(row, &store_id, &root_id)?;
     let leaf = transcript_name(layout, parent)?;
     let selected = scan(&root, &leaf)?;
     let mut newest: Option<(std::time::SystemTime, PathBuf, File)> = None;
@@ -914,7 +929,7 @@ fn require_private_destination(
                 let sandbox = row.sandbox_info.as_ref().context("fork sandbox missing")?;
                 let proof =
                     inspect_proven_through_helper(source_path, &sandbox.image, layout, parent)?;
-                validate_origin(row, &proof.store, &proof.root, layout)?;
+                validate_origin(row, &proof.store, &proof.root)?;
                 for &(dev, ino) in &proof.directories {
                     #[cfg(target_os = "macos")]
                     let dev = dev as libc::dev_t;
@@ -1141,6 +1156,12 @@ mod tests {
                 adapter: Some("claude".into()),
                 store: Some(source.clone()),
                 transcript_root: DirId::leading_to(&source.join("projects")),
+                sandbox_store: Some(Box::new(super::super::fork::AttestedSandboxStore {
+                    source_id: "parent-row".into(),
+                    attempt_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+                    native_agent: "claude".into(),
+                    store_root: DirId::leading_to(&source).unwrap(),
+                })),
                 other_stores: Vec::new(),
             });
             let (_, target) = fork_store(&row).unwrap();
@@ -1276,6 +1297,22 @@ mod tests {
         check.verify().unwrap();
         assert_eq!(fixture.row().fork_staging_receipt, receipt);
         assert_eq!(std::fs::read(fixture.staged()).unwrap(), b"first\nsecond\n");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn receipt_requires_a_parent_attestation_before_staging() {
+        let fixture = Fixture::new();
+        fixture
+            .storage
+            .update(|rows, _| {
+                rows[0].acp_origin.as_mut().unwrap().sandbox_store = None;
+                Ok(())
+            })
+            .unwrap();
+        assert!(fixture.prepare().unwrap_err().is::<StagingRefused>());
+        assert!(!fixture.staged().exists());
+        assert!(fixture.row().fork_staging_receipt.is_none());
     }
 
     #[test]
@@ -1679,6 +1716,8 @@ mod tests {
                     let origin = rows[0].acp_origin.as_mut().unwrap();
                     origin.store = Some(fixture.source.clone());
                     origin.transcript_root = DirId::leading_to(&fixture.source.join("projects"));
+                    origin.sandbox_store.as_mut().unwrap().store_root =
+                        DirId::leading_to(&fixture.source).unwrap();
                     Ok(())
                 })
                 .unwrap();

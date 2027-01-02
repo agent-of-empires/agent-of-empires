@@ -827,6 +827,7 @@ struct WorkerOrigin {
     adapter: Option<String>,
     store: Option<std::path::PathBuf>,
     store_agent: String,
+    sandbox_roots: Option<crate::session::fork::SandboxStoreRoots>,
 }
 
 #[derive(Clone)]
@@ -898,10 +899,18 @@ impl ProjectionState {
     }
 
     /// Observe the receipt's conversation before entering metadata publication guards.
-    fn observe_origin(&self, session_id: &str) -> Option<ObservedOrigin> {
+    fn observe_origin(
+        &self,
+        source_id: &str,
+        session_id: &str,
+        attempt_id: super::establishment::AttemptId,
+    ) -> Option<ObservedOrigin> {
         use crate::session::capture::store::{holds_transcript, transcript_layout, DirId};
         let observed = self.origin.lock().expect("worker origin lock").clone();
-        if observed.adapter.is_none() && observed.store.is_none() {
+        if observed.adapter.is_none()
+            && observed.store.is_none()
+            && observed.sandbox_roots.is_none()
+        {
             return None;
         }
         #[cfg(test)]
@@ -912,16 +921,38 @@ impl ProjectionState {
             .store
             .as_deref()
             .zip(transcript_layout(&observed.store_agent));
-        let transcript_root =
-            stored.and_then(|(store, layout)| DirId::leading_to(&store.join(layout.directory)));
-        let saw_transcript =
-            stored.is_some_and(|(store, layout)| holds_transcript(layout, store, session_id));
+        let proved = observed
+            .sandbox_roots
+            .filter(|(store, root)| store.is_at(store.path()) && root.is_at(root.path()));
+        let (store, transcript_root, sandbox_store) = if let Some((store, root)) = proved {
+            let proof = crate::session::fork::AttestedSandboxStore {
+                source_id: source_id.into(),
+                attempt_id,
+                native_agent: crate::acp::agent_profiles::resolve(&observed.store_agent)
+                    .native_config_agent
+                    .unwrap_or(&observed.store_agent)
+                    .into(),
+                store_root: store,
+            };
+            (
+                Some(proof.store_root.path().into()),
+                Some(root),
+                Some(Box::new(proof)),
+            )
+        } else {
+            let root =
+                stored.and_then(|(store, layout)| DirId::leading_to(&store.join(layout.directory)));
+            (observed.store.clone(), root, None)
+        };
+        let saw_transcript = sandbox_store.is_some()
+            || stored.is_some_and(|(store, layout)| holds_transcript(layout, store, session_id));
         Some(ObservedOrigin {
             origin: crate::session::AcpOrigin {
                 session_id: session_id.to_owned(),
                 adapter: observed.adapter,
-                store: observed.store,
+                store,
                 transcript_root,
+                sandbox_store,
                 other_stores: Vec::new(),
             },
             saw_transcript,
@@ -929,10 +960,16 @@ impl ProjectionState {
     }
 
     /// The canonical native store this launch writes its conversation to.
-    pub fn observe_conversation_store(&self, store: Option<std::path::PathBuf>, store_agent: &str) {
+    pub(super) fn observe_conversation_store(
+        &self,
+        store: Option<std::path::PathBuf>,
+        store_agent: &str,
+        sandbox_roots: Option<crate::session::fork::SandboxStoreRoots>,
+    ) {
         let mut origin = self.origin.lock().expect("worker origin lock");
         origin.store = store;
         origin.store_agent = store_agent.to_owned();
+        origin.sandbox_roots = sandbox_roots;
     }
 
     /// The name the adapter reported at `initialize`.
@@ -1695,8 +1732,7 @@ impl ProjectionState {
         let blocked_reason = reason.unwrap_or(EstablishmentBlockReason::ReplayUnconfirmed);
         let mut observed_origin = receipt
             .filter(|_| reason.is_none())
-            .and_then(|receipt| receipt.session_id())
-            .and_then(|session_id| self.observe_origin(session_id));
+            .and_then(|receipt| self.observe_origin(id, receipt.session_id()?, receipt.attempt.id));
         let mut resolved = None;
         let mut certified_clear_after_seq = None;
         let mut apply = |rows: &mut Vec<crate::session::Instance>,
@@ -2724,6 +2760,41 @@ mod metadata_tests {
     }
 
     #[test]
+    fn sandbox_origin_keeps_the_verified_pair_for_the_applied_selection() {
+        use crate::session::capture::store::DirId;
+        let temp = tempfile::tempdir().unwrap();
+        let projects = temp.path().join("projects");
+        std::fs::create_dir(&projects).unwrap();
+        let store = DirId::leading_to(temp.path()).unwrap();
+        let root = DirId::leading_to(&projects).unwrap();
+        let state = ProjectionState::default();
+        state.observe_conversation_store(
+            Some(store.path().into()),
+            "claude",
+            Some((store.clone(), root.clone())),
+        );
+        let attempt = "00000000-0000-4000-8000-000000000001".parse().unwrap();
+        let observed = state
+            .observe_origin("parent-row", "selected", attempt)
+            .unwrap();
+        let mut row = crate::session::Instance::new("origin", "/tmp");
+        row.acp_session_id = Some("selected".into());
+        row.acp_origin = Some(crate::session::AcpOrigin {
+            store: Some("/historical".into()),
+            transcript_root: None,
+            sandbox_store: None,
+            ..observed.origin.clone()
+        });
+        observed.record(&mut row).unwrap();
+        let origin = row.acp_origin.unwrap();
+        assert_eq!(
+            origin.attested_sandbox_roots("claude", store.path()),
+            Some((&store, &root))
+        );
+        assert_eq!(origin.sandbox_store.unwrap().attempt_id, attempt);
+    }
+
+    #[test]
     fn observed_origin_keeps_unseen_root_and_rejects_another_selected_conversation() {
         use crate::session::capture::store::DirId;
         let old = tempfile::tempdir().unwrap();
@@ -2738,6 +2809,7 @@ mod metadata_tests {
                 adapter: None,
                 store: Some(new.path().into()),
                 transcript_root: Some(new_root.clone()),
+                sandbox_store: None,
                 other_stores: Vec::new(),
             },
             saw_transcript: false,

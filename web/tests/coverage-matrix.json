@@ -3217,7 +3217,8 @@
       "kind": "vitest",
       "risk": "high",
       "specs": ["src/components/__tests__/ForkSessionAction.test.tsx"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx"]
+      "description": "Fork sends the exact selected session row ID as fork_source_id and its native conversation ID as fork_from, and requests a sandbox when the source is sandboxed. If the create POST is refused, the dashboard reports the error without opening a child session.",
+      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/sidebar/SessionActions.tsx"]
     },
     {
       "id": "sidebar.notify-receipts",

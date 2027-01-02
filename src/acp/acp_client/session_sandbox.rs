@@ -2,9 +2,11 @@
 //! agent command is wrapped in.
 
 use crate::acp::fs_handler::SandboxPathMap;
-use crate::containers::container_interface::VolumeMount;
-use crate::containers::RuntimeExecutionSnapshot;
-use crate::session::{SandboxInfo, WorkspaceInfo};
+use crate::containers::container_interface::{InspectedContainer, VolumeMount};
+use crate::containers::{ContainerRuntime, RuntimeExecutionSnapshot};
+use crate::session::capture::store::{declared_store, DirId};
+use crate::session::fork_staging::ForkStagingCheck;
+use crate::session::{AnchoredDir, SandboxInfo, WorkspaceInfo};
 use anyhow::Context as _;
 use std::path::{Path, PathBuf};
 
@@ -223,8 +225,10 @@ pub(crate) fn known_container_workdir(sandbox: &SandboxInfo) -> Option<String> {
 /// `docker_binary` is `argv[0]` (docker/podman). Export `inherit_env` so the
 /// `-e KEY` flags in `docker_args` forward those values into the container.
 pub(super) struct SandboxArgv {
-    /// `SpawnConfig::sandbox_store`, while the agent in the container still writes to it.
+    /// Host store only after a live visibility proof.
     pub(super) conversation_store: Option<PathBuf>,
+    /// Both strong identities observed together before exec.
+    pub(super) attested_roots: Option<(DirId, DirId)>,
     pub(super) store_binding: Option<SandboxStoreBinding>,
     pub(super) docker_binary: String,
     pub(super) docker_args: Vec<String>,
@@ -255,9 +259,9 @@ fn build_sandbox_docker_argv_with_runtime(
     config: &SpawnConfig,
     sandbox: &SandboxInfo,
     container_workdir: &str,
-    runtime: crate::containers::ContainerRuntime,
+    runtime: ContainerRuntime,
 ) -> Result<SandboxArgv, AcpError> {
-    use crate::containers::container_interface::{docker_env_args, TargetEnvFile};
+    use crate::containers::container_interface::{docker_env_args, EnvEntry, TargetEnvFile};
     let mut docker_binary = runtime.base.binary.to_string();
 
     let profile_for_env = config.source_profile.as_deref().unwrap_or("");
@@ -281,6 +285,20 @@ fn build_sandbox_docker_argv_with_runtime(
     // First claim wins, so the sandbox config below outranks both auth sources.
     let mut seen_keys: std::collections::HashSet<String> =
         env_entries.iter().map(|e| e.key().to_string()).collect();
+    let config_dir_env =
+        declared_store(&config.store_agent).map(|store| store.config_dir_env.as_str());
+    // Sandbox HOME must not become the client HOME. The declared config route
+    // is guest data too, even if its key is also meaningful to the client.
+    for entry in &mut env_entries {
+        if let EnvEntry::Inherit { key, value } = entry {
+            if key == "HOME" || Some(key.as_str()) == config_dir_env {
+                *entry = EnvEntry::Literal {
+                    key: std::mem::take(key),
+                    value: std::mem::take(value),
+                };
+            }
+        }
+    }
     let environment = docker_env_args(&env_entries);
     docker_args.extend(environment.argv);
     let target_env = TargetEnvFile::create(&environment.target_env)
@@ -332,52 +350,18 @@ fn build_sandbox_docker_argv_with_runtime(
         .container_id
         .as_ref()
         .unwrap_or(&sandbox.container_name);
-    let mut conversation_store = None;
-    let store_binding = config.fork_from.as_ref().and_then(|_| {
-        let declared = crate::session::capture::store::declared_store(&config.store_agent)?;
-        if env_entries
-            .iter()
-            .any(|entry| entry.key() == declared.config_dir_env || entry.key() == "HOME")
-            || inherit_env
-                .iter()
-                .any(|(key, _)| key == &declared.config_dir_env || key == "HOME")
-        {
-            return None;
-        }
-        let routing_overrides: Vec<_> = config
-            .provider_routing
-            .iter()
-            .rev()
-            .chain(config.host_environment.iter().rev())
-            .filter(|(key, _)| super::spawn::host_environment_denyreason(key).is_none())
-            .chain(inherit_env.iter().rev())
-            .cloned()
-            .collect();
-        let execution = crate::containers::RuntimeExecutionSnapshot::capture_with_cwd(
-            &runtime,
-            &routing_overrides,
-            &config.cwd,
-        )
-        .ok()?;
-        if !store_proof_candidate(&execution) {
-            return None;
-        }
-        let (inspected, environment) = runtime
-            .inspect_container_for_store(selected, &execution)
-            .ok()?;
-        let binding = SandboxStoreBinding {
-            runtime: execution,
-            container_id: inspected.id.clone(),
-            store_agent: config.store_agent.clone(),
-            expected_store: std::fs::canonicalize(config.sandbox_store.as_ref()?).ok()?,
-        };
-        let store = binding.mapped_store(&inspected, &environment)?;
-        binding
-            .prove_visible_transcripts(&store, config.fork_staging.as_ref()?)
-            .ok()?;
-        conversation_store = Some(store);
-        Some(binding)
-    });
+    let (store_binding, attested_roots) = SandboxStoreBinding::for_launch(
+        config,
+        &runtime,
+        selected,
+        sandbox.container_id.is_some(),
+        &environment.target_env,
+        &inherit_env,
+    )
+    .map_or((None, None), |(binding, roots)| (Some(binding), roots));
+    let conversation_store = attested_roots
+        .as_ref()
+        .map(|(store, _)| store.path().to_path_buf());
     if config.fork_from.is_some() && store_binding.is_none() {
         return Err(AcpError::ForkRefused(
             crate::session::fork_staging::REFUSAL_MESSAGE.into(),
@@ -398,21 +382,9 @@ fn build_sandbox_docker_argv_with_runtime(
         docker_args.push(a.clone());
     }
 
-    if config.fork_from.is_none() {
-        conversation_store = config.sandbox_store.clone().filter(|_| {
-            crate::session::capture::store::declared_store(&config.store_agent).is_some_and(
-                |store| {
-                    !env_entries
-                        .iter()
-                        .any(|entry| entry.key() == store.config_dir_env || entry.key() == "HOME")
-                        && !volume_hides_store(&sandbox_config.extra_volumes, store)
-                },
-            )
-        });
-    }
-
     Ok(SandboxArgv {
         conversation_store,
+        attested_roots,
         store_binding,
         docker_binary,
         docker_args,
@@ -422,40 +394,56 @@ fn build_sandbox_docker_argv_with_runtime(
     })
 }
 
-fn volume_hides_store(
-    extra_volumes: &[String],
-    declared: &aoe_plugin_api::agent_integration::AgentStoreDeclaration,
-) -> bool {
-    let store = Path::new(crate::session::config::container_config::CONTAINER_HOME)
-        .join(&declared.default_dir);
-    let conversations = declared
-        .transcript_layout()
-        .map(|layout| store.join(layout.directory));
-    extra_volumes.iter().any(|volume| {
-        volume
-            .split(':')
-            .nth(1)
-            .map(Path::new)
-            .is_some_and(|target| {
-                target == store
-                    || conversations
-                        .as_ref()
-                        .is_some_and(|folder| target.starts_with(folder))
-            })
-    })
+/// Which guest store keys the launch explicitly sets to the verified exact
+/// defaults. The others must still come from the inspected container at use.
+#[derive(Debug, Clone, Copy, Default)]
+struct GuestStoreRoute {
+    home_overridden: bool,
+    config_overridden: bool,
 }
 
-/// The exact runtime and immutable container selected for this fork's exec.
+impl GuestStoreRoute {
+    fn allows(self, inspected: &[String], key: &str, expected: &str, home: bool) -> bool {
+        let mut entries = inspected.iter().filter(|entry| {
+            entry
+                .split_once('=')
+                .map_or(entry.as_str(), |(name, _)| name)
+                == key
+        });
+        let first = entries.next();
+        if entries.next().is_some() || first.is_some_and(|entry| entry == key) {
+            return false;
+        }
+        let overridden = if home {
+            self.home_overridden
+        } else {
+            self.config_overridden
+        };
+        overridden
+            || first.map_or(!home, |entry| {
+                entry
+                    .split_once('=')
+                    .is_some_and(|(_, value)| value == expected)
+            })
+    }
+}
+
+/// The exact runtime, immutable container, guest route and host identity selected for exec.
 #[derive(Debug, Clone)]
 pub(super) struct SandboxStoreBinding {
-    pub(super) runtime: crate::containers::RuntimeExecutionSnapshot,
+    pub(super) runtime: RuntimeExecutionSnapshot,
     container_id: String,
     store_agent: String,
-    expected_store: PathBuf,
+    route: GuestStoreRoute,
+    store: DirId,
+    transcript_root: Option<DirId>,
 }
 
+/// Strong identities of the store and transcript root, observed in one proof.
+type StoreRoots = (DirId, DirId);
+
 // Eligibility only permits inspection; the mount mapping and live nonce establish visibility.
-fn store_proof_candidate(runtime: &crate::containers::RuntimeExecutionSnapshot) -> bool {
+fn store_proof_candidate(runtime: &RuntimeExecutionSnapshot) -> bool {
     use crate::session::ContainerRuntimeName;
     match runtime.kind {
         ContainerRuntimeName::Docker | ContainerRuntimeName::Podman => {
@@ -474,10 +462,148 @@ fn store_proof_candidate(runtime: &crate::containers::RuntimeExecutionSnapshot) 
 }
 
 impl SandboxStoreBinding {
-    pub(super) fn verify(
-        &self,
-        staging: &crate::session::fork_staging::ForkStagingCheck,
-    ) -> anyhow::Result<PathBuf> {
+    fn for_launch(
+        config: &SpawnConfig,
+        runtime: &ContainerRuntime,
+        selected: &str,
+        selected_by_id: bool,
+        target_env: &[(String, String)],
+        inherit_env: &[(String, String)],
+    ) -> Option<(Self, Option<StoreRoots>)> {
+        // These launch paths can replace the exec we inspected.
+        if config.proxy.is_some() || config.uses_native_prime() {
+            return None;
+        }
+        let declared = declared_store(&config.store_agent)?;
+        let layout = declared.transcript_layout()?;
+        let home = crate::session::config::container_config::CONTAINER_HOME;
+        let guest_store = Path::new(home).join(&declared.default_dir);
+        let carrier = || {
+            config
+                .provider_routing
+                .iter()
+                .rev()
+                .chain(config.host_environment.iter().rev())
+                .filter(|(key, _)| super::spawn::host_environment_denyreason(key).is_none())
+        };
+        let routing_overrides: Vec<_> =
+            carrier().chain(inherit_env.iter().rev()).cloned().collect();
+        let execution =
+            RuntimeExecutionSnapshot::capture_with_cwd(runtime, &routing_overrides, &config.cwd)
+                .ok()?;
+        if !store_proof_candidate(&execution) {
+            return None;
+        }
+        // A carrier value alone isn't an exec override. For an actual `-e KEY`,
+        // model the runner's frozen runtime first, then its surviving carrier,
+        // then the runner's inherited value. Explicit -e wins over --env-file.
+        let guest_override = |name: &str, expected: &str| {
+            let target = target_env
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str());
+            let value = if let Some((_, inherited)) =
+                inherit_env.iter().rev().find(|(key, _)| key == name)
+            {
+                // Do not assume Docker/Podman precedence for a double-set
+                // route on Apple's exec implementation.
+                if target.is_some()
+                    && execution.kind == crate::session::ContainerRuntimeName::AppleContainer
+                {
+                    return None;
+                }
+                Some(
+                    match execution.routing.iter().find(|(key, _)| key == name) {
+                        Some((_, value)) => value.as_deref()?,
+                        None => carrier()
+                            .find(|(key, _)| key == name)
+                            .map_or(inherited.as_str(), |(_, value)| value.as_str()),
+                    },
+                )
+            } else {
+                target
+            };
+            match value {
+                Some(value) if value != expected => None,
+                _ => Some(value.is_some()),
+            }
+        };
+        let route = GuestStoreRoute {
+            home_overridden: guest_override("HOME", home)?,
+            config_overridden: guest_override(&declared.config_dir_env, guest_store.to_str()?)?,
+        };
+        let (inspected, environment) = runtime
+            .inspect_container_for_store(selected, &execution)
+            .ok()?;
+        if inspected.id.is_empty() || (selected_by_id && inspected.id != selected) {
+            return None;
+        }
+        let path = Self::mapped_store(&config.store_agent, route, &inspected, &environment)?;
+        let store = AnchoredDir::open(&path).ok()?;
+        let store_id = DirId::from_anchor(&store).ok()?;
+        let relative = Path::new(layout.directory);
+        let forking = config.fork_from.is_some();
+        let planned = || config.sandbox_store.as_ref()?.canonicalize().ok();
+        if forking && planned().as_deref() != Some(path.as_path()) {
+            return None;
+        }
+        let root = match store.child(relative) {
+            Ok(root) => Some(root),
+            Err(error)
+                if !forking
+                    && error.downcast_ref::<nix::errno::Errno>()
+                        == Some(&nix::errno::Errno::ENOENT) =>
+            {
+                // Initialize only the current managed directory, not an old
+                // store found in a reused container. Never follow links below it.
+                if planned().as_deref() == Some(path.as_path()) && store.require_current().is_ok() {
+                    store.create_child(relative).ok()
+                } else {
+                    None
+                }
+            }
+            Err(_) => return None,
+        };
+        let transcript_root = match &root {
+            Some(root) => Some(DirId::from_anchor(root).ok()?),
+            None => None,
+        };
+        let binding = Self {
+            runtime: execution,
+            container_id: inspected.id,
+            store_agent: config.store_agent.clone(),
+            route,
+            store: store_id,
+            transcript_root,
+        };
+        let roots = if forking {
+            let staging = config.fork_staging.as_ref()?;
+            Some(
+                binding
+                    .prove_visible_transcripts(&store, root.as_ref()?, Some(staging))
+                    .ok()?,
+            )
+        } else if root.is_some() {
+            Some(binding.attest_source()?)
+        } else {
+            // The route is pinned, but no transcript root was observed for this launch.
+            None
+        };
+        Some((binding, roots))
+    }
+
+    /// Re-inspect the launch transport/container and prove the directory pair
+    /// visible there. A missing root is not created by this observation.
+    fn attest_source(&self) -> Option<StoreRoots> {
+        self.recheck(None).ok()
+    }
+
+    pub(super) fn verify(&self, staging: &ForkStagingCheck) -> anyhow::Result<PathBuf> {
+        self.recheck(Some(staging))
+            .map(|(store, _)| store.path().to_path_buf())
+    }
+
+    fn recheck(&self, staging: Option<&ForkStagingCheck>) -> anyhow::Result<StoreRoots> {
         anyhow::ensure!(
             store_proof_candidate(&self.runtime),
             "sandbox runtime cannot prove local store visibility"
@@ -495,27 +621,48 @@ impl SandboxStoreBinding {
         };
         let (inspected, environment) =
             runtime.inspect_container_for_store(&self.container_id, &self.runtime)?;
-        let store = self.mapped_store(&inspected, &environment).ok_or_else(|| {
-            anyhow::anyhow!("sandbox conversation store is not visible to this worker")
-        })?;
-        self.prove_visible_transcripts(&store, staging)?;
-        Ok(store)
+        anyhow::ensure!(
+            inspected.id == self.container_id,
+            "sandbox container changed"
+        );
+        let path = Self::mapped_store(&self.store_agent, self.route, &inspected, &environment)
+            .context("sandbox conversation store is not visible to this worker")?;
+        let layout = crate::session::capture::store::transcript_layout(&self.store_agent)
+            .context("sandbox transcript layout is unavailable")?;
+        let store = AnchoredDir::open(&path)?;
+        let root = store.child(Path::new(layout.directory))?;
+        self.prove_visible_transcripts(&store, &root, staging)
     }
 
     fn prove_visible_transcripts(
         &self,
-        store: &Path,
-        staging: &crate::session::fork_staging::ForkStagingCheck,
-    ) -> anyhow::Result<()> {
-        use anyhow::Context as _;
+        store: &AnchoredDir,
+        root: &AnchoredDir,
+        staging: Option<&ForkStagingCheck>,
+    ) -> anyhow::Result<StoreRoots> {
         use std::io::Write as _;
-        let declared = crate::session::capture::store::declared_store(&self.store_agent)
+        let declared = declared_store(&self.store_agent)
             .context("sandbox store declaration is unavailable")?;
         let layout = declared
             .transcript_layout()
             .context("sandbox transcript layout is unavailable")?;
-        let root = crate::session::AnchoredDir::open(store)?.child(Path::new(layout.directory))?;
-        staging.verify_transcript_root(&root)?;
+        let check_identities = || -> anyhow::Result<StoreRoots> {
+            let store_id = DirId::from_anchor(store)?;
+            let root_id = DirId::from_anchor(root)?;
+            anyhow::ensure!(store_id == self.store, "sandbox store identity changed");
+            anyhow::ensure!(
+                self.transcript_root
+                    .as_ref()
+                    .is_none_or(|pinned| pinned == &root_id)
+                    && root_id.path() == store_id.path().join(layout.directory),
+                "sandbox transcript root identity changed"
+            );
+            Ok((store_id, root_id))
+        };
+        check_identities()?;
+        if let Some(staging) = staging {
+            staging.verify_transcript_root(root)?;
+        }
         let relative = PathBuf::from(format!(
             ".aoe-store-proof-{}",
             uuid::Uuid::new_v4().simple()
@@ -548,40 +695,36 @@ impl SandboxStoreBinding {
             root.require_current_file(&relative, &file)?;
             anyhow::ensure!(
                 output.status.success() && output.stdout == proof.as_bytes(),
-                "sandbox worker cannot see the staged transcript directory"
+                "sandbox worker cannot see the transcript directory"
             );
             Ok(())
         })();
-        let cleanup = cleanup_store_proof(&root, &relative, &file);
+        let cleanup = cleanup_store_proof(root, &relative, &file);
         result?;
-        cleanup
+        cleanup?;
+        check_identities()
     }
 
     fn mapped_store(
-        &self,
-        inspected: &crate::containers::container_interface::InspectedContainer,
+        store_agent: &str,
+        route: GuestStoreRoute,
+        inspected: &InspectedContainer,
         environment: &[String],
     ) -> Option<PathBuf> {
         use crate::containers::container_interface::host_path_for_mounts;
-        if !store_proof_candidate(&self.runtime)
-            || !inspected.running
-            || inspected.id != self.container_id
-        {
+        if !inspected.running {
             return None;
         }
-        let declared = crate::session::capture::store::declared_store(&self.store_agent)?;
+        let declared = declared_store(store_agent)?;
         let home = crate::session::config::container_config::CONTAINER_HOME;
         let store = Path::new(home).join(&declared.default_dir);
-        let value = |key: &str| {
-            environment.iter().rev().find_map(|entry| {
-                entry
-                    .split_once('=')
-                    .filter(|(name, _)| *name == key)
-                    .map(|(_, value)| value)
-            })
-        };
-        if value("HOME") != Some(home)
-            || value(&declared.config_dir_env).is_some_and(|value| Path::new(value) != store)
+        if !route.allows(environment, "HOME", home, true)
+            || !route.allows(
+                environment,
+                &declared.config_dir_env,
+                store.to_str()?,
+                false,
+            )
         {
             return None;
         }
@@ -613,14 +756,16 @@ impl SandboxStoreBinding {
             &transcripts,
             true,
         )?;
-        let mapped = std::fs::canonicalize(mapped).ok()?;
-        if mapped != self.expected_store
-            || std::fs::canonicalize(mapped_transcripts).ok()?
-                != mapped.join(declared.transcript_layout()?.directory)
+        let resolved = mapped.canonicalize().ok()?;
+        let relative = declared.transcript_layout()?.directory;
+        // A missing transcript root can be deferred only if the two lexical
+        // mount mappings already agree. An existing alias needs canonical proof.
+        if mapped_transcripts != mapped.join(relative)
+            && mapped_transcripts.canonicalize().ok()? != resolved.join(relative)
         {
             return None;
         }
-        Some(mapped)
+        Some(resolved)
     }
 }
 
@@ -629,7 +774,6 @@ fn cleanup_store_proof(
     relative: &Path,
     file: &std::fs::File,
 ) -> anyhow::Result<()> {
-    use anyhow::Context as _;
     let private = PathBuf::from(format!(
         ".aoe-store-proof-custody-{}",
         uuid::Uuid::new_v4().simple()
@@ -808,7 +952,12 @@ impl StoreRuntimeFixture {
             },
             container_id: "selected-id".into(),
             store_agent: "claude".into(),
-            expected_store: std::fs::canonicalize(&actual).unwrap(),
+            route: GuestStoreRoute::default(),
+            store: DirId::from_anchor(&AnchoredDir::open(&actual.canonicalize().unwrap()).unwrap())
+                .unwrap(),
+            transcript_root: Some(
+                DirId::from_anchor(&AnchoredDir::open(&actual.join("projects")).unwrap()).unwrap(),
+            ),
         };
         let fixture = Self {
             root,
@@ -861,6 +1010,28 @@ impl StoreRuntimeFixture {
         cwd: &Path,
         host_environment: Vec<(String, String)>,
     ) -> Result<SandboxArgv, AcpError> {
+        self.try_launch_with(cwd, |config, _| config.host_environment = host_environment)
+    }
+
+    fn ordinary(
+        &self,
+        planned: &Path,
+        configure: impl FnOnce(&mut SpawnConfig, &mut SandboxInfo),
+    ) -> SandboxArgv {
+        self.try_launch_with(self.root.path(), |config, info| {
+            config.fork_from = None;
+            config.fork_staging = None;
+            config.sandbox_store = Some(planned.to_path_buf());
+            configure(config, info);
+        })
+        .unwrap()
+    }
+
+    fn try_launch_with(
+        &self,
+        cwd: &Path,
+        configure: impl FnOnce(&mut SpawnConfig, &mut SandboxInfo),
+    ) -> Result<SandboxArgv, AcpError> {
         use crate::session::test_support::EnvGuard;
         let _path = crate::session::test_support::path_prepended(self.root.path());
         let _env = EnvGuard::set(&[
@@ -872,7 +1043,7 @@ impl StoreRuntimeFixture {
             "CONTAINER_CONNECTION",
             "CLAUDE_CONFIG_DIR",
         ]);
-        let info = SandboxInfo {
+        let mut info = SandboxInfo {
             enabled: true,
             provider: None,
             image: "fixture".into(),
@@ -886,12 +1057,12 @@ impl StoreRuntimeFixture {
             workspace_root_identity: None,
         };
         let mut config = super::test_helpers::env_test_spawn_config(cwd.to_owned());
-        config.host_environment = host_environment;
-        config.sandbox_info = Some(info.clone());
         config.store_agent = "claude".into();
         config.fork_from = Some("receipt-parent".into());
         config.fork_staging = Some(self.staging.clone());
         config.sandbox_store = Some(self.actual.clone());
+        configure(&mut config, &mut info);
+        config.sandbox_info = Some(info.clone());
         build_sandbox_docker_argv_with_runtime(
             &config,
             &info,
@@ -906,6 +1077,22 @@ impl StoreRuntimeFixture {
                 crate::session::ContainerRuntimeName::AppleContainer => unreachable!(),
             },
         )
+    }
+
+    fn set_visible_store(&self, store: &Path) {
+        std::fs::write(
+            self.root.path().join("volume.json"),
+            serde_json::json!([{
+                "Driver": "local", "Options": {"type": "none", "o": "bind", "device": store}
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            self.root.path().join("visible-directory"),
+            store.join("projects").to_str().unwrap(),
+        )
+        .unwrap();
     }
 
     pub(super) fn set_mounts(&self, extra: Vec<serde_json::Value>, env: Vec<&str>) {
@@ -948,38 +1135,130 @@ mod tests {
         config
     }
 
-    /// A sandbox records its own store, unless the container is made to use another one.
     #[test]
-    fn a_sandbox_store_is_recorded_only_while_the_agent_writes_to_it() {
-        let tmp = tempfile::tempdir().unwrap();
-        for (entry, recorded) in [
-            ("OTHER=/x", true),
-            ("CLAUDE_CONFIG_DIR=/x", false),
-            ("CLAUDE_CONFIG_DIR", false),
-            ("HOME=/x", false),
+    #[serial_test::serial]
+    fn ordinary_sandbox_attests_exact_guest_overrides_without_rerouting_client() {
+        let fixture = StoreRuntimeFixture::new();
+        let actual = fixture.root.path().join("ordinary");
+        std::fs::create_dir_all(actual.join("projects")).unwrap();
+        fixture.set_visible_store(&actual);
+        fixture.set_mounts(
+            vec![],
+            vec!["HOME=/image", "CLAUDE_CONFIG_DIR=/image/config"],
+        );
+        let argv = fixture.ordinary(&actual, |config, info| {
+            info.extra_env = Some(vec!["CLAUDE_CONFIG_DIR=/root/.claude".into()]);
+            info.before_start_env = vec![("HOME".into(), "/root".into())];
+            config.host_environment = vec![("HOME".into(), "/fixture/client".into())];
+        });
+        let binding = argv.store_binding.as_ref().unwrap();
+        assert_eq!(
+            binding
+                .runtime
+                .command(&[])
+                .get_envs()
+                .find(|(key, _)| *key == "HOME")
+                .and_then(|(_, value)| value),
+            Some(std::ffi::OsStr::new("/fixture/client"))
+        );
+        assert_pairs_delivered_by_env_file(
+            &argv,
+            &[("HOME", "/root"), ("CLAUDE_CONFIG_DIR", "/root/.claude")],
+        );
+        assert!(!argv
+            .docker_args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "/root" | "/root/.claude")));
+        assert_eq!(argv.attested_roots, binding.attest_source());
+        assert_eq!(
+            argv.conversation_store,
+            Some(actual.canonicalize().unwrap())
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn ordinary_sandbox_leaves_mismatched_or_unknown_guest_routes_unattested() {
+        let fixture = StoreRuntimeFixture::new();
+        let actual = fixture.root.path().join("ordinary");
+        std::fs::create_dir_all(actual.join("projects")).unwrap();
+        fixture.set_visible_store(&actual);
+        for (env, overrides) in [
+            (vec!["HOME=/root"], vec!["HOME=/root/"]),
+            (vec!["HOME=/root"], vec!["CLAUDE_CONFIG_DIR=/root//.claude"]),
+            (vec!["HOME=/root"], vec!["CLAUDE_CONFIG_DIR="]),
+            (vec!["HOME=/root", "HOME=/other"], vec![]),
+            (vec!["HOME=/root", "CLAUDE_CONFIG_DIR"], vec![]),
+            (vec![], vec![]),
         ] {
-            let _env = crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", "/h")]);
-            let mut info = sandbox("aoe-sandbox-store", None);
-            info.extra_env = Some(vec![entry.into()]);
-            let mut config = sandbox_config(tmp.path(), &info);
-            config.sandbox_store = Some("/sandbox/store".into());
-            let argv = build_sandbox_docker_argv(&config, &info, "/workspace").unwrap();
-            assert_eq!(argv.conversation_store.is_some(), recorded, "{entry}");
+            fixture.set_mounts(vec![], env);
+            let argv = fixture.ordinary(&actual, |_, info| {
+                info.extra_env = Some(overrides.into_iter().map(str::to_owned).collect());
+            });
+            assert!(argv.store_binding.is_none());
+            assert!(argv.conversation_store.is_none());
+            assert!(argv.attested_roots.is_none());
         }
-        let claude = crate::session::capture::store::declared_store("claude").unwrap();
-        for (volume, hidden) in [
-            ("/h:/root", false),
-            ("/h:/root/.claude/skills", false),
-            ("/h:/root/.claude", true),
-            ("/h:/root/.claude/projects", true),
-            ("/h:/root/.claude/projects/-workspace:ro", true),
-        ] {
-            assert_eq!(
-                volume_hides_store(&[volume.into()], claude),
-                hidden,
-                "{volume}"
-            );
+        // Trusted carrier values affect a key named by -e, but not otherwise.
+        fixture.set_mounts(vec![], vec!["HOME=/root"]);
+        for (value, proven) in [("/root", true), ("/fixture/client", false)] {
+            let argv = fixture.ordinary(&actual, |config, _| {
+                config.host_environment = vec![("HOME".into(), "/fixture/client".into())];
+                config.provider_routing = vec![("HOME".into(), value.into())];
+                config.mcp_credentials = vec![("HOME".into(), "/fixture/named".into())].into();
+            });
+            assert_eq!(argv.attested_roots.is_some(), proven);
+            assert_named_without_value(&argv, "HOME", "/fixture/named");
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn ordinary_sandbox_attests_reused_mount_not_the_planned_store() {
+        let fixture = StoreRuntimeFixture::new();
+        let actual = fixture.root.path().join("mounted-a");
+        let planned = fixture.root.path().join("planned-b");
+        std::fs::create_dir_all(actual.join("projects")).unwrap();
+        std::fs::create_dir_all(planned.join("projects")).unwrap();
+        fixture.set_visible_store(&actual);
+        let argv = fixture.ordinary(&planned, |_, _| {});
+        let binding = argv.store_binding.unwrap();
+        let roots = argv.attested_roots.unwrap();
+        let actual = actual.canonicalize().unwrap();
+        assert_eq!(argv.conversation_store.as_deref(), Some(actual.as_path()));
+        assert_eq!(roots.0.path(), actual);
+        assert_eq!(roots.1.path(), actual.join("projects"));
+        assert_eq!(binding.attest_source(), Some(roots));
+        assert!(std::fs::read_dir(planned.join("projects"))
+            .unwrap()
+            .next()
+            .is_none());
+        fixture.set_visible_store(&planned);
+        assert!(binding.attest_source().is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn ordinary_sandbox_initializes_missing_root_only_in_current_managed_store() {
+        let fixture = StoreRuntimeFixture::new();
+        let actual = fixture.root.path().join("ordinary");
+        let planned = fixture.root.path().join("different");
+        std::fs::create_dir(&actual).unwrap();
+        std::fs::create_dir(&planned).unwrap();
+        fixture.set_visible_store(&actual);
+        let deferred = fixture.ordinary(&planned, |_, _| {});
+        let binding = deferred.store_binding.unwrap();
+        assert!(deferred.conversation_store.is_none());
+        assert!(binding.attest_source().is_none());
+        assert!(!actual.join("projects").exists());
+        assert!(!planned.join("projects").exists());
+        let initialized = fixture.ordinary(&actual, |_, _| {});
+        let roots = initialized.attested_roots.unwrap();
+        assert_eq!(
+            roots.1.path(),
+            actual.join("projects").canonicalize().unwrap()
+        );
+        assert_eq!(binding.attest_source(), Some(roots));
     }
 
     #[test]
@@ -987,7 +1266,18 @@ mod tests {
     fn sandbox_fork_exec_and_registered_store_use_the_inspected_container() {
         use crate::session::test_support::EnvGuard;
         let fixture = StoreRuntimeFixture::new();
-        let argv = fixture.launch();
+        let launch = |home: &str, store: &str| {
+            fixture.try_launch_with(fixture.root.path(), |_, info| {
+                info.extra_env = Some(vec![
+                    format!("HOME={home}"),
+                    format!("CLAUDE_CONFIG_DIR={store}"),
+                ]);
+            })
+        };
+        let argv = launch("/root", "/root/.claude").unwrap();
+        for (home, store) in [("/other", "/root/.claude"), ("/root", "/other")] {
+            assert!(matches!(launch(home, store), Err(AcpError::ForkRefused(_))));
+        }
         assert_eq!(
             argv.conversation_store,
             Some(std::fs::canonicalize(&fixture.actual).unwrap())
@@ -1025,12 +1315,12 @@ mod tests {
             assert_eq!(argv.docker_args[argv.exec_prefix_len - 1], "selected-id");
             assert_eq!(Path::new(&argv.docker_binary), binding.runtime.program);
             assert_eq!(
-                argv.conversation_store.as_ref(),
-                Some(&binding.expected_store)
+                argv.conversation_store.as_deref(),
+                Some(binding.store.path())
             );
             assert_eq!(
                 binding.verify(&fixture.staging).unwrap(),
-                binding.expected_store
+                binding.store.path()
             );
             let calls = std::fs::read_to_string(fixture.root.path().join("store-calls")).unwrap();
             assert!(calls.contains("inspect selected-id"));
@@ -1065,9 +1355,11 @@ mod tests {
                 let mut fixture = StoreRuntimeFixture::new();
                 fixture.use_endpoint(kind, endpoint);
                 // The runtime would return the nonce correctly if admission let it run.
+                let store = AnchoredDir::open(&fixture.actual.canonicalize().unwrap()).unwrap();
+                let root = store.child(Path::new("projects")).unwrap();
                 fixture
                     .binding
-                    .prove_visible_transcripts(&fixture.actual, &fixture.staging)
+                    .prove_visible_transcripts(&store, &root, Some(&fixture.staging))
                     .unwrap();
                 let calls = fixture.root.path().join("store-calls");
                 std::fs::remove_file(&calls).unwrap();
@@ -1258,7 +1550,7 @@ mod tests {
             std::fs::canonicalize(&desired).unwrap()
         );
         let mut stale = fixture.binding.clone();
-        stale.expected_store = std::fs::canonicalize(desired).unwrap();
+        stale.store = DirId::from_anchor(&AnchoredDir::open(&desired).unwrap()).unwrap();
         assert!(stale.verify(&fixture.staging).is_err());
         for (target, kind) in [
             ("/root/.claude/projects", "tmpfs"),
@@ -1541,6 +1833,10 @@ mod tests {
 
     /// The value is read back through the descriptor a real launch inherits.
     fn assert_delivered_by_env_file(argv: &SandboxArgv, key: &str, value: &str) {
+        assert_pairs_delivered_by_env_file(argv, &[(key, value)]);
+    }
+
+    fn assert_pairs_delivered_by_env_file(argv: &SandboxArgv, pairs: &[(&str, &str)]) {
         let env_file = argv
             .docker_args
             .iter()
@@ -1548,9 +1844,6 @@ mod tests {
             .expect("env-file named in argv");
         assert_eq!(argv.docker_args[env_file + 1], "/dev/fd/9");
         assert!(env_file + 1 < argv.exec_prefix_len);
-        assert!(!argv.docker_args.iter().any(|a| a.contains(key)), "{key}");
-        assert!(!argv.inherit_env.iter().any(|(k, _)| k == key), "{key}");
-
         let mut reader = std::process::Command::new("cat");
         reader.arg("/dev/fd/9");
         argv.target_env
@@ -1559,10 +1852,12 @@ mod tests {
             .attach(&mut reader)
             .unwrap();
         let output = String::from_utf8(reader.output().unwrap().stdout).unwrap();
-        assert!(
-            output.lines().any(|l| l == format!("{key}={value}")),
-            "{output}"
-        );
+        for &(key, value) in pairs {
+            assert!(!argv.docker_args.iter().any(|a| a.contains(key)), "{key}");
+            assert!(!argv.inherit_env.iter().any(|(k, _)| k == key), "{key}");
+            let expected = format!("{key}={value}");
+            assert!(output.lines().any(|line| line == expected), "{key}");
+        }
     }
 
     fn assert_absent(argv: &SandboxArgv, key: &str) {

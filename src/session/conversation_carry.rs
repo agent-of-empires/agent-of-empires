@@ -1461,6 +1461,7 @@ pub(crate) fn fork_store(instance: &Instance) -> Option<(&'static AgentDef<'stat
 
 const FORK_SOURCE_UNCHECKED: &str = "This fork wasn't created, because AoE couldn't check the source session's sandbox. The Daemon's log says why.";
 const FORK_SOURCE_RESETTING: &str = "This fork wasn't created, because the source session's conversation is waiting to be reset. Start the source session once, then fork it again.";
+const FORK_SOURCE_UNVERIFIED: &str = "This fork wasn't created, because AoE couldn't verify where the source session's conversation is stored. Start the source session in its sandbox and fork again.";
 
 fn ensure_fork_source_moved(source: &Instance) -> Result<(), &'static str> {
     const NOT_MOVED: &str = "This fork wasn't created, because the source session's sandbox hasn't moved to its own folder yet. Stop the other sandboxed sessions of this agent, stop the Daemon (`aoe serve --stop`, or systemd or launchd if they run it), run `aoe migrate`, start the Daemon again, then fork again.";
@@ -1508,9 +1509,9 @@ pub fn terminal_fork_source_refusal(
     Ok(())
 }
 
-/// The store a structured fork of the sandboxed `source` copies from, or why it can't be forked,
-/// in the user's words.
-pub fn fork_source_store(source: &Instance) -> Result<PathBuf, &'static str> {
+/// The sandboxed parent's verified store and conversation, or a create refusal.
+pub fn fork_source_origin(source: &Instance) -> Result<super::AcpOrigin, &'static str> {
+    use crate::acp::establishment::{AcpEstablishment, EstablishmentTarget};
     let profile = source.effective_profile();
     let agent_name = source.agent_name.as_deref();
     let path = source.repo_config_path();
@@ -1523,12 +1524,52 @@ pub fn fork_source_store(source: &Instance) -> Result<PathBuf, &'static str> {
         return Err(reason);
     }
     ensure_fork_source_moved(source)?;
-    let (agent, store) = fork_store(source).ok_or(FORK_SOURCE_UNCHECKED)?;
+    let agent = crate::session::fork::structured_fork_native_agent(
+        &crate::acp::AgentRegistry::with_defaults(),
+        &source.tool,
+        agent_name,
+        &resolve_config_or_warn(&profile).session,
+    )
+    .ok_or(FORK_SOURCE_UNCHECKED)?;
     if crate::migrations::v033_isolate_sandbox_content::structured_reset_pending(source, agent.name)
     {
         return Err(FORK_SOURCE_RESETTING);
     }
-    Ok(store)
+    let sid = source
+        .acp_session_id
+        .as_deref()
+        .ok_or(FORK_SOURCE_UNVERIFIED)?;
+    let Some(AcpEstablishment::Applied { attempt_id }) = &source.acp_establishment else {
+        return Err(FORK_SOURCE_UNVERIFIED);
+    };
+    let has_selection = matches!(
+        source.selected_acp_target(),
+        Ok(EstablishmentTarget::Load { session_id, import: false }) if session_id == sid
+    );
+    if !source.is_structured()
+        || !source.is_sandboxed()
+        || !has_selection
+        || source.has_fresh_lifecycle_reservation(crate::time::Timestamp::now())
+    {
+        return Err(FORK_SOURCE_UNVERIFIED);
+    }
+    let origin = source.acp_origin_of(sid).ok_or(FORK_SOURCE_UNVERIFIED)?;
+    let proof = origin
+        .sandbox_store
+        .as_ref()
+        .ok_or(FORK_SOURCE_UNVERIFIED)?;
+    let store = origin.store.as_deref().ok_or(FORK_SOURCE_UNVERIFIED)?;
+    let (store_root, transcript_root) = origin
+        .attested_sandbox_roots(agent.name, store)
+        .ok_or(FORK_SOURCE_UNVERIFIED)?;
+    if proof.source_id != source.id
+        || proof.attempt_id != *attempt_id
+        || !store_root.is_at(store)
+        || !transcript_root.is_at(transcript_root.path())
+    {
+        return Err(FORK_SOURCE_UNVERIFIED);
+    }
+    Ok(origin.clone())
 }
 
 /// Put the newest file the agent keeps for `session_id` in `source_store` at the same path in

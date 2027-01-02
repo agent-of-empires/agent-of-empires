@@ -460,6 +460,16 @@
             }
           }
         ],
+        "sandbox_store": {
+          "attempt_id": "string",
+          "native_agent": "string",
+          "source_id": "string",
+          "store_root": {
+            "dev": "number",
+            "ino": "number",
+            "path": "string"
+          }
+        },
         "session_id": "string",
         "store": "string",
         "transcript_root": {

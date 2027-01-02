@@ -54,9 +54,23 @@ pub struct AcpOrigin {
     /// folder shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_root: Option<DirId>,
+    /// Present only when this origin's primary pair was verified on the worker's actual sandbox route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_store: Option<Box<AttestedSandboxStore>>,
     /// On a pending fork, the other folders that rows agreeing with `store` recorded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub other_stores: Vec<RecordedStore>,
+}
+
+pub(crate) type SandboxStoreRoots = (DirId, DirId);
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttestedSandboxStore {
+    pub source_id: String,
+    pub attempt_id: crate::acp::establishment::AttemptId,
+    pub native_agent: String,
+    pub store_root: DirId,
 }
 
 /// A store and its `transcript_root`.
@@ -73,12 +87,31 @@ impl AcpOrigin {
     pub fn keeping(mut self, previous: Option<&Self>, saw: impl FnOnce() -> bool) -> Self {
         if let Some(previous) = previous.filter(|p| p.session_id == self.session_id) {
             self.adapter = self.adapter.or_else(|| previous.adapter.clone());
-            self.store = self.store.or_else(|| previous.store.clone());
-            if self.transcript_root != previous.transcript_root && !saw() {
-                self.transcript_root.clone_from(&previous.transcript_root);
+            if self.sandbox_store.is_none() {
+                self.store = self.store.or_else(|| previous.store.clone());
+                if self.transcript_root != previous.transcript_root && !saw() {
+                    self.transcript_root.clone_from(&previous.transcript_root);
+                }
             }
         }
         self
+    }
+
+    pub(crate) fn attested_sandbox_roots(
+        &self,
+        agent: &str,
+        store: &Path,
+    ) -> Option<(&DirId, &DirId)> {
+        let proof = self.sandbox_store.as_ref()?;
+        let root = self.transcript_root.as_ref()?;
+        let layout = transcript_layout(agent)?;
+        (proof.native_agent == agent
+            && self.store.as_deref() == Some(store)
+            && proof.store_root.path() == store
+            && root.path() == store.join(layout.directory)
+            && proof.store_root.observed()
+            && root.observed())
+        .then_some((&proof.store_root, root))
     }
 
     /// Every saved store, including folders retained by an earlier fork's merge.
@@ -977,6 +1010,7 @@ mod tests {
                 adapter: adapter.map(Into::into),
                 store: recorded.map(dir),
                 transcript_root: None,
+                sandbox_store: None,
                 other_stores: Vec::new(),
             };
             let message = origin.refusal(worker.0, worker.1.map(dir).as_deref(), None, false);
@@ -990,6 +1024,7 @@ mod tests {
             adapter: None,
             store: Some(dir(folder)),
             transcript_root: None,
+            sandbox_store: None,
             other_stores: Vec::new(),
         };
         // A fork of two agreeing rows keeps both, so one folder's link may change later.
@@ -1531,6 +1566,7 @@ mod tests {
             adapter: Some("adapter".into()),
             store: Some("/store".into()),
             transcript_root: None,
+            sandbox_store: None,
             other_stores: Vec::new(),
         };
         let bare = AcpOrigin {

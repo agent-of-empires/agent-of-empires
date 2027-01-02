@@ -5483,6 +5483,7 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
         adapter: Some("adapter".into()),
         store: Some("/store".into()),
         transcript_root: None,
+        sandbox_store: None,
         other_stores: Vec::new(),
     });
     parent.acp_origin.clone_from(&origin);
@@ -5588,7 +5589,6 @@ fn fork_source(id: &str, acp: &str, sandboxed: bool) -> Instance {
             crate::session::config::container_config::sandbox_store_dir("claude", &home, None, id);
         let folder = folder.unwrap().unwrap().join("projects/p");
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join(format!("{acp}.jsonl")), "{}\n").unwrap();
     }
     row
 }
@@ -5626,24 +5626,36 @@ fn created_fork_is(row: &Instance, want: ForkOutcome, parent: &str) -> bool {
     if matches!(want, ForkOutcome::Host) {
         return !row.is_sandboxed() && row.fork_source_store.is_none();
     }
-    let home = dirs::home_dir().unwrap();
-    let store = crate::session::config::container_config::sandbox_store_dir(
-        "claude", &home, None, "b-boxed",
-    );
+    let store = attested_fork_fixture_store();
     row.sandbox_info.as_ref().is_some_and(|sandbox| {
         sandbox.enabled
             && sandbox.image == "source:1"
             && sandbox.extra_env == Some(vec!["FOO=bar".into()])
             && sandbox.before_start_hook_env == ["HOOK=1"]
-    }) && row.fork_source_store == store.unwrap()
+    }) && row.fork_source_store.as_ref() == Some(&store)
+        && row
+            .acp_origin
+            .as_ref()
+            .and_then(|origin| origin.store.as_ref())
+            == Some(&store)
         && row.mcp_toggles.get("kept") == Some(&false)
         && row.mcp_toggles.len() == 1
+}
+
+fn attested_fork_fixture_store() -> std::path::PathBuf {
+    dirs::home_dir()
+        .unwrap()
+        .canonicalize()
+        .unwrap()
+        .join("attested-store")
 }
 
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial]
 async fn a_structured_fork_follows_the_sources_sandbox() {
+    use crate::acp::establishment::AcpEstablishment;
+    use crate::session::capture::store::DirId;
     use ForkOutcome::{Boxed, Host, Refused};
     const OPAQUE: &str = "conversation:42/a ";
     const BLANK: &str = " \t ";
@@ -5657,8 +5669,9 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
     );
     crate::session::config::update_config(|c| c.sandbox.enabled_by_default = true).unwrap();
     let project = tempfile::tempdir().unwrap();
-    let [boxed, host, shared, unmoved, resetting, switched] =
-        ["1", "2", "3", "4", "5", "7"].map(|n| format!("{n}1111111-1111-4111-8111-111111111111"));
+    let [boxed, host, shared, unmoved, resetting, switched, legacy_sid] =
+        ["1", "2", "3", "4", "5", "7", "8"]
+            .map(|n| format!("{n}1111111-1111-4111-8111-111111111111"));
     // The lowest id recording `boxed` has a store that never moved.
     let mut stale = fork_source("a-stale", &boxed, true);
     stale.sandbox_store_generation = 0;
@@ -5666,6 +5679,52 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
     stale.mcp_toggles.insert("stale".into(), false);
     let mut source = fork_source("b-boxed", &boxed, true);
     source.mcp_toggles.insert("kept".into(), false);
+    let store = attested_fork_fixture_store();
+    let root = store.join("projects");
+    std::fs::create_dir_all(root.join("p")).unwrap();
+    std::fs::write(root.join("p").join(format!("{boxed}.jsonl")), "{}\n").unwrap();
+    let attempt_id = "00000000-0000-4000-8000-000000000001".parse().unwrap();
+    let mut legacy = fork_source("legacy", &legacy_sid, true);
+    legacy.acp_establishment = Some(AcpEstablishment::Applied { attempt_id });
+    let legacy_store = crate::session::config::container_config::sandbox_store_dir(
+        "claude",
+        &dirs::home_dir().unwrap(),
+        None,
+        &legacy.id,
+    )
+    .unwrap()
+    .unwrap()
+    .canonicalize()
+    .unwrap();
+    std::fs::write(
+        legacy_store
+            .join("projects/p")
+            .join(format!("{legacy_sid}.jsonl")),
+        "{}\n",
+    )
+    .unwrap();
+    legacy.acp_origin = Some(crate::session::AcpOrigin {
+        session_id: legacy_sid.clone(),
+        adapter: Some("claude".into()),
+        transcript_root: DirId::leading_to(&legacy_store.join("projects")),
+        store: Some(legacy_store),
+        sandbox_store: None,
+        other_stores: Vec::new(),
+    });
+    source.acp_establishment = Some(AcpEstablishment::Applied { attempt_id });
+    source.acp_origin = Some(crate::session::AcpOrigin {
+        session_id: boxed.clone(),
+        adapter: Some("claude".into()),
+        transcript_root: DirId::leading_to(&root),
+        sandbox_store: Some(Box::new(crate::session::fork::AttestedSandboxStore {
+            source_id: source.id.clone(),
+            attempt_id,
+            native_agent: "claude".into(),
+            store_root: DirId::leading_to(&store).unwrap(),
+        })),
+        store: Some(store),
+        other_stores: Vec::new(),
+    });
     let mut not_moved = fork_source("unmoved", &unmoved, true);
     not_moved.sandbox_store_generation = 0;
     let mut was_codex = fork_source("switched", &switched, true);
@@ -5675,6 +5734,7 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
         stale,
         was_codex,
         source,
+        legacy,
         fork_source("host", &host, false),
         fork_source("opaque", OPAQUE, false),
         fork_source("blank", BLANK, false),
@@ -5753,6 +5813,20 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
         ),
         (from(&unmoved), none(), false, false, Refused("aoe migrate")),
         (row("unmoved"), none(), false, false, Refused("aoe migrate")),
+        (
+            row("legacy"),
+            none(),
+            false,
+            false,
+            Refused("couldn't verify where"),
+        ),
+        (
+            from(&legacy_sid),
+            with("fork_source_id", "legacy".into()),
+            false,
+            false,
+            Refused("couldn't verify where"),
+        ),
         (
             from(&resetting),
             none(),
@@ -5885,7 +5959,15 @@ fn terminal_fork_source(
     let mut binding = qualified_parent_binding();
     binding.session_id = sid.into();
     let execution = binding.execution.as_mut().unwrap();
-    execution.stores = vec![store.unwrap().unwrap()];
+    let store = store.unwrap().unwrap();
+    if sandboxed {
+        std::fs::write(
+            store.join("projects/p").join(format!("{sid}.jsonl")),
+            "{}\n",
+        )
+        .unwrap();
+    }
+    execution.stores = vec![store];
     execution.cwd = project.into();
     row.agent_session_id = Some(sid.into());
     row.agent_session_binding = Some(binding);
@@ -6656,6 +6738,7 @@ fn a_fork_takes_the_origin_that_duplicate_rows_agree_on() {
             adapter: None,
             store: Some(store.into()),
             transcript_root: None,
+            sandbox_store: None,
             other_stores: Vec::new(),
         });
         row
@@ -6686,6 +6769,7 @@ fn a_fork_takes_the_origin_that_duplicate_rows_agree_on() {
             adapter: None,
             store: Some(path.to_path_buf()),
             transcript_root: Some(crate::session::capture::store::DirId::leading_to(path).unwrap()),
+            sandbox_store: None,
             other_stores: Vec::new(),
         });
         row
@@ -17047,6 +17131,7 @@ async fn a_failed_failover_swap_leaves_the_row_on_its_account() {
                 adapter: None,
                 store: Some("/a".into()),
                 transcript_root: None,
+                sandbox_store: None,
                 other_stores: Vec::new(),
             });
             let recorded = origin.clone();

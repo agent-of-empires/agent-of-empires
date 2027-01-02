@@ -248,10 +248,35 @@ struct SandboxedForkSource {
 }
 
 struct StructuredForkSource {
-    id: String,
-    store: std::path::PathBuf,
-    mcp_toggles: crate::session::mcp::mcp_toggle::McpToggles,
-    workspace: Option<crate::session::WorkspaceInfo>,
+    parent: Box<Instance>,
+    origin: crate::session::AcpOrigin,
+}
+
+impl StructuredForkSource {
+    fn still_selects(&self, row: &Instance) -> bool {
+        let parent = &self.parent;
+        row.id == parent.id
+            && row.effective_profile() == parent.effective_profile()
+            && row.lifecycle_generation == parent.lifecycle_generation
+            && row.sandbox_store_generation == parent.sandbox_store_generation
+            && row.is_sandboxed()
+            && row.is_structured()
+            && row.tool == parent.tool
+            && row.agent_name == parent.agent_name
+            && row.acp_establishment == parent.acp_establishment
+            && row.acp_session_id == parent.acp_session_id
+            && row.selected_acp_target().ok() == parent.selected_acp_target().ok()
+            && row.acp_origin.as_ref() == Some(&self.origin)
+            && !row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now())
+    }
+}
+
+fn structured_fork_source_changed() -> axum::response::Response {
+    api_error(
+        StatusCode::CONFLICT,
+        "fork_source_unavailable",
+        "The session you forked no longer holds that conversation. Fork it again.",
+    )
 }
 
 fn non_blank(id: &Option<String>) -> Option<String> {
@@ -417,29 +442,25 @@ async fn sandboxed_fork_source(
     let tool = body.tool.clone();
     let picked = tokio::task::spawn_blocking(move || {
         let mut refusal = None;
-        let source =
-            rows.iter().find_map(
-                |row| match crate::session::conversation_carry::fork_source_store(row) {
-                    // The fork's sandbox has the store of its own tool.
-                    Ok(_) if row.tool != tool => {
-                        refusal = Some(FORK_AGENT_MISMATCH);
-                        None
-                    }
-                    Ok(store) => Some(SandboxedForkSource {
-                        sandbox: row.into(),
-                        structured: Some(StructuredForkSource {
-                            id: row.id.clone(),
-                            store,
-                            mcp_toggles: row.mcp_toggles.clone(),
-                            workspace: row.workspace_info.clone(),
-                        }),
+        let source = rows.into_iter().find_map(|row| {
+            match crate::session::conversation_carry::fork_source_origin(&row) {
+                Ok(_) if row.tool != tool => {
+                    refusal = Some(FORK_AGENT_MISMATCH);
+                    None
+                }
+                Ok(origin) => Some(SandboxedForkSource {
+                    sandbox: (&row).into(),
+                    structured: Some(StructuredForkSource {
+                        parent: Box::new(row),
+                        origin,
                     }),
-                    Err(reason) => {
-                        refusal.get_or_insert(reason);
-                        None
-                    }
-                },
-            );
+                }),
+                Err(reason) => {
+                    refusal.get_or_insert(reason);
+                    None
+                }
+            }
+        });
         match (source, refusal) {
             (None, Some(reason)) => Err(reason),
             (source, _) => Ok(source),
@@ -2415,9 +2436,10 @@ pub(crate) async fn create_session_with(
                 validation_profile,
                 &body.tool,
                 body.agent_name.as_deref(),
-                body.fork_source_id
-                    .as_deref()
-                    .map(str::trim)
+                sandboxed_source
+                    .as_ref()
+                    .map(|source| source.parent.id.as_str())
+                    .or_else(|| body.fork_source_id.as_deref().map(str::trim))
                     .filter(|id| !id.is_empty()),
             ) {
                 Ok(agent_name) => body.agent_name = agent_name,
@@ -2636,18 +2658,19 @@ pub(crate) async fn create_session_with(
             if let Some(source_id) = picked.filter(|id| structured && !id.is_empty()) {
                 parents.retain(|row| row.id == source_id);
                 if parents.is_empty() {
-                    return api_error(
-                        StatusCode::CONFLICT,
-                        "fork_source_unavailable",
-                        "The session you forked no longer holds that conversation. Fork it again.",
-                    );
+                    return structured_fork_source_changed();
                 }
             }
             // Only the rows whose conversation the fork reads can describe it.
             match &sandboxed_source {
                 // A terminal fork's source is elected below, sandboxed or not.
                 _ if !structured => {}
-                Some(source) => parents.retain(|row| row.id == source.id),
+                Some(source) => {
+                    parents.retain(|row| source.still_selects(row));
+                    if parents.len() != 1 {
+                        return structured_fork_source_changed();
+                    }
+                }
                 None if parents.iter().any(|row| !row.is_sandboxed()) => {
                     parents.retain(|row| !row.is_sandboxed())
                 }
@@ -2750,10 +2773,50 @@ pub(crate) async fn create_session_with(
         }
     }
 
-    if let Some(crate::session::ForkSeed::Structured { source_store, .. }) = &mut fork_seed {
+    if let Some(crate::session::ForkSeed::Structured {
+        parent_acp_session_id,
+        origin,
+        source_id,
+        source_store,
+    }) = &mut fork_seed
+    {
         if let Some(source) = sandboxed_source {
-            *source_store = Some(source.store);
-            (fork_toggles, fork_workspace) = (source.mcp_toggles, source.workspace);
+            let id = source.parent.id.clone();
+            let _namespace = state.profile_namespace.read().await;
+            let lock = state.instance_lock(&id).await;
+            let _guard = lock.lock().await;
+            if parent_acp_session_id.as_str() != source.origin.session_id.as_str()
+                || origin.as_ref() != Some(&source.origin)
+                || !state
+                    .instances
+                    .read()
+                    .await
+                    .iter()
+                    .any(|row| source.still_selects(row))
+            {
+                return structured_fork_source_changed();
+            }
+            let verified = tokio::task::spawn_blocking(move || {
+                let profile = source.parent.effective_profile();
+                let storage = crate::session::Storage::open_unwatched(&profile).ok()?;
+                let rows = storage.load().ok()?;
+                let row = rows.iter().find(|row| source.still_selects(row))?;
+                if crate::session::conversation_carry::fork_source_origin(row).ok()?
+                    != source.origin
+                {
+                    return None;
+                }
+                Some(source)
+            })
+            .await;
+            let Ok(Some(source)) = verified else {
+                return structured_fork_source_changed();
+            };
+            *source_id = Some(id);
+            *source_store = source.origin.store.clone();
+            *origin = Some(source.origin);
+            (fork_toggles, fork_workspace) =
+                (source.parent.mcp_toggles, source.parent.workspace_info);
         } else if sandbox {
             return api_error(
                 StatusCode::BAD_REQUEST,
