@@ -2215,6 +2215,7 @@ fn recovery_retry_is_blank_and_cannot_retarget_or_fall_back_to_ordinary_actions(
     env.view
         .dispatch_context_menu_action(ContextMenuAction::StopExisting);
     assert!(env.view.confirm_dialog.is_some());
+    render_geometry(&mut env.view);
     row.recovery.as_mut().unwrap().actions.stop = false;
     publish_canonical_snapshot(&mut env, vec![row.clone()], vec![], 3);
     assert!(env.view.handle_key(key(KeyCode::Char('y')), None).is_none());
