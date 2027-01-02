@@ -1849,7 +1849,10 @@ impl<S: BroadcastSink> Supervisor<S> {
                             error = %format_args!("{error:#}"),
                             "could not copy the forked conversation"
                         );
-                        SupervisorError::Acp(AcpError::Spawn(error.to_string()))
+                        match error.downcast::<crate::session::SandboxStoreLinked>() {
+                            Ok(linked) => SupervisorError::SandboxStoreLinked(linked),
+                            Err(error) => SupervisorError::Acp(AcpError::Spawn(error.to_string())),
+                        }
                     })?;
                 }
                 let reset_profile = context.profile.clone();
@@ -5808,10 +5811,9 @@ time.sleep(60)
         let supervisor = Supervisor::new(VecSink::new());
         let result = supervisor.spawn_config(&request, 1).await;
 
-        let error = result
-            .err()
-            .map(|error| error.to_string())
-            .unwrap_or_default();
+        let Err(SupervisorError::Acp(AcpError::Spawn(error))) = result else {
+            panic!("a missing source store must remain an ordinary spawn failure");
+        };
         assert!(
             error.contains("conversation folder no longer exists"),
             "the start must fail and say why, got {error:?}"
@@ -5821,6 +5823,56 @@ time.sleep(60)
             .load()
             .unwrap();
         assert_eq!(rows[0].fork_pending.as_deref(), Some(FORK_SID));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_fork_with_only_a_linked_source_reports_a_typed_startup_cause() {
+        let (_home, temp) = isolate_home();
+        let root = temp.path().canonicalize().unwrap();
+        let project = root.join("workspace");
+        let target = project.join("parent-store");
+        let relative = format!("projects/workspace/{FORK_SID}.jsonl");
+        let transcript = target.join(&relative);
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(&transcript, "parent\n").unwrap();
+        let source = root.join("source");
+        std::os::unix::fs::symlink(&target, &source).unwrap();
+        let (request, child) = store_pending_fork("fork-child", &source);
+        let storage = crate::session::Storage::new_unwatched("").unwrap();
+        storage
+            .update(|rows, _| {
+                // The workspace is mounted writable. Only the source link points into it:
+                // the child's certified store from store_pending_fork is outside it.
+                rows[0].project_path = project.to_str().unwrap().into();
+                Ok(())
+            })
+            .unwrap();
+
+        let supervisor = Supervisor::new(VecSink::new());
+        let error = supervisor
+            .spawn_config(&request, 1)
+            .await
+            .err()
+            .expect("a fork must not copy from the linked source");
+        let SupervisorError::SandboxStoreLinked(linked) = &error else {
+            panic!("expected a linked-store refusal, got {error:?}");
+        };
+        assert_eq!(linked.0.link, source);
+        assert_eq!(linked.0.target, target);
+        assert_eq!(linked.0.folder, project);
+        assert_eq!(
+            error.startup_cause(),
+            Some(crate::acp::state::StartupCause::SandboxStoreLinked {
+                problem: linked.0.problem(),
+                fix: linked.0.fix(),
+            })
+        );
+        assert!(!child.join(&relative).exists());
+        let rows = storage.load().unwrap();
+        assert_eq!(rows[0].fork_pending.as_deref(), Some(FORK_SID));
+        assert_eq!(rows[0].fork_source_store.as_deref(), Some(source.as_path()));
     }
 
     fn mcp_names(servers: &[agent_client_protocol::v1::schema::McpServer]) -> Vec<&str> {
@@ -5957,7 +6009,7 @@ time.sleep(60)
 
     /// Stores a sandboxed structured row of `tool` whose isolated config roots exist.
     fn store_sandboxed_row(id: &str, tool: &str) -> crate::session::SandboxInfo {
-        let mut row = crate::session::Instance::new(id, "/tmp");
+        let mut row = crate::session::Instance::new(id, "/nonexistent/project");
         row.id = id.into();
         row.tool = tool.into();
         row.runtime = crate::session::View::Structured;

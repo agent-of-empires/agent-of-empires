@@ -96,6 +96,29 @@ describe("useRespawnSession recovery refusals", () => {
   const unknown = "Could not confirm the agent restarted. Check the session before trying again.";
 
   it.each([
+    [409, "sandbox_store_linked", true],
+    [409, undefined, false],
+    [500, "sandbox_store_linked", false],
+  ] as const)("shows linked-store repair only for the typed conflict (%i, %s)", async (status, header, typed) => {
+    const message =
+      "/home/u/.claude is a symlink, and this Session can change /work/project, the folder it points into. Nothing was deleted. " +
+      "Leave /home/u/.claude alone. Use a project or repository folder that does not expose /work/project, then try again.";
+    vi.mocked(fetch).mockResolvedValue(
+      new Response(JSON.stringify({ error: "sandbox_store_linked", message }), {
+        status,
+        headers: header ? { "AoE-Error-Code": header } : undefined,
+      }),
+    );
+    const onFailed = vi.fn();
+    const { result } = renderHook(() => useRespawnSession("s1", null, { restart: "recovery", onFailed }));
+    await act(async () => {
+      expect(await result.current.respawn()).toBe(false);
+    });
+    expect(result.current.error).toBe(typed ? message : unknown);
+    expect(onFailed).toHaveBeenCalledWith(status, typed ? message : unknown, message, typed ? header : undefined);
+  });
+
+  it.each([
     [409, "sandbox_required", "This server only runs agents in a sandbox. Create a session with the sandbox enabled."],
     [503, "worker_capacity_full", "Too many agents are running. Stop another session, then try again."],
     [

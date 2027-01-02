@@ -152,10 +152,35 @@ impl RuntimeExecutionSnapshot {
         }
     }
 
+    pub(crate) fn supports_read_only_volumes(&self) -> bool {
+        self.runtime().supports_read_only_volumes()
+    }
+
+    pub(crate) fn container_runs(&self, id: &str) -> anyhow::Result<bool> {
+        let mut at = self.clone();
+        // The folder this was captured in can be gone, and then no command starts there.
+        if !at.cwd.is_dir() {
+            at.cwd = "/".into();
+        }
+        Ok(at.container_exists(id)?
+            && at
+                .runtime()
+                .is_container_running_with_command(id, &mut at.command(&[]))?)
+    }
+
     pub(crate) fn container_exists(&self, id: &str) -> anyhow::Result<bool> {
         Ok(self
             .runtime()
             .does_container_exist_with_command(id, &mut self.command(&[]))?)
+    }
+
+    pub(crate) fn inspect_container(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<super::InspectedContainer>> {
+        Ok(self
+            .runtime()
+            .inspect_container_with_command(id, || self.command(&[]))?)
     }
 
     fn probe(&self, args: &[&str]) -> anyhow::Result<Vec<u8>> {

@@ -1889,18 +1889,18 @@ pub(crate) async fn create_session_with(
         let guard = lock.lock_owned().await;
         let existing = {
             let instances = state.instances.read().await;
-            find_by_idempotency_key(&instances, key).map(|inst| {
-                (
-                    inst.id.clone(),
-                    inst.status == crate::session::Status::Creating,
-                )
-            })
+            find_by_idempotency_key(&instances, key).map(|inst| (inst.id.clone(), inst.status))
         };
-        if let Some((id, unfinished)) = existing {
+        if let Some((id, status)) = existing {
+            let unfinished = status == crate::session::Status::Creating;
+            // A failed create whose rollback is unconfirmed keeps its row, in any status. An
+            // unknown outcome is the exception: a finished row is how its retry learns it.
+            let unknown = crate::daemon::ApiErrorCode::CreateOutcomeUnknown.as_str();
+            let failure = state.create_progress.recent_failure(key);
+            if let Some(failure) = failure.filter(|failure| unfinished || failure.code != unknown) {
+                return create_failure_response(failure);
+            }
             if unfinished {
-                if let Some(failure) = state.create_progress.recent_failure(key) {
-                    return create_failure_response(failure);
-                }
                 return crate::server::api::api_error_with_code_header(crate::daemon::ApiErrorCode::CreateOutcomeUnknown,
                     "The prior creation is not finalized. Check its outcome before launching it again.");
             }
@@ -2838,14 +2838,24 @@ pub(crate) async fn create_session_with(
                 }
                 failure => failure,
             };
+            // For these two, `failure` is set only when the rollback was not confirmed, and
+            // the answer must then match what a retry is replayed.
             if e.is::<crate::server::session_service::CreationCancelled>() {
-                return crate::server::api::api_error_with_code_header(
-                    crate::daemon::ApiErrorCode::CreationCancelled,
-                    "The creation was cancelled; nothing was provisioned",
+                return failure.map_or_else(
+                    || {
+                        crate::server::api::api_error_with_code_header(
+                            crate::daemon::ApiErrorCode::CreationCancelled,
+                            "The creation was cancelled; nothing was provisioned",
+                        )
+                    },
+                    create_failure_response,
                 );
             }
             if let Some(required) = sandbox_refusal(&e) {
-                return crate::server::api::sandbox_required_response(required);
+                return failure.map_or_else(
+                    || crate::server::api::sandbox_required_response(required),
+                    create_failure_response,
+                );
             }
             if e.is::<CreationTrustChanged>() {
                 return crate::server::api::api_error_with_code_header(
@@ -2853,10 +2863,11 @@ pub(crate) async fn create_session_with(
                     "Repository hook configuration changed; review it again",
                 );
             }
-            if e.is::<crate::session::NativeStoreUnavailable>()
-                || e.is::<crate::session::LaunchFinalizationPending>()
-            {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            if create_storage_unavailable(&e) {
+                return failure.map_or_else(
+                    || StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    create_failure_response,
+                );
             }
             // A repo whose hooks need approval gets a distinct, structured
             // response so the caller can surface the commands and resubmit with
@@ -2894,8 +2905,12 @@ pub(super) fn create_failure_response(
     let code = [
         crate::daemon::ApiErrorCode::AgentHooksNotApproved,
         crate::daemon::ApiErrorCode::CreateOutcomeUnknown,
+        crate::daemon::ApiErrorCode::OutcomeUnconfirmed,
         crate::daemon::ApiErrorCode::WorkingDirMissing,
         crate::daemon::ApiErrorCode::BranchNotFound,
+        crate::daemon::ApiErrorCode::SandboxStoreLinked,
+        crate::daemon::ApiErrorCode::SandboxRequired,
+        crate::daemon::ApiErrorCode::CreationCancelled,
     ]
     .into_iter()
     .find(|code| failure.code == code.as_str());
@@ -2932,7 +2947,7 @@ pub(super) async fn run_create_task<T>(
         let stage = progress.stage();
         if let Some(failure) = create_failure(e, stage, reference) {
             log_create_failure(e, stage, reference);
-            if let Some(key) = key.filter(|_| !lost_shared_pull(e)) {
+            if let Some(key) = key.filter(|_| !may_run_again(e)) {
                 failures.record_failure(key, failure);
             }
         }
@@ -2940,16 +2955,20 @@ pub(super) async fn run_create_task<T>(
     result
 }
 
-/// A create whose image pull was cancelled for everyone provisioned nothing, so a same-key
-/// retry may run again once the image can be pulled.
-fn lost_shared_pull(e: &anyhow::Error) -> bool {
+/// A create whose image pull was cancelled for everyone, or whose store is linked, and that left
+/// nothing behind. A same-key retry may run again once the image can be pulled or the link is fixed.
+fn may_run_again(e: &anyhow::Error) -> bool {
     use crate::containers::error::DockerError;
+    if e.is::<crate::server::session_spawn::RollbackUnconfirmed>() {
+        return false;
+    }
     create_cause(e).0.chain().any(|cause| {
-        cause
-            .downcast_ref::<crate::server::session_spawn::ImageUpdateFailed>()
-            .is_some_and(|failed| {
-                failed.failure == crate::server::session_spawn::UpdateFailure::Cancelled
-            })
+        cause.is::<crate::session::SandboxStoreLinked>()
+            || cause
+                .downcast_ref::<crate::server::session_spawn::ImageUpdateFailed>()
+                .is_some_and(|failed| {
+                    failed.failure == crate::server::session_spawn::UpdateFailure::Cancelled
+                })
             || matches!(
                 cause.downcast_ref::<DockerError>(),
                 Some(DockerError::PullCancelled(_))
@@ -3016,18 +3035,50 @@ pub(super) fn create_failure(
     // A refusal the caller corrects and resends under the same idempotency key must not
     // be frozen into the replay map: recording it would make every later attempt on that
     // key short-circuit on the first refusal for a whole FAILURE_TTL. `HooksNeedTrust` is
-    // the same contract, and so is each refusal this branch added.
-    if e.downcast_ref::<HooksNeedTrust>().is_some()
-        || e.downcast_ref::<CreationTrustChanged>().is_some()
-        || sandbox_refusal(e).is_some()
-        || e.downcast_ref::<crate::server::session_service::CreationCancelled>()
-            .is_some()
-        || e.downcast_ref::<crate::session::NativeStoreUnavailable>()
-            .is_some()
-        || e.downcast_ref::<crate::session::LaunchFinalizationPending>()
-            .is_some()
+    // the same contract, and so is each refusal this branch added. One whose rollback is
+    // unconfirmed is kept, so its retry isn't answered from the row left behind.
+    if !e.is::<crate::server::session_spawn::RollbackUnconfirmed>()
+        && (e.downcast_ref::<HooksNeedTrust>().is_some()
+            || e.downcast_ref::<CreationTrustChanged>().is_some()
+            || sandbox_refusal(e).is_some()
+            || e.downcast_ref::<crate::server::session_service::CreationCancelled>()
+                .is_some()
+            || create_storage_unavailable(e))
     {
         return None;
+    }
+    // Kept for an unconfirmed rollback, these refusals keep the same typed outcome
+    // in the original response and on a same-key retry.
+    let typed = if e.is::<crate::server::session_service::CreationCancelled>() {
+        Some((
+            crate::daemon::ApiErrorCode::CreationCancelled,
+            "The creation was cancelled, but its cleanup was not confirmed, so part of it may \
+             remain. Check the session list before creating it again."
+                .to_string(),
+        ))
+    } else if let Some(required) = sandbox_refusal(e) {
+        Some((
+            crate::daemon::ApiErrorCode::SandboxRequired,
+            required.to_string(),
+        ))
+    } else if create_storage_unavailable(e) {
+        Some((
+            crate::daemon::ApiErrorCode::OutcomeUnconfirmed,
+            "The creation's cleanup was not confirmed, so part of it may remain. Check the \
+             session list before creating it again."
+                .to_string(),
+        ))
+    } else {
+        None
+    };
+    if let Some((code, message)) = typed {
+        return Some(CreateFailure::new(
+            code.status(),
+            code.as_str(),
+            &message,
+            stage,
+            reference,
+        ));
     }
     // A build-task panic keeps its 500; a plain build failure is a 400.
     let (status, code, message) = if e
@@ -3041,7 +3092,13 @@ pub(super) fn create_failure(
         )
     } else {
         let (code, message) = public_create_session_error(e);
-        (StatusCode::BAD_REQUEST, code, message)
+        let linked = crate::daemon::ApiErrorCode::SandboxStoreLinked;
+        let status = if code == linked.as_str() {
+            linked.status()
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        (status, code, message)
     };
     Some(CreateFailure::new(status, code, &message, stage, reference))
 }
@@ -3115,9 +3172,13 @@ pub(super) fn local_create_hook_error_response(
     if !local_owner {
         return None;
     }
-    let hook_failed = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<CreateHookFailed>())?;
+    // Container setup runs inside the hooks; typed store failures keep their own
+    // response, including for local owners, without exposing raw hook error text.
+    let (cause, hook_failed) = create_cause(error);
+    if cause.is::<crate::session::SandboxStoreLinked>() || create_storage_unavailable(error) {
+        return None;
+    }
+    let hook_failed = hook_failed?;
     Some(
         (
             StatusCode::BAD_REQUEST,
@@ -3165,6 +3226,16 @@ fn create_cause(e: &anyhow::Error) -> (&anyhow::Error, Option<&CreateHookFailed>
         .chain()
         .find_map(|cause| cause.downcast_ref::<CreateHookFailed>());
     (hook.map_or(e, |hook| &hook.cause), hook)
+}
+
+/// Container preparation for on_create can fail before the hook itself runs.
+/// Its store error is held in CreateHookFailed's field, outside the error chain.
+fn create_storage_unavailable(e: &anyhow::Error) -> bool {
+    let unavailable = |cause: &anyhow::Error| {
+        cause.is::<crate::session::NativeStoreUnavailable>()
+            || cause.is::<crate::session::LaunchFinalizationPending>()
+    };
+    unavailable(e) || unavailable(create_cause(e).0)
 }
 
 /// Expose typed creation failures without leaking raw output or internal paths.
@@ -3221,6 +3292,12 @@ pub(super) fn public_create_session_error(e: &anyhow::Error) -> (&'static str, S
                 format!("An on_create hook {ended}.")
             };
             return ("hook_failed", message);
+        }
+        if let Some(linked) = cause.downcast_ref::<crate::session::SandboxStoreLinked>() {
+            return (
+                crate::daemon::ApiErrorCode::SandboxStoreLinked.as_str(),
+                linked.to_string(),
+            );
         }
         if let Some(refusal) = cause.downcast_ref::<BuildRefusal>() {
             return match refusal {

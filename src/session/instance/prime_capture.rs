@@ -625,6 +625,7 @@ impl Instance {
                 let [store] = execution.binding.stores.as_slice() else {
                     anyhow::bail!("the fork's launch records no single conversation store");
                 };
+                crate::session::store_links::ensure_safe_path(parent_store)?;
                 let sandbox = self.sandbox_info.as_ref();
                 crate::session::conversation_carry::copy_conversation(
                     parent_store,

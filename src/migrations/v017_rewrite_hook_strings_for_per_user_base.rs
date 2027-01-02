@@ -23,7 +23,7 @@ use tracing::{debug, info, warn};
 use crate::hooks::{
     has_aoe_marker, install_codex_hooks_with_preserved_state, install_codex_json_hooks,
     install_hooks, iter_hook_targets_in, snapshot_codex_hooks_state, HookInstallTarget, HookTarget,
-    HookTargetKind,
+    HookTargetKind, SymlinkPolicy,
 };
 
 /// Path of the legacy world-known hook directory swept by this migration.
@@ -152,7 +152,7 @@ fn rewrite_one(target: &HookTarget) -> Result<()> {
                 .map(drop)
         }
         HookTargetKind::CodexToml => {
-            let preserved = snapshot_codex_hooks_state(&target.path)?;
+            let preserved = snapshot_codex_hooks_state(&target.path, SymlinkPolicy::Follow)?;
             install_codex_hooks_with_preserved_state(
                 &target.path,
                 &target.events,

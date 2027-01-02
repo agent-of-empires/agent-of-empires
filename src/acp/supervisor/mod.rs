@@ -298,6 +298,8 @@ pub enum SupervisorError {
     Blocked(crate::session::StartBlocked),
     #[error(transparent)]
     SandboxRequired(crate::session::config::SandboxRequired),
+    #[error(transparent)]
+    SandboxStoreLinked(crate::session::SandboxStoreLinked),
     /// A newer stop fence refused an explicit resume.
     #[error("session {0:?} was stopped again; resume refused")]
     StopSuperseded(String),
@@ -327,6 +329,9 @@ impl SupervisorError {
     pub fn startup_cause(&self) -> Option<crate::acp::state::StartupCause> {
         match self {
             Self::Acp(error) => error.startup_cause(),
+            Self::SandboxStoreLinked(linked) => Some(
+                crate::acp::state::StartupCause::sandbox_store_linked(linked),
+            ),
             _ => None,
         }
     }

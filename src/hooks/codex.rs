@@ -87,12 +87,15 @@ pub(crate) fn install_codex_json_hooks(
 }
 
 /// Read `[hooks.state]` (Codex's hook trust records) under the config lock.
-pub(crate) fn snapshot_codex_hooks_state(config_path: &Path) -> Result<Option<Item>> {
+pub(crate) fn snapshot_codex_hooks_state(
+    config_path: &Path,
+    policy: SymlinkPolicy,
+) -> Result<Option<Item>> {
     if !config_path.exists() {
         return Ok(None);
     }
-    with_codex_config_lock(config_path, SymlinkPolicy::Follow, || {
-        let config = read_codex_config(config_path, SymlinkPolicy::Follow)?;
+    with_codex_config_lock(config_path, policy, || {
+        let config = read_codex_config(config_path, policy)?;
         Ok(config
             .get("hooks")
             .and_then(Item::as_table_like)
@@ -101,12 +104,13 @@ pub(crate) fn snapshot_codex_hooks_state(config_path: &Path) -> Result<Option<It
     })
 }
 
-/// Overwrite `[hooks.state]` with a snapshot taken by [`snapshot_codex_hooks_state`].
+/// Overwrite `[hooks.state]` in a sandbox's config with a snapshot taken by
+/// [`snapshot_codex_hooks_state`].
 pub(crate) fn restore_codex_hooks_state(config_path: &Path, state: Item) -> Result<()> {
-    with_codex_config_lock(config_path, SymlinkPolicy::Follow, || {
-        let mut config = read_codex_config(config_path, SymlinkPolicy::Follow)?;
+    with_codex_config_lock(config_path, SymlinkPolicy::Never, || {
+        let mut config = read_codex_config(config_path, SymlinkPolicy::Never)?;
         ensure_codex_hooks_table(&mut config)?.insert("state", state);
-        write_codex_config(config_path, &config, SymlinkPolicy::Follow)
+        write_codex_config(config_path, &config, SymlinkPolicy::Never)
     })
 }
 

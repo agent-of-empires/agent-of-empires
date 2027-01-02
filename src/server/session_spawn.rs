@@ -140,6 +140,11 @@ pub(crate) struct CliDuplicateSession(anyhow::Error);
 #[error("CLI creation committed, but finalization was not confirmed")]
 pub(crate) struct CliCreationOutcomeUnknown;
 
+/// Marks a failed create whose rollback may have left the session or its resources behind.
+#[derive(Debug, thiserror::Error)]
+#[error("The creation's rollback was not confirmed")]
+pub(crate) struct RollbackUnconfirmed;
+
 /// Marker error the core returns when the blocking build task panicked, so the
 /// HTTP handler can keep answering `500 Internal Server Error` for that case
 /// while a plain build failure stays `400`. Mirrors the existing
@@ -696,7 +701,7 @@ pub(crate) async fn spawn_structured_session(
         };
 
         let provisioning_failed = provision_error.is_some();
-        let rollback = |native: super::session_store::NativeSessionStore, instance: Instance, provisioning_failed: bool| { use crate::session::deletion::{DeletionDisposition, DeletionRequest, PurgeTransaction};
+        let rollback = |native: super::session_store::NativeSessionStore, instance: Instance, provisioning_failed: bool, error: anyhow::Error| -> anyhow::Error { use crate::session::deletion::{DeletionDisposition, DeletionRequest, PurgeTransaction};
         let storage_profile = native.storage().profile().to_owned();
         let _namespace = runtime.block_on(worker_state.profile_namespace.read());
         let _submission = runtime.block_on(worker_state.session_service.prompt_submission(&instance.id));
@@ -738,9 +743,14 @@ pub(crate) async fn spawn_structured_session(
                 if !result.success {
                     tracing::warn!(target: "session.create", errors = ?result.errors, "Creation rollback incomplete");
                 }
+                if result.success && matches!(result.disposition, DeletionDisposition::Removed | DeletionDisposition::AlreadyGone) {
+                    return error;
+                }
             }
             Err(rollback_error) => tracing::warn!(target: "session.create", %rollback_error, "Creation rollback could not acquire ownership"),
-        }};
+        }
+        error.context(RollbackUnconfirmed)
+        };
         let publication = {
             let _namespace = runtime.block_on(worker_state.profile_namespace.read());
             let _submission = runtime.block_on(worker_state.session_service.prompt_submission(&instance.id));
@@ -802,8 +812,7 @@ pub(crate) async fn spawn_structured_session(
             })
         };
         if let Err(error) = publication {
-            rollback(native, instance, provisioning_failed);
-            return Err(error);
+            return Err(rollback(native, instance, provisioning_failed, error));
         }
         let creation = match provision_error.or(validation_error) {
             Some(error) => Err(error),
@@ -853,14 +862,12 @@ pub(crate) async fn spawn_structured_session(
                 .and_then(|()| creation_guard.check().map_err(anyhow::Error::from)),
         };
         if let Err(error) = creation {
-            rollback(native, instance, provisioning_failed);
-            return Err(error);
+            return Err(rollback(native, instance, provisioning_failed, error));
         }
 
         if cli.is_some() && !instance.is_structured() {
             if let Err(error) = creation_guard.commit() {
-                rollback(native, instance, false);
-                return Err(error.into());
+                return Err(rollback(native, instance, false, error.into()));
             }
             let _namespace = runtime.block_on(worker_state.profile_namespace.read());
             let _submission = runtime.block_on(worker_state.session_service.prompt_submission(&instance.id));
@@ -915,8 +922,7 @@ pub(crate) async fn spawn_structured_session(
         let launch_reservation = match launch_reservation {
             Ok(reservation) => reservation,
             Err(error) => {
-                rollback(native, instance, false);
-                return Err(error);
+                return Err(rollback(native, instance, false, error));
             }
         };
 
@@ -925,12 +931,11 @@ pub(crate) async fn spawn_structured_session(
         let cancel = creation_guard.cancellation();
         let hooks = instance.run_pre_launch_hooks(false, store, Some(&creation_progress), Some(generation), &cancel);
         if let Err(error) = hooks {
-            rollback(native, instance, false);
-            return Err(crate::server::session_service::CreationCancelled::or_error(&cancel, error));
+            let error = crate::server::session_service::CreationCancelled::or_error(&cancel, error);
+            return Err(rollback(native, instance, false, error));
         }
         if let Err(error) = creation_guard.commit() {
-            rollback(native, instance, false);
-            return Err(error.into());
+            return Err(rollback(native, instance, false, error.into()));
         }
 
         let namespace = runtime.block_on(worker_state.profile_namespace.read());
@@ -1022,8 +1027,7 @@ pub(crate) async fn spawn_structured_session(
             }
             // Archiving during hooks preserves the row but refuses ACP admission.
             if !error.is::<crate::session::StartBlocked>() {
-                rollback(native, instance, false);
-                return Err(error);
+                return Err(rollback(native, instance, false, error));
             }
         }
 

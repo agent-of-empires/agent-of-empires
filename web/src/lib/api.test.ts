@@ -266,7 +266,7 @@ const requestCases: RequestCase[] = [
   [
     "POST /api/sessions/s-1/acp/enable",
     () => api.acpEnable("s-1"),
-    { respond: json({ view: "structured" }), result: { view: "structured" } },
+    { respond: json({ view: "structured" }), result: { ok: true } },
   ],
   ["POST /api/sessions/a%2Fb/acp/disable", () => api.acpDisable("a/b")],
   [
@@ -1424,6 +1424,11 @@ describe("acpDisable", () => {
     await api.acpDisable("s-1", undefined, expected);
     expect(lastCall().init?.headers).toEqual({ "Content-Type": "application/json" });
     expect(JSON.parse(lastCall().init?.body as string)).toEqual({ expected });
+  });
+
+  it("gives the message of a JSON refusal", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ error: "sandbox_store_linked", message: "Make it a real folder." }, 409));
+    expect(await api.acpDisable("s-1")).toMatchObject({ ok: false, message: "Make it a real folder." });
   });
 });
 

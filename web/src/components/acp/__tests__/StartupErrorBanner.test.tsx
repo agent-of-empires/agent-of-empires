@@ -76,9 +76,11 @@ function renderBanner({
   onRetryFailed,
   profile = CLAUDE_PROFILE,
   cause = null,
+  refusalCode,
 }: {
   profile?: AgentProfile;
   cause?: StartupCause | null;
+  refusalCode?: string;
   message?: string;
   onSwitchToTerminal?: () => void;
   switchable?: boolean;
@@ -102,6 +104,7 @@ function renderBanner({
         onRetryStarted={onRetryStarted}
         onRetryFailed={onRetryFailed}
         cause={cause}
+        refusalCode={refusalCode}
         onSwitchToTerminal={switchable ? onSwitchToTerminal : undefined}
       />
     </AgentProfileProvider>,
@@ -305,15 +308,46 @@ describe("StartupErrorBanner cause", () => {
     },
     { label: "without one", path: "/home/u/.claude/skills", repair: undefined },
   ])("names an unreadable sandbox config folder, not the connector: $label", async ({ path, repair }) => {
-    stubApi({ info: json(claude({ sandboxed: true, install_allowed: !repair })) });
+    stubApi({ info: json(claude({ display_name: "Claude Beta", sandboxed: true, install_allowed: !repair })) });
     const cause = { kind: "sandbox_config_unreadable", path, repair } satisfies StartupCause;
     const { container, queryByTestId, findByText } = renderBanner({ cause });
-    await findByText("Claude couldn't start in Structured view");
+    // Named from the install info, so this waits for it.
+    await findByText("Claude Beta couldn't start in Structured view");
     expect(container.textContent).toContain(path);
     expect(queryByTestId("startup-error-banner-command")?.textContent ?? null).toBe(repair ?? null);
     expect(container.textContent).not.toMatch(/connector.*didn't start|isn't installed/i);
     expect(queryByTestId("startup-error-banner-install")).toBeNull();
     expect(queryByTestId("startup-error-banner-sandbox-note")).toBeNull();
+  });
+
+  it("names a refused sandbox symlink, not the connector", async () => {
+    stubApi({ info: json(claude({ display_name: "Claude Beta", sandboxed: true, install_allowed: true })) });
+    const cause = {
+      kind: "sandbox_store_linked",
+      problem: "/home/u/.claude is a symlink.",
+      fix: "Make it a real folder.",
+    } as const;
+    const { container, queryByTestId, findByText } = renderBanner({ cause });
+    // Named from the install info, so this waits for it.
+    await findByText("Claude Beta couldn't start in Structured view");
+    expect(container.textContent).toContain(`${cause.problem} ${cause.fix}`);
+    expect(container.textContent).not.toMatch(/connector.*didn't start|isn't installed/i);
+    expect(queryByTestId("startup-error-banner-install")).toBeNull();
+  });
+
+  it("shows the full HTTP-only linked-store repair after Retry", async () => {
+    stubApi({ info: json(claude({ display_name: "Claude Beta", sandboxed: true, install_allowed: true })) });
+    const message =
+      "/home/u/.claude is a symlink, and this Session can change /work/project, the folder it points into. Nothing was deleted.\n" +
+      "Leave /home/u/.claude alone. Use a project or repository folder that does not expose /work/project, then try again.";
+    const { findByText, getByRole, queryByTestId } = renderBanner({
+      message,
+      refusalCode: "sandbox_store_linked",
+      retriedError: SPAWN_MSG,
+    });
+    await findByText("Claude Beta still couldn't start");
+    expect(getByRole("alert").textContent).toContain(message);
+    expect(queryByTestId("startup-error-banner-install")).toBeNull();
   });
 
   it("shows the sign-in steps for a diagnosed missing sign-in whose message says nothing of it", async () => {

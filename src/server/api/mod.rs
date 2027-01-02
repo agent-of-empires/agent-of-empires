@@ -287,8 +287,12 @@ pub(crate) fn refuse_host_launch(sandboxed: bool) -> Option<Response> {
 pub(crate) const SANDBOX_CONFIG_UNREADABLE: &str =
     "Failed to read the global config, which may require a sandbox";
 
-/// The response for an `enforce_sandbox` error: the setting's refusal, or a config read failure.
+/// The response for an `enforce_sandbox` or `ensure_safe_relaunch` error: the refusal, or a
+/// config read failure.
 pub(crate) fn sandbox_policy_response(error: &anyhow::Error) -> Response {
+    if let Some(linked) = error.downcast_ref() {
+        return sandbox_store_linked_response(linked);
+    }
     match error.downcast_ref() {
         Some(required) => sandbox_required_response(required),
         None => {
@@ -322,6 +326,64 @@ pub(crate) fn sandbox_login_unsupported_response(
         crate::session::SandboxLoginUnsupported::CODE,
         err.to_string(),
     )
+}
+
+/// 409 for a sandbox whose store is reached through a symlink a sandbox can redirect.
+pub(crate) fn sandbox_store_linked_response(
+    linked: &crate::session::SandboxStoreLinked,
+) -> Response {
+    api_error_with_code_header(
+        crate::daemon::ApiErrorCode::SandboxStoreLinked,
+        linked.to_string(),
+    )
+}
+
+/// Refuses to stop a session that [`crate::session::SandboxStoreLinked`] would keep from
+/// starting again.
+pub(crate) async fn refuse_linked_store(instance: &crate::session::Instance) -> Option<Response> {
+    refuse_linked_store_from(instance, std::path::Path::new(&instance.project_path)).await
+}
+
+/// [`refuse_linked_store`] for a checkout still at `source`.
+async fn refuse_linked_store_from(
+    instance: &crate::session::Instance,
+    source: &std::path::Path,
+) -> Option<Response> {
+    let row = instance.clone();
+    let source = source.to_owned();
+    let checked = tokio::task::spawn_blocking(move || {
+        crate::session::ensure_safe_relaunch_from(&row, &source)
+    })
+    .await;
+    match checked {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) if error.is::<crate::session::SandboxStoreLinked>() => {
+            Some(sandbox_policy_response(&error))
+        }
+        failed => {
+            tracing::error!(target: "http.api", session = %instance.id, ?failed, "cannot check the sandbox store");
+            Some(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "load_failed",
+                "Couldn't check the folders of this Session's sandbox. The Session was not stopped.",
+            ))
+        }
+    }
+}
+
+/// [`refuse_linked_store`] for a session whose worker would restart. With no worker to keep, the
+/// launch itself refuses and publishes the cause.
+pub(crate) async fn refuse_restart_of_linked_store(
+    state: &AppState,
+    instance: &crate::session::Instance,
+    source: &std::path::Path,
+) -> Option<Response> {
+    if state.acp_supervisor.worker_state(&instance.id).await
+        == crate::daemon::AcpWorkerState::Absent
+    {
+        return None;
+    }
+    refuse_linked_store_from(instance, source).await
 }
 
 /// 502 for a launch whose `host_hooks.before_start` hook produced no environment. The
