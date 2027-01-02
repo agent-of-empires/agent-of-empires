@@ -487,22 +487,32 @@ fn cli_session_attach_takes_the_theme_color_off_after_the_handoff() {
     h.run_cli_ok(&["session", "start", &id]);
     let target = session_target(&id, title);
     let window = format!("{target}:");
-    let style = || tmux(&h, &["display-message", "-pt", &window, "#{window-style}"]);
-    assert!(style().starts_with("bg=#"), "{}", style());
+    let style =
+        |h: &TuiTestHarness| tmux(h, &["display-message", "-pt", &window, "#{window-style}"]);
+    wait_until(TIMEOUT, POLL, || {
+        let style = style(&h);
+        style.starts_with("bg=#").then_some(()).ok_or(style)
+    });
     let log = h.home_path().join("attached");
     let hook = format!(
         "if-shell -F '#{{&&:#{{hook_flag_u}},#{{==:#{{hook_argument_0}},window-style}}}}' \
          \"run-shell 'echo #{{session_attached}} >> {}'\"",
         log.display()
     );
+    let (handoff, _status) = block_handoff(&mut h, &id);
+    // Its poll takes the color off an attached window as well.
+    h.run_cli_ok(&["serve", "--stop"]);
+    assert!(style(&h).starts_with("bg=#"), "{}", style(&h));
     tmux(&h, &["set-hook", "-g", "after-set-option", &hook]);
-    attach_from_pty(&h, &id, &h.home_path().join("status"));
-    wait_attached(&h, &target);
+    drop(handoff);
     let seen = wait_until(TIMEOUT, POLL, || {
-        fs::read_to_string(&log).map_err(|error| error.to_string())
+        let seen = fs::read_to_string(&log).map_err(|error| error.to_string())?;
+        seen.ends_with('\n')
+            .then_some(seen)
+            .ok_or("no entry".into())
     });
     assert_eq!(seen.lines().next(), Some("1"));
-    assert_eq!(style(), "default");
+    assert_eq!(style(&h), "default");
 }
 
 #[test]
