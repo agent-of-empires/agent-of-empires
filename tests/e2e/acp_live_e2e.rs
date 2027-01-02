@@ -3,7 +3,7 @@
 //! gate the turn until the client decides.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use serial_test::parallel;
@@ -36,137 +36,35 @@ fn live_session(name: &str, script: &str, prompt: &str) -> (TuiTestHarness, Stri
     (h, session_id)
 }
 
-/// Options that all share `allow_once` (pi's `ask_user_question`) make `a` open
-/// a picker, and the agent receives the option the user lands on (#3741).
+/// Structured view is in the Web dashboard: `aoe acp attach` refuses and
+/// points there.
 #[test]
 #[parallel]
-fn tui_acp_answers_an_option_list_approval_with_live_daemon() {
-    require_tmux!();
-    require_node!();
-    // `echoDecision` echoes the received option id into the transcript.
-    const QUESTION_SCRIPT: &str = r#"{
-  "turns": [
-    {
-      "updates": [
-        {
-          "sessionUpdate": "permission_request",
-          "toolCall": {
-            "toolCallId": "pi-ui-1",
-            "title": "Pick an option",
-            "kind": "other"
-          },
-          "options": [
-            { "optionId": "choice-0", "name": "Option Alpha", "kind": "allow_once" },
-            { "optionId": "choice-1", "name": "Option Bravo", "kind": "allow_once" },
-            { "optionId": "choice-2", "name": "Option Charlie", "kind": "allow_once" },
-            { "optionId": "choice-3", "name": "Option Delta", "kind": "allow_once" }
-          ],
-          "echoDecision": true
-        }
-      ],
-      "stopReason": "end_turn"
-    }
-  ]
-}"#;
-    let name = "acp_option_list_approval";
-    let mut h = TuiTestHarness::new_acp(name, QUESTION_SCRIPT);
-    let (port, session_id) = h.start_structured_session(name);
-    let protocol = agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION;
-    // CLI success includes queuing before the worker is ready.
-    tokio::runtime::Runtime::new().unwrap().block_on(async {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            let (mut ws, _) = tokio_tungstenite::connect_async(format!(
-                "ws://127.0.0.1:{port}/sessions/{session_id}/acp/ws?frames=0&protocol={protocol}"
-            ))
-            .await
-            .expect("connect to the live ACP projection");
-            loop {
-                let message = ws
-                    .next()
-                    .await
-                    .expect("ACP stream closed before readiness")
-                    .unwrap();
-                if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
-                    let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
-                    if frame["kind"] == "reduced_state"
-                        && frame["state"]["connection_ready"] == true
-                        && frame["state"]["connection_unavailable"].is_null()
-                    {
-                        break;
-                    }
-                }
-            }
-        })
-        .await
-        .expect("the worker must be ready before submitting the approval prompt");
-    });
-    h.run_cli_ok(&["acp", "prompt", &session_id, "ask me something"]);
-    h.spawn(&["acp", "attach", &session_id]);
-
-    h.wait_for("Approval 1/1 · Pick an option");
-    h.wait_for("a answer");
-    h.assert_screen_not_contains("A always");
-
-    send_approval_key(&h, "a", |screen| screen.contains("a answer"));
-    h.wait_for("Option Alpha");
-    h.assert_screen_contains("Option Delta");
-
-    // Charlie, not the first option, which the old behavior sent.
-    h.send_keys("j");
-    h.send_keys("j");
-    send_approval_key(&h, "Enter", |screen| {
-        screen.contains("Enter=pick") && !screen.contains("The agent is not ready for an answer")
-    });
-
-    h.wait_for("permission_option=choice-2");
-    h.wait_for_absent("Approval 1/1 · Pick an option", Duration::from_secs(10));
+fn acp_attach_refuses_and_points_at_web_dashboard() {
+    let h = TuiTestHarness::new("acp_attach_refused");
+    let error = h.run_cli_err(&["acp", "attach", "any-session"]);
+    assert!(
+        error.contains("Structured view is in the Web dashboard."),
+        "{error}"
+    );
 }
 
-/// `a` on a structured row of the home list opens the permission dialog and
-/// resolves through ACP (#3544).
+/// The TUI is terminal-only: a worker-runtime row shows `[Web]`, and its
+/// permission-response key refuses with the Web pointer instead of opening a
+/// structured approval dialog.
 #[test]
 #[parallel]
-fn tui_home_resolves_structured_approval_with_live_daemon() {
+fn tui_home_refuses_structured_approval_with_live_daemon() {
     require_tmux!();
     require_node!();
-    let (mut h, session_id) =
-        live_session("acp_home_approval", APPROVAL_SCRIPT, "please edit a file");
+    let (mut h, _) = live_session("acp_home_approval", APPROVAL_SCRIPT, "please edit a file");
     h.spawn_tui();
-    h.wait_for(" aoe ");
+    h.wait_for_ready();
     h.wait_for("acp_home_approval");
-
-    // The approval reaches the home list via the 1 Hz daemon status poll, so an
-    // early press shows "No Pending Approval"; dismiss and retry.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        h.send_keys("a");
-        std::thread::sleep(Duration::from_millis(300));
-        let screen = h.capture_screen();
-        if screen.contains("Respond to Permission Prompt") {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "home permission dialog never opened.\nlast screen:\n{screen}"
-        );
-        h.send_keys("Escape");
-        std::thread::sleep(Duration::from_millis(400));
-    }
-
-    h.assert_screen_contains("Edit a file");
-    h.assert_screen_not_contains("raw keystrokes");
+    h.assert_screen_contains("[Web]");
     h.send_keys("a");
-
-    // Only written after the supervisor resolves on the worker.
-    wait_until(Duration::from_secs(20), Duration::from_millis(300), || {
-        let out = h.run_cli(&["acp", "history", &session_id, "--json"]);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        if stdout.contains("ApprovalResolved") {
-            Ok(())
-        } else {
-            Err(format!("no ApprovalResolved in history:\n{stdout}"))
-        }
-    });
+    h.assert_screen_not_contains("Respond to Permission Prompt");
+    h.assert_screen_contains("Structured view is in the Web dashboard.");
 }
 
 /// Daemon session-scoped `acp.protocol` tracing is teed into the per-session
@@ -1301,25 +1199,5 @@ fn configured_host_environment_reaches_structured_worker() {
     assert_eq!(env_value(&capture, "GOPATH"), None);
     for capture in captures(&capture_dir) {
         assert_eq!(env_value(&capture, "AOE_TOKEN"), None);
-    }
-}
-
-// A snapshot can revoke admission between rendering a shortcut and handling it.
-// Retry only a key the TUI explicitly refused before sending a request.
-fn send_approval_key(h: &TuiTestHarness, key: &str, ready: impl Fn(&str) -> bool) {
-    const REFUSED: &str = "Cannot send to the agent right now.";
-    let wait_ready = || {
-        wait_until(Duration::from_secs(10), Duration::from_millis(100), || {
-            let screen = h.capture_screen();
-            (ready(&screen) && !screen.contains(REFUSED))
-                .then_some(())
-                .ok_or(screen)
-        });
-    };
-    wait_ready();
-    h.send_keys(key);
-    if h.capture_screen().contains(REFUSED) {
-        wait_ready();
-        h.send_keys(key);
     }
 }
