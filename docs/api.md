@@ -1388,10 +1388,31 @@ waiting to be reset, an agent whose integration names no conversation file, and
 a plugin's own adapter or adapter arguments without a user `agent_acp_cmd`. A
 fork of a host session runs on the host, and `"sandbox": true` on it returns `400 fork_unsupported`. For
 `fork_from`, the source is on the host when any session on the host records the
-conversation, and otherwise it is the recording session with the lowest ID whose
-store is ready. An ID no session records counts as on the host, so the fork is
+conversation. Otherwise it is a recording session whose store is ready and whose
+conversation can be copied, one in the fork's own profile first, then the lowest ID. An ID no session records counts as on the host, so the fork is
 accepted and fails when the agent starts if the host does not have that
 conversation.
+
+A Structured view fork can use another profile than its source only when both
+profiles run the same registry adapter. A sandboxed fork also needs the new profile
+to run the `tool` as that adapter's agent. A fork on the host also needs it to use
+the Claude folder recorded with the conversation. When none is recorded, the
+source's current settings stand in, so a folder changed since then isn't noticed.
+When several sessions on the host record the `fork_from` conversation, one that fits
+is enough, and the fork takes its MCP toggles and workspace from that one. A
+sandboxed fork is judged by the session it copies.
+Each side is judged by its profile, its repository's config and the checkout,
+workspace and command the new session will launch with. The check runs before any
+checkout is created. When only the folder differs, it doesn't refuse yet if `on_create`
+hooks still have to run or the folder runs through the checkout, as
+`nested/../../shared` does. It then runs again after the checkout and the hooks, and
+picks the source that fits at that point. A fork refused then is removed with its
+checkout. A host fork is refused when
+its profile has a `before_session` hook, which can change the folder at launch, and
+so is a source with that hook and no recorded folder. These refusals are `400
+fork_unsupported` for `fork_from` and `409 fork_unsupported` for `fork_session_id`,
+except that a new profile that maps a sandboxed fork's `tool` to another agent
+returns `400` for both.
 
 A Terminal view fork of a sandboxed Claude session with `"sandbox": true` is
 sandboxed, with the source's image, extra env and hook env. Leave

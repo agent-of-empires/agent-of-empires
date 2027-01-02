@@ -4247,6 +4247,65 @@ pub fn apply_declared_config_dir(
     matches!(variable, "CLAUDE_CONFIG_DIR" | "CODEX_HOME").then_some(dir)
 }
 
+/// Why the Claude folder of a launch isn't known before it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UnsettledFolder {
+    /// A `before_session` hook can set the folder or move the home it depends on.
+    Launch,
+    /// The path runs through a checkout that isn't created yet, where any part could be a link.
+    Checkout,
+}
+
+/// The Claude folder a host launch reads for an `agent` that a registry row with `spec` serves.
+pub(crate) fn host_claude_config_dir(
+    registry: &crate::acp::AgentRegistry,
+    spec: &crate::acp::AgentSpec,
+    cfg: &crate::session::Config,
+    tool: &str,
+    agent: &str,
+    cwd: &std::path::Path,
+) -> Result<PathBuf, UnsettledFolder> {
+    use std::path::Component;
+    if !cfg.host_hooks.before_session.is_empty() {
+        return Err(UnsettledFolder::Launch);
+    }
+    let substitution =
+        wrapper_substitution_for(registry, tool, agent, true, &cfg.session.agent_detect_as);
+    let (target, native) = launch_keys(agent, &substitution);
+    let mut environment =
+        crate::session::environment::resolve_host_environment_pairs(&cfg.environment);
+    // It can export another agent's variable, so only the environment tells Claude's folder.
+    apply_declared_config_dir(&mut environment, cfg, tool, target, native);
+    let exported = |key: &str| {
+        let pair = environment.iter().rev().find(|(name, _)| name == key);
+        pair.map(|(_, value)| value.clone())
+    };
+    let home = exported("HOME").map(PathBuf::from).or_else(dirs::home_dir);
+    let ambient = exported("CLAUDE_CONFIG_DIR")
+        .or_else(|| {
+            crate::acp::acp_client::forwarded_host_env_value(spec, cfg, "CLAUDE_CONFIG_DIR")
+        })
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from);
+    let dir = crate::session::capture::claude_home_under(home.as_deref(), ambient.as_deref())
+        .map_err(|_| UnsettledFolder::Launch)?;
+    use crate::session::capture::canonicalize_or_raw;
+    // The system can't step out of a checkout that isn't created yet.
+    let checkout = canonicalize_or_raw(cwd);
+    let mut base = checkout.clone();
+    let mut rest = dir.components().peekable();
+    while let Some(step) = rest.next_if(|c| matches!(c, Component::CurDir | Component::ParentDir)) {
+        if step == Component::ParentDir {
+            base.pop();
+        }
+    }
+    base.extend(rest);
+    if !cwd.exists() && crate::session::path_identity::passes_through(&base, &checkout) {
+        return Err(UnsettledFolder::Checkout);
+    }
+    Ok(canonicalize_or_raw(&base))
+}
+
 /// The `agent_config_dir` entry a launch of `target` under `tool` reads: the tool's own, or the
 /// target's.
 pub fn declared_config_key<'a>(

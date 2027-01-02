@@ -930,6 +930,7 @@ pub(crate) async fn set_session_mcp_toggle(
     };
     let persist_id = id.clone();
     let writing = state.acp_supervisor.mcp_write();
+    let sessions = state.session_service.clone();
     let committed = commit_profile_update_with_store(
         state,
         profile,
@@ -939,6 +940,7 @@ pub(crate) async fn set_session_mcp_toggle(
                 .iter_mut()
                 .find(|i| i.id == persist_id)
                 .ok_or_else(unknown)?;
+            sessions.note_mcp_toggle_set(&persist_id, &key);
             match enabled {
                 Some(enabled) => {
                     inst.mcp_toggles.insert(key, enabled);

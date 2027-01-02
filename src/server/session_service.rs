@@ -1196,6 +1196,7 @@ impl SessionService {
             },
             published_at: std::time::Instant::now(),
             cancel: tokio_util::sync::CancellationToken::new(),
+            mcp_toggles_set: Default::default(),
         }));
         {
             let mut active = self
@@ -1214,6 +1215,19 @@ impl SessionService {
             entry,
             id: id.to_owned(),
         })
+    }
+
+    /// Call under the Session store's lock, so the creation's last source check sees the key
+    /// together with its value.
+    pub(super) fn note_mcp_toggle_set(&self, id: &str, key: &str) {
+        let active = self
+            .active_creations
+            .lock()
+            .expect("creation registry poisoned");
+        if let Some(entry) = active.get(id) {
+            let mut entry = entry.lock().expect("creation entry poisoned");
+            entry.mcp_toggles_set.insert(key.to_owned());
+        }
     }
 
     /// Refuse a cancellation the creation can no longer honor. Accepted
@@ -7196,6 +7210,8 @@ struct CreationEntry {
     published_at: std::time::Instant,
     /// Fired by a cancel, for work that can stop early, such as an image pull.
     cancel: tokio_util::sync::CancellationToken,
+    /// Keys of the MCP toggles the user set since the creation began, even to the value they had.
+    mcp_toggles_set: std::collections::BTreeSet<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -7271,6 +7287,14 @@ impl CreationGuard {
                 Ok(())
             }
         }
+    }
+
+    pub(super) fn mcp_toggles_set(&self) -> std::collections::BTreeSet<String> {
+        self.entry
+            .lock()
+            .expect("creation entry poisoned")
+            .mcp_toggles_set
+            .clone()
     }
 
     /// Enter a phase, discarding the previous phase's command and output.
@@ -8147,6 +8171,7 @@ mod tests {
             fork_seed: None,
             mcp_toggles: Default::default(),
             fork_workspace: None,
+            fork_parents: Vec::new(),
             session_id: None,
             progress: None,
             requested: None,

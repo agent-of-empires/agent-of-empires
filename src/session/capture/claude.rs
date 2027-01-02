@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 /// [`super::store::host_store`] for Claude.
 pub fn claude_home_for_host_environment(
@@ -10,6 +10,20 @@ pub fn claude_home_for_host_environment(
     host_env: &[String],
 ) -> Result<PathBuf> {
     super::store::host_store("claude", declared, host_env)
+}
+
+/// The Claude home of a launch whose `HOME` is `home` and `CLAUDE_CONFIG_DIR` is `ambient`.
+pub(crate) fn claude_home_under(home: Option<&Path>, ambient: Option<&Path>) -> Result<PathBuf> {
+    let store =
+        super::store::declared_store("claude").context("Claude declares no native store")?;
+    let inputs = super::store::StoreInputs {
+        recorded: None,
+        declared: None,
+        ambient,
+        home,
+        container: false,
+    };
+    Ok(super::store::resolve(store, &inputs, |path| Ok(path.to_path_buf()))?.dir)
 }
 
 /// The store and export provenance pinned by a conversation binding.

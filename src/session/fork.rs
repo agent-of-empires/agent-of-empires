@@ -58,6 +58,7 @@ pub fn sandbox_fork_refusal_for(
     registry: &crate::acp::AgentRegistry,
     tool: &str,
     agent_name: Option<&str>,
+    command: Option<&str>,
     session: &crate::session::config::SessionConfig,
 ) -> Option<&'static str> {
     let resolved = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
@@ -75,7 +76,7 @@ pub fn sandbox_fork_refusal_for(
     }
     let agent = structured_fork_native_agent(registry, tool, agent_name, session);
     let mounted =
-        crate::session::config::container_config::resolve_active_agent(tool, None, session);
+        crate::session::config::container_config::resolve_active_agent(tool, command, session);
     if agent.map(|agent| agent.name) != mounted.map(|agent| agent.name) {
         // An agent paired to `tool` is its own, so nothing was switched.
         let own = registry
@@ -101,6 +102,7 @@ pub fn sandbox_fork_refusal_in(
         &crate::acp::AgentRegistry::with_defaults(),
         tool,
         agent_name,
+        None,
         &crate::session::config::repo_config::resolve_config_with_repo_or_warn(
             profile,
             project_path,
@@ -376,20 +378,125 @@ pub fn configured_structured_fork_capable(
             .is_some_and(|base| native_structured_fork(base))
 }
 
-/// Whether a structured fork of a parent running `tool`/`agent_name` in
-/// `parent_profile` may run in `profile`. A built-in launches the same adapter
-/// everywhere, but any other agent launches what its profile configures, and a
-/// repository cannot override those keys, so the profile fixes its command and
-/// store.
+/// A structured fork into another profile that might not find the conversation there.
+#[derive(Debug, thiserror::Error)]
+#[error("The fork was not created, because the new session might not find the conversation from this profile: its agent or Claude folder may differ. Create it in the profile of the session it forks.")]
+pub struct ForkProfileMismatch;
+
+/// Where the launch of the planned `child` reads its repository config. A checkout that isn't
+/// provisioned yet reads what any linked worktree of its repository does.
+fn planned_config_source(child: &crate::session::Instance) -> std::path::PathBuf {
+    let checkout = child.repo_config_path();
+    let main_repo = match &child.workspace_info {
+        Some(workspace) => workspace.repos.first().map(|repo| &repo.main_repo_path),
+        None => child
+            .worktree_info
+            .as_ref()
+            .map(|info| &info.main_repo_path),
+    };
+    main_repo
+        .filter(|_| !checkout.exists())
+        .and_then(|repo| {
+            crate::git::GitWorktree::linked_worktree_main_repo(std::path::Path::new(repo))
+        })
+        .unwrap_or_else(|| crate::session::config::repo_config::repo_config_source_path(checkout))
+}
+
+/// Whether a planned fork finds its parent's conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForkFit {
+    Fits,
+    /// The same adapter on another Claude folder, which an `on_create` hook can still change.
+    OtherFolder,
+    /// Only the checkout still to be created tells which folder the child reads.
+    Unsettled,
+    Never,
+}
+
+/// Whether a structured fork of `parent` may launch as the planned `child`: in the same profile,
+/// or where both launch the same adapter on the same Claude folder. The folder recorded with the
+/// parent's conversation outranks its profile's, which may have changed since. A sandboxed child
+/// gets a copy in its own store instead, so its sandbox has to mount the store of the agent it runs.
 pub fn structured_fork_profile_compatible(
-    tool: &str,
-    agent_name: Option<&str>,
-    parent_profile: &str,
-    profile: &str,
-) -> bool {
-    native_structured_fork(agent_name.filter(|s| !s.is_empty()).unwrap_or(tool))
-        || crate::session::config::effective_profile(parent_profile)
-            == crate::session::config::effective_profile(profile)
+    parent: &crate::session::Instance,
+    child: &crate::session::Instance,
+) -> ForkFit {
+    use crate::acp::supervisor::{host_claude_config_dir, UnsettledFolder};
+    use crate::session::config::{
+        effective_profile, profile_config::resolve_config_or_warn, repo_config,
+    };
+    let child_profile = effective_profile(&child.source_profile);
+    if effective_profile(&parent.source_profile) == child_profile {
+        return ForkFit::Fits;
+    }
+    let parent_agent = parent.agent_name.as_deref().filter(|s| !s.is_empty());
+    if !native_structured_fork(parent_agent.unwrap_or(&parent.tool)) {
+        return ForkFit::Never;
+    }
+    let registry = crate::acp::AgentRegistry::with_defaults();
+    let sandboxed = child.is_sandboxed();
+    // The sandbox mounts the store of what `tool` executes, by the profile's config alone.
+    if sandboxed
+        && sandbox_fork_refusal_for(
+            &registry,
+            &child.tool,
+            child.agent_name.as_deref(),
+            Some(&child.get_tool_command()),
+            &resolve_config_or_warn(&child_profile).session,
+        )
+        .is_some()
+    {
+        return ForkFit::Never;
+    }
+    let launch = |side: &crate::session::Instance, source: &std::path::Path| {
+        let cfg = repo_config::resolve_config_with_repo_source_or_warn(
+            &effective_profile(&side.source_profile),
+            source,
+            &crate::session::config::read_file,
+        );
+        let agent = crate::acp::pick_acp_agent_name(
+            &registry,
+            &cfg.session,
+            &cfg.acp,
+            &side.tool,
+            side.agent_name.as_deref(),
+        );
+        let row = registry
+            .launched_row(&agent, &cfg.session)
+            .filter(|row| row.paired_tool.as_deref() == Some("claude"))?;
+        let dir = (!sandboxed).then(|| {
+            host_claude_config_dir(
+                &registry,
+                &row.spec,
+                &cfg,
+                &side.tool,
+                &agent,
+                std::path::Path::new(&side.project_path),
+            )
+        });
+        Some((row.id.clone(), dir))
+    };
+    let parent_source = repo_config::repo_config_source_path(parent.repo_config_path());
+    let (Some((parent_row, parent_dir)), Some((child_row, child_dir))) = (
+        launch(parent, &parent_source),
+        launch(child, &planned_config_source(child)),
+    ) else {
+        return ForkFit::Never;
+    };
+    if parent_row != child_row {
+        return ForkFit::Never;
+    }
+    let parent_dir = parent
+        .recorded_acp_store()
+        .map(crate::session::capture::store::identity)
+        .or_else(|| parent_dir?.ok());
+    match (parent_dir, child_dir) {
+        (_, None) => ForkFit::Fits,
+        (Some(parent_dir), Some(Ok(child_dir))) if parent_dir == child_dir => ForkFit::Fits,
+        (Some(_), Some(Ok(_))) => ForkFit::OtherFolder,
+        (Some(_), Some(Err(UnsettledFolder::Checkout))) => ForkFit::Unsettled,
+        _ => ForkFit::Never,
+    }
 }
 
 /// [`configured_structured_fork_capable`], except that config cannot replace a built-in row.
@@ -417,7 +524,7 @@ pub fn offers_structured_fork(
     instance.is_structured()
         && row_structured_fork_capable(registry, tool, agent_name, session)
         && (!instance.is_sandboxed()
-            || sandbox_fork_refusal_for(registry, tool, agent_name, session).is_none())
+            || sandbox_fork_refusal_for(registry, tool, agent_name, None, session).is_none())
 }
 
 /// Whether the agent can run a structured fork for `profile` and the project at
@@ -849,7 +956,7 @@ mod tests {
             .agent_execution_as
             .insert("from-plugin".into(), "claude".into());
         let registry = crate::acp::AgentRegistry::with_defaults();
-        assert!(sandbox_fork_refusal_for(&registry, "from-plugin", None, &session).is_some());
+        assert!(sandbox_fork_refusal_for(&registry, "from-plugin", None, None, &session).is_some());
         let silent = serde_json::json!({"config_dir_env": "X_HOME", "default_dir": ".x"});
         let silent: AgentStoreDeclaration = serde_json::from_value(silent).unwrap();
         let claude = crate::session::capture::store::declared_store("claude");
@@ -920,7 +1027,8 @@ mod tests {
             ("zzzeta", "", &lent, false),
             ("zzzeta", "", &wrapped, true),
         ] {
-            let reason = sandbox_fork_refusal_for(&registry(tool, extra), tool, None, session);
+            let reason =
+                sandbox_fork_refusal_for(&registry(tool, extra), tool, None, None, session);
             assert_eq!(reason.is_none(), forks, "{tool} {extra}: {reason:?}");
         }
         // An id that differs from its tool: the sandbox is mounted for the tool.
@@ -941,7 +1049,7 @@ mod tests {
             ("codex", "", false),
         ] {
             let aliased = rename(registry("claude", extra), "claude", "claude-acp");
-            let reason = sandbox_fork_refusal_for(&aliased, tool, Some("claude-acp"), &plain);
+            let reason = sandbox_fork_refusal_for(&aliased, tool, Some("claude-acp"), None, &plain);
             assert_eq!(reason.is_none(), forks, "{tool} {extra}: {reason:?}");
         }
         let renamed = rename(registry("zzzeta", ""), "zzzeta", "zeta-acp");
@@ -956,7 +1064,7 @@ mod tests {
             ("zzzeta", UNMOUNTED_SANDBOXED_FORK),
             ("codex", SWITCHED_AGENT_SANDBOXED_FORK),
         ] {
-            let got = sandbox_fork_refusal_for(&renamed, tool, Some("zeta-acp"), &by_id);
+            let got = sandbox_fork_refusal_for(&renamed, tool, Some("zeta-acp"), None, &by_id);
             assert_eq!(got, Some(reason), "{tool}");
         }
     }
@@ -1214,5 +1322,283 @@ mod tests {
                 "parent uuid"
             ]
         );
+    }
+
+    type ForkCase<'a> = (
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a crate::session::Instance,
+        bool,
+    );
+
+    fn save_profile(name: &str, config: &str) {
+        let config = toml::from_str(config).unwrap();
+        crate::session::config::profile_config::save_profile_config(name, &config).unwrap();
+    }
+
+    fn assert_forks_from_profile_a(cases: &[ForkCase<'_>]) {
+        for (case, a, b, child, allowed) in cases {
+            save_profile("a", a);
+            save_profile("b", b);
+            let verdict = structured_fork_profile_compatible(&parent_in_a(), child);
+            assert_eq!(verdict == ForkFit::Fits, *allowed, "{case}");
+        }
+    }
+
+    fn parent_in_a() -> crate::session::Instance {
+        let mut parent = crate::session::Instance::new("parent", "/dev");
+        parent.tool = "claude".into();
+        parent.source_profile = "a".into();
+        parent
+    }
+
+    fn claude_dir_env(dir: &str) -> String {
+        format!("environment = [\"CLAUDE_CONFIG_DIR={dir}\"]")
+    }
+
+    fn side(profile: &str, tool: &str, agent_name: Option<&str>) -> crate::session::Instance {
+        let mut child = crate::session::Instance::new("child", "/dev");
+        child.source_profile = profile.into();
+        child.tool = tool.into();
+        child.agent_name = agent_name.map(Into::into);
+        child
+    }
+
+    fn boxed(child: &crate::session::Instance) -> crate::session::Instance {
+        let mut child = child.clone();
+        child.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+        child
+    }
+
+    fn at(child: &crate::session::Instance, path: &str) -> crate::session::Instance {
+        let mut child = child.clone();
+        child.project_path = path.into();
+        child
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_structured_fork_crosses_profiles_only_on_the_same_claude_folder() {
+        let home = crate::session::test_support::isolate_app_dir();
+        std::os::unix::fs::symlink(home.path(), home.path().join("link")).unwrap();
+        let home = home.path().display();
+        let dir = |dir: &str| format!("session.agent_config_dir.claude = \"{dir}\"");
+        let (x, y, tilde) = (dir("/x"), dir("/y"), dir("~/.claude"));
+        let linked = claude_dir_env(&format!("{home}/link/.claude"));
+        let wrapper = "session.agent_detect_as.claude-acct = \"claude\"\n\
+                       session.agent_config_dir.claude-acct = \"/acct\"";
+        let codex = "session.agent_detect_as.claude-acct = \"codex\"";
+        let hook = "host_hooks.before_session = \"true\"";
+        let as_codex = format!(
+            "{}\n{x}\nsession.agent_execution_as.claude = \"codex\"",
+            claude_dir_env("/y")
+        );
+        let b = &side("b", "claude", None);
+        let acct = &side("b", "claude-acct", Some("claude"));
+        let boxed_acct = &boxed(acct);
+        let mut runs_codex = boxed(acct);
+        runs_codex.command = "codex".into();
+        assert_forks_from_profile_a(&[
+            ("same folder", &x, &x, b, true),
+            ("other folder", &x, &y, b, false),
+            ("env folder", &claude_dir_env("/x"), "", b, false),
+            ("folder exported to codex", &x, &as_codex, b, false),
+            ("env home", "environment = [\"HOME=/other\"]", "", b, false),
+            ("declared default", &tilde, "", b, true),
+            ("symlinked default", &linked, "", b, true),
+            ("wrapper folder", "", wrapper, acct, false),
+            ("boxed wrapper", "", wrapper, boxed_acct, true),
+            ("boxed codex command", "", wrapper, &runs_codex, false),
+            ("boxed wrapper of codex", "", codex, boxed_acct, false),
+            ("boxed unmapped wrapper", "", "", boxed_acct, false),
+            ("hook may set a folder", "", hook, b, false),
+            ("hook in both", hook, hook, b, false),
+            ("hook and folder", &x, &format!("{hook}\n{x}"), b, false),
+        ]);
+        let _daemon = crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", "/x")]);
+        let default = claude_dir_env(&format!("{home}/.claude"));
+        assert_forks_from_profile_a(&[
+            ("daemon folder", &default, "", b, false),
+            ("daemon folder declared", &x, "", b, true),
+        ]);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_structured_fork_reads_the_agent_mapping_of_each_sides_repository() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let repo = tempfile::tempdir().unwrap();
+        let config = repo.path().join(".agent-of-empires/config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(config, "session.agent_detect_as.claude-acct = \"claude\"").unwrap();
+        let acct = |dir: &str| format!("session.agent_config_dir.claude-acct = \"{dir}\"");
+        let claude = "session.agent_config_dir.claude = \"/x\"";
+        let acct_side = side("b", "claude-acct", Some("claude"));
+        let mapped = &at(&acct_side, repo.path().to_str().unwrap());
+        assert_forks_from_profile_a(&[
+            ("same folder", claude, &acct("/x"), mapped, true),
+            ("other folder", "", &acct("/x"), mapped, false),
+        ]);
+        save_profile("a", &acct("/x"));
+        save_profile("b", claude);
+        let mut parent = parent_in_a();
+        parent.tool = "claude-acct".into();
+        parent.agent_name = Some("claude".into());
+        for (project, allowed) in [(repo.path().to_str().unwrap(), true), ("/project", false)] {
+            parent.project_path = project.into();
+            let verdict = structured_fork_profile_compatible(&parent, &side("b", "claude", None));
+            assert_eq!(verdict == ForkFit::Fits, allowed, "parent in {project}");
+        }
+        parent.project_path = "/workspace".into();
+        let mut workspace = crate::acp::mcp_rewrite::test_support::workspace_info(
+            std::path::Path::new("/workspace"),
+            &[("repo", repo.path())],
+        );
+        workspace.repos[0].worktree_path = repo.path().to_str().unwrap().into();
+        save_profile("b", &acct("/x"));
+        parent.workspace_info = Some(workspace.clone());
+        let mut child = at(&acct_side, "/workspace");
+        let fits =
+            |child: &crate::session::Instance| structured_fork_profile_compatible(&parent, child);
+        assert_ne!(fits(&child), ForkFit::Fits);
+        child.workspace_info = Some(workspace);
+        assert_eq!(fits(&child), ForkFit::Fits);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_structured_fork_follows_the_folder_recorded_with_the_conversation() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        for (name, dir) in [("a", "/new"), ("b", "/old"), ("c", "/new")] {
+            save_profile(
+                name,
+                &format!("session.agent_config_dir.claude = \"{dir}\""),
+            );
+        }
+        let mut parent = parent_in_a();
+        let mut binding = bound(ConversationProvenance::Observed);
+        binding.execution.as_mut().unwrap().stores = vec!["/old".into()];
+        let mut recorded = parent.conversation_state();
+        recorded.establish_acp_identity(
+            "sid",
+            binding.execution.as_ref(),
+            false,
+            false,
+            Some(true),
+        );
+        parent.adopt_conversation_state(recorded);
+        for (acp_id, profile, allowed) in [
+            ("sid", "b", true),
+            ("sid", "c", false),
+            ("other", "b", false),
+            ("other", "c", true),
+        ] {
+            parent.acp_session_id = Some(acp_id.into());
+            let verdict =
+                structured_fork_profile_compatible(&parent, &side(profile, "claude", None));
+            assert_eq!(verdict == ForkFit::Fits, allowed, "{acp_id} into {profile}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_structured_fork_resolves_a_relative_folder_where_it_will_run() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (inside, relative) = (claude_dir_env("/dev/store"), claude_dir_env("store"));
+        let here = &side("b", "claude", None);
+        let elsewhere = &at(here, "/bin");
+        assert_forks_from_profile_a(&[
+            ("in place", &inside, &relative, here, true),
+            ("both relative", &relative, &relative, here, true),
+            ("elsewhere", &inside, &relative, elsewhere, false),
+            (
+                "both relative elsewhere",
+                &relative,
+                &relative,
+                elsewhere,
+                false,
+            ),
+            ("absolute elsewhere", &inside, &inside, elsewhere, true),
+        ]);
+    }
+
+    /// Where `.git` is a link, a checkout still to be created reads its config from the git directory.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_structured_fork_reads_the_config_its_planned_checkout_would() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, admin) = (temp.path().join("repo"), temp.path().join("admin"));
+        let init = ["init", "-q", "--separate-git-dir", "admin", "repo"];
+        crate::git::test_support::run_git(temp.path(), &init);
+        std::fs::remove_file(repo.join(".git")).unwrap();
+        std::os::unix::fs::symlink(&admin, repo.join(".git")).unwrap();
+        let path = temp.path().join("planned");
+        let mut worktree = at(
+            &side("b", "claude-acct", Some("claude")),
+            path.to_str().unwrap(),
+        );
+        let mut workspace = worktree.clone();
+        worktree.worktree_info = Some(crate::session::WorktreeInfo {
+            branch: "feature".into(),
+            main_repo_path: repo.to_str().unwrap().into(),
+            managed_by_aoe: false,
+            created_at: crate::time::Timestamp::now(),
+            base_branch: None,
+        });
+        workspace.workspace_info = Some(crate::acp::mcp_rewrite::test_support::workspace_info(
+            &path,
+            &[("repo", &repo)],
+        ));
+        let a = "session.agent_config_dir.claude = \"/x\"";
+        let b = "session.agent_config_dir.claude-acct = \"/x\"";
+        for (mapped, allowed) in [(&repo, false), (&admin, true)] {
+            std::fs::create_dir_all(mapped.join(".agent-of-empires")).unwrap();
+            let mapping = "session.agent_detect_as.claude-acct = \"claude\"";
+            std::fs::write(mapped.join(".agent-of-empires/config.toml"), mapping).unwrap();
+            assert_forks_from_profile_a(&[
+                ("new worktree", a, b, &worktree, allowed),
+                ("new workspace", a, b, &workspace, allowed),
+            ]);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_taken_over_claude_forks_across_profiles_only_on_the_same_adapter() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let home = crate::session::test_support::isolate_app_dir();
+        crate::session::test_support::take_over_claude();
+        let command = "session.agent_acp_cmd.claude = \"/x/acp.sh\"";
+        let codex = "session.agent_detect_as.claude = \"codex\"";
+        let b = &side("b", "claude", None);
+        assert_forks_from_profile_a(&[
+            ("no override", "", "", b, true),
+            ("command in one", "", command, b, false),
+            ("command in both", command, command, b, false),
+            ("command in one, sandboxed", "", command, &boxed(b), false),
+            ("another adapter", "", codex, b, false),
+            ("another adapter in both", codex, codex, b, false),
+            (
+                "same profile",
+                command,
+                "",
+                &side("a", "claude", None),
+                true,
+            ),
+        ]);
+        // The plugin's allowlist leaves `CLAUDE_CONFIG_DIR` out.
+        let _daemon = crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", "/x")]);
+        let env = claude_dir_env;
+        let default = env(&format!("{}/.claude", home.path().display()));
+        let inherit = "session.inherit_host_environment = true";
+        assert_forks_from_profile_a(&[
+            ("daemon folder not forwarded", &env("/x"), "", b, false),
+            ("default folder", &default, "", b, true),
+            ("daemon folder inherited", &env("/x"), inherit, b, true),
+        ]);
     }
 }

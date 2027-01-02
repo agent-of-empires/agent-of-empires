@@ -1547,6 +1547,7 @@ mod tests {
             title: Some("owned-constructor-registry-deferral".into()),
             account_pinned: false,
             fork_workspace: None,
+            fork_parents: Vec::new(),
             mcp_access: None,
             mcp_toggles: Default::default(),
             requested: None,

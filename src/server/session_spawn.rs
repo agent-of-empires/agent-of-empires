@@ -1,6 +1,7 @@
 //! Native session creation shared by HTTP and plugin callers.
 //! Admitted work owns provisioning, canonical commits and launch completion.
 
+use crate::session::fork::{structured_fork_profile_compatible, ForkFit, ForkProfileMismatch};
 use std::sync::Arc;
 
 use crate::session::Instance;
@@ -117,6 +118,8 @@ pub(crate) struct StructuredSessionSpec {
     pub fork_seed: Option<crate::session::ForkSeed>,
     pub mcp_toggles: crate::session::mcp::mcp_toggle::McpToggles,
     pub fork_workspace: Option<crate::session::WorkspaceInfo>,
+    /// The rows a Structured fork may read its conversation from.
+    pub fork_parents: Vec<Instance>,
     /// Id the new Session takes, when the caller named it before creating.
     pub session_id: Option<String>,
     /// Where the web wizard polls this create's stage and hook output.
@@ -175,6 +178,95 @@ pub(crate) enum UpdateFailure {
 }
 
 pub(crate) const CANCELLED_UPDATE: &str = "the update was cancelled";
+
+/// Takes the fork source's `workspace` when the planned Session runs in its folder.
+fn inherit_workspace(instance: &mut Instance, workspace: Option<crate::session::WorkspaceInfo>) {
+    use crate::session::path_identity::canonicalize_or_raw;
+    if let Some(workspace) = workspace.filter(|workspace| {
+        canonicalize_or_raw(&instance.project_path) == canonicalize_or_raw(&workspace.workspace_dir)
+    }) {
+        instance.workspace_info = Some(workspace);
+    }
+}
+
+/// `instance` as a fork of `parent`, whose workspace it hands over also picks the config read.
+/// `own_workspace` says the plan made one for `instance`, which it keeps.
+fn as_fork_of(instance: &Instance, parent: &Instance, own_workspace: bool) -> Instance {
+    let mut fork = instance.clone();
+    if !own_workspace {
+        fork.workspace_info = None;
+        inherit_workspace(&mut fork, parent.workspace_info.clone());
+    }
+    fork.mcp_toggles = parent.mcp_toggles.clone();
+    fork
+}
+
+/// Gives the stored `row` what `fork` inherits from its source, keeping the MCP toggles in
+/// `toggles_set` and the diff bases changed since `planned`. A diff base it replaces moves the
+/// row's own generation on, and so does a new target for a diff base update that names no repo.
+fn move_to_source(
+    row: &mut Instance,
+    planned: &Instance,
+    fork: &Instance,
+    toggles_set: &std::collections::BTreeSet<String>,
+) {
+    use crate::session::diff_base::diff_base_slot;
+    let (before, unnamed) = (unnamed_diff_base(planned), unnamed_diff_base(row));
+    let mut toggles = fork.mcp_toggles.clone();
+    for key in toggles_set {
+        match row.mcp_toggles.get(key) {
+            Some(&enabled) => toggles.insert(key.clone(), enabled),
+            None => toggles.remove(key),
+        };
+    }
+    let mut workspace = fork.workspace_info.clone();
+    for repo in workspace.iter_mut().flat_map(|info| &mut info.repos) {
+        let find = |side: &Instance| {
+            let same = side.all_repos().iter().find(|it| it.name == repo.name)?;
+            Some((same.base_branch_override.clone(), same.diff_base_generation))
+        };
+        let Some((base, generation)) = find(row) else {
+            continue;
+        };
+        if find(planned) != Some((base.clone(), generation)) {
+            repo.base_branch_override = base.clone();
+        }
+        let replaced = repo.base_branch_override != base;
+        repo.diff_base_generation = generation.saturating_add(replaced.into());
+    }
+    row.mcp_toggles = toggles;
+    row.workspace_info = workspace;
+    let (Some(old), Some(new)) = (unnamed, unnamed_diff_base(row)) else {
+        return;
+    };
+    if old.0 == new.0 {
+        return;
+    }
+    let carried = before.as_ref() != Some(&old) && (old.0.is_none() || new.0.is_none());
+    let (_, base, generation) = old;
+    let (slot, counter) = diff_base_slot(row, new.0.map(|_| 0));
+    if carried {
+        *slot = base;
+    }
+    *counter = generation.saturating_add(1);
+}
+
+/// The repo, diff base and generation an update that names no repo changes, if it is accepted.
+fn unnamed_diff_base(side: &Instance) -> Option<(Option<String>, Option<String>, u64)> {
+    match side.all_repos() {
+        [] => Some((
+            None,
+            side.base_branch_override.clone(),
+            side.diff_base_generation,
+        )),
+        [repo] => Some((
+            Some(repo.name.clone()),
+            repo.base_branch_override.clone(),
+            repo.diff_base_generation,
+        )),
+        _ => None,
+    }
+}
 
 /// A CLI Terminal create with no `on_create` to run needs only an installed runtime; a pull needs it running.
 fn sandbox_readiness(
@@ -306,6 +398,7 @@ pub(crate) async fn spawn_structured_session(
             fork_seed,
             mcp_toggles,
             fork_workspace,
+            fork_parents,
             session_id,
             progress,
             cli,
@@ -429,16 +522,10 @@ pub(crate) async fn spawn_structured_session(
         )?;
         plan.requested = requested;
         let instance = &mut plan.result.instance;
-        let inherited_workspace = match fork_workspace {
-            Some(workspace)
-                if crate::session::path_identity::canonicalize_or_raw(&instance.project_path)
-                    == crate::session::path_identity::canonicalize_or_raw(&workspace.workspace_dir) =>
-            {
-                instance.workspace_info = Some(workspace);
-                true
-            }
-            _ => false,
-        };
+        let own_workspace = instance.workspace_info.is_some();
+        if !own_workspace {
+            inherit_workspace(instance, fork_workspace);
+        }
         instance.source_profile = profile.clone();
         // HTTP's `parent_session_id`, checked by the handler; a CLI create names its parent below.
         instance.parent_session_id = parent_session_id;
@@ -509,6 +596,26 @@ pub(crate) async fn spawn_structured_session(
             instance.import_pending = Some(true);
         }
         instance.agent_name = agent_name;
+        let mut planned_fork = None;
+        if instance.is_structured() && !fork_parents.is_empty() {
+            let hooks_run = !hook_plan.on_create().is_empty();
+            let (mut fitting, mut undecided) = (None, None);
+            for parent in &fork_parents {
+                let planned = as_fork_of(instance, parent, own_workspace);
+                match structured_fork_profile_compatible(parent, &planned) {
+                    ForkFit::Fits => {
+                        fitting.get_or_insert(planned);
+                    }
+                    ForkFit::Never => {}
+                    ForkFit::OtherFolder if !hooks_run => {}
+                    ForkFit::OtherFolder | ForkFit::Unsettled => {
+                        undecided.get_or_insert(planned);
+                    }
+                }
+            }
+            *instance = fitting.or(undecided).ok_or(ForkProfileMismatch)?;
+            planned_fork = Some(instance.clone());
+        }
         // Refused before the row so a Client that opens the Session mid-create never sees it;
         // a CLI create meets the same check at launch.
         if cli.is_none() {
@@ -695,6 +802,24 @@ pub(crate) async fn spawn_structured_session(
             None
         };
 
+        let planned_fork = planned_fork.filter(|_| instance.is_structured());
+        let settled_fork = |instance: &Instance| {
+            fork_parents
+                .iter()
+                .find_map(|parent| {
+                    let fork = as_fork_of(instance, parent, own_workspace);
+                    let fit = structured_fork_profile_compatible(parent, &fork);
+                    (fit == ForkFit::Fits).then_some(fork)
+                })
+                .ok_or(ForkProfileMismatch)
+        };
+        // The checkout exists now, and only a hook can still change the answer.
+        if provision_error.is_none() && planned_fork.is_some() && hook_plan.on_create().is_empty() {
+            if let Err(mismatch) = settled_fork(&instance) {
+                validation_error = Some(mismatch.into());
+            }
+        }
+
         let provisioning_failed = provision_error.is_some();
         let rollback = |native: super::session_store::NativeSessionStore, instance: Instance, provisioning_failed: bool| { use crate::session::deletion::{DeletionDisposition, DeletionRequest, PurgeTransaction};
         let storage_profile = native.storage().profile().to_owned();
@@ -705,7 +830,7 @@ pub(crate) async fn spawn_structured_session(
             session_id: instance.id.clone(),
             delete_worktree: created_worktree.as_ref().is_some_and(|worktree| worktree.checkout_created)
                 || created_workspace_worktrees.iter().any(|worktree| worktree.checkout_created)
-                || (!inherited_workspace
+                || (own_workspace
                     && instance.workspace_info.as_ref().is_some_and(|workspace| workspace.cleanup_on_delete)),
             delete_branch: created_worktree.as_ref().is_some_and(|worktree| worktree.owned_branch.is_some())
                 || created_workspace_worktrees.iter().any(|worktree| worktree.owned_branch.is_some()),
@@ -850,7 +975,31 @@ pub(crate) async fn spawn_structured_session(
                         )
                     })
                 })
-                .and_then(|()| creation_guard.check().map_err(anyhow::Error::from)),
+                .and_then(|()| creation_guard.check().map_err(anyhow::Error::from))
+                // The folder or the profile may have changed during the create.
+                .and_then(|()| {
+                    let Some(planned) = &planned_fork else {
+                        return Ok(());
+                    };
+                    let fork = settled_fork(&instance)?;
+                    if planned.mcp_toggles != fork.mcp_toggles
+                        || (!own_workspace && planned.workspace_info != fork.workspace_info)
+                    {
+                        store.update(|rows, _| {
+                            let row = rows.iter_mut().find(|row| row.id == instance.id)
+                                .ok_or(crate::session::LifecycleReservationError::Superseded)?;
+                            anyhow::ensure!(row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation),
+                                crate::session::LifecycleReservationError::Superseded);
+                            move_to_source(row, planned, &fork, &creation_guard.mcp_toggles_set());
+                            instance.mcp_toggles = row.mcp_toggles.clone();
+                            instance.workspace_info = row.workspace_info.clone();
+                            instance.base_branch_override = row.base_branch_override.clone();
+                            instance.diff_base_generation = row.diff_base_generation;
+                            Ok(())
+                        })?;
+                    }
+                    Ok(())
+                }),
         };
         if let Err(error) = creation {
             rollback(native, instance, provisioning_failed);
@@ -1546,6 +1695,108 @@ pub(crate) async fn finish_structured_launch(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_fork_that_changes_source_keeps_what_was_changed_on_it() {
+        let workspace = |api: &str, web: &str| {
+            let dir = std::path::Path::new("/ws");
+            let mut info = crate::acp::mcp_rewrite::test_support::workspace_info(
+                dir,
+                &[("api", dir), ("web", dir)],
+            );
+            for (repo, base) in info.repos.iter_mut().zip([api, web]) {
+                repo.base_branch_override = Some(base.into());
+                repo.diff_base_generation = 1;
+            }
+            Some(info)
+        };
+        let side = |toggles: &[(&str, bool)], workspace_info| {
+            let mut side = Instance::new("fork", "/ws");
+            side.mcp_toggles = toggles.iter().map(|(k, on)| ((*k).into(), *on)).collect();
+            side.workspace_info = workspace_info;
+            side
+        };
+        let planned = side(&[], workspace("old", "old"));
+        let mut fork = side(
+            &[
+                ("set", true),
+                ("cleared", false),
+                ("new", false),
+                ("restored", true),
+            ],
+            workspace("new", "new"),
+        );
+        for repo in &mut fork.workspace_info.as_mut().unwrap().repos {
+            repo.worktree_path = format!("/link/{}", repo.name);
+            repo.diff_base_generation = 0;
+        }
+        let mut row = side(
+            &[
+                ("set", false),
+                ("added", false),
+                ("old", false),
+                ("restored", false),
+            ],
+            workspace("old", "old"),
+        );
+        row.workspace_info.as_mut().unwrap().repos[1].diff_base_generation = 2;
+
+        let toggles_set = ["set", "cleared", "added", "restored"].map(String::from);
+        move_to_source(&mut row, &planned, &fork, &toggles_set.into());
+
+        let want = ["set", "added", "new", "restored"].map(|key| (key.to_string(), false));
+        assert_eq!(row.mcp_toggles, want.into());
+        let bases = row.all_repos().iter();
+        let bases = bases.map(|r| (r.base_branch_override.as_deref(), r.diff_base_generation));
+        assert!(bases.eq([(Some("new"), 2), (Some("old"), 2)]));
+    }
+
+    #[test]
+    fn a_fork_that_changes_source_refuses_tokens_for_its_old_unnamed_diff_base() {
+        use crate::session::diff_base::{
+            apply_diff_base_update, diff_base_slot, DiffBaseUpdateError,
+        };
+        let side = |repo: Option<&str>, base: Option<&str>, generation| {
+            let mut side = Instance::new("fork", "/ws");
+            let dir = std::path::Path::new("/ws");
+            side.workspace_info = repo.map(|name| {
+                crate::acp::mcp_rewrite::test_support::workspace_info(dir, &[(name, dir)])
+            });
+            let (slot, counter) = diff_base_slot(&mut side, repo.map(|_| 0));
+            (*slot, *counter) = (base.map(str::to_string), generation);
+            side
+        };
+        for (old, new) in [
+            (None, Some("api")),
+            (Some("api"), None),
+            (Some("api"), Some("web")),
+        ] {
+            let planned = side(old, None, 0);
+            let source = new.map(|_| "release");
+            let kept = if old.and(new).is_some() {
+                source
+            } else {
+                Some("main")
+            };
+            for (edit, generation, want) in [(Some("main"), 1, kept), (None, 0, source)] {
+                let mut row = side(old, edit, generation);
+                move_to_source(
+                    &mut row,
+                    &planned,
+                    &side(new, source, 1),
+                    &Default::default(),
+                );
+
+                let id = row.id.clone();
+                let (_, base, actual) = unnamed_diff_base(&row).unwrap();
+                assert_eq!(base.as_deref(), want, "{old:?} to {new:?}");
+                let stale = apply_diff_base_update(&mut [row], &id, None, None, Some(generation));
+                let expected = generation;
+                let refused = DiffBaseUpdateError::GenerationMismatch { expected, actual };
+                assert_eq!(stale, Err(refused), "{old:?} to {new:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn refused_control_admission_answers_create_without_deadlocking_rollback() {
@@ -1943,6 +2194,7 @@ mod tests {
                 mcp_access: None,
                 mcp_toggles: Default::default(),
                 fork_workspace: None,
+                fork_parents: Vec::new(),
                 session_id: None,
                 progress: Some(progress.clone()),
                 requested: None,
@@ -2115,6 +2367,7 @@ mod tests {
                 fork_seed: None,
                 mcp_toggles: Default::default(),
                 fork_workspace: None,
+                fork_parents: Vec::new(),
                 progress: None,
                 requested: None,
                 cli: None,
@@ -2407,6 +2660,7 @@ mod tests {
                 fork_seed: None,
                 mcp_toggles: Default::default(),
                 fork_workspace: None,
+                fork_parents: Vec::new(),
                 session_id: None,
                 progress: Some(Arc::clone(&progress)),
                 requested: None,

@@ -55,20 +55,7 @@ pub fn apply_diff_base_update(
             })
         }
     };
-    let (slot, generation) = match index {
-        Some(i) => {
-            let r = &mut inst
-                .workspace_info
-                .as_mut()
-                .expect("repos imply workspace")
-                .repos[i];
-            (&mut r.base_branch_override, &mut r.diff_base_generation)
-        }
-        None => (
-            &mut inst.base_branch_override,
-            &mut inst.diff_base_generation,
-        ),
-    };
+    let (slot, generation) = diff_base_slot(inst, index);
     if let Some(expected) = expected_generation {
         if expected != *generation {
             return Err(DiffBaseUpdateError::GenerationMismatch {
@@ -83,6 +70,27 @@ pub fn apply_diff_base_update(
     *slot = value;
     *generation = next;
     Ok(next)
+}
+
+/// The override and generation of the workspace repo at `index`, or of the session itself.
+pub fn diff_base_slot(
+    inst: &mut Instance,
+    index: Option<usize>,
+) -> (&mut Option<String>, &mut u64) {
+    match index {
+        Some(i) => {
+            let r = &mut inst
+                .workspace_info
+                .as_mut()
+                .expect("repos imply workspace")
+                .repos[i];
+            (&mut r.base_branch_override, &mut r.diff_base_generation)
+        }
+        None => (
+            &mut inst.base_branch_override,
+            &mut inst.diff_base_generation,
+        ),
+    }
 }
 
 #[cfg(test)]

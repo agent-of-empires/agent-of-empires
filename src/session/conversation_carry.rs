@@ -40,8 +40,8 @@ use crate::session::{
 };
 
 /// Claude refuses to open a transcript it cannot fit in memory long before
-/// this, so the cap only exists to keep [`AnchoredDir::open_regular`] bounded.
-const TRANSCRIPT_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
+/// this, so the cap only exists to keep `AnchoredDir::open_regular` bounded.
+pub const TRANSCRIPT_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 const NOT_SWITCHED: &str = "Could not copy your conversation to the new account, so the account \
      was not switched. Restart the session to keep using the current account, or try switching \
@@ -1529,6 +1529,42 @@ pub fn fork_source_store(source: &Instance) -> Result<PathBuf, &'static str> {
         return Err(FORK_SOURCE_RESETTING);
     }
     Ok(store)
+}
+
+/// Why `store`, which [`fork_source_store`] gave for `source`, certainly holds nothing a fork can
+/// copy of its ACP conversation: [`ForkCopyRefusal::Missing`], [`ForkCopyRefusal::TooBig`] or
+/// [`ForkCopyRefusal::NoCompleteLine`]. `None` when it does, or when that can't be told.
+pub fn fork_conversation_gap(source: &Instance, store: &Path) -> Option<ForkCopyRefusal> {
+    let (Some(id), Some(layout)) = (
+        source.acp_session_id.as_deref(),
+        fork_store(source).and_then(|(agent, _)| agent.native_store?.transcript_layout()),
+    ) else {
+        return None;
+    };
+    let root = match AnchoredDir::open(store) {
+        Ok(root) => root,
+        Err(error) => {
+            return is_errno(&error, &[Errno::ENOENT]).then_some(ForkCopyRefusal::Missing)
+        }
+    };
+    let Ok((found, false)) = transcripts_by_id(layout, &root, id) else {
+        return None;
+    };
+    let (files, unknown) = regular_transcripts(found);
+    if unknown.is_some() {
+        return None;
+    }
+    if files.is_empty() {
+        return Some(ForkCopyRefusal::Missing);
+    }
+    let newest = read_directly(store, layout, id).ok()?;
+    if newest.len > TRANSCRIPT_MAX_BYTES as u64 {
+        return Some(ForkCopyRefusal::TooBig);
+    }
+    complete_lines(newest.file, newest.len)
+        .err()?
+        .downcast()
+        .ok()
 }
 
 /// Put the newest file the agent keeps for `session_id` in `source_store` at the same path in
