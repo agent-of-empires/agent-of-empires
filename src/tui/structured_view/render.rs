@@ -2315,6 +2315,11 @@ fn render_status(
         );
     }
     if !state.transcript.background_tasks.is_empty() {
+        // Drop the final badge's renderer-added space, not inter-badge spacing.
+        if let Some(last) = spans[task_slot..].last_mut() {
+            let text = last.content.to_mut();
+            text.truncate(text.len() - 1);
+        }
         let width_of = |slice: &[Span]| -> usize {
             slice.iter().map(|span| painted_cells(&span.content)).sum()
         };
@@ -3716,7 +3721,11 @@ mod tests {
             {"plugin_id": "p", "slot": "status-bar", "id": "status", "payload": {"text": "P"}}
         ], "notifications": []}))
         .unwrap();
-        for (columns, expected) in [(30, " P"), (34, "· 1 task  P")] {
+        for (columns, expected) in [
+            (30, " P"),
+            (34, "· 1 task  P"),
+            (46, "· 1 task: check build  P"),
+        ] {
             let rows = render_rows(&state, columns, 20, true);
             let row = rows
                 .iter()
@@ -3724,6 +3733,39 @@ mod tests {
                 .unwrap();
             assert_eq!(row.trim_end(), format!(" s-1 · ○ Disconnected {expected}"));
         }
+    }
+
+    #[test]
+    fn compact_task_and_monitor_fit_without_final_padding() {
+        let mut state = test_state();
+        state.transcript.armed_monitor =
+            Some(serde_json::from_value(serde_json::json!({})).unwrap());
+        state.transcript.background_tasks = vec![serde_json::from_value(serde_json::json!({
+            "task_id": "task-1", "command": "", "label": "check build", "status": "running"
+        }))
+        .unwrap()];
+
+        let mixed = " s-1 · ○ Disconnected · 1 task · monitor";
+        let monitor_only = " s-1 · ○ Disconnected · monitor";
+        for (columns, expected) in [(39, monitor_only), (40, mixed), (41, mixed)] {
+            let rows = render_rows(&state, columns, 20, true);
+            let row = rows.iter().find(|row| row.contains("· monitor")).unwrap();
+            assert_eq!(row.trim_end(), expected, "{columns} columns");
+            if columns == 40 {
+                assert!(row.ends_with('r'));
+            }
+        }
+
+        state.transcript.usage = Some(SessionUsage {
+            used: 12,
+            size: 100,
+            cost: None,
+        });
+        let right = " Enter view · wheel history  12/100 (12%) ";
+        let columns = 40 + right.chars().count() as u16;
+        let rows = render_rows(&state, columns, 20, false);
+        let row = rows.iter().find(|row| row.contains("· monitor")).unwrap();
+        assert_eq!(row, &format!("{mixed}{right}"));
     }
 
     #[test]
