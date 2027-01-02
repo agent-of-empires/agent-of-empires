@@ -42,6 +42,7 @@ function mount(
   const utils = render(
     <SessionConfigControls
       configOptions={configOptions}
+      nativeAvailable
       pendingConfigOption={pendingConfigOption}
       onSetConfigOption={onSetConfigOption}
       provider={provider?.current ?? null}
@@ -117,6 +118,32 @@ describe("SessionConfigControls", () => {
     expect((screen.getByRole("textbox", { name: "Search models" }) as HTMLInputElement).value).toBe("");
     expect(screen.getAllByRole("menuitem")).toHaveLength(models.options.length);
   });
+
+  it("withdraws native selectors and closes their menu while leaving provider management independent", () => {
+    const onSetConfigOption = vi.fn();
+    const onSetProvider = vi.fn();
+    const props = {
+      configOptions: [MODEL, option("effort", "Effort", "thought_level", ["Low", "High"]), FAST],
+      pendingConfigOption: null,
+      onSetConfigOption,
+      provider: "api",
+      onSetProvider,
+    };
+    const { rerender } = render(<SessionConfigControls {...props} nativeAvailable />);
+    fireEvent.click(byId("model")!);
+    expect(screen.getByRole("menu")).toBeTruthy();
+    rerender(<SessionConfigControls {...props} nativeAvailable={false} />);
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(byId("model")!.hasAttribute("disabled")).toBe(true);
+    expect(byId("effort-value-high")!.hasAttribute("disabled")).toBe(true);
+    expect(byId("fast")!.hasAttribute("disabled")).toBe(true);
+    fireEvent.click(byId("fast")!);
+    fireEvent.click(byId("effort-value-high")!);
+    expect(onSetConfigOption).not.toHaveBeenCalled();
+    fireEvent.click(byId("aoe-provider")!);
+    fireEvent.click(byId("aoe-provider-value-vertex")!);
+    expect(onSetProvider).toHaveBeenCalledWith("vertex");
+  });
 });
 
 describe("provider picker", () => {
@@ -124,6 +151,7 @@ describe("provider picker", () => {
     const onSet = vi.fn();
     const props = {
       configOptions: [],
+      nativeAvailable: false,
       pendingConfigOption: null,
       onSetConfigOption: vi.fn(),
       provider: "api",
@@ -154,6 +182,7 @@ describe("model default", () => {
     const view = render(
       <SessionConfigControls
         configOptions={[MODEL]}
+        nativeAvailable
         pendingConfigOption={null}
         onSetConfigOption={vi.fn()}
         modelDefault={target}
@@ -190,6 +219,7 @@ describe("model default", () => {
     view.rerender(
       <SessionConfigControls
         configOptions={[MODEL]}
+        nativeAvailable
         pendingConfigOption={null}
         onSetConfigOption={vi.fn()}
         modelDefault={{ ...target, agent: "codex" }}

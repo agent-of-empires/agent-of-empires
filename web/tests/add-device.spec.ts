@@ -29,6 +29,7 @@ for (const size of [
           id: "one",
           code: CODE,
           address: "https://aoe.example.com",
+          link: `https://aoe.example.com/login#code=${CODE}`,
           qr_svg: SVG,
           expires_in_secs: 120,
         },
@@ -46,6 +47,13 @@ for (const size of [
     const dialog = page.getByTestId("add-device");
     await expect(dialog.getByRole("img")).toBeInViewport({ ratio: 1 });
     await expect(dialog.getByText(CODE)).toBeInViewport({ ratio: 1 });
+    const copy = dialog.getByRole("button", { name: /^(Copy link|Copied)$/ });
+    await expect(copy).toBeInViewport({ ratio: 1 });
+    // As over plain HTTP, where a hidden field is selected and copied.
+    await page.evaluate(() => Object.defineProperty(window, "isSecureContext", { value: false }));
+    await copy.press("Enter");
+    await expect(copy).toHaveText("Copied");
+    await expect(copy).toBeFocused();
     state = claimed;
     await expect(dialog.getByTestId("add-device-number")).toHaveText("47");
     await dialog.getByRole("button", { name: "Allow" }).click();

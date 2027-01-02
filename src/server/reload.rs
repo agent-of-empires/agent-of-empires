@@ -742,11 +742,160 @@ pub(super) fn replace_committed_profiles<const N: usize>(
     Ok(())
 }
 
+#[derive(Default)]
+struct RetryAdoption {
+    restore: Vec<Instance>,
+    follow: Vec<(String, u64, crate::acp::startup_claim::RetryRowIdentity)>,
+}
+
+/// Preserve the incoming status if a canonical merge would carry a Retry's
+/// Starting across an identity change. Admission alone does not prove that a
+/// worker is installed: the durable launch check can still reject the old row.
+fn plan_retry_adoption<'a>(
+    state: &AppState,
+    current: &[Instance],
+    incoming: impl Iterator<Item = (&'a str, &'a Instance)>,
+    confirmed_move: impl Fn(&Instance, &str) -> bool,
+) -> RetryAdoption {
+    let mut plan = RetryAdoption::default();
+    let owners = state
+        .retry_starting
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if owners.is_empty() {
+        return plan;
+    }
+    let pending: std::collections::HashMap<_, _> = current
+        .iter()
+        .filter_map(|prior| {
+            let owner = owners.get(&prior.id)?;
+            (prior.status == Status::Starting
+                && !owner.rolled_back
+                && owner.matches_resumed_row(prior))
+            .then_some((prior.id.as_str(), (prior, owner.epoch, owner.attempt)))
+        })
+        .collect();
+    drop(owners);
+    if pending.is_empty() {
+        return plan;
+    }
+    for (profile, row) in incoming {
+        let Some(&(prior, epoch, attempt)) = pending.get(row.id.as_str()) else {
+            continue;
+        };
+        if !row.is_structured() {
+            continue;
+        }
+        let same_lifecycle = prior.created_at == row.created_at
+            && prior.lifecycle_generation == row.lifecycle_generation;
+        if same_lifecycle && prior.source_profile == profile {
+            continue;
+        }
+        if same_lifecycle && epoch.is_some() && confirmed_move(prior, profile) {
+            // The same worker may be running. Preserve Starting and its owner
+            // together; a failed launch can still roll back in the new profile.
+            let mut destination = row.clone();
+            profile.clone_into(&mut destination.source_profile);
+            plan.follow.push((
+                row.id.clone(),
+                attempt,
+                crate::acp::startup_claim::RetryRowIdentity::of(&destination),
+            ));
+        } else if !matches!(row.status, Status::Starting | Status::Creating) {
+            // An unproven reload cannot transfer the owner. It must not
+            // roll back an installed worker's status either. No owner lock
+            // is held while looking up the current running lease.
+            if same_lifecycle
+                && epoch.is_some_and(|epoch| {
+                    state
+                        .acp_supervisor
+                        .running_lease(&row.id)
+                        .is_some_and(|lease| lease.epoch() == epoch)
+                })
+            {
+                continue;
+            }
+            plan.restore.push(row.clone());
+        }
+    }
+    plan
+}
+
+/// Only a successful merge may retire the old projection. The rows write
+/// lock still excludes any later takeover and the old rollback itself.
+fn apply_retry_adoption(state: &AppState, current: &mut [Instance], plan: RetryAdoption) {
+    if !plan.follow.is_empty() {
+        let mut owners = state
+            .retry_starting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (id, attempt, destination) in plan.follow {
+            let Some(owner) = owners.get_mut(&id).filter(|owner| {
+                owner.attempt == attempt && owner.epoch.is_some() && !owner.rolled_back
+            }) else {
+                continue;
+            };
+            let mut matching = current.iter().filter(|row| row.id == id);
+            let Some(row) = matching.next() else {
+                continue;
+            };
+            if matching.next().is_none()
+                && destination.matches(row)
+                && row.status == Status::Starting
+                && row.is_structured()
+                && !row.is_archived()
+                && !row.is_idle_dormant()
+            {
+                owner.resumed_row = Some(destination);
+            }
+        }
+    }
+    for old in plan.restore {
+        let Some(row) = current.iter_mut().find(|row| row.id == old.id) else {
+            continue;
+        };
+        if row.status != Status::Starting || row.is_archived() {
+            continue;
+        }
+        row.status = old.status;
+        row.idle_entered_at = old.idle_entered_at;
+        row.detection.activity = old.detection.activity;
+        row.settle_mode(
+            old.agent_mode,
+            crate::session::ModeEvidence::Kept { pane: None },
+        );
+        if row.status == Status::Idle {
+            super::push::publish_retry_rollback(&state.status_tx, row, Status::Starting);
+        } else {
+            publish_status_change(&state.status_tx, row, Status::Starting);
+        }
+    }
+}
+
 /// The reload gate must cover disk sampling through canonical adoption.
 pub(crate) async fn adopt_committed_profiles<const N: usize>(
     state: &Arc<AppState>,
     committed: [(&str, Vec<Instance>, Vec<crate::session::Group>); N],
     committed_status: impl Fn(&str) -> Option<StatusCommit>,
+    reload: &tokio::sync::OwnedRwLockWriteGuard<()>,
+    publication: &tokio::sync::RwLockWriteGuard<'_, ()>,
+) -> Result<(), ReloadFailure> {
+    adopt_committed_profiles_with_moves(
+        state,
+        committed,
+        committed_status,
+        &[],
+        reload,
+        publication,
+    )
+    .await
+}
+
+pub(super) async fn adopt_committed_profiles_with_moves<const N: usize>(
+    state: &Arc<AppState>,
+    committed: [(&str, Vec<Instance>, Vec<crate::session::Group>); N],
+    committed_status: impl Fn(&str) -> Option<StatusCommit>,
+    moved: &[(Instance, Instance)],
     _reload: &tokio::sync::OwnedRwLockWriteGuard<()>,
     _publication: &tokio::sync::RwLockWriteGuard<'_, ()>,
 ) -> Result<(), ReloadFailure> {
@@ -757,7 +906,35 @@ pub(crate) async fn adopt_committed_profiles<const N: usize>(
         .filter(|row| committed_status(&row.id).is_some())
         .map(|row| (row.id.clone(), row.status))
         .collect();
+    let retries = plan_retry_adoption(
+        state,
+        &current,
+        committed
+            .iter()
+            .flat_map(|(profile, rows, _)| rows.iter().map(move |row| (*profile, row)))
+            .filter(|(_, row)| committed_status(&row.id).is_none()),
+        |prior, profile| {
+            let [(from, source, _), (to, target, _)] = committed.as_slice() else {
+                return false;
+            };
+            prior.source_profile == *from
+                && profile == *to
+                && !source.iter().any(|row| row.id == prior.id)
+                && target.iter().filter(|row| row.id == prior.id).count() == 1
+                && moved.iter().any(|(before, after)| {
+                    before.id == prior.id
+                        && after.id == prior.id
+                        && before.source_profile == *from
+                        && after.created_at == before.created_at
+                        && after.lifecycle_generation == before.lifecycle_generation
+                        && before.created_at == prior.created_at
+                        && before.lifecycle_generation == prior.lifecycle_generation
+                })
+        },
+    );
     replace_committed_profiles(&mut current, &mut metadata, committed, committed_status)?;
+    apply_retry_adoption(state, &mut current, retries);
+    crate::server::acp_events::prune_superseded_resumed_retries(&state.retry_starting, &current);
     state.note_row_mutation();
     state.runtime.request_publish();
     for (id, old) in prior_statuses {
@@ -1462,7 +1639,18 @@ pub(super) async fn reload_state_instances_from_disk(
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
+    let retries = plan_retry_adoption(
+        state,
+        &current,
+        fresh
+            .iter()
+            .filter(|row| !suppressed_ids.contains(&row.id))
+            .map(|row| (row.source_profile.as_str(), row)),
+        |_, _| false,
+    );
     let changes = merge_loaded_rows(&mut current, fresh, status_source, &suppressed_ids);
+    apply_retry_adoption(state, &mut current, retries);
+    crate::server::acp_events::prune_superseded_resumed_retries(&state.retry_starting, &current);
     let after = {
         let mut previous_cache = state
             .runtime_read_cache
@@ -1523,13 +1711,14 @@ fn projection_fingerprint(rows: &[Instance], cache: &RuntimeReadCache) -> u64 {
             })
             .collect()
     };
-    let _ = write!(
+    write!(
         out,
         "{:?}{:?}{:?}",
         projected(rows),
         cache.inventory,
         projected(&cache.alias_only_instances)
-    );
+    )
+    .expect("formatting into a hash writer is infallible");
     cache.health.enumeration_failed.hash(&mut out.0);
     let mut unreadable: Vec<_> = cache.health.unreadable_profiles.iter().collect();
     unreadable.sort();
@@ -1639,6 +1828,7 @@ pub(super) fn merge_loaded_rows(
             } else {
                 if matches!(status_source, StatusSource::TmuxApplied) {
                     prior.agent_pane = std::mem::take(&mut row.agent_pane);
+                    prior.agent_pane_physical = row.agent_pane_physical.take();
                     prior.auxiliary = std::mem::take(&mut row.auxiliary);
                 }
                 merge_runtime_fields(prior, &mut row);
@@ -1706,6 +1896,7 @@ pub(super) fn merge_loaded_rows(
                     old: prior.status,
                     new: row.status,
                     at: now,
+                    publication_fence: crate::session::status_change::PublicationFence::capture(),
                     restores_prior: false,
                     boot_seed: false,
                 });
@@ -1757,8 +1948,175 @@ pub(super) fn apply_acp_overlay_inplace(prior_by_id: &PriorById, merged: &mut [I
 }
 
 #[cfg(test)]
+pub(super) async fn commit_retry_move_for_test(state: &Arc<AppState>, row: Instance) {
+    state.canonical_metadata.write().await.profiles = ["source", "target"]
+        .into_iter()
+        .map(|name| crate::daemon::ProfileSnapshot {
+            name: name.into(),
+            description: None,
+            groups: Vec::new(),
+            projects: Vec::new(),
+        })
+        .collect();
+    let reload = state.session_service.disk_reload_guard().await;
+    let publication = state.publication.write().await;
+    let changes = [(row.clone(), row.clone())];
+    adopt_committed_profiles_with_moves(
+        state,
+        [
+            ("source", Vec::new(), Vec::new()),
+            ("target", vec![row], Vec::new()),
+        ],
+        |_| None,
+        &changes,
+        &reload,
+        &publication,
+    )
+    .await
+    .unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn moving_a_preparing_retry_preserves_the_destination_status() {
+        for destination in [Status::Idle, Status::Starting, Status::Stopped] {
+            assert_moved_retry(destination, false).await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn moving_an_admitted_retry_keeps_its_pending_rollback() {
+        assert_moved_retry(Status::Idle, true).await;
+    }
+
+    async fn assert_moved_retry(destination: Status, admitted: bool) {
+        use crate::server::acp_events::{RetryOrigin, RetryStartingGuard};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("moving", "/tmp/moving");
+        row.source_profile = "source".into();
+        row.runtime = crate::session::View::Structured;
+        row.status = Status::Idle;
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        let mut guard = RetryStartingGuard::prepare(&state, &row.id, RetryOrigin::ResumedStop)
+            .await
+            .expect("preparation owns Starting");
+        if admitted {
+            guard.admit(42).await;
+        }
+        let mut changes = state.status_tx.subscribe();
+        row.status = destination;
+        let id = row.id.clone();
+        commit_retry_move_for_test(&state, row).await;
+        if admitted {
+            let rows = state.instances.read().await;
+            assert_eq!(rows[0].status, Status::Starting);
+            let owners = state.retry_starting.lock().unwrap();
+            assert_eq!(owners[&id].epoch, Some(42));
+            assert!(owners[&id].matches_resumed_row(&rows[0]));
+            assert!(changes.try_recv().is_err());
+        } else {
+            assert!(!state.retry_starting.lock().unwrap().contains_key(&id));
+        }
+        drop(guard);
+        state.runtime.work.drain().await;
+        let rows = state.instances.read().await;
+        assert_eq!(rows[0].source_profile, "target");
+        assert_eq!(rows[0].status, destination);
+        if destination != Status::Starting {
+            let change = changes.try_recv().expect("displaced retry cleared");
+            assert_eq!((change.old, change.new), (Status::Starting, destination));
+            assert_eq!(change.restores_prior, destination == Status::Idle);
+        }
+        assert!(changes.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn disk_reload_preserves_only_the_current_rows_admitted_retry() {
+        assert_admitted_retry_replaced(false).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn unproven_disk_profile_change_cannot_borrow_an_admitted_retry() {
+        assert_admitted_retry_replaced(true).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn unproven_profile_change_does_not_roll_back_an_installed_worker() {
+        use crate::server::acp_events::{RetryOrigin, RetryStartingGuard};
+        use crate::server::test_support::{build_test_app_state, reload_disk_only_for_test};
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("installed", "/tmp/installed");
+        row.source_profile = "source".into();
+        row.runtime = crate::session::View::Structured;
+        row.status = Status::Idle;
+        let id = row.id.clone();
+        let state = build_test_app_state(vec![row.clone()]);
+        let mut guard = RetryStartingGuard::prepare(&state, &id, RetryOrigin::ResumedStop)
+            .await
+            .expect("resume owns Starting");
+        let epoch = state.acp_supervisor.test_insert_worker(&id).await;
+        guard.admit(epoch).await;
+        guard.disarm();
+        let mut changes = state.status_tx.subscribe();
+        row.source_profile = "target".into();
+        reload_disk_only_for_test(&state, vec![row], Vec::new()).await;
+        assert_eq!(state.instances.read().await[0].status, Status::Starting);
+        assert!(
+            state
+                .acp_supervisor
+                .is_current_worker_generation(&id, epoch)
+                .await
+        );
+        assert!(!state.retry_starting.lock().unwrap().contains_key(&id));
+        assert!(changes.try_recv().is_err());
+    }
+
+    async fn assert_admitted_retry_replaced(profile_only: bool) {
+        use crate::server::acp_events::{RetryOrigin, RetryStartingGuard};
+        use crate::server::test_support::{build_test_app_state, reload_disk_only_for_test};
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("admitted", "/tmp/admitted");
+        row.source_profile = "test".into();
+        row.runtime = crate::session::View::Structured;
+        row.status = Status::Idle;
+        let id = row.id.clone();
+        let state = build_test_app_state(vec![row.clone()]);
+        let mut guard = RetryStartingGuard::prepare(&state, &id, RetryOrigin::ResumedStop)
+            .await
+            .expect("resume owns Starting");
+        guard.admit(42).await;
+        let mut changes = state.status_tx.subscribe();
+
+        reload_disk_only_for_test(&state, vec![row.clone()], Vec::new()).await;
+        assert_eq!(state.instances.read().await[0].status, Status::Starting);
+        assert_eq!(state.retry_starting.lock().unwrap()[&id].epoch, Some(42));
+        assert!(changes.try_recv().is_err());
+
+        if profile_only {
+            row.source_profile = "target".into();
+        } else {
+            row.lifecycle_generation += 1;
+        }
+        reload_disk_only_for_test(&state, vec![row], Vec::new()).await;
+        assert!(!state.retry_starting.lock().unwrap().contains_key(&id));
+        let change = changes.try_recv().expect("obsolete Starting retired");
+        assert_eq!((change.old, change.new), (Status::Starting, Status::Idle));
+        assert!(change.restores_prior);
+        drop(guard);
+        state.runtime.work.drain().await;
+        assert_eq!(state.instances.read().await[0].status, Status::Idle);
+        assert!(changes.try_recv().is_err());
+    }
 
     #[test]
     fn committed_profile_batch_preserves_moved_runtime_and_rejects_partial_metadata() {
@@ -2277,7 +2635,7 @@ mod tests {
     /// `AgentStartupError` and `seed_acp_statuses` re-derives that on every boot.
     fn phantom_structured_row(id: &str) -> Instance {
         let mut inst = Instance::new(id, "/tmp/test");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = Status::Idle;
         inst
     }
@@ -2418,10 +2776,10 @@ mod tests {
         // A capability the prior row discovered is runtime state too: a reload
         // must not drop it and make the next load re-probe the session.
         let mut prior = Instance::new("seed", "/tmp/seed");
-        prior.view = crate::session::View::Structured;
+        prior.runtime = crate::session::View::Structured;
         prior.acp_load_session_capable = Some(true);
         let mut fresh = Instance::new("seed", "/tmp/seed");
-        fresh.view = crate::session::View::Structured;
+        fresh.runtime = crate::session::View::Structured;
         merge_runtime_fields(prior, &mut fresh);
         assert_eq!(fresh.acp_load_session_capable, Some(true));
     }
@@ -2668,7 +3026,7 @@ mod tests {
         prior.source_profile = "main".into();
         prior.status = Status::Running;
         prior.tool = "claude".into();
-        prior.view = crate::session::View::Terminal;
+        prior.runtime = crate::session::View::Terminal;
         let id = prior.id.clone();
         prior.arm_first_turn_handoff("turn");
         prior.mark_first_turn_delivered();

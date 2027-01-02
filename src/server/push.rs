@@ -1,4 +1,7 @@
-#![allow(clippy::result_large_err)]
+#![allow(
+    clippy::result_large_err,
+    reason = "push handlers return Axum responses directly to preserve route-specific HTTP status and body"
+)]
 //! Web Push notifications for the dashboard PWA.
 //!
 //! Sends VAPID-signed pushes to subscribed browsers when session status
@@ -19,15 +22,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::RwLock;
 
 use super::push_send::PUSH_TTL_SECS;
+use crate::session::status_change::PublicationFence;
 pub use crate::session::status_change::StatusChange;
 
 /// Publish once after the authoritative status commit; unchanged rows emit nothing.
+/// Returns the broadcast's commit fence for other consumers publishing the same change.
 pub fn publish_status_change(
     status_tx: &tokio::sync::broadcast::Sender<StatusChange>,
     inst: &crate::session::Instance,
     old: Status,
-) {
-    publish_committed(status_tx, inst, old, false, false);
+) -> Option<PublicationFence> {
+    publish_committed(status_tx, inst, old, false, false)
 }
 
 /// [`publish_status_change`] for a deferred boot seed ([`StatusChange::boot_seed`]).
@@ -35,8 +40,8 @@ pub fn publish_boot_seed(
     status_tx: &tokio::sync::broadcast::Sender<StatusChange>,
     inst: &crate::session::Instance,
     old: Status,
-) {
-    publish_committed(status_tx, inst, old, false, true);
+) -> Option<PublicationFence> {
+    publish_committed(status_tx, inst, old, false, true)
 }
 
 /// [`publish_status_change`] for a failed Retry's rollback to the status it replaced.
@@ -44,8 +49,8 @@ pub fn publish_retry_rollback(
     status_tx: &tokio::sync::broadcast::Sender<StatusChange>,
     inst: &crate::session::Instance,
     old: Status,
-) {
-    publish_committed(status_tx, inst, old, true, false);
+) -> Option<PublicationFence> {
+    publish_committed(status_tx, inst, old, true, false)
 }
 
 fn publish_committed(
@@ -54,10 +59,11 @@ fn publish_committed(
     old: Status,
     restores_prior: bool,
     boot_seed: bool,
-) {
+) -> Option<PublicationFence> {
     if inst.status == old {
-        return;
+        return None;
     }
+    let publication_fence = PublicationFence::capture();
     publish(
         status_tx,
         StatusChange {
@@ -67,10 +73,12 @@ fn publish_committed(
             old,
             new: inst.status,
             at: Timestamp::now(),
+            publication_fence,
             restores_prior,
             boot_seed,
         },
     );
+    Some(publication_fence)
 }
 
 /// Re-arms push's error dwell for a row already in Error: a failed Retry's rollback put that
@@ -90,6 +98,7 @@ pub fn publish_new_failure(
             old: Status::Error,
             new: Status::Error,
             at: Timestamp::now(),
+            publication_fence: PublicationFence::capture(),
             restores_prior: false,
             boot_seed: false,
         },
@@ -106,7 +115,7 @@ pub fn publish(status_tx: &tokio::sync::broadcast::Sender<StatusChange>, change:
         to = change.new.wire_str(),
         "session status changed"
     );
-    let _ = status_tx.send(change);
+    _ = status_tx.send(change);
 }
 
 /// Capacity of the broadcast channel. Every handler, the reload and the ACP events publish
@@ -274,14 +283,14 @@ pub fn load_or_generate_action_key(path: &Path) -> anyhow::Result<[u8; 32]> {
 
     if path.exists() {
         let result = load_action_key(path);
-        let _ = FileExt::unlock(&lock_file);
+        _ = FileExt::unlock(&lock_file);
         return result;
     }
 
     let mut key = [0u8; 32];
     getrandom::fill(&mut key).map_err(|e| anyhow::anyhow!("getrandom failed: {}", e))?;
     persist_action_key(path, &key)?;
-    let _ = FileExt::unlock(&lock_file);
+    _ = FileExt::unlock(&lock_file);
     Ok(key)
 }
 
@@ -2544,10 +2553,13 @@ pub async fn get_status(
     if let (Some(endpoint), Some(owner), Some(client)) =
         (endpoint, owner.filter(|_| !state.read_only), client)
     {
-        let _ = push
+        if let Err(error) = push
             .store
             .bind_client(endpoint, &owner, login, client)
-            .await;
+            .await
+        {
+            tracing::warn!(target: "push", %error, "could not persist push subscription device binding");
+        }
     }
     let mut body = serde_json::json!({
         "enabled": state.push_enabled,
@@ -3665,7 +3677,7 @@ mod tests {
             post_action(state.clone(), &token).await,
             StatusCode::BAD_GATEWAY
         );
-        state.token_manager.rotate().await;
+        state.token_manager.rotate().await.unwrap();
         assert_eq!(
             post_action(state.clone(), &token).await,
             StatusCode::BAD_GATEWAY,
@@ -3934,7 +3946,7 @@ mod tests {
             .expect("A's save should finish")
             .expect("A's save task should not panic");
         assert!(result.is_err(), "A's save should fail");
-        let _ = std::fs::remove_dir(dir.path().join("push.subscriptions.json.tmp"));
+        std::fs::remove_dir(dir.path().join("push.subscriptions.json.tmp")).unwrap();
 
         // Device A is unsaved because its write failed.
         let status_a = subscription_status(
@@ -4593,6 +4605,7 @@ mod tests {
                 old: Status::Running,
                 new: Status::Waiting,
                 at: Timestamp::now(),
+                publication_fence: PublicationFence::capture(),
                 restores_prior: false,
                 boot_seed: false,
             },
@@ -4611,6 +4624,7 @@ mod tests {
                 old: Status::Waiting,
                 new: Status::Running,
                 at: Timestamp::now(),
+                publication_fence: PublicationFence::capture(),
                 restores_prior: false,
                 boot_seed: false,
             },
@@ -4628,6 +4642,7 @@ mod tests {
             old,
             new,
             at: Timestamp::now(),
+            publication_fence: PublicationFence::capture(),
             restores_prior: false,
             boot_seed: false,
         };
@@ -4912,6 +4927,7 @@ mod tests {
             old,
             new,
             at: Timestamp::now(),
+            publication_fence: PublicationFence::capture(),
             restores_prior,
             boot_seed: false,
         };
@@ -4970,6 +4986,7 @@ mod tests {
                     old: Status::Running,
                     new,
                     at: Timestamp::now(),
+                    publication_fence: PublicationFence::capture(),
                     restores_prior: false,
                     boot_seed: true,
                 },

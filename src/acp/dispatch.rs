@@ -14,6 +14,10 @@ pub enum PromptDispatch {
     Steered,
     /// Park it on the server-owned queue; the turn-end drain delivers it.
     Queued { reason: QueueReason },
+    /// A current, scoped observation forbids native delivery and queue drain.
+    Unavailable {
+        unavailability: super::state::AcpConnectionUnavailability,
+    },
 }
 
 pub use aoe_daemon_client::QueueReason;
@@ -44,6 +48,9 @@ pub struct WorkerLiveness {
 
 /// Decide what to do with a prompt arriving for `state`.
 pub fn decide(state: &AcpState, worker: WorkerLiveness) -> PromptDispatch {
+    if let Some(unavailability) = state.connection_unavailable {
+        return PromptDispatch::Unavailable { unavailability };
+    }
     if !worker.running && !worker.idle_dormant && !worker.rate_limit_parked {
         return PromptDispatch::Queued {
             reason: QueueReason::WorkerDown,
@@ -96,7 +103,7 @@ pub fn queue_hold(
 ) -> Option<QueueReason> {
     match hold_solo_command(decide(state, worker), first_is_solo) {
         PromptDispatch::Queued { reason } => Some(reason),
-        PromptDispatch::Sent | PromptDispatch::Steered => None,
+        PromptDispatch::Sent | PromptDispatch::Steered | PromptDispatch::Unavailable { .. } => None,
     }
 }
 
@@ -142,7 +149,15 @@ mod tests {
     /// so neither a prompt nor the queue may reach it before a session is assigned.
     #[test]
     fn a_missing_sign_in_holds_prompts_until_a_session_is_assigned() {
-        use crate::acp::state::{Event, StartupCause};
+        use crate::acp::event_sender::{EventMetadata, EventScope};
+        use crate::acp::state::{
+            Event, NativeAvailabilityProjection, NativeEventSubject, NativeSubjectEvent,
+            StartupCause,
+        };
+        let current = EventMetadata {
+            scope: EventScope::SessionCurrent,
+            ..EventMetadata::history()
+        };
         let stopped = |reason: &str| Event::Stopped {
             reason: reason.into(),
             initiator: None,
@@ -153,26 +168,43 @@ mod tests {
                 message: "Authentication required".into(),
                 cause: Some(StartupCause::AuthRequired),
                 scheduled_wake: false,
+                native_subject: None,
             },
             stopped("user_stopped"),
             stopped("prompt_failed"),
         ];
         for (seq, event) in (1..).zip(lost) {
-            s.apply_event(seq, event).unwrap();
+            s.apply_scoped_event(seq, &event, &current).unwrap();
             let held = PromptDispatch::Queued {
                 reason: QueueReason::IntegrationLost,
             };
             assert_eq!(decide(&s, worker((true, false, false))), held);
             assert!(!s.accepts_queue_drain());
         }
+        let mut projection = NativeAvailabilityProjection::default();
+        projection.ready = true;
+        s.apply_native_availability(projection);
+        assert!(!s.accepts_queue_drain());
+        s.apply_native_availability(NativeAvailabilityProjection::default());
+
         let assigned = Event::AcpSessionAssigned {
             acp_session_id: "native".into(),
+            connection_ready: true,
+            native_subject: Some(NativeEventSubject {
+                context: serde_json::from_value(serde_json::to_value([0_u8; 32]).unwrap()).unwrap(),
+                owner: None,
+                kind: NativeSubjectEvent::ChannelReady,
+            }),
         };
-        s.apply_event(4, assigned).unwrap();
+        s.apply_scoped_event(4, &assigned, &current).unwrap();
         assert_eq!(
             decide(&s, worker((true, false, false))),
             PromptDispatch::Sent
         );
+        assert!(!s.accepts_queue_drain());
+
+        // The reconciler checks queue drain after projecting live readiness.
+        s.apply_native_availability(projection);
         assert!(s.accepts_queue_drain());
     }
 

@@ -6,7 +6,7 @@
 import type { ThreadMessageLike } from "@assistant-ui/react";
 
 import { hasTodoArrayArgsText, leadingQuestion, parseJsonObject } from "../../lib/acpArgs";
-import { lastClearIndex } from "../../lib/acpHistoryWindow";
+import { clearHistoryProjection, lastClearIndex } from "../../lib/acpHistoryWindow";
 import type { ActivityRow, ToolCall, ToolOutputBlock } from "../../lib/acpTypes";
 import { classifyMcp } from "../../lib/mcpClassify";
 import { pickToolPresentation } from "../../lib/toolPresentation";
@@ -16,6 +16,8 @@ import { type AgentProfile, DEFAULT_AGENT_PROFILE } from "../../lib/agentProfile
 export const SUBAGENT_TASK_NAME = "_aoe_subagent_task";
 /** Synthetic part for a folded run of tool calls. */
 export const TOOL_GROUP_NAME = "_aoe_tool_group";
+/** Data part for the images in an agent message. */
+export const MESSAGE_MEDIA_NAME = "aoe-media";
 /** Synthetic part for a folded run of todo snapshots. */
 export const TODO_GROUP_NAME = "_aoe_todo_group";
 
@@ -30,8 +32,9 @@ const TOOL_GROUP_MIN_RUN = 3;
 /** React key for the fold point: the last `/clear` id, "none" before one, "all" when unfolded. */
 export function clearFoldGeneration(rows: readonly ActivityRow[], showClearedTurns: boolean): string {
   if (showClearedTurns) return "all";
-  const i = lastClearIndex(rows);
-  return i < 0 ? "none" : rows[i]!.id;
+  const projected = clearHistoryProjection(rows);
+  const i = lastClearIndex(projected);
+  return i < 0 ? "none" : projected[i]!.id;
 }
 
 function parseDate(iso: string): Date | undefined {
@@ -48,7 +51,7 @@ function sentAt(row: ActivityRow): Date | undefined {
 /** Rows rendered as an assistant blockquote callout, by kind. */
 const CALLOUTS: Partial<Record<ActivityRow["kind"], (text: string) => string>> = {
   session_cleared: (text) => `> ⚠️ **Conversation cleared**; ${text.replace(/^Conversation cleared,?\s*/, "")}`,
-  // `session/load` fallback after a restart: the model's window is empty.
+  // Earlier versions recorded resets when a provider rejected a saved session.
   context_reset: (text) => `> ⚠️ **Conversation context reset**; ${text}`,
   compacted: (text) => `> ⚠️ **Conversation compacted**; ${text.replace(/^Conversation compacted[;,]?\s*/, "")}`,
   // The banner is capped and retired by the next prompt, so history lives here.
@@ -69,8 +72,9 @@ export function activityToThreadMessages(
   splitUnpromptedTurns = false,
 ): ThreadMessageLike[] {
   // Turns before the last /clear are forgotten by the model, so they fold by default.
-  const start = showClearedTurns ? -1 : lastClearIndex(rows);
-  const effectiveRows = start >= 0 ? rows.slice(start) : rows;
+  const projected = clearHistoryProjection(rows);
+  const start = showClearedTurns ? -1 : lastClearIndex(projected);
+  const effectiveRows = start >= 0 ? projected.slice(start) : projected;
 
   // Builders stay open until the end so background subagent children can land in their parent's message.
   const messages: (ThreadMessageLike | AssistantBuilder)[] = [];
@@ -188,7 +192,7 @@ export function activityToThreadMessages(
       // A sub-agent call whose card is outside these rows is never a row of its own.
       if (parentId && !parentBuilder) continue;
       const builder = parentBuilder ?? (currentAssistant ??= new AssistantBuilder(row));
-      builder.appendToolCall(row.tool, !!parentBuilder);
+      builder.appendToolCall(row.tool, !!parentBuilder, row.output);
       builderByToolId.set(row.tool.id, builder);
     } else if (row.kind === "tool_complete" || row.kind === "tool_error" || row.kind === "tool_stopped") {
       const toolCallId = row.toolCallId ?? row.id.replace(/^(done|stopped)-/, "");
@@ -205,11 +209,10 @@ export function activityToThreadMessages(
         row.output,
         row.outputRedacted,
       );
-    } else if (row.kind === "empty_output") {
-      // A turn with no output (interactive-only slash commands) gets a muted note.
-      (currentAssistant ??= new AssistantBuilder(row)).appendText(`_${row.text}_`);
     } else if (row.kind === "thinking") {
       (currentAssistant ??= new AssistantBuilder(row)).appendReasoning(row.text, row.messageStart);
+    } else if (row.kind === "message" && row.output) {
+      (currentAssistant ??= new AssistantBuilder(row)).appendMedia(row.output);
     } else {
       // Message and unknown kinds render as text.
       (currentAssistant ??= new AssistantBuilder(row)).appendText(row.text, row.messageStart);
@@ -241,6 +244,8 @@ type ToolResult = {
 type DraftPart =
   | { type: "text"; text: string }
   | { type: "reasoning"; text: string }
+  // assistant-ui's own image part refuses http uris and has no placeholder.
+  | { type: `data-${typeof MESSAGE_MEDIA_NAME}`; data: ToolOutputBlock[] }
   | {
       type: "tool-call";
       toolCallId: string;
@@ -274,6 +279,11 @@ class AssistantBuilder {
     this.paragraphBreak = false;
   }
 
+  appendMedia(blocks: ToolOutputBlock[]) {
+    this.parts.push({ type: `data-${MESSAGE_MEDIA_NAME}`, data: blocks });
+    this.paragraphBreak = false;
+  }
+
   /** Adjacent thinking rows join one part unless a new thought starts. */
   appendReasoning(text: string, thoughtStart = false) {
     if (!text) return;
@@ -283,7 +293,7 @@ class AssistantBuilder {
   }
 
   /** assistant-ui parts carry no timestamps or titles, so they travel as namespaced args. */
-  appendToolCall(tool: ToolCall, isChild = false) {
+  appendToolCall(tool: ToolCall, isChild = false, output?: ToolOutputBlock[]) {
     const parsed = parseJsonObject(tool.args_preview, true);
     const argsObj = parsed ?? {};
     // Model-supplied `_aoe_*` keys must not pass as server bookkeeping.
@@ -301,6 +311,8 @@ class AssistantBuilder {
     // `args_preview` is cut at ingest, so an oversized Task prompt only survives here.
     if (tool.prompt) argsObj._aoe_prompt = tool.prompt;
     if (tool.diffs?.length) argsObj._aoe_diffs = tool.diffs;
+    // Streamed output is not a tool result; keep the part open until a real terminal arrives.
+    if (output?.length) argsObj._aoe_partial_output = output;
     const part: ToolPart = {
       type: "tool-call",
       toolCallId: tool.id,

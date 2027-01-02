@@ -272,7 +272,7 @@ impl ServeLaunchRequest {
                     Ok(observation) => observation,
                     Err(error) => {
                         if let Err(failure) = &mut result {
-                            let _ = std::fmt::Write::write_fmt(
+                            _ = std::fmt::Write::write_fmt(
                                 &mut failure.message,
                                 format_args!("\nCould not verify the rotated passphrase: {error}"),
                             );
@@ -1078,17 +1078,24 @@ impl ServeView {
         if self.show_help {
             return Some(KeyEvent::from(KeyCode::Esc));
         }
-        let mouse = self.mouse.get_mut();
-        let copy = mouse
-            .copies
-            .iter()
-            .find(|(_, rect)| contains(*rect, col, row))
-            .map(|(copy, _)| copy.clone());
-        if let Some((label, value)) = copy {
-            self.request(Job::Copy(label, value), PendingJob::Copy);
+        if self.copy_shown(|_, rect| contains(rect, col, row)) {
             return None;
         }
-        hit(&mouse.keys, col, row)
+        hit(&self.mouse.get_mut().keys, col, row)
+    }
+
+    /// Copies the first drawn value that `wanted` picks by its label and place.
+    fn copy_shown(&mut self, wanted: impl Fn(&str, Rect) -> bool) -> bool {
+        let copies = &self.mouse.get_mut().copies;
+        let Some(((label, value), _)) = copies
+            .iter()
+            .find(|(copy, rect)| wanted(copy.0, *rect))
+            .cloned()
+        else {
+            return false;
+        };
+        self.request(Job::Copy(label, value), PendingJob::Copy);
+        true
     }
 
     pub fn handle_hover(&mut self, col: u16, row: u16) -> bool {
@@ -1566,6 +1573,10 @@ impl ServeView {
             }
             code if is_restart_key(code) => Some(RestartIntent::Confirm(PendingConfirm::Restart)),
             KeyCode::Char('?') => Some(RestartIntent::Help),
+            KeyCode::Char('c' | 'C') => {
+                self.copy_shown(|label, rect| label == "Link" && !rect.is_empty());
+                None
+            }
             KeyCode::Tab => {
                 if let ServeViewState::Active {
                     urls, url_index, ..

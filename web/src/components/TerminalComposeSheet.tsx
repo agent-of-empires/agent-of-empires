@@ -4,11 +4,11 @@ import { useFocusTrap } from "../hooks/useFocusTrap";
 import { useSwipeToClose } from "../hooks/useSwipeToClose";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import { BEFORE_GOING } from "../lib/phoneApp";
+import type { RecoveryPasteOutcome } from "../lib/generated/liveWire";
 import { PANE_BACKDROP, SHEET, SHEET_HANDLE } from "../lib/surfaces";
 import {
   clearComposeDraftIfHeld,
   discardComposeDraft,
-  markComposeDraftOpened,
   readComposeDraft,
   setComposeDraft,
   setComposeDraftIfHeld,
@@ -33,10 +33,12 @@ interface Props {
   draftKey: string;
   /** The Session's title, as its header shows it. */
   title: string;
+  /** Explicit recovery composition starts empty and never loads or overwrites a saved draft. */
+  freshDraft?: boolean;
   /** Soft keyboard height above the home-indicator inset, which the sheet adds since its parent drops it. */
   bottomInset: number;
-  /** Whether the pane will receive the text. */
-  onSubmit: (text: string) => boolean;
+  /** Ordinary Compose reports socket admission; recovery waits for the daemon's delivery result. */
+  onSubmit: (text: string) => boolean | Promise<RecoveryPasteOutcome>;
   /** Shown in the sheet after a refused send, since the sheet covers the terminal's own notice. */
   notSentReason: string;
   /** Whether a Send would reach the pane now; once it would, a refusal shown earlier no longer holds. */
@@ -52,6 +54,7 @@ interface Props {
 export function TerminalComposeSheet({
   draftKey,
   title,
+  freshDraft = false,
   bottomInset,
   readOnly,
   secretPrompt,
@@ -63,12 +66,13 @@ export function TerminalComposeSheet({
 }: Props) {
   const textRef = useRef<HTMLTextAreaElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
-  const [opened] = useState(() => readComposeDraft(draftKey));
+  const [opened] = useState(() => (freshDraft ? { text: "", stored: false } : readComposeDraft(draftKey)));
   const [empty, setEmpty] = useState(!opened.text);
   // False once storage refuses the draft; it is then kept only until a reload.
   const [stored, setStored] = useState(opened.stored);
   // The reason as it was at the refusal, kept until the text changes or Send becomes possible again.
   const [refused, setRefused] = useState<string | null>(null);
+  const [delivery, setDelivery] = useState<"pending" | "unconfirmed" | null>(null);
   // Only the change to sendable clears it: canSend is a snapshot, and a Send refused while it still reads true
   // (a socket already closing) must keep its reason.
   const [wasSendable, setWasSendable] = useState(canSend);
@@ -86,14 +90,14 @@ export function TerminalComposeSheet({
 
   // The text the sheet last took. An edit dictation took back is still in the textarea, never in the draft.
   const shown = useRef(opened.text);
-  const changed = (value: string, kept = setComposeDraft(draftKey, value)) => {
+  const changed = (value: string, kept = !freshDraft && setComposeDraft(draftKey, value)) => {
     shown.current = value;
     setStored(kept);
     setEmpty(!value.trim());
     setRefused(null);
     grow();
   };
-  const dictating = !readOnly && !secretPrompt && active;
+  const dictating = !readOnly && !secretPrompt && active && delivery === null;
   const dictation = useDictation(
     {
       read: () => {
@@ -106,7 +110,7 @@ export function TerminalComposeSheet({
         ta.value = text;
         ta.setSelectionRange(caret, caret);
         // Dictation writes late: a newer draft another tab stored meanwhile stays stored.
-        changed(text, setComposeDraftIfHeld(draftKey, text, shown.current));
+        changed(text, !freshDraft && setComposeDraftIfHeld(draftKey, text, shown.current));
         ta.scrollTop = ta.scrollHeight;
       },
     },
@@ -141,13 +145,12 @@ export function TerminalComposeSheet({
   useFocusTrap(() => dialogRef.current);
   // Closing without Send's hardware chord drops the keyboard too; iOS can keep it up for an unmounted textarea.
   const dismiss = () => {
+    if (delivery === "pending") return;
     textRef.current?.blur();
     onClose(false);
     leave.current?.(true);
   };
-  const swipe = useSwipeToClose(dialogRef, dismiss);
-
-  useEffect(() => markComposeDraftOpened(draftKey), [draftKey]);
+  const swipe = useSwipeToClose(dialogRef, delivery === "pending" ? undefined : dismiss);
 
   // With the opener's flushSync this runs inside the tap, so iOS raises the keyboard.
   useLayoutEffect(() => {
@@ -160,23 +163,45 @@ export function TerminalComposeSheet({
 
   const deliver = (keepTyping: boolean) => {
     const text = textRef.current?.value ?? "";
-    if (readOnly || dictation.busy || !text.trim()) return;
-    if (!onSubmit(text)) {
-      setRefused(notSentReason);
+    if (readOnly || delivery !== null || dictation.busy || !text.trim()) return;
+    const complete = () => {
+      dictation.sent(text);
+      if (!freshDraft) clearComposeDraftIfHeld(draftKey, text);
+      // A tapped Send drops the keyboard; the hardware chord keeps typing in the terminal.
+      if (!keepTyping) textRef.current?.blur();
+      onClose(keepTyping);
+    };
+    const refuse = (reason: string) => {
+      setRefused(reason);
       leave.current?.(false);
+    };
+    const result = onSubmit(text);
+    if (typeof result === "boolean") {
+      if (result) complete();
+      else refuse(notSentReason);
       return;
     }
-    dictation.sent(text);
-    clearComposeDraftIfHeld(draftKey, text);
-    // A tapped Send drops the keyboard; the hardware chord keeps typing in the terminal.
-    if (!keepTyping) textRef.current?.blur();
-    onClose(keepTyping);
+
+    setRefused(null);
+    setDelivery("pending");
+    void result.then((outcome) => {
+      if (!dialogRef.current) return;
+      if (outcome === "confirmed") complete();
+      else if (outcome === "refused") {
+        setDelivery(null);
+        refuse("Not sent: the terminal no longer allows this retry.");
+      } else {
+        setDelivery("unconfirmed");
+        leave.current?.(false);
+      }
+    });
   };
 
   const discard = () => {
-    discardComposeDraft(draftKey, textRef.current?.value ?? "", (undo) =>
-      toastBus.handler?.infoAction("Draft discarded", "Undo", undo),
-    );
+    if (!freshDraft)
+      discardComposeDraft(draftKey, textRef.current?.value ?? "", (undo) =>
+        toastBus.handler?.infoAction("Draft discarded", "Undo", undo),
+      );
     dismiss();
   };
 
@@ -209,7 +234,13 @@ export function TerminalComposeSheet({
           <div className={SHEET_HANDLE} aria-hidden />
           {/* Focus stays until the click: a keyboard dropping mid-tap slides the sheet out from under the finger. */}
           <div className="flex items-center gap-2 pt-1" onMouseDown={(e) => e.preventDefault()}>
-            <button type="button" aria-label="Minimize. Your draft is kept" className={HEADER_BUTTON} onClick={dismiss}>
+            <button
+              type="button"
+              aria-label={freshDraft ? "Close retry" : "Minimize. Your draft is kept"}
+              className={HEADER_BUTTON}
+              disabled={delivery === "pending"}
+              onClick={dismiss}
+            >
               <StrokeIcon size={20} strokeWidth="1.75" hidden>
                 <polyline points="6 9 12 15 18 9" />
               </StrokeIcon>
@@ -221,7 +252,7 @@ export function TerminalComposeSheet({
             <button
               type="button"
               aria-label="Discard draft"
-              disabled={empty}
+              disabled={empty || delivery === "pending"}
               className={HEADER_BUTTON}
               onClick={discard}
             >
@@ -241,7 +272,8 @@ export function TerminalComposeSheet({
               defaultValue={opened.text}
               placeholder={dictation.busy ? "Listening…" : "Type, dictate, or long-press to paste"}
               rows={2}
-              aria-readonly={dictation.busy}
+              aria-readonly={dictation.busy || delivery !== null}
+              readOnly={delivery !== null}
               onInput={(e) => {
                 if (dictation.accepts(e.currentTarget.value)) changed(e.currentTarget.value);
               }}
@@ -249,6 +281,11 @@ export function TerminalComposeSheet({
               className={messageFieldClass(dictation.busy, "text-base", "max-h-[40vh] overflow-y-auto")}
             />
           </MessageField>
+          {delivery === "unconfirmed" && (
+            <p role="alert" className="px-4 text-sm text-status-error">
+              Delivery not confirmed. This is a copy of your text. Check the terminal before trying again.
+            </p>
+          )}
           {refused !== null && (
             <p role="alert" className="px-4 text-sm text-status-error">
               {refused}
@@ -264,13 +301,21 @@ export function TerminalComposeSheet({
           >
             {!dictation.busy && (
               <span role="status" className="flex-1 min-w-0 px-2 text-meta text-text-secondary">
-                {stored ? "Draft saved" : "Draft kept until you reload"}
+                {delivery === "pending"
+                  ? "Waiting for delivery confirmation…"
+                  : delivery === "unconfirmed"
+                    ? "Copy only; not resent"
+                    : freshDraft
+                      ? "New operation; draft not saved"
+                      : stored
+                        ? "Draft saved"
+                        : "Draft kept until you reload"}
               </span>
             )}
             {dictating && <DictationControls dictation={dictation} onSend={() => deliver(false)} />}
             {!dictation.busy && (
               <SendButton
-                disabled={readOnly || empty}
+                disabled={readOnly || empty || delivery !== null}
                 label="Send"
                 title="Send, Ctrl or Cmd+Enter"
                 onSend={() => deliver(false)}

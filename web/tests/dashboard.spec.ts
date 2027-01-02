@@ -31,6 +31,15 @@ test.describe("Sidebar", () => {
     await expect(sidebar).toBeHidden();
     await expect(outside).toBeFocused();
 
+    // Opening the sidebar takes the header's search away, so its focus goes to the toggle too.
+    await page.getByRole("button", { name: "Open command palette" }).press("Enter");
+    await page.getByRole("dialog").getByRole("combobox").fill("toggle sidebar");
+    await page.keyboard.press("Enter");
+    await expect(sidebar).toBeVisible();
+    await expect(page.getByRole("button", { name: "Toggle sidebar" })).toBeFocused();
+    await pressShortcut(page, "ControlOrMeta+b");
+    await expect(sidebar).toBeHidden();
+
     await page.setViewportSize({ width: 375, height: 812 });
     const phoneToggle = page.getByRole("button", { name: "Show sessions" });
     await phoneToggle.click();

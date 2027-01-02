@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 
 import type { FormElicitation, ElicitationQuestion, ElicitationResolution } from "../../lib/acpTypes";
 import { setServerDown } from "../../lib/connectionState";
@@ -27,7 +27,7 @@ function renderCard(questions: ElicitationQuestion[], overrides: Partial<FormEli
     resolved: null,
     ...overrides,
   };
-  render(<AskUserQuestionCard elicitation={elicitation} onResolve={onResolve} />);
+  render(<AskUserQuestionCard elicitation={elicitation} canDecide onResolve={onResolve} />);
   return onResolve;
 }
 
@@ -37,6 +37,7 @@ const type = (value: string, placeholder = "Type your answer") =>
 const typeNumber = (value: string) => type(value, "Enter a number");
 const check = (name: string) => fireEvent.click(screen.getByRole("checkbox", { name }));
 const radio = (name: RegExp) => fireEvent.click(screen.getByRole("radio", { name }));
+const clearAnswer = () => fireEvent.click(screen.getByRole("button", { name: "Clear answer" }));
 
 const COLORS = [
   { value: "red", label: "red" },
@@ -47,7 +48,49 @@ const TAGS = ["a", "b", "c"].map((v) => ({ value: v, label: v }));
 /** Each step runs, then Submit; the last step's expectation is an accepted payload or an error. */
 type Step = [() => void, Record<string, unknown> | string];
 
+it("revokes an edited form before submit and keeps the answer for a later valid capability", () => {
+  const elicitation: FormElicitation = {
+    mode: "form",
+    nonce: "original",
+    message: "Question",
+    tool_call_id: null,
+    questions: [q({ field_key: "answer" })],
+    requested_at: "2026-01-01T00:00:00Z",
+    resolved: null,
+  };
+  const onResolve = vi.fn().mockResolvedValue(undefined);
+  const { rerender } = render(<AskUserQuestionCard elicitation={elicitation} canDecide onResolve={onResolve} />);
+  type("retained answer");
+  rerender(<AskUserQuestionCard elicitation={elicitation} canDecide={false} onResolve={onResolve} />);
+  fireEvent.submit(screen.getByRole("alertdialog"));
+  expect(onResolve).not.toHaveBeenCalled();
+  rerender(<AskUserQuestionCard elicitation={elicitation} canDecide onResolve={onResolve} />);
+  submit();
+  expect(onResolve).toHaveBeenCalledWith({ action: "accept", answers: { answer: "retained answer" } });
+});
 describe("AskUserQuestionCard submission", () => {
+  it("drops the error in every card for the request when an answer changes, and still validates the next submit", () => {
+    const questions = [
+      q({ field_key: "name", title: "Name", required: true }),
+      q({ field_key: "tags", title: "Tags", required: true, kind: "multi_select", options: TAGS }),
+    ];
+    const onResolve = renderCard(questions);
+    renderCard(questions);
+    const [transcript, sheet] = screen.getAllByRole("alertdialog").map((card) => within(card));
+    const submitTranscript = () => fireEvent.click(transcript!.getByRole("button", { name: "Submit" }));
+
+    submitTranscript();
+    expect(transcript!.getByText("Please answer: Name")).toBeTruthy();
+    fireEvent.change(sheet!.getByPlaceholderText("Type your answer"), { target: { value: "Ada" } });
+    expect(screen.queryByText(/^Please answer:/)).toBeNull();
+
+    submitTranscript();
+    expect(transcript!.getByText("Please answer: Tags")).toBeTruthy();
+    expect(onResolve).not.toHaveBeenCalled();
+    fireEvent.click(sheet!.getByRole("checkbox", { name: "a" }));
+    expect(screen.queryByText(/^Please answer:/)).toBeNull();
+  });
+
   it.each<[string, ElicitationQuestion[], Step[]]>([
     ["free text", [q({ field_key: "name" })], [[() => type("Ada"), { name: "Ada" }]]],
     [
@@ -150,11 +193,7 @@ describe("AskUserQuestionCard submission", () => {
       ],
     ],
     ["unanswered yes/no", [q({ field_key: "agree", kind: "boolean" })], [[() => {}, {}]]],
-    [
-      "cleared yes/no",
-      [q({ field_key: "agree", kind: "boolean", default: true })],
-      [[() => fireEvent.click(screen.getByRole("button", { name: "Clear answer" })), {}]],
-    ],
+    ["cleared yes/no", [q({ field_key: "agree", kind: "boolean", default: true })], [[clearAnswer, {}]]],
     [
       "required yes/no",
       [q({ field_key: "agree", title: "Agree?", kind: "boolean", required: true })],
@@ -172,7 +211,7 @@ describe("AskUserQuestionCard submission", () => {
       [
         [
           () => {
-            fireEvent.click(screen.getByRole("button", { name: "Clear answer" }));
+            clearAnswer();
             type("later");
           },
           { agree__other: "later" },
@@ -187,7 +226,32 @@ describe("AskUserQuestionCard submission", () => {
       ],
       [
         [() => type("  "), "Please answer: Color"],
-        [() => type("teal"), { color__other: "teal" }],
+        [
+          () => {
+            type("teal");
+            radio(/green/);
+            clearAnswer();
+          },
+          { color__other: "teal" },
+        ],
+      ],
+    ],
+    [
+      "a _custom box does not replace a required pick",
+      [
+        q({ field_key: "color", title: "Color", kind: "single_select", options: COLORS, required: true }),
+        q({ field_key: "color_custom", title: "Other", other_for: "color" }),
+      ],
+      [
+        [() => type("teal"), "Please answer: Color"],
+        [
+          () => {
+            radio(/green/);
+            clearAnswer();
+          },
+          "Please answer: Color",
+        ],
+        [() => radio(/green/), { color: "green", color_custom: "teal" }],
       ],
     ],
     [
@@ -237,6 +301,8 @@ describe("AskUserQuestionCard submission", () => {
     ]);
     expect((screen.getAllByPlaceholderText("Type your answer")[0] as HTMLInputElement).value).toBe("preset");
     expect((screen.getByRole("radio", { name: "green" }) as HTMLInputElement).checked).toBe(true);
+    // Only the yes/no offers it: the single choice has no Other box.
+    expect(screen.getAllByRole("button", { name: "Clear answer" })).toHaveLength(1);
     expect((screen.getByRole("checkbox", { name: "c" }) as HTMLInputElement).checked).toBe(true);
     expect((screen.getByPlaceholderText("Enter a number") as HTMLInputElement).value).toBe("7");
     expect((screen.getByRole("radio", { name: "Yes" }) as HTMLInputElement).checked).toBe(true);

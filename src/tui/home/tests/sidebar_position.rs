@@ -100,7 +100,7 @@ fn narrow_one_pane_gives_live_mode_the_whole_screen() {
 #[serial]
 fn narrow_one_pane_swaps_to_an_interactive_structured_session() {
     let mut inst = Instance::new("acp", "/tmp/acp");
-    inst.view = crate::session::View::Structured;
+    inst.runtime = crate::session::View::Structured;
     let mut env = seeded_env(test_home(), &[inst.clone()], true);
     env.view.select_session_by_id(&inst.id);
     env.view.view_mode = ViewMode::Structured;
@@ -114,7 +114,8 @@ fn narrow_one_pane_swaps_to_an_interactive_structured_session() {
         "a read-only transcript does not take the screen"
     );
 
-    let mut structured = crate::tui::structured_view::embedded::EmbeddedView::for_test(&inst.id);
+    let mut structured =
+        crate::tui::structured_view::embedded::EmbeddedView::offline_for_test(&inst.id);
     structured.activate();
     env.view.structured_preview = Some(structured);
     render(&mut env.view, width);

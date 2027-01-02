@@ -38,15 +38,8 @@ fn migrate_file(path: &Path) -> Result<()> {
     };
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut snapshot, &mut bytes)?;
-    let mut rows: Value = match serde_json::from_slice(&bytes) {
-        Ok(rows) => rows,
-        Err(error) => {
-            tracing::warn!(target: "migrations.v060", path = %path.display(), %error, "Preserved unreadable session component; repair it and run aoe migrate");
-            return Ok(());
-        }
-    };
-    let Some(rows) = rows.as_array_mut() else {
-        tracing::warn!(target: "migrations.v060", path = %path.display(), "Preserved invalid session component; repair it and run aoe migrate");
+    let Some(mut rows) = super::v094_handoff_native_history::read_sessions(&bytes, path, "v060")?
+    else {
         return Ok(());
     };
     let mut recorded = 0;

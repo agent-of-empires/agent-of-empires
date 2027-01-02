@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import {
@@ -18,8 +19,10 @@ import { NoSound, startRecorder, type RecorderEvents } from "../../lib/speechRec
 import { toastBus, type ToastApi } from "../../lib/toastBus";
 import type { ComposerField } from "./composerField";
 import { Composer } from "./Composer";
+import { useCancelEscalation } from "./useCancelEscalation";
 // Composer loads it on demand, which can take longer than `waitFor` waits.
 import "../SpeechSetup";
+import type { CompositionSendResult } from "./useComposerHooks";
 
 const { skillIndexRef, entriesRef } = vi.hoisted(() => ({
   skillIndexRef: { current: { labelsByKey: new Map<string, Set<string>>() } as SkillIndex },
@@ -56,6 +59,7 @@ function Harness({
       <Composer
         sessionId="sess"
         currentAgent="claude"
+        currentProvider={null}
         availableModes={[]}
         currentModeId={null}
         legacyMode="Default"
@@ -63,8 +67,13 @@ function Harness({
         pendingConfigOption={null}
         setConfigOption={() => {}}
         sessionUsage={null}
+        authStatus={null}
         availableCommands={[]}
         connected
+        canCancelHostIntent={false}
+        canForceEndTurn={false}
+        stopTurn={() => {}}
+        canSubmit
         turnActive={isRunning}
         enqueuePrompt={() => {}}
         queueClearState={null}
@@ -73,6 +82,9 @@ function Harness({
         pendingAttachments={[]}
         setPendingAttachments={() => {}}
         clearSentAttachments={() => {}}
+        operationRetryActive={false}
+        compositionControlRef={{ current: null }}
+        attachmentReadGenerationRef={{ current: 0 }}
         queuedPrompts={[]}
         editQueuedPrompt={() => Promise.resolve(true)}
         {...overrides}
@@ -143,46 +155,72 @@ describe("toolbar and send", () => {
     expect(enqueuePrompt).not.toHaveBeenCalled();
   });
 
-  it.each(["text edited", "text restored", "file replaced", "view covered", "page left", "Clear unconfirmed"] as const)(
-    "keeps a waiting draft when the %s",
-    (changed) => {
-      const enqueuePrompt = vi.fn();
-      const file = { kind: "image" as const, mimeType: "image/png", name: "draft.png", dataB64: "AQID" };
-      const props = {
-        enqueuePrompt,
-        pendingAttachments: [file],
-        setPendingAttachments: vi.fn(),
-        clearSentAttachments: vi.fn(),
-        queueClearState: "pending" as const,
-      };
-      const { textarea, rerender } = mount(props);
-      fireEvent.change(textarea(), { target: { value: "waiting draft" } });
-      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
-      expect(textarea().value).toBe("waiting draft");
+  it.each([
+    "text edited",
+    "text restored",
+    "file replaced",
+    "file restored",
+    "view covered",
+    "page left",
+    "submit authority lost",
+    "Clear unconfirmed",
+  ] as const)("keeps a waiting draft when the %s", (changed) => {
+    const enqueuePrompt = vi.fn();
+    const file = { kind: "image" as const, mimeType: "image/png", name: "draft.png", dataB64: "AQID" };
+    const props = {
+      enqueuePrompt,
+      pendingAttachments: [file],
+      setPendingAttachments: vi.fn(),
+      clearSentAttachments: vi.fn(),
+      queueClearState: "pending" as const,
+    };
+    const { textarea, rerender } = mount(props);
+    fireEvent.change(textarea(), { target: { value: "waiting draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    expect(textarea().value).toBe("waiting draft");
 
-      if (changed === "text edited" || changed === "text restored") {
-        fireEvent.change(textarea(), { target: { value: "new draft" } });
-        if (changed === "text restored") fireEvent.change(textarea(), { target: { value: "waiting draft" } });
-      } else if (changed === "file replaced") {
-        props.pendingAttachments = [{ ...file }];
-        rerender(<Harness {...props} />);
-      } else if (changed === "view covered") {
-        rerender(<Harness {...props} active={false} />);
-      } else if (changed === "page left") {
-        fireEvent(window, new Event("pagehide"));
-      } else {
-        rerender(<Harness {...props} queueClearState="unconfirmed" />);
-        expect(screen.getByText(/Clear is unconfirmed/).closest('[role="status"]')).not.toBeNull();
-        fireEvent.submit(textarea().form!);
-      }
+    if (changed === "text edited" || changed === "text restored") {
+      fireEvent.change(textarea(), { target: { value: "new draft" } });
+      if (changed === "text restored") fireEvent.change(textarea(), { target: { value: "waiting draft" } });
+    } else if (changed === "file replaced" || changed === "file restored") {
+      props.pendingAttachments = [{ ...file }];
+      rerender(<Harness {...props} />);
+      if (changed === "file restored") props.pendingAttachments = [file];
+    } else if (changed === "view covered") {
+      rerender(<Harness {...props} active={false} />);
+    } else if (changed === "page left") {
+      fireEvent(window, new Event("pagehide"));
+    } else if (changed === "submit authority lost") {
+      rerender(<Harness {...props} connected={false} canSubmit={false} />);
+    } else {
+      rerender(<Harness {...props} queueClearState="unconfirmed" />);
+      expect(screen.getByText(/Clear is unconfirmed/).closest('[role="status"]')).not.toBeNull();
+      fireEvent.submit(textarea().form!);
+    }
 
-      rerender(<Harness {...props} active queueClearState={null} />);
-      expect(textarea().value).toBe(changed === "text edited" ? "new draft" : "waiting draft");
-      expect(enqueuePrompt).not.toHaveBeenCalled();
-      expect(props.setPendingAttachments).not.toHaveBeenCalled();
-      expect(props.clearSentAttachments).not.toHaveBeenCalled();
-    },
-  );
+    rerender(<Harness {...props} active queueClearState={null} />);
+    expect(textarea().value).toBe(changed === "text edited" ? "new draft" : "waiting draft");
+    expect(enqueuePrompt).not.toHaveBeenCalled();
+    expect(props.setPendingAttachments).not.toHaveBeenCalled();
+    expect(props.clearSentAttachments).not.toHaveBeenCalled();
+  });
+
+  it("sends the unchanged draft and attachment exactly once after Clear", () => {
+    const enqueuePrompt = vi.fn();
+    const file = { kind: "image" as const, mimeType: "image/png", name: "draft.png", dataB64: "AQID" };
+    const props = { enqueuePrompt, pendingAttachments: [file], clearSentAttachments: vi.fn() };
+    const { textarea, rerender } = mount({ ...props, queueClearState: "pending" });
+
+    fireEvent.change(textarea(), { target: { value: "waiting draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    expect(enqueuePrompt).not.toHaveBeenCalled();
+
+    rerender(<Harness {...props} />);
+    rerender(<Harness {...props} connected={false} canSubmit={false} />);
+    rerender(<Harness {...props} />);
+    expect(enqueuePrompt).toHaveBeenCalledExactlyOnceWith("waiting draft", [file]);
+    expect(props.clearSentAttachments).toHaveBeenCalledTimes(1);
+  });
 
   it("stores a waiting draft when the page is asked whether it may close, and still sends it", () => {
     const enqueuePrompt = vi.fn();
@@ -323,7 +361,7 @@ describe("toolbar and send", () => {
     expect(update([])).toEqual([{ kind: "image", mimeType: "image/png", name: "shot.png", dataB64: "AQID" }]);
   });
 
-  it("applies each plugin draft operation id once", async () => {
+  it("applies plugin draft operations once and sends the live text and selection to actions", async () => {
     const entry = (op: Record<string, unknown>): PluginUiEntry => ({
       plugin_id: "acme.voice",
       slot: "composer-action",
@@ -335,10 +373,182 @@ describe("toolbar and send", () => {
     const { textarea, rerender } = mount();
     await waitFor(() => expect(textarea().value).toBe("hello"));
     rerender(<Harness />);
-    await waitFor(() => expect(textarea().value).toBe("hello"));
+    await flush();
+    expect(textarea().value).toBe("hello");
     entriesRef.current = [entry({ kind: "insert-text", id: "op-2", text: " world" })];
     rerender(<Harness />);
     await waitFor(() => expect(textarea().value).toBe("hello world"));
+
+    // set-text restores the caret on the next frame, so hold that frame and move the caret away first.
+    const frames: FrameRequestCallback[] = [];
+    const raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation((frame) => frames.push(frame));
+    entriesRef.current = [entry({ kind: "set-text", id: "op-3", text: "draft text" })];
+    rerender(<Harness />);
+    await waitFor(() => expect(textarea().value).toBe("draft text"));
+    textarea().setSelectionRange(0, 0);
+    act(() => frames.splice(0).forEach((frame) => frame(0)));
+    raf.mockRestore();
+    expect([textarea().selectionStart, textarea().selectionEnd]).toEqual([10, 10]);
+    textarea().setSelectionRange(0, 5);
+    entriesRef.current = [entry({ kind: "replace-selection", id: "op-4", text: "new" })];
+    rerender(<Harness />);
+    await waitFor(() => expect(textarea().value).toBe("new text"));
+
+    textarea().setSelectionRange(1, 6);
+    fireEvent.click(screen.getByRole("button", { name: "Voice" }));
+    await waitFor(() =>
+      expect(fetch).toHaveBeenCalledWith(
+        "/api/plugins/acme.voice/action",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({
+            method: "voice.start",
+            params: { composer: { text: "new text", selection_start: 1, selection_end: 6 } },
+            session_id: "sess",
+          }),
+        }),
+      ),
+    );
+  });
+});
+
+describe("explicit retry composition", () => {
+  it.each([
+    { revision: "unchanged", editText: false, addFile: false, restoreText: false },
+    { revision: "new text", editText: true, addFile: false, restoreText: false },
+    { revision: "new file", editText: false, addFile: true, restoreText: false },
+    { revision: "new text and file", editText: true, addFile: true, restoreText: false },
+    { revision: "edited then restored text", editText: true, addFile: false, restoreText: true },
+  ])("clears only owned input after held success: $revision", async ({ editText, addFile, restoreText }) => {
+    const admission = Promise.withResolvers<CompositionSendResult>();
+    const entered = Promise.withResolvers<void>();
+    const enqueuePrompt = vi.fn(() => {
+      entered.resolve();
+      return admission.promise;
+    });
+    const submittedAttachments: PromptAttachmentInput[] = [
+      { kind: "image", mimeType: "image/png", name: "submitted.png", dataB64: "AQID" },
+    ];
+    function RetryHarness() {
+      const [pendingAttachments, setPendingAttachments] = useState(submittedAttachments);
+      return (
+        <Harness
+          operationRetryActive
+          enqueuePrompt={enqueuePrompt}
+          promptCapabilities={{ image: true, audio: false, embeddedContext: false }}
+          pendingAttachments={pendingAttachments}
+          setPendingAttachments={setPendingAttachments}
+          clearSentAttachments={() => setPendingAttachments([])}
+        />
+      );
+    }
+    const view = render(<RetryHarness />);
+    const textarea = () => view.container.querySelector("textarea")!;
+    fireEvent.change(textarea(), { target: { value: "submitted retry" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await entered.promise;
+    expect(enqueuePrompt).toHaveBeenCalledWith("submitted retry", submittedAttachments);
+    expect(textarea().value).toBe("submitted retry");
+    expect(textarea().disabled).toBe(false);
+    expect(screen.getByRole("button", { name: "Remove submitted.png" })).toBeTruthy();
+
+    if (editText) {
+      fireEvent.change(textarea(), { target: { value: "newer draft" } });
+      await waitFor(() => expect(textarea().value).toBe("newer draft"));
+      if (restoreText) {
+        fireEvent.change(textarea(), { target: { value: "submitted retry" } });
+        await waitFor(() => expect(textarea().value).toBe("submitted retry"));
+      }
+    }
+    if (addFile) {
+      const file = new File([new Uint8Array([4, 5, 6])], "newer.png", { type: "image/png" });
+      fireEvent.paste(textarea(), {
+        clipboardData: { items: [{ kind: "file", getAsFile: () => file }] },
+      });
+      await screen.findByRole("button", { name: "Remove newer.png" });
+    }
+    const expectedText = editText && !restoreText ? "newer draft" : "submitted retry";
+    fireEvent(window, new Event("pagehide"));
+    expect(window.localStorage.getItem("acp:draft:sess")).toBe(expectedText);
+
+    await act(async () => {
+      admission.resolve("consumed");
+      await admission.promise;
+    });
+    await flush();
+
+    const revised = editText || addFile;
+    expect(textarea().value).toBe(revised ? expectedText : "");
+    expect(window.localStorage.getItem("acp:draft:sess")).toBe(revised ? expectedText : null);
+    expect(screen.queryByRole("button", { name: "Remove submitted.png" }) !== null).toBe(revised);
+    expect(screen.queryByRole("button", { name: "Remove newer.png" }) !== null).toBe(addFile);
+    expect(enqueuePrompt).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Stop admission", () => {
+  it("keeps graceful Stop disabled during native Unknown even when prompt intent may queue", async () => {
+    const cancel = vi.fn();
+    const { rerender } = mount({ isRunning: true, connected: false, canSubmit: true, stopTurn: cancel });
+    const stop = screen.getByRole("button", { name: "Stop" }) as HTMLButtonElement;
+    expect(stop.disabled).toBe(true);
+    fireEvent.click(stop);
+    expect(cancel).not.toHaveBeenCalled();
+    rerender(<Harness isRunning connected canSubmit stopTurn={cancel} />);
+    expect(stop.disabled).toBe(false);
+    fireEvent.click(stop);
+    await waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));
+  });
+
+  it("preserves current-turn explicit local force after accepted cancel loses native readiness", async () => {
+    const admission = Promise.withResolvers<boolean>();
+    const entered = Promise.withResolvers<void>();
+    const cancel = vi.fn(() => {
+      entered.resolve();
+      return admission.promise;
+    });
+    const force = vi.fn().mockResolvedValue(undefined);
+    function Escalating({
+      connected,
+      turnSeq = 1,
+      cancelling = false,
+    }: {
+      connected: boolean;
+      turnSeq?: number;
+      cancelling?: boolean;
+    }) {
+      const escalation = useCancelEscalation("sess", turnSeq, cancelling, cancel, force);
+      return (
+        <Harness
+          isRunning
+          connected={connected}
+          canSubmit
+          canForceEndTurn={escalation.canForceEndTurn}
+          stopTurn={() => void escalation.onCancel()}
+        />
+      );
+    }
+    const { rerender } = render(<Escalating connected />);
+    const stop = () => screen.getByRole("button", { name: "Stop" }) as HTMLButtonElement;
+    fireEvent.click(stop());
+    await entered.promise;
+    rerender(<Escalating connected={false} />);
+    expect(stop().disabled).toBe(true);
+    await act(async () => {
+      admission.resolve(true);
+      await admission.promise;
+    });
+    expect(stop().disabled).toBe(false);
+    fireEvent.click(stop());
+    await waitFor(() => expect(force).toHaveBeenCalledTimes(1));
+    expect(cancel).toHaveBeenCalledTimes(1);
+    rerender(<Escalating connected={false} turnSeq={2} />);
+    expect(stop().disabled).toBe(true);
+    rerender(<Escalating connected={false} turnSeq={2} cancelling />);
+    expect(stop().disabled).toBe(false);
+    fireEvent.click(stop());
+    await waitFor(() => expect(force).toHaveBeenCalledTimes(2));
+    expect(cancel).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -666,13 +876,23 @@ describe("queue recall", () => {
       );
       const editQueuedPrompt = vi.fn();
       const enqueuePrompt = vi.fn();
-      const { textarea, enter, rerender, banner } = mountRecall({ editQueuedPrompt, enqueuePrompt });
+      const { textarea, enter, rerender, banner, unmount } = mountRecall({ editQueuedPrompt, enqueuePrompt });
+      vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
+        onDraft("dictated draft");
+        return { levels: [], stop: () => async () => ({ ok: true, text: "dictated draft" }), cancel: () => {} };
+      });
+      window.localStorage.setItem("acp:draft:sess", "another tab's draft");
+      fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+      await waitFor(() => expect(textarea().value).toBe("dictated draft"));
       await enter();
       bannerNotice(`${key} saves · Esc restores draft · ↑ ↓ to browse`);
       fireEvent.change(textarea(), { target: { value: "replacement draft" } });
       rerender(
         <Harness
           isRunning={isRunning}
+          connected={false}
+          canSubmit={false}
           queuedPrompts={[QUEUE[0]!, { ...QUEUE[1]!, held: true }]}
           editQueuedPrompt={editQueuedPrompt}
           enqueuePrompt={enqueuePrompt}
@@ -683,6 +903,7 @@ describe("queue recall", () => {
         "Send doesn't offer a save it won't make",
       ).toBeNull();
       const keep = screen.getByRole("button", { name: "Keep as draft" });
+      expect((keep as HTMLButtonElement).disabled).toBe(false);
       bannerNotice(`Delivery unconfirmed · ${key} keeps it as a draft · Esc restores draft`);
       expect(screen.getByTestId("composer-reason-status").textContent).toContain(
         `Delivery unconfirmed: ${key} keeps it as a draft.`,
@@ -694,6 +915,8 @@ describe("queue recall", () => {
       expect(enqueuePrompt).not.toHaveBeenCalled();
       expect(textarea().value).toBe("replacement draft");
       expect(banner()).toBeNull();
+      unmount();
+      expect(window.localStorage.getItem("acp:draft:sess")).toBe("replacement draft");
     },
   );
 
@@ -1381,7 +1604,8 @@ describe("dictation", () => {
     expect(enqueuePrompt).toHaveBeenCalledWith("fix the work tree", undefined);
     second.unmount();
     expect(stored()).toBe("theirs");
-    await waitFor(() => expect(mount().textarea().value).toBe("theirs"));
+    const third = mount();
+    await waitFor(() => expect(third.textarea().value).toBe("theirs"));
   });
 
   it("stores a note that arrives after a dictated message was sent, over another tab's draft", async () => {

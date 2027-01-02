@@ -47,9 +47,9 @@ type ServerMessage =
   | { kind: "protocol"; version?: number }
   | {
       kind: "reduced_state";
+      seq?: number;
       state?: ReducedState;
       unchanged?: string[];
-      seq?: number;
     }
   | {
       kind: "transcript_snapshot";
@@ -391,6 +391,7 @@ export function useAcpConnection(
         case "heartbeat":
           return;
         case "lagged":
+          dispatch({ kind: "native_authority_pending" });
           setSnapshotSeen(false);
           dispatch({
             kind: "lagged",
@@ -409,11 +410,7 @@ export function useAcpConnection(
             state: reduced,
             unchanged,
             seq,
-          } = data as {
-            state?: ReducedState;
-            unchanged?: string[];
-            seq?: number;
-          };
+          } = data as { seq?: number; state?: ReducedState; unchanged?: string[] };
           if (!reduced) return;
           lastActivityRef.current = Date.now();
           setSnapshotSeen(true);
@@ -489,6 +486,7 @@ export function useAcpConnection(
       const isCurrentDial = () => !cancelled && dialGenRef.current === myGen;
       setStatus("connecting");
       setSnapshotSeen(false);
+      dispatch({ kind: "native_authority_pending" });
       void (async () => {
         // Replay is best effort and the socket's `since=` covers the gap, so a hung fetch must not block the dial.
         // On timeout the replay is aborted so a late snapshot cannot overwrite rows the socket has since updated.
@@ -539,11 +537,13 @@ export function useAcpConnection(
         ws.onerror = () => {
           if (!isCurrentDial()) return;
           setStatus("error");
+          dispatch({ kind: "native_authority_pending" });
           setSnapshotSeen(false);
         };
         ws.onclose = () => {
           clearTimeout(handshakeTimer);
           if (!isCurrentDial()) return;
+          dispatch({ kind: "native_authority_pending" });
           setStatus("closed");
           setSnapshotSeen(false);
           wsRef.current = null;

@@ -26,6 +26,47 @@ use crate::tmux::AvailableTools;
 use crate::update::{check_for_update, UpdateInfo};
 use crate::util::open_url::open_url;
 
+const PREVIEW_WHEEL_DRAIN_WINDOW: Duration = Duration::from_millis(2);
+
+/// Coalesce consecutive wheel events matching `(kind, col, row, modifiers)` up
+/// to `max_batch` within one fixed `drain_window` deadline. Returns
+/// `(batched_count, deferred_result)` so non-matching events and I/O errors are
+/// never lost or reordered.
+async fn coalesce_preview_wheel<S>(
+    stream: &mut S,
+    kind: MouseEventKind,
+    col: u16,
+    row: u16,
+    modifiers: KeyModifiers,
+    max_batch: usize,
+    drain_window: Duration,
+) -> (usize, Option<std::io::Result<Event>>)
+where
+    S: futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + drain_window;
+    let mut count = 1usize;
+    let mut deferred = None;
+    while count < max_batch {
+        match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(Ok(Event::Mouse(m))))
+                if m.kind == kind
+                    && m.column == col
+                    && m.row == row
+                    && m.modifiers == modifiers =>
+            {
+                count += 1;
+            }
+            Ok(Some(res)) => {
+                deferred = Some(res);
+                break;
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    (count, deferred)
+}
+
 /// Gap between periodic update re-check evaluations, keeping the config read off the ~20Hz loop.
 const UPDATE_CHECK_THROTTLE_GAP: Duration = Duration::from_secs(60);
 
@@ -95,7 +136,7 @@ fn run_dismiss_request(
     let (tx, rx) = tokio::sync::oneshot::channel();
     let source = source.clone();
     tokio::spawn(async move {
-        let _ = tx.send(source.dismiss(&digest).await);
+        _ = tx.send(source.dismiss(&digest).await);
     });
     rx
 }
@@ -110,7 +151,7 @@ fn run_pull_request(
     let source = source.clone();
     tokio::spawn(async move {
         let answer = source.run(&image, request, flight).await;
-        let _ = tx.send(answer);
+        _ = tx.send(answer);
     });
     rx
 }
@@ -177,6 +218,7 @@ pub struct App {
     mosh_active: bool,
     // Actions that need the async loop, picked up after `execute_action`.
     pending_structured_view_open: Option<String>,
+    pending_operation_retry: Option<OperationRetryIntent>,
     pending_view_switch: Option<String>,
 
     pending_smart_rename: Option<String>,
@@ -279,11 +321,11 @@ impl Drop for IgnoreSignalsGuard {
 
         if let Some(prev) = self.prev_sigint.take() {
             // SAFETY: restoring a saved disposition only mutates process-wide signal state.
-            let _ = unsafe { sigaction(Signal::SIGINT, &prev) };
+            _ = unsafe { sigaction(Signal::SIGINT, &prev) };
         }
         if let Some(prev) = self.prev_sigquit.take() {
             // SAFETY: see above.
-            let _ = unsafe { sigaction(Signal::SIGQUIT, &prev) };
+            _ = unsafe { sigaction(Signal::SIGQUIT, &prev) };
         }
     }
 }
@@ -293,6 +335,32 @@ fn skip_predraw_cursor_hide(live_send_active: bool, has_overlay: bool) -> bool {
 }
 
 impl App {
+    async fn coalesce_if_preview(
+        &mut self,
+        mouse: crossterm::event::MouseEvent,
+        deferred_event: &mut Option<std::io::Result<Event>>,
+    ) -> usize {
+        if !self
+            .home
+            .can_coalesce_preview_wheel(mouse.column, mouse.row)
+        {
+            return 1;
+        }
+        let stream = self.event_stream.as_mut().expect("event_stream missing");
+        let (n, deferred) = coalesce_preview_wheel(
+            stream,
+            mouse.kind,
+            mouse.column,
+            mouse.row,
+            mouse.modifiers,
+            crate::tui::home::PREVIEW_WHEEL_MAX_BATCH,
+            PREVIEW_WHEEL_DRAIN_WINDOW,
+        )
+        .await;
+        *deferred_event = deferred;
+        n
+    }
+
     fn set_status(&mut self, text: impl Into<String>) {
         self.update_status = Some(UpdateStatus::transient(text.into()));
     }
@@ -449,6 +517,7 @@ impl App {
             host_title: super::host_title::HostTitleTracker::default(),
             mosh_active,
             pending_structured_view_open: None,
+            pending_operation_retry: None,
             preview_mount_pending: None,
             structured_mount: None,
             structured_mount_failed: None,
@@ -537,7 +606,7 @@ impl App {
             .name("aoe-tool-detection".into())
             .spawn(move || {
                 let tools = AvailableTools::detect_cancellable(&worker_cancel, force);
-                let _ = tx.send(DetectedTools { tools });
+                _ = tx.send(DetectedTools { tools });
             }) {
             Ok(thread) => {
                 self.tool_detection = Some(ToolDetection {
@@ -670,7 +739,9 @@ impl App {
         crossterm::terminal::disable_raw_mode()?;
         // Popped and repushed around the child so tmux sees a clean terminal.
         #[cfg(unix)]
-        let _ = crossterm::execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
+        {
+            _ = crossterm::execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
+        }
         crossterm::execute!(
             terminal.backend_mut(),
             crossterm::terminal::LeaveAlternateScreen,
@@ -700,10 +771,12 @@ impl App {
             crossterm::cursor::Hide
         )?;
         #[cfg(unix)]
-        let _ = crossterm::execute!(
-            terminal.backend_mut(),
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
-        );
+        {
+            _ = crossterm::execute!(
+                terminal.backend_mut(),
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
+            );
+        }
         self.sync_mouse_capture(terminal)?;
         // Attach may have overwritten the host tab via the pane's OSC 0.
         self.host_title.invalidate();
@@ -853,6 +926,8 @@ impl App {
         let mut last_telemetry_seen = std::time::Instant::now();
         // Previous iteration's deadline; a `continue` path can skip its repaint.
         let mut unpainted_deadline: Option<std::time::Instant> = None;
+        // Preserves a non-matching event (or I/O error) read while coalescing a wheel burst.
+        let mut deferred_event: Option<std::io::Result<Event>> = None;
 
         loop {
             // Paint the redraw now: clearing alone leaves a blank screen until the
@@ -891,7 +966,12 @@ impl App {
             unpainted_deadline = embedded_deadline;
 
             tokio::select! {
-                event = self.event_stream.as_mut().expect("event_stream missing").next() => {
+                event = async {
+                    match deferred_event.take() {
+                        Some(res) => Some(res),
+                        None => self.event_stream.as_mut().expect("event_stream missing").next().await,
+                    }
+                } => {
                     // Keys reach the view before the next draw, so no dialog is promoted here.
                     self.home.apply_session_feed_before_input();
                     self.home.enforce_trash_read_only();
@@ -1090,9 +1170,7 @@ impl App {
                                         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                                     )
                                 {
-                                    if let Some(view) = self.home.structured_preview.as_mut() {
-                                        let _ = view.handle_event(Event::Mouse(mouse)).await;
-                                    }
+                                    self.route_structured_event(Event::Mouse(mouse)).await;
                                     if !self.needs_redraw {
                                         self.draw(terminal)?;
                                     }
@@ -1123,9 +1201,7 @@ impl App {
                                     )
                                     && !mouse.modifiers.contains(KeyModifiers::SHIFT)
                                 {
-                                    if let Some(view) = self.home.structured_preview.as_mut() {
-                                        let _ = view.handle_event(Event::Mouse(mouse)).await;
-                                    }
+                                    self.route_structured_event(Event::Mouse(mouse)).await;
                                     if !self.needs_redraw {
                                         self.draw(terminal)?;
                                     }
@@ -1164,11 +1240,7 @@ impl App {
                             ) {
                                 let _ = self.home.clear_preview_selection();
                                 self.execute_action(action, terminal)?;
-                                if let Some(session_id) =
-                                    self.pending_structured_view_open.take()
-                                {
-                                    self.open_structured_view(&session_id).await?;
-                                }
+                                self.drain_pending_session_actions().await?;
                                 if self.should_quit {
                                     break;
                                 }
@@ -1287,10 +1359,18 @@ impl App {
                             };
                             let handled = match mouse.kind {
                                 MouseEventKind::ScrollUp if hit_scroll_target => {
-                                    self.home.handle_scroll_up(mouse.column, mouse.row)
+                                    let count = self
+                                        .coalesce_if_preview(mouse, &mut deferred_event)
+                                        .await;
+                                    self.home
+                                        .handle_scroll_up_n(mouse.column, mouse.row, count)
                                 }
                                 MouseEventKind::ScrollDown if hit_scroll_target => {
-                                    self.home.handle_scroll_down(mouse.column, mouse.row)
+                                    let count = self
+                                        .coalesce_if_preview(mouse, &mut deferred_event)
+                                        .await;
+                                    self.home
+                                        .handle_scroll_down_n(mouse.column, mouse.row, count)
                                 }
                                 MouseEventKind::Drag(MouseButton::Left) => {
                                     self.home.handle_drag_move(mouse.column, mouse.row)
@@ -1335,15 +1415,14 @@ impl App {
                             }
                             if let Some(action) = click_action {
                                 self.execute_action(action, terminal)?;
-                                if let Some(session_id) = self.pending_structured_view_open.take() {
-                                    self.open_structured_view(&session_id).await?;
-                                }
+                                self.drain_pending_session_actions().await?;
                             }
                             // Actions stashed by dialog button clicks.
                             if let Some(action) = self.home.pending_dialog_click_action.take() {
                                 self.execute_action(action, terminal)?;
+                                self.drain_pending_session_actions().await?;
                                 if let Some(session_id) = self.pending_view_switch.take() {
-                                    self.perform_view_switch(&session_id, terminal).await;
+                                    self.perform_view_switch(&session_id, terminal).await?;
                                 }
                                 if let Some(session_id) = self.pending_smart_rename.take() {
                                     self.perform_smart_rename(&session_id);
@@ -1487,7 +1566,7 @@ impl App {
             }
 
             needs_full_refresh |= self.home.apply_session_feed();
-            needs_full_refresh |= self.home.poll_diff_scan();
+            needs_full_refresh |= self.home.poll_diff();
             needs_full_refresh |= self.poll_dashboard_launch();
             needs_full_refresh |= self.poll_dashboard_stop();
             needs_full_refresh |= self.poll_daemon_restart();
@@ -1554,9 +1633,7 @@ impl App {
                 .or_else(|| self.home.take_created_attach());
             if let Some(session_id) = created_attach {
                 self.dispatch_new_session_attach(&session_id, terminal)?;
-                if let Some(sid) = self.pending_structured_view_open.take() {
-                    self.open_structured_view(&sid).await?;
-                }
+                self.drain_pending_session_actions().await?;
                 needs_full_refresh = true;
             }
 
@@ -1802,7 +1879,7 @@ impl App {
                     }
                 }
             }
-            let _ = tx.send(result);
+            _ = tx.send(result);
         });
     }
 
@@ -2153,7 +2230,7 @@ impl App {
         let handle = tokio::runtime::Handle::current();
         std::thread::spawn(move || {
             let result = handle.block_on(perform_update(&method, &version, None));
-            let _ = tx.send(result);
+            _ = tx.send(result);
         });
     }
 
@@ -2236,7 +2313,7 @@ impl App {
                 let result = handle.block_on(crate::update::install::perform_update(
                     &method, &version, None,
                 ));
-                let _ = tx.send(result);
+                _ = tx.send(result);
             });
         }
         Ok(())
@@ -2489,6 +2566,11 @@ impl App {
             let _ = self.home.handle_key(key, self.update_info.as_ref());
             return Ok(());
         }
+        // Hold input for a connecting mount or one still waiting for Fresh.
+        if !ctrl_c && !self.home.has_dialog() && self.hold_key_for_pending_structured_view(&key) {
+            self.pull.other_key(done_drawn);
+            return Ok(());
+        }
         // An ACTIVE embedded view owns the keyboard; a mere preview does not.
         if self
             .home
@@ -2497,31 +2579,7 @@ impl App {
             .is_some_and(|v| v.is_active())
         {
             self.pull.other_key(done_drawn);
-            let result = self
-                .home
-                .structured_preview
-                .as_mut()
-                .expect("checked is_some above")
-                .handle_event(crossterm::event::Event::Key(key))
-                .await;
-            match result {
-                Ok(true) => {
-                    if let Some(v) = self.home.structured_preview.as_mut() {
-                        v.deactivate();
-                    }
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    self.close_embedded_structured();
-                    self.set_status(format!("structured view: {e}"));
-                }
-            }
-            return Ok(());
-        }
-        // Enter returned while the mount it asked for connects: Home would read
-        // the next keys as commands (`q` quits), so hold them for that composer.
-        if !ctrl_c && !self.home.has_dialog() && self.hold_key_for_pending_structured_view(&key) {
-            self.pull.other_key(done_drawn);
+            self.route_structured_event(Event::Key(key)).await;
             return Ok(());
         }
         let cancels_pull = bindings::is_bound(
@@ -2619,12 +2677,10 @@ impl App {
 
         // Drained after the key: `execute_action` may have just stashed them.
         if let Some(session_id) = self.pending_view_switch.take() {
-            self.perform_view_switch(&session_id, terminal).await;
+            self.perform_view_switch(&session_id, terminal).await?;
         }
 
-        if let Some(session_id) = self.pending_structured_view_open.take() {
-            self.open_structured_view(&session_id).await?;
-        }
+        self.drain_pending_session_actions().await?;
 
         if let Some(session_id) = self.pending_smart_rename.take() {
             self.perform_smart_rename(&session_id);
@@ -2649,17 +2705,21 @@ impl App {
     }
 
     /// Switch views against the located runtime without changing daemon exposure.
-    async fn perform_view_switch(&mut self, session_id: &str, terminal: &mut Terminal<TuiBackend>) {
+    async fn perform_view_switch(
+        &mut self,
+        session_id: &str,
+        terminal: &mut Terminal<TuiBackend>,
+    ) -> Result<()> {
         use crate::acp::client::{locate_daemon, HttpClient};
 
         let Some(inst) = self.home.get_instance(session_id) else {
-            return;
+            return Ok(());
         };
         let to_structured = !inst.is_structured();
         let title = inst.title.clone();
 
         self.set_status("Connecting to the daemon…");
-        let _ = self.draw(terminal);
+        self.draw(terminal)?;
         let endpoint = match locate_daemon().await {
             Ok(endpoint) => endpoint,
             Err(e) => {
@@ -2671,14 +2731,14 @@ impl App {
                     .unwrap_or("unknown error")
                     .to_string();
                 self.set_status(format!("view switch failed: {first}"));
-                return;
+                return Ok(());
             }
         };
         let http = match HttpClient::new(endpoint) {
             Ok(h) => h,
             Err(e) => {
                 self.set_status(format!("view switch failed: {e}"));
-                return;
+                return Ok(());
             }
         };
         let result = if to_structured {
@@ -2691,6 +2751,110 @@ impl App {
             Ok(()) => format!("\"{title}\" switched to the terminal view"),
             Err(e) => format!("view switch failed: {e}"),
         });
+        Ok(())
+    }
+
+    async fn submit_operation_retry(&mut self, intent: OperationRetryIntent) {
+        use crate::acp::client::{locate_daemon, HttpClient, HttpError};
+
+        let id = &intent.session_id;
+        let Some(instance) = self.home.get_instance(id) else {
+            let error = HttpError::SessionNotFound(id.clone());
+            self.report_operation_retry_error(intent, error);
+            return;
+        };
+        let structured = instance.is_structured();
+        if self.home.operation_retry_expected(id) != Some(intent.expected.as_str()) {
+            self.report_operation_retry_error(intent, HttpError::RecoveryRetryRefused);
+            return;
+        }
+
+        let client: Result<HttpClient> =
+            async { Ok(HttpClient::new(locate_daemon().await?)?) }.await;
+        let client = match client {
+            Ok(client) => client,
+            Err(error) => {
+                tracing::warn!(?error, "Could not connect for operation Retry");
+                self.home.keep_operation_retry_draft(
+                    intent.session_id,
+                    intent.text,
+                    "Could not connect to the runtime.",
+                );
+                return;
+            }
+        };
+        let result = if structured {
+            client
+                .prompt_with_recovery(
+                    id,
+                    &intent.text,
+                    None,
+                    true,
+                    crate::daemon::PromptOrigin::Tui,
+                    Some(&intent.expected),
+                )
+                .await
+                .map(|_| ())
+        } else {
+            client
+                .send_terminal_existing(id, &intent.text, &intent.expected)
+                .await
+        };
+        match result {
+            Ok(()) => self.set_status("Explicit input submitted without revival"),
+            Err(error) => self.report_operation_retry_error(intent, error),
+        }
+    }
+
+    fn report_operation_retry_error(
+        &mut self,
+        intent: OperationRetryIntent,
+        error: crate::acp::client::HttpError,
+    ) {
+        use crate::acp::client::HttpError;
+        use crate::tui::dialogs::{InfoDialog, ScrollMode};
+
+        tracing::warn!(?error, "Operation Retry failed");
+        let (title, message) = match error {
+            HttpError::RecoveryRetryRefused => {
+                self.home.keep_operation_retry_draft(
+                    intent.session_id,
+                    intent.text,
+                    "The current recovery no longer allows Retry.",
+                );
+                return;
+            }
+            HttpError::Server { ref body, .. } if body == "input_line_unreadable" => {
+                self.home.keep_operation_retry_draft(
+                    intent.session_id,
+                    intent.text,
+                    crate::tmux::InputLine::UNREADABLE_MESSAGE,
+                );
+                return;
+            }
+            HttpError::SessionNotFound(_) => (
+                "Session Unavailable",
+                "This session is no longer available. Input (read-only copy):",
+            ),
+            _ => (
+                "Operation Retry Not Confirmed",
+                "Delivery could not be confirmed. Inspect the session before sending more input.\n\nInput with unconfirmed delivery (read-only copy):",
+            ),
+        };
+        self.home.info_dialog = Some(
+            InfoDialog::sized_to_fit(title, &format!("{message}\n\n{}", intent.text))
+                .with_scroll_mode(ScrollMode::Top),
+        );
+    }
+
+    async fn drain_pending_session_actions(&mut self) -> Result<()> {
+        if let Some(intent) = self.pending_operation_retry.take() {
+            self.submit_operation_retry(intent).await;
+        }
+        if let Some(id) = self.pending_structured_view_open.take() {
+            self.open_structured_view(&id).await?;
+        }
+        Ok(())
     }
 
     /// Enter the structured view against the located runtime.
@@ -2758,10 +2922,32 @@ impl App {
         }
     }
 
-    /// Where pasted text goes: the active view, else the row Enter is still
-    /// connecting, else Home. Every paste path (bracketed paste and a Mosh-stripped
+    async fn route_structured_event(&mut self, event: Event) {
+        let Some(view) = &mut self.home.structured_preview else {
+            return;
+        };
+        match view.handle_event(event).await {
+            Ok(true) => view.deactivate(),
+            Ok(false) => {}
+            Err(error) => {
+                self.close_embedded_structured();
+                self.set_status(format!("structured view: {error}"));
+            }
+        }
+    }
+
+    /// Where pasted text goes: the row Enter is waiting for, else the active
+    /// view, else Home. Every paste path (bracketed paste and a Mosh-stripped
     /// burst replayed as keys) routes through here.
     async fn route_pasted_text(&mut self, text: &str) {
+        if let Some(target) = self.pending_structured_owner() {
+            self.home
+                .pending_paste_for_structured_view
+                .entry(target)
+                .or_default()
+                .push_str(text);
+            return;
+        }
         if let Some(view) = self
             .home
             .structured_preview
@@ -2772,14 +2958,6 @@ impl App {
                 self.close_embedded_structured();
                 self.update_status = Some(UpdateStatus::transient(format!("structured view: {e}")));
             }
-            return;
-        }
-        if let Some(target) = self.pending_structured_owner() {
-            self.home
-                .pending_paste_for_structured_view
-                .entry(target)
-                .or_default()
-                .push_str(text);
             return;
         }
         if !self.home.hold_paste(text) {
@@ -2810,6 +2988,7 @@ impl App {
     /// view is opened again.
     fn release_structured_input(&mut self) {
         self.structured_mount_activate = None;
+        self.structured_paste_drain = None;
         if let Some(view) = self.home.structured_preview.as_mut() {
             view.deactivate();
         }
@@ -2831,11 +3010,15 @@ impl App {
         Ok(())
     }
 
-    /// The row Enter is still connecting, while it is still the selected one.
-    /// A click moves the selection before the mount is reconciled, and input
-    /// must not then be buffered for the row the user has left.
+    /// The row Enter is still connecting or waiting for Fresh, while it is
+    /// still selected. A click may move selection before reconciliation.
     fn pending_structured_owner(&mut self) -> Option<String> {
-        let target = self.structured_mount_activate.clone()?;
+        let target = self.structured_mount_activate.clone().or_else(|| {
+            self.structured_paste_drain
+                .as_ref()
+                .filter(|id| self.home.fresh_restart_in_flight.contains_key(*id))
+                .cloned()
+        })?;
         if self.home.selected_structured_session().as_deref() == Some(target.as_str()) {
             return Some(target);
         }
@@ -2843,9 +3026,8 @@ impl App {
         None
     }
 
-    /// Hold keys typed while the mount Enter asked for is still connecting, so
-    /// they reach that row's composer instead of Home's shortcuts. Returns true
-    /// when the key was consumed.
+    /// Hold keys while the mount is connecting or waiting for Fresh. Returns
+    /// true when the key was consumed.
     fn hold_key_for_pending_structured_view(&mut self, key: &KeyEvent) -> bool {
         let Some(target) = self.pending_structured_owner() else {
             return false;
@@ -2877,7 +3059,7 @@ impl App {
             // connect settles. The text stays this row's unsent draft: Home's
             // paste buffer belongs to whichever row is selected next.
             (KeyCode::Esc, _) => {
-                self.structured_mount_activate = None;
+                self.release_structured_input();
                 return false;
             }
             _ => {}
@@ -2888,37 +3070,68 @@ impl App {
     /// Deliver paste buffered for the row whose in-flight mount just took the
     /// screen for Enter; `poll_structured_mount` names that row.
     async fn drain_structured_paste(&mut self) {
-        if let Some(sid) = self.structured_paste_drain.take() {
-            self.drain_pending_paste_for_structured_view(&sid).await;
+        let Some(sid) = self.structured_paste_drain.as_deref() else {
+            return;
+        };
+        if self.home.fresh_restart_in_flight.contains_key(sid) {
+            return;
+        }
+        match self.home.structured_preview.as_ref() {
+            Some(view) if view.session_id() == sid => {
+                if !view.can_submit_prompt_intent()
+                    && self
+                        .home
+                        .pending_paste_for_structured_view
+                        .get(sid)
+                        .is_some_and(|pending| !pending.has_draft())
+                {
+                    return;
+                }
+                if let Some(sid) = self.structured_paste_drain.take() {
+                    self.drain_pending_paste_for_structured_view(&sid).await;
+                }
+            }
+            _ => self.structured_paste_drain = None,
         }
     }
 
     /// Consume the requested session's pending input only if that session mounted.
     async fn drain_pending_paste_for_structured_view(&mut self, session_id: &str) {
-        let Some(pending) = self
-            .home
-            .pending_paste_for_structured_view
-            .remove(session_id)
-        else {
-            return;
-        };
-        if self
-            .home
-            .structured_preview
-            .as_ref()
-            .is_none_or(|view| view.session_id() != session_id)
-        {
-            self.home
-                .pending_paste_for_structured_view
-                .insert(session_id.to_owned(), pending);
+        if self.home.fresh_restart_in_flight.contains_key(session_id) {
+            self.structured_paste_drain = Some(session_id.to_owned());
             return;
         }
-        let (mut unsent, mut draft) = pending.into_parts();
-        let view = self
+        let Some(view) = self
             .home
             .structured_preview
             .as_mut()
-            .expect("checked above");
+            .filter(|view| view.session_id() == session_id)
+        else {
+            return;
+        };
+        let pending_inputs = &mut self.home.pending_paste_for_structured_view;
+        if !view.can_submit_prompt_intent() {
+            let Some(pending) = pending_inputs.get_mut(session_id) else {
+                return;
+            };
+            let draft = pending.take_draft();
+            if pending.has_completed() {
+                self.structured_paste_drain = Some(session_id.to_owned());
+            } else {
+                pending_inputs.remove(session_id);
+            }
+            // Readiness gates replay, not visibility of the unsent draft.
+            if !draft.text.is_empty() {
+                let mut held = view.take_held_draft();
+                held.append(draft, "\n");
+                view.paste_draft(held).await;
+            }
+            return;
+        }
+        let Some(pending) = pending_inputs.remove(session_id) else {
+            return;
+        };
+        let (mut unsent, mut draft) = pending.into_parts();
 
         // A restored submit owns its original Enter. The later draft waits for replay.
         if view.last_submit_rejected() {
@@ -3004,7 +3217,7 @@ impl App {
                 }
                 _ = tx.closed() => return,
             };
-            let _ = tx.send(result);
+            _ = tx.send(result);
         });
         self.structured_mount = Some((session_id.to_owned(), rx));
     }
@@ -3269,7 +3482,7 @@ impl App {
         let (result, receiver) = tokio::sync::oneshot::channel();
         self.dashboard_launch = Some(receiver);
         tokio::spawn(async move {
-            let _ = result.send(request.run(profile, epoch).await);
+            _ = result.send(request.run(profile, epoch).await);
         });
     }
 
@@ -3414,7 +3627,7 @@ impl App {
                     tracing::warn!(target: "tui.home", %error, "daemon restart failed");
                     format!("{error:#}")
                 });
-            let _ = done.send(restarted);
+            _ = done.send(restarted);
         });
         self.home.set_offline_attention(
             crate::tui::dialogs::DaemonAttention::Restarting,
@@ -3493,7 +3706,7 @@ impl App {
                 tracing::warn!(target: "tui.home", %error, "dashboard stop failed");
                 "Stop did not complete. Inspect `aoe serve --status` before reconnecting or retrying.".to_owned()
             });
-            let _ = result.send(stopped);
+            _ = result.send(stopped);
         });
     }
 
@@ -3616,6 +3829,9 @@ impl App {
                     return Ok(());
                 }
                 self.start_pull(image);
+            }
+            Action::RetryOperation(intent) => {
+                self.pending_operation_retry = Some(intent);
             }
             Action::SendMessage(id, message) => {
                 let target = self.home.take_send_target();
@@ -4115,6 +4331,7 @@ pub enum Action {
     SpawnImagePull(String),
     /// Deferred so the loop can show "Reviving..." before `ensure_pane_ready`.
     SendMessage(String, String),
+    RetryOperation(OperationRetryIntent),
     EnterLiveSend(String),
     /// (session id, tool name indexing `Config.tools`).
     AttachToolSession(String, String),
@@ -4125,6 +4342,13 @@ pub enum Action {
     SwitchSessionView(String),
 
     SmartRenameNow(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OperationRetryIntent {
+    pub session_id: String,
+    pub text: String,
+    pub expected: String,
 }
 
 #[cfg(test)]
@@ -4151,7 +4375,7 @@ mod tests {
         for title in ["first", "second"] {
             let cwd = std::env::temp_dir().join(title);
             let mut inst = Instance::new(title, &cwd.to_string_lossy());
-            inst.view = View::Structured;
+            inst.runtime = View::Structured;
             inst.source_profile = "test".into();
             rows.push(inst);
         }
@@ -4270,6 +4494,56 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn operation_retry_preserves_refused_input_but_does_not_restore_uncertain_delivery() {
+        use crate::acp::client::HttpError;
+
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let intent = |text: &str| OperationRetryIntent {
+            session_id: id.clone(),
+            text: text.into(),
+            expected: "exact-target".into(),
+        };
+        app.report_operation_retry_error(intent("unsent"), HttpError::RecoveryRetryRefused);
+        assert!(app.home.pending_paste.is_none());
+        assert!(app.home.send_message_dialog.is_none());
+        assert_eq!(
+            app.home.operation_retry_drafts.remove(&id).as_deref(),
+            Some("unsent"),
+        );
+
+        app.report_operation_retry_error(intent("maybe sent"), HttpError::Transport);
+        assert!(!app.home.operation_retry_drafts.contains_key(&id));
+        assert!(app.home.send_message_dialog.is_none());
+        let message = app.home.info_dialog.as_ref().unwrap().message();
+        assert!(message.contains("unconfirmed delivery (read-only copy)"));
+        assert!(message.ends_with("maybe sent"));
+
+        app.report_operation_retry_error(
+            intent("session disappeared"),
+            HttpError::SessionNotFound("private-session-id".into()),
+        );
+        let message = app.home.info_dialog.as_ref().unwrap().message();
+        assert!(message.starts_with("This session is no longer available."));
+        assert!(!message.contains("private-session-id"));
+
+        app.report_operation_retry_error(
+            intent("unreadable input box"),
+            HttpError::Server {
+                status: reqwest::StatusCode::CONFLICT,
+                body: "input_line_unreadable".into(),
+            },
+        );
+        assert_eq!(
+            app.home.operation_retry_drafts.remove(&id).as_deref(),
+            Some("unreadable input box"),
+        );
+        let message = app.home.info_dialog.as_ref().unwrap().message();
+        assert!(message.contains(crate::tmux::InputLine::UNREADABLE_MESSAGE));
+        assert!(!message.contains("unconfirmed delivery"));
+    }
+
     /// Paste or dictation typed while a mount was connecting must reach the
     /// composer once that mount hands the screen over.
     #[tokio::test]
@@ -4305,6 +4579,100 @@ mod tests {
             "the buffered paste reaches the view Enter opened"
         );
         assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn fresh_settlement_shows_new_draft_before_prompt_channel_is_ready() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (receipt_tx, receipt_rx) = tokio::sync::oneshot::channel();
+        app.home.fresh_restart_in_flight.insert(
+            id.clone(),
+            (
+                receipt_rx,
+                Some(PendingStructuredInput::from_parts(
+                    Vec::new(),
+                    "old draft".into(),
+                )),
+            ),
+        );
+        let (mount_tx, mount_rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), mount_rx));
+        app.open_structured_view(&id).await.unwrap();
+        app.route_pasted_text("new submission").await;
+        assert!(app.hold_key_for_pending_structured_view(&KeyEvent::from(KeyCode::Enter)));
+        app.route_pasted_text("new draft").await;
+        assert!(mount_tx
+            .send(Ok(EmbeddedView::offline_for_test(&id)))
+            .is_ok());
+        assert!(app.poll_structured_mount());
+        app.drain_structured_paste().await;
+        assert_eq!(
+            app.home
+                .structured_preview
+                .as_ref()
+                .unwrap()
+                .composer_text(),
+            ""
+        );
+
+        drop(receipt_tx);
+        app.home.apply_restart_results();
+        app.drain_structured_paste().await;
+
+        let view = app.home.structured_preview.as_ref().unwrap();
+        assert!(!view.can_submit_prompt_intent());
+        assert_eq!(view.composer_text(), "new draft");
+        assert!(view.submitted_prompts().is_empty());
+        assert_eq!(
+            app.home.pending_paste_for_structured_view[&id].text(),
+            "new submission",
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn fresh_reply_loss_replays_only_post_request_input() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (receipt_tx, receipt_rx) = tokio::sync::oneshot::channel();
+        app.home.fresh_restart_in_flight.insert(
+            id.clone(),
+            (
+                receipt_rx,
+                Some(PendingStructuredInput::from_parts(
+                    vec!["old submission".into()],
+                    "old draft".into(),
+                )),
+            ),
+        );
+        let (mount_tx, mount_rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), mount_rx));
+        app.open_structured_view(&id).await.unwrap();
+        app.route_pasted_text("new submission").await;
+        assert!(app.hold_key_for_pending_structured_view(&KeyEvent::from(KeyCode::Enter)));
+
+        assert!(mount_tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
+        assert!(app.poll_structured_mount());
+        app.drain_structured_paste().await;
+        app.route_pasted_text("new draft").await;
+        assert!(app
+            .home
+            .structured_preview
+            .as_ref()
+            .unwrap()
+            .submitted_prompts()
+            .is_empty());
+
+        drop(receipt_tx);
+        app.home.apply_restart_results();
+        app.drain_structured_paste().await;
+
+        let view = app.home.structured_preview.as_ref().unwrap();
+        assert_eq!(view.submitted_prompts(), ["new submission"]);
+        // The fake daemon refuses the new submit and leaves it with the later draft.
+        assert_eq!(view.composer_text(), "new submission\nnew draft");
     }
 
     /// A click on the row, or a double-click on its pane, goes live without a pane click.
@@ -5553,7 +5921,8 @@ mod tests {
         answer: impl Into<PullAnswer>,
     ) -> bool {
         let (request, _, tx) = sent.lock().unwrap().remove(index);
-        let _ = tx.send(answer.into());
+        tx.send(answer.into())
+            .expect("pull answer receiver is live");
         assert_eq!(app.pull_rx.as_ref().map(|(r, _)| *r), Some(request));
         app.poll_pull()
     }
@@ -5582,10 +5951,11 @@ mod tests {
         });
         let answer = |app: &mut App, report: PullReport, flight: Option<u64>| {
             let (_, _, tx) = sent.lock().unwrap().remove(0);
-            let _ = tx.send(PullAnswer {
+            tx.send(PullAnswer {
                 flight,
                 ..report.into()
-            });
+            })
+            .expect("pull answer receiver is live");
             app.poll_pull()
         };
         let requests = || {
@@ -6488,6 +6858,7 @@ mod tests {
                     text: "OLD-RETAINED\n\n".repeat(80),
                     message_id: None,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
         let router = Router::new()
@@ -6646,6 +7017,7 @@ mod tests {
                     text: "NEW-RETAINED".into(),
                     message_id: Some("next".into()),
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
         tokio::time::timeout(Duration::from_secs(8), async {
@@ -6677,7 +7049,9 @@ mod tests {
         assert!(app.home.retained_reader_focused());
         assert_eq!(app.home.retained_scroll_offset, 7);
         server.abort();
-        let _ = server.await;
+        if let Err(error) = server.await {
+            assert!(error.is_cancelled(), "fixture server failed: {error}");
+        }
     }
 
     /// A failed replacement must not consume the previous view's draft.
@@ -7257,9 +7631,9 @@ mod tests {
         impl Drop for ChildGuard {
             fn drop(&mut self) {
                 if matches!(self.0.try_wait(), Ok(None)) {
-                    let _ = self.0.kill();
+                    _ = self.0.kill();
                 }
-                let _ = self.0.wait();
+                _ = self.0.wait();
             }
         }
 
@@ -7317,7 +7691,13 @@ mod tests {
             };
             let app_dir = crate::session::get_app_dir().unwrap();
             std::fs::write(app_dir.join("serve.mode"), "local").unwrap();
-            let _ = std::fs::remove_file(app_dir.join("serve.url"));
+            if let Err(error) = std::fs::remove_file(app_dir.join("serve.url")) {
+                assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound,
+                    "clear the previous fixture URL: {error}"
+                );
+            }
             let owned = state.starts_with("owned-");
             let mut view = if owned {
                 app.home.dashboard_launch =
@@ -7547,6 +7927,129 @@ mod tests {
             app.home.tick_dialog();
             assert!(app.home.pending_dashboard_launch.is_none());
             drop(transaction);
+        }
+    }
+
+    #[tokio::test]
+    async fn coalesce_preview_wheel_batches_and_preserves_non_matching_and_errors() {
+        let m = |kind, column, modifiers| {
+            Ok(Event::Mouse(crossterm::event::MouseEvent {
+                kind,
+                column,
+                row: 10,
+                modifiers,
+            }))
+        };
+        let win = Duration::from_millis(20);
+        let none = KeyModifiers::NONE;
+
+        let mut capped =
+            futures_util::stream::iter((0..11).map(|_| m(MouseEventKind::ScrollUp, 50, none)));
+        assert_eq!(
+            coalesce_preview_wheel(&mut capped, MouseEventKind::ScrollUp, 50, 10, none, 8, win)
+                .await
+                .0,
+            8
+        );
+        assert_eq!(capped.collect::<Vec<_>>().await.len(), 4);
+
+        let moved_ev = m(MouseEventKind::ScrollUp, 51, none).unwrap();
+        let mut with_moved = futures_util::stream::iter(vec![
+            m(MouseEventKind::ScrollUp, 50, none),
+            Ok(moved_ev.clone()),
+        ]);
+        let (n, def) = coalesce_preview_wheel(
+            &mut with_moved,
+            MouseEventKind::ScrollUp,
+            50,
+            10,
+            none,
+            8,
+            win,
+        )
+        .await;
+        assert_eq!((n, def.unwrap().unwrap()), (2, moved_ev));
+
+        let shifted = m(MouseEventKind::ScrollUp, 50, KeyModifiers::SHIFT).unwrap();
+        let mut with_mod = futures_util::stream::iter(vec![
+            m(MouseEventKind::ScrollUp, 50, none),
+            Ok(shifted.clone()),
+        ]);
+        let (n, def) = coalesce_preview_wheel(
+            &mut with_mod,
+            MouseEventKind::ScrollUp,
+            50,
+            10,
+            none,
+            8,
+            win,
+        )
+        .await;
+        assert_eq!((n, def.unwrap().unwrap()), (2, shifted));
+
+        let mut with_err = futures_util::stream::iter(vec![
+            m(MouseEventKind::ScrollUp, 50, none),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "tty gone",
+            )),
+        ]);
+        let (n, def) = coalesce_preview_wheel(
+            &mut with_err,
+            MouseEventKind::ScrollUp,
+            50,
+            10,
+            none,
+            8,
+            win,
+        )
+        .await;
+        assert_eq!(
+            (n, def.unwrap().unwrap_err().kind()),
+            (2, std::io::ErrorKind::BrokenPipe)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn coalesce_preview_wheel_uses_single_fixed_deadline() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let wheel = || {
+            Ok(Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 50,
+                row: 10,
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        let mut stream = Box::pin(futures_util::stream::unfold(rx, |mut rx| async {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        let producer = tokio::spawn(async move {
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                if tx.send(wheel()).is_err() {
+                    break;
+                }
+            }
+        });
+        let (n, def) = coalesce_preview_wheel(
+            &mut stream,
+            MouseEventKind::ScrollUp,
+            50,
+            10,
+            KeyModifiers::NONE,
+            8,
+            Duration::from_millis(2),
+        )
+        .await;
+        assert!(
+            (2..5).contains(&n),
+            "single 2ms deadline should batch >=1 extra notch and close before 5ms burst: {n}"
+        );
+        assert!(def.is_none());
+        producer.abort();
+        if let Err(error) = producer.await {
+            assert!(error.is_cancelled(), "{error}");
         }
     }
 }

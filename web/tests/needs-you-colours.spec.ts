@@ -1,6 +1,6 @@
 // #7679: what needs you is counted in the unread colour, turning to the waiting colour when a Session waits; errors
-// are counted in red. The unread and error counts read at 4.5:1 on the sidebar. Checked in a dark and a light builtin,
-// on a phone and a desktop, and the toggles' counts in a grey user palette.
+// are counted in red. Every count reads at 4.5:1 on the sidebar. Checked in a dark and a light builtin, on a phone and
+// a desktop, and the toggles' counts in a grey user palette.
 
 import type { Locator, Page } from "@playwright/test";
 import { mockAcpSession, openStructuredSession, usageUpdated } from "./helpers/acpMock";
@@ -46,6 +46,7 @@ const THEMES = {
       "--color-surface-850": "#f5f6f9",
       "--color-surface-800": "#e8eaee",
       "--color-surface-700": "#bcc0cc",
+      "--color-brand-600": "#fe833c",
       "--color-status-warning": "#fe640b",
       "--color-status-warning-text": "#9d3e07",
       "--color-status-waiting": "#da5609",
@@ -77,33 +78,46 @@ const SESSIONS = [
 
 const rgb = (hex: string) => `rgb(${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(", ")})`;
 
-/** The element's text colour, and its contrast on its background laid over the ones behind it down to an opaque one. */
-const ink = (el: Locator) =>
-  el.evaluate((node) => {
-    // A canvas reads any CSS colour, tints in oklab included, and composites the layers as the page does.
-    const ctx = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
-    const paint = (colours: string[]) => {
-      ctx.clearRect(0, 0, 1, 1);
-      for (const c of colours) {
-        ctx.fillStyle = c;
-        ctx.fillRect(0, 0, 1, 1);
-      }
-      return Array.from(ctx.getImageData(0, 0, 1, 1).data);
-    };
-    const layers: string[] = [];
-    for (let n: Element | null = node; n; n = n.parentElement) {
-      const bg = getComputedStyle(n).backgroundColor;
-      layers.unshift(bg);
-      if (paint([bg])[3] === 255) break;
+/** The element's text colour, and its contrast on the colour the page paints behind it: the colour most of the
+ *  element's screenshot shows with its text hidden. */
+const ink = async (el: Locator) => {
+  await el.evaluate((n) => n.setAttribute("data-ink-probe", ""));
+  const hide = await el.page().addStyleTag({
+    content:
+      "[data-ink-probe], [data-ink-probe] * { color: transparent !important; text-shadow: none !important; transition: none !important; }",
+  });
+  const shot = await el.screenshot({ animations: "disabled", caret: "hide" });
+  await hide.evaluate((tag) => tag.remove());
+  return el.evaluate(async (node, png) => {
+    node.removeAttribute("data-ink-probe");
+    const bytes = Uint8Array.from(atob(png), (c) => c.charCodeAt(0));
+    const image = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+    const ctx = new OffscreenCanvas(image.width, image.height).getContext("2d", { willReadFrequently: true })!;
+    ctx.drawImage(image, 0, 0);
+    const pixels = ctx.getImageData(0, 0, image.width, image.height).data;
+    const seen = new Map<string, number>();
+    for (let i = 0; i < pixels.length; i += 4) {
+      const key = `rgb(${pixels[i]}, ${pixels[i + 1]}, ${pixels[i + 2]})`;
+      seen.set(key, (seen.get(key) ?? 0) + 1);
     }
-    const lum = (c: number[]) => {
-      const [r, g, b] = c.map((v) => (v / 255 <= 0.03928 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
+    const under = [...seen].reduce((a, b) => (b[1] > a[1] ? b : a))[0];
+    // The text colour laid over that background, as the page lays it.
+    const color = getComputedStyle(node).color;
+    ctx.clearRect(0, 0, 1, 1);
+    for (const c of [under, color]) {
+      ctx.fillStyle = c;
+      ctx.fillRect(0, 0, 1, 1);
+    }
+    const lum = (c: ArrayLike<number>) => {
+      const [r, g, b] = Array.from(c)
+        .slice(0, 3)
+        .map((v) => (v / 255 <= 0.03928 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
       return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
     };
-    const color = getComputedStyle(node).color;
-    const [a, b] = [lum(paint([color]).slice(0, 3)), lum(paint(layers).slice(0, 3))];
+    const [a, b] = [lum(ctx.getImageData(0, 0, 1, 1).data), lum(under.match(/\d+/g)!.map(Number))];
     return { color, contrast: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) };
-  });
+  }, shot.toString("base64"));
+};
 
 /** Serves `vars` as the current theme and SESSIONS as the session list. */
 const serveTheme =
@@ -137,6 +151,7 @@ for (const [name, theme] of Object.entries(THEMES)) {
     const count = (text: string) => header(text).getByTestId("sidebar-group-needs-you-badge");
     await expect(count("shop")).toHaveCSS("color", rgb(vars["--color-status-waiting-count-text"]));
     await expect(count("shop")).toContainText("2 need you · 1 waiting");
+    expect((await ink(count("shop"))).contrast).toBeGreaterThanOrEqual(4.5);
     await expect(count("docs")).toHaveCSS("color", rgb(vars["--color-status-unread-count-text"]));
     expect((await ink(count("docs"))).contrast).toBeGreaterThanOrEqual(4.5);
     const errors = header("ops").getByTestId("sidebar-group-error-badge");
@@ -232,7 +247,34 @@ const WARNINGS: Record<string, (page: Page) => Promise<Locator[]>> = {
   },
 };
 
-for (const [what, open] of Object.entries(WARNINGS)) {
+// Texts whose fixed colour only reads in dark themes, so a light one needs its own.
+const LIGHT_TEXTS: Record<string, (page: Page) => Promise<Locator[]>> = {
+  "the notices above the message box and the context use": async (page) => {
+    const session = await mockAcpSession(page, {
+      initialEvents: [
+        { PromptRejected: { text: "add the rain", reason: "agent_busy" } },
+        { ModeSwitchFailed: { mode_id: "plan", reason: "mode not offered" } },
+        { ConfigOptionSwitchFailed: { config_id: "model", value: "large", reason: "model refused" } },
+        usageUpdated({ used: 80, size: 100, cost: null }),
+      ],
+    });
+    await openStructuredSession(page, session);
+    return [
+      page.getByText("Rejected (1)"),
+      page.getByText("add the rain"),
+      page.getByText("prompt was not sent"),
+      page.getByRole("button", { name: "Retry rejected prompt" }),
+      page.getByText('Could not switch to mode "plan"'),
+      page.getByText("mode not offered"),
+      page.getByText("could not switch to large"),
+      page.getByText("model refused"),
+      page.getByRole("button", { name: "Dismiss notice" }),
+      page.getByTestId("composer-usage"),
+    ];
+  },
+};
+
+for (const [what, open] of Object.entries({ ...WARNINGS, ...LIGHT_TEXTS })) {
   test(`Latte: ${what} can be read`, async ({ page }) => {
     const name = "catppuccin-latte";
     const { appearance, cssVars } = THEMES[name];
@@ -243,7 +285,7 @@ for (const [what, open] of Object.entries(WARNINGS)) {
     // Sample settled hover colors, not the resting colors at the start of a transition.
     await page.addStyleTag({ content: "* { transition: none !important; }" });
     for (const text of texts) {
-      await expect(text).toHaveCSS("color", rgb(cssVars["--color-status-warning-text"]));
+      if (what in WARNINGS) await expect(text).toHaveCSS("color", rgb(cssVars["--color-status-warning-text"]));
       expect((await ink(text)).contrast).toBeGreaterThanOrEqual(4.5);
       // The pointer goes where the text is: a card's click layer may cover a pill, which `hover()` would wait out.
       const box = (await text.boundingBox())!;

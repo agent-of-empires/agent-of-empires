@@ -591,7 +591,7 @@ impl SessionPoller {
                     match new_observation {
                         Some(observation) if last.as_ref() != Some(&observation) => {
                             on_change(&observation.sid);
-                            let _ =
+                            _ =
                                 result_tx.send((instance_id.clone(), observation.clone()));
                             *last = Some(observation);
                             interval.record_change();
@@ -753,12 +753,12 @@ impl SessionPoller {
     }
 
     pub(crate) fn retry_last_observation(&self) {
-        let _ = self.cmd_tx.send(PollCommand::RetryLast);
+        _ = self.cmd_tx.send(PollCommand::RetryLast);
     }
 
     /// Stop the poller thread and wait for it to finish
     pub fn stop(&mut self) {
-        let _ = self.cmd_tx.send(PollCommand::Stop);
+        _ = self.cmd_tx.send(PollCommand::Stop);
         if let Some(handle) = self.handle.take() {
             if let Err(e) = handle.join() {
                 tracing::warn!(target: "session.create", "Poller thread panicked: {:?}", e);
@@ -1004,7 +1004,7 @@ mod tests {
                 Box::new(move |value| {
                     if value == "initial-id" {
                         started_tx.send(()).expect("report initial observation");
-                        let _ = release_rx.recv();
+                        _ = release_rx.recv();
                     }
                 }),
                 None,

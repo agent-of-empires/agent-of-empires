@@ -12,6 +12,8 @@ pub struct SendMessageRequest {
     /// `--no-revive` CLI flag).
     #[serde(default = "default_revive")]
     pub revive: bool,
+    #[serde(default)]
+    pub recovery_expected: Option<String>,
 }
 
 fn default_revive() -> bool {
@@ -29,6 +31,8 @@ pub(crate) enum SendKeysError {
     Blocked(crate::session::StartBlocked),
     /// The agent's input box held a person's unsent text for the whole wait.
     InputLineBusy,
+    /// The agent's input box could not be read.
+    InputLineUnreadable,
     /// The agent is showing a dialog of its own, drawn over that input box.
     AgentBlocked,
     /// Claude Code is on a first-run question, where Enter exits it.
@@ -53,6 +57,7 @@ pub(crate) struct TerminalSendError {
 pub(crate) struct SendPane {
     pub checked: Option<CheckedSendPane>,
     pub draft_wait: std::time::Duration,
+    pub recovery_expected: Option<String>,
 }
 
 #[derive(Debug)]
@@ -123,6 +128,7 @@ impl SendPane {
     pub(crate) const LIVE: SendPane = SendPane {
         checked: None,
         draft_wait: INPUT_LINE_WAIT,
+        recovery_expected: None,
     };
 }
 
@@ -527,6 +533,17 @@ async fn send_terminal_message_inner(
                     .ok_or(TerminalNotRunning)?
                     .map_err(|_| TerminalNotRunning)?,
             };
+            if let Some(expected) = target.recovery_expected.as_deref() {
+                anyhow::ensure!(
+                    instance.agent_pane_physical.as_deref() == Some(&receipt)
+                        && crate::session::projection::terminal_retry_allowed(
+                            &instance,
+                            native.storage(),
+                            expected,
+                        )?,
+                    RecoveryRetryRefused
+                );
+            }
             let pane = &receipt.identity.pane_id;
             // Readiness says the box is drawn rather than that it takes input, and a declared
             // dialog can replace the ready caption, so dialogs are looked for during both waits: a
@@ -560,12 +577,23 @@ async fn send_terminal_message_inner(
             match waited {
                 crate::tmux::InputLineWait::Cleared => {}
                 crate::tmux::InputLineWait::Busy => return Err(anyhow::Error::new(InputLineBusy)),
+                crate::tmux::InputLineWait::InputUnreadable => {
+                    return Err(anyhow::Error::new(InputLineUnreadable))
+                }
                 crate::tmux::InputLineWait::Blocked(blocker) => return Err(blocker.into()),
                 // The pane went unreadable, so nothing shows it is free of a dialog. Same
                 // refusal the readiness wait gives a pane it cannot reach.
                 crate::tmux::InputLineWait::Unreadable => {
                     return Err(anyhow::Error::new(TerminalNotRunning))
                 }
+            }
+            if target.recovery_expected.is_some() {
+                anyhow::ensure!(
+                    crate::server::session_service::terminal_retry_has_clear_input(
+                        &instance, &session, pane,
+                    )?,
+                    RecoveryRetryRefused
+                );
             }
             let delivery = crate::tmux::Session::send_keys_to_observed_pane(
                 &receipt,
@@ -619,8 +647,15 @@ async fn send_terminal_message_inner(
             SendKeysError::Gone
         } else if error.is::<TerminalNotRunning>() {
             SendKeysError::NotRunning
+        } else if error.is::<RecoveryRetryRefused>() {
+            SendKeysError::Preparation {
+                response: Box::new(recovery_retry_refused()),
+                detail: serde_json::json!({"error": "recovery_retry_refused"}),
+            }
         } else if error.is::<InputLineBusy>() {
             SendKeysError::InputLineBusy
+        } else if error.is::<InputLineUnreadable>() {
+            SendKeysError::InputLineUnreadable
         } else if let Some(blocker) = error.downcast_ref::<TerminalPromptBlocker>() {
             match blocker {
                 TerminalPromptBlocker::DeclaredBlock => SendKeysError::AgentBlocked,
@@ -649,6 +684,10 @@ struct IgnoredSession;
 #[error("The agent's input box holds unsent text")]
 struct InputLineBusy;
 
+#[derive(Debug, thiserror::Error)]
+#[error("The agent's input box could not be read")]
+struct InputLineUnreadable;
+
 /// How long a send waits for a person's draft to clear before refusing.
 const INPUT_LINE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -663,6 +702,10 @@ impl IntoResponse for TerminalSendError {
             SendKeysError::InputLineBusy => crate::server::api::api_error_with_code_header(
                 crate::daemon::ApiErrorCode::InputLineBusy,
                 crate::tmux::InputLine::BUSY_MESSAGE,
+            ),
+            SendKeysError::InputLineUnreadable => crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::InputLineUnreadable,
+                crate::tmux::InputLine::UNREADABLE_MESSAGE,
             ),
             SendKeysError::AgentBlocked => crate::server::api::api_error_with_code_header(
                 crate::daemon::ApiErrorCode::AgentBlocked,
@@ -679,11 +722,10 @@ impl IntoResponse for TerminalSendError {
                 })),
             )
                 .into_response(),
-            SendKeysError::StructuredView => (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "acp_mode_unsupported"})),
-            )
-                .into_response(),
+            SendKeysError::StructuredView => crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::SurfaceUnavailable,
+                "This Session runs in Structured view only and has no terminal, so the message was not sent.",
+            ),
             SendKeysError::Ignored => crate::server::api::api_error(
                 StatusCode::CONFLICT,
                 "ignored",
@@ -721,6 +763,17 @@ impl IntoResponse for TerminalSendError {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("The current recovery no longer allows Retry; no input sent")]
+struct RecoveryRetryRefused;
+
+fn recovery_retry_refused() -> axum::response::Response {
+    crate::server::api::api_error_with_code_header(
+        crate::daemon::ApiErrorCode::RecoveryRetryRefused,
+        RecoveryRetryRefused.to_string(),
+    )
+}
+
 pub async fn send_message(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -750,14 +803,17 @@ pub async fn send_message(
             .into_response();
     }
 
-    let revive = req.revive;
+    let revive = req.recovery_expected.is_none() && req.revive;
     match send_terminal_message(
         &state.session_service,
         &id,
         req.message,
         revive,
         false,
-        SendPane::LIVE,
+        SendPane {
+            recovery_expected: req.recovery_expected,
+            ..SendPane::LIVE
+        },
     )
     .await
     {
@@ -964,7 +1020,11 @@ pub async fn paste_image(
                 _ = shutdown.cancelled() => return,
                 _ = tokio::time::sleep(std::time::Duration::from_secs(3600)) => {}
             }
-            let _ = tokio::fs::remove_file(&host_path).await;
+            if let Err(error) = tokio::fs::remove_file(&host_path).await {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(target: "http.api.sessions", %error, "paste_image: cleanup failed");
+                }
+            }
         });
 
     let pane_path = match pane_visible_paste_path(
@@ -1145,6 +1205,17 @@ mod send_output_tests {
         assert_eq!(
             response.headers()[crate::daemon::ERROR_CODE_HEADER],
             "input_line_busy"
+        );
+        let response = TerminalSendError {
+            error: SendKeysError::InputLineUnreadable,
+            typed: false,
+            committed_cursor: None,
+        }
+        .into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "input_line_unreadable"
         );
 
         let response = TerminalSendError {

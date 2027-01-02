@@ -180,12 +180,12 @@ pub(super) fn gc_reconciler_session_maps(
     attempted: &mut std::collections::HashSet<String>,
     respawn_history: &mut std::collections::HashMap<String, Vec<std::time::Instant>>,
     parked: &mut std::collections::HashSet<String>,
-    capacity_deferred: &mut std::collections::HashSet<String>,
+    resume_deferred: &mut std::collections::HashMap<String, super::acp_reconciler::ResumeDeferral>,
 ) {
     attempted.retain(|id| live_ids.contains(id.as_str()));
     respawn_history.retain(|id, _| live_ids.contains(id.as_str()));
     parked.retain(|id| live_ids.contains(id.as_str()));
-    capacity_deferred.retain(|id| live_ids.contains(id.as_str()));
+    resume_deferred.retain(|id, _| live_ids.contains(id.as_str()));
 }
 
 async fn sample_sandbox_health(
@@ -358,8 +358,7 @@ pub(super) async fn maintenance_loop(
     let mut acp_respawn_history: std::collections::HashMap<String, Vec<std::time::Instant>> =
         std::collections::HashMap::new();
     let mut acp_parked: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut acp_capacity_deferred: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
+    let mut acp_resume_deferred = std::collections::HashMap::new();
     let mut acp_stop_notified = std::collections::HashSet::new();
     let mut last_container_check: Option<std::time::Instant> = None;
     let mut last_credential_refresh = std::time::Instant::now();
@@ -384,7 +383,7 @@ pub(super) async fn maintenance_loop(
                 &mut attempted_acp_spawns,
                 &mut acp_respawn_history,
                 &mut acp_parked,
-                &mut acp_capacity_deferred,
+                &mut acp_resume_deferred,
             );
         }
         if last_container_check
@@ -409,7 +408,7 @@ pub(super) async fn maintenance_loop(
             &mut acp_reap_cadence,
             &mut acp_respawn_history,
             &mut acp_parked,
-            &mut acp_capacity_deferred,
+            &mut acp_resume_deferred,
             &mut acp_stop_notified,
         )
         .await;
@@ -486,7 +485,7 @@ pub(super) async fn status_poll_loop_observed(
     impl Drop for TickCompleted {
         fn drop(&mut self) {
             if let Some(sender) = &self.0 {
-                let _ = sender.send(());
+                _ = sender.send(());
             }
         }
     }
@@ -685,8 +684,8 @@ pub(super) async fn status_poll_loop_observed(
             drop(namespace);
             // A status move must be published before the next tick so status hooks see every
             // transition; idle ticks only request a publish.
-            if !changes.is_empty() {
-                if let Err(error) = state.runtime.publish(&state).await {
+            if let Some(since) = changes.iter().map(|change| change.publication_fence).max() {
+                if let Err(error) = state.runtime.publish_after(&state, since).await {
                     tracing::error!(target: "server.status", %error, "terminal snapshot publication failed");
                 }
             }
@@ -719,10 +718,13 @@ pub(super) async fn status_poll_loop_observed(
                 let instances = state.instances.read().await;
                 instances.iter().map(|row| row.id.clone()).collect()
             };
-            let _ = tokio::task::spawn_blocking(move || {
+            if let Err(error) = tokio::task::spawn_blocking(move || {
                 crate::tmux::theme_background::sync(&ids);
             })
-            .await;
+            .await
+            {
+                tracing::error!(target: "task.panic", %error, "tmux theme sync task failed");
+            }
         }
     }
 }
@@ -772,7 +774,7 @@ mod tests {
         // poller-authoritative (the ACP overlay is), so a disk/detected
         // mismatch must not be persisted as a passive status patch.
         let mut inst = Instance::new("acp-session", "/tmp/test");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = Status::Idle;
 
         let decision = decide_passive_transition(&inst, Status::Starting, false);
@@ -835,7 +837,7 @@ mod tests {
         // read structured session cannot be re-marked seconds after the user
         // read it (the #3162 defect).
         let mut structured = Instance::new("acp-session", "/tmp/test");
-        structured.view = crate::session::View::Structured;
+        structured.runtime = crate::session::View::Structured;
         structured.status = Status::Idle;
         let decision = decide_passive_transition(&structured, Status::Running, true);
         assert!(

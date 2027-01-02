@@ -252,7 +252,7 @@ impl PluginServerHandler {
                         sent += 1.0;
                         let progress = ProgressNotificationParam::new(token.clone(), sent)
                             .with_message("Waiting for the user");
-                        let _ = context.peer.notify_progress(progress).await;
+                        _ = context.peer.notify_progress(progress).await;
                     }
                 }
             }
@@ -778,9 +778,32 @@ mod tests {
         });
         let app = test_support::build_router_for_test(state);
         let cred = secret.plugin_server_credential_for("plug", "srv", &id);
-        let (status, body) = call(&app, ENDPOINT, Some(&cred), Some(&id)).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-        assert_eq!(body["error"], "cityhall_mode");
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            let request = Request::builder()
+                .method(method)
+                .uri(ENDPOINT)
+                .header(header::HOST, "localhost")
+                .header(header::AUTHORIZATION, format!("Bearer {cred}"))
+                .header("x-aoe-session", id.as_str())
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                    [127, 0, 0, 1],
+                    5555,
+                ))))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method}");
+            assert_eq!(
+                response.headers()[crate::daemon::ERROR_CODE_HEADER],
+                "cityhall_mode",
+                "{method}"
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"], "cityhall_mode", "{method}");
+        }
     }
 
     /// Gating runs against the live registry, so the env and registry are isolated.
@@ -931,7 +954,7 @@ mod tests {
             assert_eq!(worker.manifest_hash, FAKE_HASH);
             assert_eq!(start_wait, MCP_SERVE_START_WAIT);
             assert_eq!(timeout, MCP_SERVE_CALL_TIMEOUT);
-            let _ = self
+            _ = self
                 .calls
                 .send((ticket.id().to_string(), method.to_string(), params));
             ticket.set_queued_to(tokio::sync::mpsc::unbounded_channel().0);
@@ -950,7 +973,7 @@ mod tests {
             if ticket.queued_to().is_none() {
                 return Box::pin(async { false });
             }
-            let _ = self.notes.send((method.to_string(), params));
+            _ = self.notes.send((method.to_string(), params));
             Box::pin(async { true })
         }
 

@@ -1,5 +1,7 @@
 //! Home view - main session list and navigation
 
+pub(in crate::tui) const PREVIEW_WHEEL_MAX_BATCH: usize = 8;
+
 mod ask;
 pub(crate) mod bindings;
 mod config_refresh;
@@ -136,6 +138,16 @@ pub(super) enum PermissionResponseTarget {
         session_id: String,
         snapshot: aoe_plugin_api::agent_integration::AgentIntegrationSnapshot,
     },
+}
+
+pub(super) enum MessageIntent {
+    Send(String),
+    RetryExisting { id: String, expected: String },
+}
+
+pub(super) enum StopIntent {
+    Ordinary(String),
+    Recovery { id: String, expected: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -283,6 +295,18 @@ impl PendingStructuredInput {
         }
     }
 
+    pub(super) fn has_draft(&self) -> bool {
+        !self.draft.text.is_empty()
+    }
+
+    pub(super) fn take_draft(&mut self) -> PromptDraft {
+        std::mem::take(&mut self.draft)
+    }
+
+    pub(super) fn has_completed(&self) -> bool {
+        !self.completed.is_empty()
+    }
+
     pub(super) fn into_parts(self) -> (Vec<PromptDraft>, PromptDraft) {
         (self.completed, self.draft)
     }
@@ -335,10 +359,6 @@ pub struct HomeView {
     pub(super) storages: HashMap<String, Storage>,
     pub(super) active_profile: Option<String>,
     instances: indexmap::IndexMap<String, Instance>,
-    /// The persisted manual workspace order as this view last observed it.
-    /// The runtime publishes a merged view of it (unknown workspaces
-    /// appended), so this is what detects a peer's reorder.
-    observed_workspace_ordering: Vec<String>,
     /// Repository paths in the shared Custom order of the Repository headers.
     repository_order: Vec<String>,
     /// The Daemon's grouping and sort as of the last applied snapshot. Cleared on reconnect,
@@ -497,7 +517,8 @@ pub struct HomeView {
     pub(super) permission_response_dialog: Option<super::dialogs::PermissionResponseDialog>,
     pub(super) agent_question_dialog: Option<super::dialogs::AgentQuestionDialog>,
     pub(super) pending_permission_response: Option<PermissionResponseTarget>,
-    pub(super) pending_send_session: Option<String>,
+    pub(super) pending_message: Option<MessageIntent>,
+    pub(super) operation_retry_drafts: HashMap<String, String>,
     pub(super) pending_send_target: live_send::LiveSendTarget,
     pub(super) pending_live_send_target: live_send::LiveSendTarget,
     pending_native_attachment: Option<panes::PendingNativeAttachment>,
@@ -538,10 +559,9 @@ pub struct HomeView {
     /// A send refused at delivery, reopened with its text once its refusal is dismissed:
     /// the session, target, title and message.
     pub(super) refused_send: Option<(String, live_send::LiveSendTarget, String, String, String)>,
-    /// Text of a send the person's own action superseded, by session and target, until the
-    /// next send for it is submitted or the row is gone or trashed.
+    /// Text of a superseded send, keyed by session and target.
     pub(super) send_drafts: HashMap<(String, live_send::LiveSendTarget), String>,
-    pub(super) pending_stop_session: Option<String>,
+    pub(super) pending_stop_session: Option<StopIntent>,
     /// Target captured when the auxiliary stop confirmation opens.
     pub(super) pending_stop_auxiliary: Option<(String, crate::daemon::StopAuxiliaryBody)>,
     pending_legacy_tool_preparation: Option<panes::PendingLegacyToolPreparation>,
@@ -614,6 +634,14 @@ pub struct HomeView {
     // snapshot drives the row; see `apply_restart_results`.
     /// Sessions awaiting a daemon start snapshot (see `apply_restart_results`).
     pub(super) restart_in_flight: std::collections::HashSet<String>,
+    // Keep pre-Fresh input separate until a definite rejection allows restoring it.
+    pub(super) fresh_restart_in_flight: HashMap<
+        String,
+        (
+            crate::tui::session_feed::MutationConfirmation,
+            Option<PendingStructuredInput>,
+        ),
+    >,
 
     /// The creation this view submitted to the daemon and still displays. The
     /// daemon owns provisioning, hooks, and the committed row.

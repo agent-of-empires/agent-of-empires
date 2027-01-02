@@ -106,6 +106,32 @@ describe("SettingsView navigation", () => {
     expect(heading()).toBe("Notifications");
   });
 
+  it("starts with the phone app's own settings, only in an app that opens them", async () => {
+    const agent = vi
+      .spyOn(navigator, "userAgent", "get")
+      .mockReturnValue("Mozilla/5.0 (iPhone) Mobile/15E148 AoEApp/1");
+    const openSettings = vi.fn();
+    const older = { serverName: "Studio", openServers: vi.fn(), hasSwitcher: vi.fn() };
+    window.aoeApp = { ...older, openSettings };
+    renderView(null, undefined, { readOnly: true, cityhall: true });
+    const list = screen.getByTestId("settings-section-list");
+    expect(within(list).getAllByRole("button")[0]!.textContent).toMatch(/^This app/);
+    expect(within(list).getByText("Studio")).toBeTruthy();
+    fireEvent.click(within(list).getByRole("button", { name: /^This app/ }));
+    const search = await screen.findByPlaceholderText("Search settings...");
+    fireEvent.change(search, { target: { value: "theme" } });
+    fireEvent.click(await screen.findByTestId("settings-search-hit-page-app"));
+    expect(openSettings).toHaveBeenCalledTimes(2);
+
+    cleanup();
+    window.aoeApp = older;
+    renderView(null);
+    expect(screen.queryByText("This app")).toBeNull();
+    expect(screen.queryByText("Studio")).toBeNull();
+    delete window.aoeApp;
+    agent.mockRestore();
+  });
+
   it("clears phone-list labels while reloading and after a failed visit, then shows fresh values", async () => {
     localStorage.setItem("aoe-settings-last-tab", "layout");
     const device = {

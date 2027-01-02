@@ -27,10 +27,12 @@ import { usePluginPages, usePluginUiRead } from "../../lib/pluginUiContext";
 import type { SessionMenuRequest } from "./PluginSessionMenu";
 import { NAVIGATE_EVENT, openSessionTab, requestOpenSession } from "../../lib/sessionRoute";
 import { pluginPagePath } from "../../lib/pluginPages";
+import { reorderTabs } from "../../lib/reorderTabs";
 import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 import { getResolvedTheme, subscribeTheme, type ResolvedTheme } from "../../lib/theme";
 import { feedDrawerSwipe, subscribeDrawerEngage } from "../../hooks/useDrawerSwipe";
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
+import { useLatestRef } from "../../hooks/useLatestRef";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { setPluginPageTextFocused } from "../../lib/editingFocus";
@@ -381,10 +383,21 @@ export function PluginPageView({
 
   // The tabs the open channel asked for; closing it drops them.
   const [tabs, setTabs] = useState<PageTabList | null>(null);
+  const latestTabs = useLatestRef(tabs);
   const pickTab = (id: string) => {
     setMaximized(false);
     setTabs((list) => list && { ...list, selected: id });
     port.current?.postMessage(bridgePush("tab", { id }));
+  };
+  const moveTab = (id: string, to: string) => {
+    // The page can take a tab away while it is dragged, even the whole bar.
+    const moved = (list: PageTabList | null) => {
+      const at = (tab: string) => list?.tabs.findIndex((t) => t.id === tab && t.movable) ?? -1;
+      return list && at(id) >= 0 && at(to) >= 0 ? { ...list, tabs: reorderTabs(list.tabs, at(id), at(to)) } : list;
+    };
+    if (moved(latestTabs.current) === latestTabs.current) return;
+    setTabs(moved);
+    port.current?.postMessage(bridgePush("tabMoved", { id, to }));
   };
 
   // The last request stays mounted after its menu closes, so a picker it opened can finish.
@@ -716,6 +729,7 @@ export function PluginPageView({
         wide={wide}
         tabs={tabs?.tabs.length ? tabs : null}
         onPickTab={pickTab}
+        onMoveTab={moveTab}
       />
       {/* The setup form only: the row over the frame shows what went wrong. */}
       <DictationNotices dictation={{ ...dictation, problem: null }} />
@@ -736,6 +750,7 @@ function PageHeader({
   wide,
   tabs,
   onPickTab,
+  onMoveTab,
 }: {
   title: string;
   onBack: () => void;
@@ -743,12 +758,20 @@ function PageHeader({
   wide: boolean;
   tabs: PageTabList | null;
   onPickTab: (id: string) => void;
+  onMoveTab: (id: string, to: string) => void;
 }) {
   const slot = useHeaderPageSlot();
   const focusedTabRef = useRef<string | null>(null);
   if (placement === null) return null;
   const bar = tabs && (
-    <PageTabs pageTitle={title} list={tabs} onPick={onPickTab} compact={!wide} focusedRef={focusedTabRef} />
+    <PageTabs
+      pageTitle={title}
+      list={tabs}
+      onPick={onPickTab}
+      onMove={onMoveTab}
+      compact={!wide}
+      focusedRef={focusedTabRef}
+    />
   );
   if (slot) {
     return createPortal(

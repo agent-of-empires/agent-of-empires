@@ -30,7 +30,7 @@ fn migrate_database(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::{event_store::EventStore, state::Event};
+    use crate::acp::state::Event;
 
     #[test]
     fn upgrades_legacy_history_without_changing_content_or_identity_on_reentry() {
@@ -64,10 +64,24 @@ mod tests {
         let initial = identity();
         migrate_database(&path).unwrap();
         assert_eq!(identity(), initial);
-        let store = EventStore::open(&path, 0).unwrap();
-        assert!(matches!(
-            &store.replay_from("retained", 0)[..],
-            [(7, Event::ThinkingStarted)]
-        ));
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let mut statement = conn
+            .prepare(
+                "SELECT seq, event_json FROM acp_events WHERE session_id = 'retained' ORDER BY seq",
+            )
+            .unwrap();
+        let retained = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].0, 7);
+        assert_eq!(
+            retained[0].1,
+            serde_json::to_string(&Event::ThinkingStarted).unwrap()
+        );
     }
 }

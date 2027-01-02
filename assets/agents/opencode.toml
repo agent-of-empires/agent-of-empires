@@ -1,0 +1,50 @@
+# Offline launch contract; an approved plugin declaration supersedes it.
+id = "aoe.opencode-fallback"
+name = "OpenCode offline fallback"
+version = "1.0.0"
+api_version = 76
+
+[[agent_integrations]]
+tool = "opencode"
+display_name = "OpenCode"
+command = "opencode"
+
+[agent_integrations.launch]
+aliases = ["open-code"]
+oneshot_flag = "run"
+model_flag = "-m"
+install_hint = "curl -fsSL https://opencode.ai/install | bash"
+ready_markers = ["ask anything"]
+
+[agent_integrations.launch.managed_argv]
+value_options = ["--model", "-m", "--agent", "--prompt"]
+switches = ["--auto", "--yolo", "--dangerously-skip-permissions", "--verbose"]
+
+# 2.x dropped the inlined permission object and the root fork flag, and serves
+# the fork endpoint under `/api` where 1.x used no prefix, so both generations
+# are declared and the launch resolves against the one the installed build speaks.
+[agent_integrations.launch.yolo]
+kind = "either_generation"
+legacy_help_flag = "--fork"
+
+[agent_integrations.launch.yolo.legacy]
+kind = "env"
+key = "OPENCODE_PERMISSION"
+value = '{"*":"allow"}'
+
+[agent_integrations.launch.yolo.current]
+kind = "flag"
+flag = "--auto"
+
+[agent_integrations.reply_fallback]
+allow = [{ kind = "named", value = "Enter" }]
+allow_always = [
+    { kind = "named", value = "Right" },
+    { kind = "named", value = "Enter" },
+    { kind = "named", value = "Enter" },
+]
+deny = [
+    { kind = "named", value = "Right" },
+    { kind = "named", value = "Right" },
+    { kind = "named", value = "Enter" },
+]

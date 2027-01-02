@@ -220,7 +220,7 @@ mod tests {
         let mut structured = Instance::new("s", "/tmp");
         structured.tool = "my-shell".into();
         structured.status = Status::Idle;
-        structured.view = crate::session::View::Structured;
+        structured.runtime = crate::session::View::Structured;
         assert_eq!(structured.shown_status(), Status::Idle, "structured");
     }
 }

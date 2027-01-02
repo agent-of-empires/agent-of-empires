@@ -545,7 +545,7 @@ pub(super) async fn resolve_canonical_fork_seed(
         ));
     }
     if source.tool != body.tool
-        || body.view.is_some_and(|view| source.view != view)
+        || body.view.is_some_and(|view| source.runtime != view)
         || (source.is_structured()
             && acp_agent_key(&source.tool, source.agent_name.as_deref())
                 != acp_agent_key(&body.tool, body.agent_name.as_deref()))
@@ -870,7 +870,7 @@ pub(crate) async fn first_free_pool_account(
     let mut probe = crate::session::Instance::new("", project_path);
     probe.tool = tool.to_owned();
     probe.source_profile = profile.to_owned();
-    probe.view = crate::session::View::Structured;
+    probe.runtime = crate::session::View::Structured;
     let store = Arc::clone(&state.acp_event_store);
     tokio::task::spawn_blocking(move || {
         crate::server::acp_reconciler::first_free_account_blocking(&store, &probe)

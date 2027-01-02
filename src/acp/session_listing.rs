@@ -37,68 +37,79 @@ pub async fn list_agent_sessions(
     let registry = AgentRegistry::with_defaults();
     let row = listable_row(&registry, agent)?;
     let launch_cfg = launch_cfg.as_ref().unwrap_or(&cfg);
-    if !launches_row(&registry, &row, agent, launch_cfg, &command_override) {
-        return Err(ListSessionsError::OtherAdapter);
-    }
+    let winner = launching_row(&registry, row, agent, launch_cfg, &command_override)
+        .ok_or(ListSessionsError::OtherAdapter)?;
     // A pinned adapter is checked at spawn, against the profile's launch environment.
-    if row.spec.adapter_ref().is_none() && !crate::acp::command_lookup::command_present(&row.spec) {
+    if winner.spec.adapter_ref().is_none()
+        && !crate::acp::command_lookup::command_present(&winner.spec)
+    {
         return Err(ListSessionsError::NotInstalled);
     }
-    let list = list_from_row(agent, row.clone(), &cfg, profile, owned).await?;
+    let list = list_from_row(agent, winner, &cfg, profile, owned).await?;
     // A plugin updated while its adapter answered may launch another one.
-    if row.source != AcpAgentSource::Builtin
-        && AgentRegistry::with_defaults().resolved(agent) != Some(&row)
-    {
-        return Err(ListSessionsError::PluginChanged);
+    if winner.source != AcpAgentSource::Builtin {
+        let current = AgentRegistry::with_defaults();
+        if current.resolved(agent) != Some(winner)
+            || launching_row(&current, winner, agent, launch_cfg, &command_override).is_none()
+        {
+            return Err(ListSessionsError::PluginChanged);
+        }
     }
     Ok(list)
 }
 
-/// Whether a session of `tool` runs plugin row `row` with its own command. Always true for a
-/// built-in row.
-fn launches_row(
-    registry: &AgentRegistry,
-    row: &ResolvedAcpAgent,
+/// The row a session of `tool` launches, if it is the listed row with its own command.
+/// Built-in rows retain their existing listing behavior.
+fn launching_row<'a>(
+    registry: &'a AgentRegistry,
+    row: &'a ResolvedAcpAgent,
     tool: &str,
     cfg: &crate::session::Config,
     command_override: &str,
-) -> bool {
+) -> Option<&'a ResolvedAcpAgent> {
     use crate::acp::supervisor::{apply_agent_command_override, command_override_for_spawn};
     if row.source == AcpAgentSource::Builtin {
-        return true;
+        return Some(row);
     }
     let picked = crate::acp::pick_acp_agent_name(registry, &cfg.session, &cfg.acp, tool, None);
-    if registry.launched_row(&picked, &cfg.session) != Some(row) {
-        return false;
+    let winner = registry.launched_row(&picked, &cfg.session)?;
+    if winner != row {
+        return None;
     }
+    let configured_command;
     let command = match command_override.trim() {
-        "" => cfg.session.resolve_tool_command(tool),
-        command => command.to_string(),
+        "" => {
+            configured_command = cfg.session.resolve_tool_command(tool);
+            configured_command.as_str()
+        }
+        command => command,
     };
-    let Some(command) = command_override_for_spawn(tool, &command) else {
-        return true;
+    let Some(command) = command_override_for_spawn(tool, command) else {
+        return Some(winner);
     };
-    let mut spec = row.spec.clone();
-    apply_agent_command_override(&picked, true, &command, &mut spec).is_ok() && spec == row.spec
+    let mut spec = winner.spec.clone();
+    (apply_agent_command_override(&picked, true, &command, &mut spec).is_ok()
+        && spec == winner.spec)
+        .then_some(winner)
 }
 
 /// The row whose adapter to list from, unless it refuses to launch.
-fn listable_row(
-    registry: &AgentRegistry,
+fn listable_row<'a>(
+    registry: &'a AgentRegistry,
     agent: &str,
-) -> Result<ResolvedAcpAgent, ListSessionsError> {
+) -> Result<&'a ResolvedAcpAgent, ListSessionsError> {
     let row = registry
         .resolved(agent)
         .ok_or(ListSessionsError::UnknownAgent)?;
     if row.unavailable.is_some() {
         return Err(ListSessionsError::Unsupported);
     }
-    Ok(row.clone())
+    Ok(row)
 }
 
 async fn list_from_row(
     agent: &str,
-    row: ResolvedAcpAgent,
+    row: &ResolvedAcpAgent,
     cfg: &crate::session::Config,
     profile: &str,
     owned: &Owned,
@@ -111,8 +122,12 @@ async fn list_from_row(
             .command
             .replace("${aoe_data_dir}", &data_dir.to_string_lossy());
     }
-    let adapter_compat = row.proxy.as_ref().and_then(|proxy| proxy.adapter.clone());
-    let admitted = (row.source != AcpAgentSource::Builtin).then(|| Box::new(row));
+    // Apply the launch's winning plugin proxy policy without starting the proxy itself.
+    let plugin = (row.source != AcpAgentSource::Builtin).then_some(row);
+    let adapter_compat = plugin
+        .and_then(|row| row.proxy.as_ref())
+        .and_then(|proxy| proxy.adapter.clone());
+    let admitted = plugin.map(|row| Box::new(row.clone()));
     // `session/list` touches no cwd; the spawn only needs an existing one.
     let tmp = tempfile::tempdir().map_err(|e| ListSessionsError::Failed(e.to_string()))?;
     let (base_host_environment, host_environment) = crate::acp::supervisor::host_spawn_environment(
@@ -161,6 +176,7 @@ async fn list_from_row(
         execution: None,
         adapter_compat,
         admitted,
+        transcript_cli_agent: None,
         command_override: None,
         claude_store_pin: None,
         base_host_environment,
@@ -227,7 +243,7 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(
-                launches_row(&registry, row, "omp", &cfg, command_override),
+                launching_row(&registry, row, "omp", &cfg, command_override).is_some(),
                 runs,
                 "{settings} {command_override}"
             );
@@ -252,11 +268,20 @@ mod tests {
         )
         .unwrap();
         let _env = crate::session::test_support::isolate_home(dir.path()).and_set("PATH", path);
-        install_zeta_acp_plugin("");
-        let row = listable_row(&AgentRegistry::with_defaults(), "zeta").unwrap();
-        assert!(row.proxy.is_some());
-
         let owned = Owned::default();
+        const COMPAT: &str = "\n[agent_integrations.acp.compat]\nexpected_agent_name = \"zeta\"\n";
+        install_zeta_acp_plugin(&format!("{COMPAT}min_version = \"2.0.0\"\n"));
+        let error = list_agent_sessions("zeta", "", None, &owned)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("needs 2.0.0 or newer"),
+            "{error}"
+        );
+
+        install_zeta_acp_plugin(COMPAT);
+        let registry = AgentRegistry::with_defaults();
+        let row = listable_row(&registry, "zeta").unwrap();
         let project = dir.path().join("project");
         std::fs::create_dir_all(project.join(".agent-of-empires")).unwrap();
         let import = || {
@@ -266,8 +291,13 @@ mod tests {
             })
         };
         for launch in [None, import()] {
-            let list = list_agent_sessions("zeta", "", launch, &owned).await;
-            assert_eq!(list.unwrap().sessions.len(), 1);
+            let list = list_agent_sessions("zeta", "", launch, &owned)
+                .await
+                .unwrap();
+            let [session] = list.sessions.as_slice() else {
+                panic!("expected one session from the plugin adapter");
+            };
+            assert!(session.conversation_binding.is_none());
         }
         std::fs::write(
             project.join(".agent-of-empires/config.toml"),
@@ -312,7 +342,7 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -En 's/.*"id":("[^"]*"|[0-9]+).*/\1/p')
   case $line in
     *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{}}}}}\n' "$id" ;;
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"zeta","version":"1.0.0"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{}}}}}\n' "$id" ;;
     *'"method":"session/list"'*)
       while [ -e "$0.hold" ]; do : > "$0.listing"; sleep 0.02; done
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessions":[{"sessionId":"%s","cwd":"%s"}]}}\n' "$id" "${PI_ACP_PI_COMMAND:-s}" "${PI_CODING_AGENT_DIR:-/p}" ;;
@@ -334,7 +364,7 @@ done
             ],
             ..Default::default()
         };
-        let list = list_from_row("pi", row, &cfg, "", &Owned::default())
+        let list = list_from_row("pi", &row, &cfg, "", &Owned::default())
             .await
             .unwrap();
         assert_eq!(list.sessions[0].session_id, "pi-wrapper");

@@ -107,10 +107,12 @@ pub async fn run_standalone(session_id: &str) -> anyhow::Result<()> {
     // Push the kitty enhancement stack so `Shift+Enter` arrives as
     // `KeyEvent { Enter, SHIFT }` in the composer (#2362). Best-effort.
     #[cfg(unix)]
-    let _ = execute!(
-        stdout,
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
-    );
+    {
+        _ = execute!(
+            stdout,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
+        );
+    }
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     let mut event_stream = EventStream::new();
@@ -121,7 +123,9 @@ pub async fn run_standalone(session_id: &str) -> anyhow::Result<()> {
     let result = run(&mut terminal, &mut event_stream, &theme, session_id).await;
 
     #[cfg(unix)]
-    let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
+    {
+        _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
+    }
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
@@ -264,7 +268,7 @@ async fn setup_view(endpoint: DaemonEndpoint, session_id: &str) -> Result<ViewSe
                     Vec::new()
                 }
             };
-            let _ = session_info_tx
+            _ = session_info_tx
                 .send(ViewSideInfo {
                     session,
                     compaction_reminder,
@@ -435,7 +439,7 @@ pub async fn run_for_endpoint(
                     SocketEvent::Message(Some(msg)) => {
                         apply_ws_burst(&mut state, &mut toast_deadline, msg).await;
                     }
-                    SocketEvent::Message(None) => state.drop_socket(),
+                    SocketEvent::Message(None) => state.disconnect_management(),
                     SocketEvent::Reconnected(result) => {
                         apply_reconnect(&mut state, &mut toast_deadline, result);
                     }
@@ -510,13 +514,14 @@ async fn apply_ws_message(
             seq,
             state: reduced,
             unchanged,
+            recovery_present,
         }) => {
-            state.snapshot_fresh = true;
             let was_active = state.transcript.turn_active;
+            let prior_host_intent = state.transcript.host_prompt_intent;
             let prior_failure = state.transcript.config_option_switch_failed.clone();
             state
                 .transcript
-                .apply_reduced_state(seq, *reduced, &unchanged);
+                .apply_reduced_state(seq, *reduced, &unchanged, recovery_present);
             toast_new_switch_failure(state, toast_deadline, prior_failure);
             state.reconcile_selection();
             state.prune_dismissed_notices();
@@ -526,9 +531,11 @@ async fn apply_ws_message(
             if !was_active && now_active {
                 // Turn started; the optimistic lock has served its purpose.
                 state.in_flight = false;
-            } else if was_active && !now_active {
-                // Turn ended: release the lock and pull the post-drain queue
-                // snapshot, since the daemon drains server-side at this edge.
+            } else if (was_active && !now_active)
+                || (prior_host_intent.is_some() && state.transcript.host_prompt_intent.is_none())
+            {
+                // A Native turn ended or a host-only intent settled without opening one.
+                // Release the submit lock and pull the authoritative queue snapshot.
                 state.in_flight = false;
                 spawn_queue_refresh(state);
             }
@@ -587,7 +594,7 @@ async fn apply_ws_message(
             // The daemon evicted events we never saw. It repairs its control
             // fold at the source, but the row buffer still needs rebuilding and
             // no reconnect happens on a lag.
-            state.snapshot_fresh = false;
+            state.transcript.revoke_native_authority();
             state.transcript.drop_rows();
             if let Some(e) = load_tail_rows(state).await {
                 set_toast(
@@ -613,7 +620,7 @@ async fn apply_ws_message(
                 format!("ws disconnected: {e}; reconnecting…"),
                 ToastKind::Error,
             );
-            state.drop_socket();
+            state.disconnect_management();
             let endpoint = state.endpoint.clone();
             let session_id = state.session_id.clone();
             let since = state.transcript.rows_seq;
@@ -747,12 +754,11 @@ async fn handle_terminal_event(
                 has_modes: !state.transcript.available_modes.is_empty(),
                 has_toggles: state.transcript.toggles().next().is_some(),
                 has_notices: state.visible_notices().next().is_some(),
-                // Esc-to-cancel and other action gates read this: it must
-                // track only the main turn, not a display-only background
-                // sub-agent signal (see `AcpTranscript.background_agent_active`),
-                // or Esc stops being inert while the main turn is genuinely
-                // idle (#4001).
-                agent_busy: state.transcript.turn_active || state.in_flight,
+                // Native work and an exact pending host identity have distinct authority.
+                // Neither background display nor a pending host message grants Native input.
+                agent_busy: state.host_prompt_intent().is_some()
+                    || (state.native_input_available()
+                        && (state.transcript.turn_active || state.in_flight)),
             };
             let intent = input::dispatch(state.focus, &key, ctx);
             // Plugin keybinds are a fallback: consulted only for a key the view
@@ -795,6 +801,50 @@ async fn handle_terminal_event(
         // Resize needs no bookkeeping: the next frame recomputes the layout.
         _ => return Ok(false),
     };
+    apply_intent(state, toast_deadline, intent).await
+}
+
+/// One admission boundary for keyboard, mouse and already-open native pickers.
+async fn apply_intent(
+    state: &mut StructuredViewState,
+    toast_deadline: &mut Option<Instant>,
+    intent: Intent,
+) -> Result<bool> {
+    let has_pending = !state.transcript.pending_approvals.is_empty();
+    // Check before taking composer/recall text or a native picker's selection.
+    // Editing an existing queued row is management, not delivery of new intent.
+    let admitted = match &intent {
+        Intent::SubmitPrompt => {
+            state
+                .composer
+                .lines()
+                .iter()
+                .all(|line| line.trim().is_empty())
+                || state
+                    .recall
+                    .as_ref()
+                    .is_some_and(|recall| state.queue.id_at(recall.index).is_some())
+                || state.can_submit_prompt_intent()
+        }
+        Intent::ResolveApproval(_) => state
+            .selected_approval
+            .as_deref()
+            .is_some_and(|nonce| state.can_decide(nonce)),
+        Intent::SkipElicitation | Intent::CancelElicitation | Intent::AnswerElicitation => state
+            .transcript
+            .pending_elicitations
+            .first()
+            .is_some_and(|pending| state.can_decide(&pending.nonce)),
+        Intent::CancelInFlight => {
+            state.host_prompt_intent().is_some() || state.native_input_available()
+        }
+        Intent::ChoicePick(_) | Intent::ChoiceAccept => state.can_accept_choice(),
+        _ => true,
+    };
+    if !admitted {
+        native_input_refused(state, toast_deadline, false);
+        return Ok(false);
+    }
     match intent {
         Intent::Ignore => Ok(false),
         Intent::Exit => Ok(true),
@@ -910,8 +960,7 @@ async fn handle_terminal_event(
                 return Ok(false);
             }
             // Double-submit lock; the daemon decides send vs. steer vs. queue.
-            // Without a socket no turn edge can release it.
-            if state.in_flight && state.ws.is_some() {
+            if state.in_flight {
                 state.set_composer_text(&text);
                 return Ok(false);
             }
@@ -1060,7 +1109,11 @@ async fn handle_terminal_event(
             Ok(false)
         }
         Intent::CancelInFlight => {
-            match state.http.cancel(&state.session_id, None).await {
+            match state
+                .http
+                .cancel_host_prompt(&state.session_id, state.host_prompt_intent())
+                .await
+            {
                 Ok(_) => set_toast(state, toast_deadline, "cancel sent".into(), ToastKind::Info),
                 Err(e) => set_toast(
                     state,
@@ -1315,7 +1368,7 @@ async fn apply_ready_ws_messages(
             Ok(msg) => msg,
             Err(TryRecvError::Empty) => return true,
             Err(TryRecvError::Disconnected) => {
-                state.drop_socket();
+                state.disconnect_management();
                 return true;
             }
         };
@@ -1762,7 +1815,7 @@ async fn accept_choice(state: &mut StructuredViewState, toast_deadline: &mut Opt
         if !url_open_selected(state) {
             return;
         }
-        if !settled || !state.snapshot_fresh {
+        if !settled || !state.can_accept_choice() {
             set_toast(
                 state,
                 toast_deadline,
@@ -2250,6 +2303,19 @@ fn set_toast(
     *deadline = Some(Instant::now() + TOAST_TTL);
 }
 
+fn native_input_refused(
+    state: &mut StructuredViewState,
+    toast_deadline: &mut Option<Instant>,
+    draft_retained: bool,
+) {
+    let message = if draft_retained {
+        "Cannot send to the agent right now. Your draft is still here."
+    } else {
+        "Cannot send to the agent right now."
+    };
+    set_toast(state, toast_deadline, message.into(), ToastKind::Info);
+}
+
 /// Submit a draft and keep its ID if the composer restores it for a retry.
 async fn send_prompt_now(
     state: &mut StructuredViewState,
@@ -2257,6 +2323,11 @@ async fn send_prompt_now(
     text: &str,
 ) {
     use crate::acp::client::http::{PromptDispositionWire, PromptReplayOutcome};
+    if !state.can_submit_prompt_intent() {
+        state.set_composer_text(text);
+        native_input_refused(state, toast_deadline, true);
+        return;
+    }
     // A test submit stands in for a `Sent` response: accepted, with the submit
     // lock still held until the turn-start echo arrives.
     #[cfg(test)]
@@ -2274,8 +2345,7 @@ async fn send_prompt_now(
     let prompt_id = state
         .take_retry_id(text)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    // Without a socket an earlier prompt may still hold the lock, which keeps Esc able to cancel it.
-    let held = std::mem::replace(&mut state.in_flight, true);
+    state.in_flight = true;
     match state
         .http
         .prompt(
@@ -2295,7 +2365,7 @@ async fn send_prompt_now(
                 PromptDispositionWire::Queued => {
                     // A queued prompt starts no turn, so nothing will clear the
                     // submit lock for us.
-                    state.in_flight = held;
+                    state.in_flight = false;
                     refresh_queue(state).await;
                     set_toast(
                         state,
@@ -2313,7 +2383,7 @@ async fn send_prompt_now(
                     );
                 }
                 PromptDispositionWire::Replayed => {
-                    state.in_flight = held;
+                    state.in_flight = false;
                     refresh_queue(state).await;
                     let (message, kind) = match dispatch.outcome {
                         Some(PromptReplayOutcome::Cleared) => {
@@ -2329,7 +2399,7 @@ async fn send_prompt_now(
             }
         }
         Err(e) => {
-            state.in_flight = held;
+            state.in_flight = false;
             state.submit_rejected = true;
             state.restored_prompt = Some(PromptDraft {
                 text: text.to_owned(),
@@ -2482,7 +2552,7 @@ async fn load_newest_turn(state: &mut StructuredViewState) -> Option<String> {
             }
         }
     };
-    let _ = tokio::time::timeout(Duration::from_secs(2), older).await;
+    _ = tokio::time::timeout(Duration::from_secs(2), older).await;
     error
 }
 
@@ -2633,6 +2703,717 @@ mod tests {
     use futures_util::FutureExt;
     use state::ScrollAnchor;
 
+    struct NativeInputFixture {
+        view: StructuredViewState,
+        wire: tokio::sync::broadcast::Sender<String>,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
+        prompt_disposition: std::sync::Arc<std::sync::Mutex<&'static str>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for NativeInputFixture {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    impl NativeInputFixture {
+        async fn new() -> Self {
+            use axum::extract::ws::{Message, WebSocketUpgrade};
+            use axum::response::IntoResponse;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = DaemonEndpoint::new(
+                format!("http://{}", listener.local_addr().unwrap()),
+                None,
+                Source::Env,
+            );
+            let (wire, _) = tokio::sync::broadcast::channel::<String>(16);
+            let messages = wire.clone();
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let received = requests.clone();
+            let prompt_disposition = std::sync::Arc::new(std::sync::Mutex::new("queued"));
+            let dispatch = prompt_disposition.clone();
+            let app = axum::Router::new()
+                .route("/sessions/{id}/acp/ws", axum::routing::get(move |upgrade: WebSocketUpgrade| {
+                    let mut messages = messages.subscribe();
+                    async move {
+                        upgrade.on_upgrade(move |mut socket| async move {
+                            let hello = serde_json::json!({
+                                "kind": "protocol",
+                                "version": crate::daemon::RUNTIME_PROTOCOL_VERSION,
+                            });
+                            socket.send(Message::Text(hello.to_string().into())).await.unwrap();
+                            loop {
+                                tokio::select! {
+                                    message = messages.recv() => {
+                                        let Ok(message) = message else { break };
+                                        if socket.send(Message::Text(message.into())).await.is_err() { break; }
+                                    }
+                                    message = socket.recv() => {
+                                        if matches!(message, None | Some(Err(_)) | Some(Ok(Message::Close(_)))) { break; }
+                                    }
+                                }
+                            }
+                        })
+                    }
+                }))
+                .fallback(move |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| {
+                    let received = received.clone();
+                    let dispatch = dispatch.clone();
+                    async move {
+                        if method != axum::http::Method::GET {
+                            received.lock().unwrap().push((
+                                format!("{method} {}", uri.path()),
+                                serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+                            ));
+                        }
+                        if uri.path().ends_with("/queue") && method == axum::http::Method::GET {
+                            axum::Json(serde_json::json!([])).into_response()
+                        } else if uri.path().ends_with("/acp/prompt") {
+                            if *dispatch.lock().unwrap() == "sent" {
+                                axum::Json(serde_json::json!({"disposition":"sent"})).into_response()
+                            } else {
+                                axum::Json(serde_json::json!({"disposition":"queued","queued_id":"accepted"})).into_response()
+                            }
+                        } else {
+                            axum::http::StatusCode::NO_CONTENT.into_response()
+                        }
+                    }
+                });
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let ws = ws_connect_projections_only(&endpoint, "s-1", 0)
+                .await
+                .unwrap();
+            let http = HttpClient::new(endpoint.clone()).unwrap();
+            Self {
+                view: StructuredViewState::new("s-1".into(), endpoint, http, Some(ws)),
+                wire,
+                requests,
+                prompt_disposition,
+                server,
+            }
+        }
+
+        async fn ingest(&mut self, message: serde_json::Value) {
+            self.wire.send(message.to_string()).unwrap();
+            let socket = self.view.ws.as_mut().expect("fixture websocket connected");
+            let message = tokio::time::timeout(Duration::from_secs(5), socket.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            apply_ws_message(&mut self.view, &mut None, Ok(message)).await;
+        }
+
+        async fn snapshot(
+            &mut self,
+            seq: u64,
+            state: crate::acp::state::AcpState,
+            wake: Option<serde_json::Value>,
+        ) {
+            let mut state = serde_json::to_value(state).unwrap();
+            if let Some(wake) = wake {
+                state["prompt_wake_eligible"] = wake;
+            }
+            self.ingest(serde_json::json!({
+                "kind":"reduced_state", "session_id":"s-1", "seq":seq, "state":state,
+            }))
+            .await;
+        }
+
+        async fn act(&mut self, intent: Intent) {
+            assert!(!apply_intent(&mut self.view, &mut None, intent)
+                .await
+                .unwrap());
+        }
+
+        fn native_requests(&self) -> Vec<(String, serde_json::Value)> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(path, _)| path.contains("/acp/"))
+                .cloned()
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn live_host_intent_stop_is_exact_without_native_authority_or_cached_revival() {
+        let mut fixture = NativeInputFixture::new().await;
+        let original = uuid::Uuid::parse_str("5fdcc941-9be3-4f26-ab31-21b612084392").unwrap();
+        let replacement = uuid::Uuid::parse_str("a48a9426-dc57-4b54-bca3-8d415e9188bb").unwrap();
+        let mut cached = native_snapshot(false, None);
+        cached.host_prompt_intent = Some(original);
+        assert!(serde_json::to_value(&cached)
+            .unwrap()
+            .get("host_prompt_intent")
+            .is_none());
+        fixture.snapshot(0, cached, None).await;
+        fixture.act(Intent::CancelInFlight).await;
+        assert!(fixture.native_requests().is_empty());
+        *fixture.prompt_disposition.lock().unwrap() = "sent";
+        fixture
+            .snapshot(
+                1,
+                native_snapshot(false, None),
+                Some(serde_json::json!(true)),
+            )
+            .await;
+        send_prompt_now(&mut fixture.view, &mut None, "retain this pending message").await;
+        assert!(fixture.view.in_flight);
+        assert_eq!(fixture.native_requests().len(), 1);
+        assert_eq!(
+            fixture.native_requests()[0].0,
+            "POST /api/sessions/s-1/acp/prompt"
+        );
+
+        let live = |seq, intent: Option<uuid::Uuid>| {
+            let mut state = serde_json::to_value(native_snapshot(false, None)).unwrap();
+            state["host_prompt_intent"] = serde_json::json!(intent);
+            serde_json::json!({
+                "kind": "reduced_state", "session_id": "s-1", "seq": seq, "state": state,
+            })
+        };
+        fixture.ingest(live(2, Some(original))).await;
+        assert_eq!(fixture.view.host_prompt_intent(), Some(original));
+        assert!(!fixture.view.native_input_available());
+        assert!(!fixture.view.transcript.turn_active);
+        assert!(fixture.view.in_flight);
+        let footer = native_footer(&fixture.view);
+        assert!(footer.contains("Sending your message"));
+        assert!(!footer.contains("● Ready"));
+        fixture.view.choice = Some(native_mode_choice());
+        fixture.act(Intent::ChoiceAccept).await;
+        assert_eq!(fixture.native_requests().len(), 1);
+        fixture.view.choice = None;
+        fixture.act(Intent::CancelInFlight).await;
+        assert_eq!(
+            fixture.native_requests()[1..],
+            [(
+                "POST /api/sessions/s-1/acp/cancel".to_owned(),
+                serde_json::json!({"host_prompt_intent": original}),
+            )]
+        );
+
+        fixture.ingest(live(3, Some(replacement))).await;
+        fixture.ingest(live(2, Some(original))).await;
+        assert_eq!(fixture.view.host_prompt_intent(), Some(replacement));
+        fixture.act(Intent::CancelInFlight).await;
+        assert_eq!(
+            fixture.native_requests().last().unwrap().1,
+            serde_json::json!({"host_prompt_intent": replacement})
+        );
+        fixture.ingest(live(4, None)).await;
+        fixture.ingest(live(3, Some(replacement))).await;
+        assert_eq!(fixture.view.host_prompt_intent(), None);
+        assert!(!fixture.view.native_input_available());
+        assert!(!fixture.view.in_flight);
+        fixture.act(Intent::CancelInFlight).await;
+        assert_eq!(fixture.native_requests().len(), 3);
+
+        fixture.ingest(live(5, Some(replacement))).await;
+        fixture.view.disconnect_management();
+        assert_eq!(fixture.view.host_prompt_intent(), None);
+        assert_eq!(fixture.view.transcript.host_prompt_intent, None);
+        fixture.act(Intent::CancelInFlight).await;
+        assert_eq!(fixture.native_requests().len(), 3);
+    }
+
+    fn native_snapshot(
+        ready: bool,
+        unavailable: Option<crate::acp::state::AcpConnectionUnavailability>,
+    ) -> crate::acp::state::AcpState {
+        let mut state = crate::acp::state::AcpState::new(
+            crate::acp::state::AcpSessionId("s-1".into()),
+            crate::acp::state::AgentName("claude".into()),
+            None,
+        );
+        state.connection_ready = ready;
+        state.connection_unavailable = unavailable;
+        state.available_modes = vec![
+            crate::acp::state::ModeInfo {
+                id: "default".into(),
+                name: "Default".into(),
+                description: None,
+            },
+            crate::acp::state::ModeInfo {
+                id: "plan".into(),
+                name: "Plan".into(),
+                description: None,
+            },
+        ];
+        state
+    }
+
+    fn original_pending_snapshot() -> crate::acp::state::AcpState {
+        use crate::acp::approvals::Nonce;
+        let mut snapshot = native_snapshot(false, None);
+        let mut approval = crate::acp::permissions::build_approval(
+            crate::acp::state::ToolCall {
+                id: "original-plan".into(),
+                name: "Pick a plan".into(),
+                kind: "other".into(),
+                args_preview: "{}".into(),
+                prompt: None,
+                started_at: crate::time::Timestamp::now(),
+                parent_tool_call_id: None,
+                memory_recall: None,
+                tool_presentation: None,
+                diffs: Vec::new(),
+            },
+            answer_options(ApprovalOptionKind::AllowOnce),
+        );
+        approval.nonce = Nonce("original-plan".into());
+        approval.choice = true;
+        let mut unrelated = approval.clone();
+        unrelated.nonce = Nonce("unrelated".into());
+        snapshot.pending_approvals = vec![approval, unrelated];
+        snapshot.pending_elicitations = vec![crate::acp::elicitations::Elicitation {
+            nonce: Nonce("original-question".into()),
+            message: "Choose".into(),
+            title: None,
+            description: None,
+            tool_call_id: None,
+            kind: crate::acp::elicitations::ElicitationKind::Form {
+                questions: vec![select_question("answer", "Proceed?", true, &["Yes", "No"])],
+            },
+            requested_at: crate::time::Timestamp::now(),
+            resolved: None,
+        }];
+        snapshot.original_decision_nonces = vec![
+            Nonce("original-plan".into()),
+            Nonce("original-question".into()),
+        ];
+        snapshot
+    }
+
+    #[tokio::test]
+    async fn original_plan_decision_before_applied_is_exact_and_revokes_during_choice() {
+        let mut fixture = NativeInputFixture::new().await;
+        fixture.snapshot(1, original_pending_snapshot(), None).await;
+        assert!(!fixture.view.native_input_available());
+        fixture.view.set_composer_text("retained main input");
+        fixture.act(Intent::SubmitPrompt).await;
+        fixture.act(Intent::CancelInFlight).await;
+        fixture.view.choice = Some(native_mode_choice());
+        fixture.act(Intent::ChoiceAccept).await;
+        assert!(matches!(
+            fixture.view.choice.as_ref().unwrap().purpose,
+            ChoicePurpose::Mode
+        ));
+        fixture.view.choice = None;
+        fixture.view.selected_approval = Some("unrelated".into());
+        _ = native_footer(&fixture.view);
+        assert!(fixture.view.mouse_targets.borrow().buttons.is_empty());
+        fixture
+            .act(Intent::ResolveApproval(ApprovalDecisionWire::Allow))
+            .await;
+        assert!(fixture.view.choice.is_none());
+        assert!(fixture.native_requests().is_empty());
+        assert_eq!(
+            fixture.view.composer.lines().join("\n"),
+            "retained main input"
+        );
+
+        fixture.view.selected_approval = Some("original-plan".into());
+        _ = native_footer(&fixture.view);
+        assert!(!fixture.view.mouse_targets.borrow().buttons.is_empty());
+        fixture
+            .act(Intent::ResolveApproval(ApprovalDecisionWire::Allow))
+            .await;
+        assert!(fixture.view.can_accept_choice());
+        let mut revoked = original_pending_snapshot();
+        revoked.original_decision_nonces.clear();
+        fixture.snapshot(2, revoked, None).await;
+        fixture.act(Intent::ChoicePick(1)).await;
+        assert_eq!(fixture.view.choice.as_ref().unwrap().selected, 0);
+        assert!(!fixture.view.can_accept_choice());
+        _ = native_footer(&fixture.view);
+        assert!(fixture.view.mouse_targets.borrow().picker.is_none());
+        fixture.snapshot(1, original_pending_snapshot(), None).await;
+        fixture.act(Intent::ChoiceAccept).await;
+        assert!(
+            fixture.native_requests().is_empty(),
+            "stale snapshot cannot revive a choice"
+        );
+        fixture.snapshot(3, original_pending_snapshot(), None).await;
+        fixture.act(Intent::ChoicePick(1)).await;
+        let requests = fixture.native_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].0.ends_with("/approvals/original-plan"));
+        assert_eq!(requests[0].1["option_id"], "choice-1");
+        assert!(!fixture.view.native_input_available());
+    }
+
+    #[tokio::test]
+    async fn original_elicitation_send_skip_cancel_require_live_exact_nonce() {
+        for intent in [
+            Intent::ChoiceAccept,
+            Intent::SkipElicitation,
+            Intent::CancelElicitation,
+        ] {
+            let mut fixture = NativeInputFixture::new().await;
+            let mut snapshot = original_pending_snapshot();
+            snapshot.pending_approvals.clear();
+            fixture.snapshot(1, snapshot.clone(), None).await;
+            assert!(fixture.view.can_accept_choice());
+            let mut revoked = snapshot.clone();
+            revoked.original_decision_nonces.clear();
+            fixture.snapshot(2, revoked, None).await;
+            fixture.act(Intent::ChoiceAccept).await;
+            fixture.act(Intent::SkipElicitation).await;
+            fixture.act(Intent::CancelElicitation).await;
+            assert!(fixture.native_requests().is_empty());
+            assert!(
+                fixture.view.choice.is_some(),
+                "revocation retains unfinished answer"
+            );
+            fixture.snapshot(3, snapshot.clone(), None).await;
+            fixture.view.disconnect_management();
+            fixture.act(Intent::ChoiceAccept).await;
+            assert!(fixture.native_requests().is_empty());
+            fixture.view.ws = Some(
+                ws_connect_projections_only(&fixture.view.endpoint, "s-1", 3)
+                    .await
+                    .unwrap(),
+            );
+            fixture.act(Intent::ChoiceAccept).await;
+            assert!(
+                fixture.native_requests().is_empty(),
+                "transport alone grants no decision"
+            );
+            fixture.snapshot(4, snapshot, None).await;
+            let action = match &intent {
+                Intent::ChoiceAccept => "accept",
+                Intent::SkipElicitation => "decline",
+                Intent::CancelElicitation => "cancel",
+                _ => unreachable!(),
+            };
+            fixture.act(intent).await;
+            let requests = fixture.native_requests();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].0.ends_with("/elicitations/original-question"));
+            assert_eq!(requests[0].1["action"], action);
+            if action == "accept" {
+                assert_eq!(requests[0].1["answers"]["answer"], "Yes");
+            }
+            assert!(fixture.view.transcript.pending_elicitations.is_empty());
+            assert!(!fixture.view.native_input_available());
+        }
+    }
+
+    fn native_mode_choice() -> ChoicePicker {
+        ChoicePicker {
+            title: "Mode".into(),
+            options: vec![
+                ("default".into(), "Default".into()),
+                ("plan".into(), "Plan".into()),
+            ],
+            selected: 1,
+            context: None,
+            details: Vec::new(),
+            purpose: ChoicePurpose::Mode,
+        }
+    }
+
+    fn native_footer(view: &StructuredViewState) -> String {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(200, 30)).unwrap();
+        terminal
+            .draw(|frame| {
+                render::render(frame, frame.area(), &Theme::default(), view, true);
+            })
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn live_native_receipts_gate_intent_without_consuming_drafts_or_replaying_history() {
+        use crate::acp::state::Event;
+        let mut fixture = NativeInputFixture::new().await;
+        fixture.view.set_composer_text("retained draft");
+        fixture.ingest(serde_json::json!({
+            "session_id":"s-1", "seq":100,
+            "scope":"history_only",
+            "event":{"AcpSessionAssigned":{"acp_session_id":"historical","connection_ready":true}},
+        })).await;
+        fixture.act(Intent::SubmitPrompt).await;
+        assert!(fixture.native_requests().is_empty());
+        assert_eq!(fixture.view.composer.lines().join("\n"), "retained draft");
+        assert!(!native_footer(&fixture.view).contains("● Ready"));
+        assert!(!native_footer(&fixture.view).contains("Enter to send"));
+
+        // Serialization cannot preserve a wake grant into saved/history data.
+        let mut cached = native_snapshot(false, None);
+        cached.prompt_wake_eligible = Some(true);
+        fixture.snapshot(0, cached, None).await;
+        fixture.act(Intent::SubmitPrompt).await;
+        fixture
+            .snapshot(
+                0,
+                native_snapshot(false, None),
+                Some(serde_json::Value::Null),
+            )
+            .await;
+        fixture.act(Intent::SubmitPrompt).await;
+        assert!(fixture.native_requests().is_empty());
+        assert_eq!(fixture.view.composer.lines().join("\n"), "retained draft");
+
+        fixture
+            .snapshot(
+                0,
+                native_snapshot(false, None),
+                Some(serde_json::json!(true)),
+            )
+            .await;
+        assert!(!native_footer(&fixture.view).contains("● Ready"));
+        fixture.view.set_composer_text("one governed wake intent");
+        fixture.act(Intent::SubmitPrompt).await;
+        assert_eq!(fixture.native_requests().len(), 1);
+        assert!(fixture.view.composer.lines().join("\n").is_empty());
+
+        fixture
+            .snapshot(1, native_snapshot(false, None), None)
+            .await;
+        fixture.snapshot(0, native_snapshot(true, None), None).await;
+        fixture.view.set_composer_text("still retained");
+        fixture.act(Intent::SubmitPrompt).await;
+        assert_eq!(
+            fixture.native_requests().len(),
+            1,
+            "stale readiness cannot grant delivery"
+        );
+        assert_eq!(fixture.view.composer.lines().join("\n"), "still retained");
+
+        let mut healthy_failure = native_snapshot(true, None);
+        healthy_failure
+            .apply_scoped_event(
+                2,
+                &Event::PromptRuntimeError {
+                    message: "ordinary request failed".into(),
+                    evidence: None,
+                    native_subject: None,
+                },
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
+            .unwrap();
+        fixture.snapshot(2, healthy_failure, None).await;
+        fixture.view.set_composer_text("healthy retry");
+        fixture.act(Intent::SubmitPrompt).await;
+        assert_eq!(fixture.native_requests().len(), 2);
+
+        fixture.view.disconnect_management();
+        fixture.view.ws = Some(
+            ws_connect_projections_only(
+                &fixture.view.endpoint,
+                "s-1",
+                fixture.view.transcript.last_seq,
+            )
+            .await
+            .unwrap(),
+        );
+        fixture.view.set_composer_text("after reconnect");
+        fixture.act(Intent::SubmitPrompt).await;
+        assert_eq!(
+            fixture.native_requests().len(),
+            2,
+            "open transport cannot restore an old receipt"
+        );
+        assert_eq!(fixture.view.composer.lines().join("\n"), "after reconnect");
+        fixture.snapshot(2, native_snapshot(true, None), None).await;
+        fixture.act(Intent::SubmitPrompt).await;
+        let texts: Vec<_> = fixture
+            .native_requests()
+            .into_iter()
+            .map(|(_, body)| body["text"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "one governed wake intent",
+                "healthy retry",
+                "after reconnect"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn native_controls_require_current_ready_even_when_work_or_wake_intent_is_retained() {
+        use crate::acp::state::{
+            AcpConnectionCause, AcpConnectionPhase, AcpConnectionSource,
+            AcpConnectionUnavailability, Event, ToolCall,
+        };
+        for case in [
+            "unknown",
+            "wake",
+            "native loss",
+            "management refusal",
+            "healthy request failure",
+        ] {
+            let mut fixture = NativeInputFixture::new().await;
+            let unavailable = match case {
+                "native loss" => Some(AcpConnectionUnavailability {
+                    source: AcpConnectionSource::Native,
+                    cause: AcpConnectionCause::StdoutEof,
+                    phase: AcpConnectionPhase::Established,
+                }),
+                "management refusal" => Some(AcpConnectionUnavailability {
+                    source: AcpConnectionSource::RunnerRecord,
+                    cause: AcpConnectionCause::ControlProtocolUnknown,
+                    phase: AcpConnectionPhase::Establishing,
+                }),
+                _ => None,
+            };
+            let healthy = case == "healthy request failure";
+            let mut snapshot = native_snapshot(healthy || case == "native loss", unavailable);
+            snapshot
+                .pending_approvals
+                .push(crate::acp::permissions::build_approval(
+                    ToolCall {
+                        prompt: None,
+                        id: "pending".into(),
+                        name: "read".into(),
+                        kind: "read".into(),
+                        args_preview: "{}".into(),
+                        started_at: crate::time::Timestamp::now(),
+                        parent_tool_call_id: None,
+                        memory_recall: None,
+                        tool_presentation: None,
+                        diffs: Vec::new(),
+                    },
+                    Vec::new(),
+                ));
+            snapshot
+                .pending_elicitations
+                .push(crate::acp::elicitations::Elicitation {
+                    nonce: crate::acp::approvals::Nonce("question".into()),
+                    message: "Choose".into(),
+                    title: None,
+                    description: None,
+                    tool_call_id: None,
+                    kind: crate::acp::elicitations::ElicitationKind::Form {
+                        questions: Vec::new(),
+                    },
+                    requested_at: crate::time::Timestamp::now(),
+                    resolved: None,
+                });
+            if healthy {
+                snapshot
+                    .apply_scoped_event(
+                        1,
+                        &Event::PromptRuntimeError {
+                            message: "request failed, channel healthy".into(),
+                            evidence: None,
+                            native_subject: None,
+                        },
+                        &crate::acp::event_sender::EventMetadata::history(),
+                    )
+                    .unwrap();
+            }
+            snapshot.turn_active = case == "management refusal";
+            fixture
+                .snapshot(0, snapshot, Some(serde_json::json!(case != "unknown")))
+                .await;
+            fixture.view.choice = Some(native_mode_choice());
+            fixture.view.set_composer_text("do not consume this");
+            if !healthy {
+                fixture.act(Intent::ChoicePick(0)).await;
+                fixture.act(Intent::ChoiceAccept).await;
+                fixture.act(Intent::CancelElicitation).await;
+                let picker = fixture.view.choice.as_ref().unwrap();
+                assert_eq!(
+                    picker.selected, 1,
+                    "{case}: a refused action must retain its selection"
+                );
+                assert!(matches!(&picker.purpose, ChoicePurpose::Mode));
+                // Inspecting already-announced choices is local; accepting one
+                // still requires a genuine current native receipt.
+                fixture.view.choice = None;
+                fixture.act(Intent::OpenModePicker).await;
+                let selected = fixture.view.choice.as_ref().unwrap().selected;
+                fixture.act(Intent::ChoiceAccept).await;
+                assert_eq!(fixture.view.choice.as_ref().unwrap().selected, selected);
+                assert!(fixture.native_requests().is_empty());
+            } else {
+                fixture.act(Intent::ChoiceAccept).await;
+                assert!(fixture.view.choice.is_none());
+            }
+            fixture.act(Intent::CancelInFlight).await;
+            fixture
+                .act(Intent::ResolveApproval(
+                    crate::acp::protocol::ApprovalDecisionWire::Allow,
+                ))
+                .await;
+            fixture.act(Intent::SkipElicitation).await;
+            assert_eq!(
+                fixture.view.composer.lines().join("\n"),
+                "do not consume this"
+            );
+            let requests = fixture.native_requests();
+            if healthy {
+                assert_eq!(
+                    requests.len(),
+                    4,
+                    "healthy request failure must leave real controls usable"
+                );
+                assert!(fixture.view.transcript.pending_approvals.is_empty());
+                assert!(fixture.view.transcript.pending_elicitations.is_empty());
+                assert!(native_footer(&fixture.view).contains("● Ready"));
+                assert!(native_footer(&fixture.view).contains("Enter to send"));
+            } else {
+                assert!(requests.is_empty(), "{case}: no native request may be sent");
+                assert_eq!(fixture.view.transcript.pending_approvals.len(), 1);
+                assert_eq!(fixture.view.transcript.pending_elicitations.len(), 1);
+                assert!(!native_footer(&fixture.view).contains("● Ready"));
+                assert!(!native_footer(&fixture.view).contains("Enter to send"));
+                if case == "management refusal" {
+                    assert!(
+                        fixture.view.transcript.turn_active,
+                        "unavailable controls do not finish retained native work"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn retained_queue_edit_is_management_but_stale_recall_cannot_create_new_intent() {
+        let mut fixture = NativeInputFixture::new().await;
+        fixture.view.queue.push("existing intent".into());
+        fixture.view.set_composer_text("stashed draft");
+        fixture.view.recall_step(-1);
+        fixture.view.set_composer_text("edited existing intent");
+        fixture.act(Intent::SubmitPrompt).await;
+        assert_eq!(
+            fixture.view.queue.text_at(0),
+            Some("edited existing intent")
+        );
+        assert!(fixture.native_requests().is_empty());
+        fixture.act(Intent::ClearQueue).await;
+        assert!(fixture.view.queue.is_empty());
+        fixture.view.queue.push("draining intent".into());
+        fixture.view.set_composer_text("original draft");
+        fixture.view.recall_step(-1);
+        fixture.view.set_composer_text("edited after drain");
+        fixture.view.queue.clear();
+        let before = fixture.requests.lock().unwrap().len();
+        fixture.act(Intent::SubmitPrompt).await;
+        assert_eq!(fixture.requests.lock().unwrap().len(), before);
+        assert!(fixture.view.browsing_queue());
+        assert_eq!(
+            fixture.view.composer.lines().join("\n"),
+            "edited after drain"
+        );
+    }
+
     fn test_state() -> StructuredViewState {
         let endpoint = DaemonEndpoint::new("http://127.0.0.1:8080".into(), None, Source::Env);
         let http = HttpClient::new(endpoint.clone()).unwrap();
@@ -2703,7 +3484,9 @@ mod tests {
             let result =
                 handle_terminal_event(&mut state, CrosstermEvent::Key(key), &mut deadline).await;
             server.abort();
-            let _ = server.await;
+            if let Err(error) = server.await {
+                assert!(error.is_cancelled(), "fixture server failed: {error}");
+            }
 
             assert!(!result.unwrap());
             if supports_scope {
@@ -2775,6 +3558,7 @@ mod tests {
                 routing::get(|| async { Json(Vec::<QueuedPromptView>::new()) }),
             );
         let (mut state, server) = served_state(app).await;
+        state.mark_native_ready_for_test();
         let mut deadline = None;
         let key = |code| CrosstermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
         let enter = key(KeyCode::Enter);
@@ -2834,59 +3618,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_prompt_sent_while_disconnected_can_be_cancelled_and_does_not_block_the_next() {
+    async fn a_reconnected_socket_cannot_send_a_draft_until_a_fresh_snapshot() {
         use axum::{routing, Json, Router};
-        use crossterm::event::{KeyCode, KeyEvent};
 
         let _env = crate::session::test_support::EnvGuard::unset(&["AOE_DAEMON_PASSPHRASE"]);
         let (requests, mut observed) = tokio::sync::mpsc::unbounded_channel();
-        let cancels = requests.clone();
-        let prompt = move |Json(req): Json<crate::acp::protocol::PromptRequest>| {
-            let disposition = if req.text == "first" {
-                "sent"
-            } else {
-                "queued"
-            };
-            requests.send(req.text).unwrap();
-            async move { Json(serde_json::json!({ "disposition": disposition })) }
-        };
-        let cancel = move || {
-            cancels.send("<cancel>".into()).unwrap();
-            async { Json(serde_json::json!({})) }
-        };
         let app = Router::new()
-            .route("/api/sessions/s-1/acp/prompt", routing::post(prompt))
-            .route("/api/sessions/s-1/acp/cancel", routing::post(cancel));
+            .route(
+                "/api/sessions/s-1/acp/prompt",
+                routing::post(
+                    move |Json(req): Json<crate::acp::protocol::PromptRequest>| {
+                        requests.send(req.text).unwrap();
+                        async { Json(serde_json::json!({ "disposition": "sent" })) }
+                    },
+                ),
+            )
+            .route(
+                "/api/sessions/s-1/queue",
+                routing::get(|| async { Json(Vec::<QueuedPromptView>::new()) }),
+            );
         let (mut state, server) = served_state(app).await;
+        state.mark_native_ready_for_test();
+        state.in_flight = true;
+        state.set_composer_text("keep this");
+        state.disconnect_management();
+
         let mut deadline = None;
-        let key = |code| CrosstermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
-
-        state.set_composer_text("first");
-        for input in [KeyCode::Enter, KeyCode::Esc] {
-            handle_terminal_event(&mut state, key(input), &mut deadline)
-                .await
-                .unwrap();
-        }
-        assert_eq!(observed.try_recv().unwrap(), "first");
-        assert_eq!(observed.try_recv().unwrap(), "<cancel>");
-
-        let second = "second".chars().map(KeyCode::Char);
-        for input in second.chain([KeyCode::Enter, KeyCode::Esc]) {
-            handle_terminal_event(&mut state, key(input), &mut deadline)
-                .await
-                .unwrap();
-        }
-        assert_eq!(observed.try_recv().ok().as_deref(), Some("second"));
-        assert_eq!(observed.try_recv().ok().as_deref(), Some("<cancel>"));
-
-        let (_socket, rx) = tokio::sync::mpsc::channel(1);
-        state.ws = Some(WsHandle::for_test_with(rx));
-        state.set_composer_text("third");
-        handle_terminal_event(&mut state, key(KeyCode::Enter), &mut deadline)
+        let enter = CrosstermEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        handle_terminal_event(&mut state, enter.clone(), &mut deadline)
             .await
             .unwrap();
         assert!(observed.try_recv().is_err());
-        assert_eq!(composer_text(&state), "third");
+        assert_eq!(composer_text(&state), "keep this");
+
+        apply_reconnect(&mut state, &mut deadline, Ok(WsHandle::for_test()));
+        handle_terminal_event(&mut state, enter.clone(), &mut deadline)
+            .await
+            .unwrap();
+        assert!(observed.try_recv().is_err());
+        assert_eq!(composer_text(&state), "keep this");
+
+        apply_ws_message(&mut state, &mut deadline, reduced_state_frame()).await;
+        handle_terminal_event(&mut state, enter, &mut deadline)
+            .await
+            .unwrap();
+        assert_eq!(observed.try_recv().unwrap(), "keep this");
+        assert!(composer_text(&state).is_empty());
         server.abort();
     }
 
@@ -3036,27 +3813,22 @@ mod tests {
     /// arrives on a later frame: one error toast, value display untouched.
     #[tokio::test]
     async fn a_rejected_toggle_pick_toasts_once_and_keeps_the_confirmed_value() {
-        use crate::acp::state::{AcpSessionId, AcpState, AgentName, Event};
+        use crate::acp::state::{AcpSessionId, AcpState, AgentName};
         let model_config = ConfigOptionCategory::Other("model_config".into());
         let mut acp = AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
-        acp.apply_event(
-            1,
-            Event::ConfigOptionsUpdated {
-                options: vec![config_option(
-                    "ultracode",
-                    "Ultracode",
-                    model_config,
-                    "off",
-                    &["on", "off"],
-                )],
-            },
-        )
-        .unwrap();
+        acp.config_options = vec![config_option(
+            "ultracode",
+            "Ultracode",
+            model_config,
+            "off",
+            &["on", "off"],
+        )];
         let frame = |acp: &AcpState, seq| {
             Ok(WsMessage::ReducedState {
                 seq,
                 state: Box::new(acp.clone()),
                 unchanged: Vec::new(),
+                recovery_present: false,
             })
         };
         let mut state = test_state();
@@ -3064,15 +3836,11 @@ mod tests {
         apply_ws_message(&mut state, &mut deadline, frame(&acp, 1)).await;
         assert!(state.toast.is_none());
 
-        acp.apply_event(
-            2,
-            Event::ConfigOptionSwitchFailed {
-                config_id: "ultracode".into(),
-                value: "on".into(),
-                reason: "not on this model".into(),
-            },
-        )
-        .unwrap();
+        acp.config_option_switch_failed = Some(crate::acp::state::ConfigOptionSwitchFailure {
+            config_id: "ultracode".into(),
+            value: "on".into(),
+            reason: "not on this model".into(),
+        });
         apply_ws_message(&mut state, &mut deadline, frame(&acp, 2)).await;
         let toast = state.toast.take().expect("rejection toasted");
         assert!(matches!(toast.kind, ToastKind::Error));
@@ -3280,12 +4048,14 @@ mod tests {
         use crate::acp::state::{AcpSessionId, AcpState, AgentName};
         Ok(WsMessage::ReducedState {
             seq: 1,
-            state: Box::new(AcpState::new(
-                AcpSessionId("s-1".into()),
-                AgentName("claude".into()),
-                None,
-            )),
+            state: Box::new({
+                let mut state =
+                    AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
+                state.connection_ready = true;
+                state
+            }),
             unchanged: Vec::new(),
+            recovery_present: false,
         })
     }
 
@@ -3342,6 +4112,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hook = OpenHook::new(&dir);
         let mut state = offline_state();
+        state.mark_native_ready_for_test();
         apply_ws_message(&mut state, &mut None, reduced_state_frame()).await;
         open_url_picker(&mut state);
         press_open(&mut state).await;
@@ -3365,14 +4136,14 @@ mod tests {
             let mut state = offline_state();
             state.ws = Some(crate::acp::client::WsHandle::for_test_with(rx));
             apply_ws_message(&mut state, &mut None, reduced_state_frame()).await;
-            assert!(state.snapshot_fresh);
+            assert!(state.native_input_available());
             open_url_picker(&mut state);
 
             // Queued before Enter, as the biased loop leaves it.
             tx.send(queued).await.unwrap();
             exhaust_coop_budget().await;
             press_open(&mut state).await;
-            assert!(!state.snapshot_fresh);
+            assert!(!state.native_input_available());
             assert_open_refused(&state, &hook);
         }
     }
@@ -3634,7 +4405,11 @@ mod tests {
                     let low = (high + 1).saturating_sub(limit).max(1);
                     let mut model = TranscriptModel::new();
                     for seq in low..=high {
-                        model.apply_event(seq, &event(seq));
+                        model.apply_scoped_event(
+                            seq,
+                            &event(seq),
+                            &crate::acp::event_sender::EventMetadata::history(),
+                        );
                     }
                     Json(ReplayResponse {
                         frames: Vec::new(),
@@ -3665,12 +4440,13 @@ mod tests {
 
     fn chunk_row(seq: u64) -> crate::acp::transcript::TranscriptRow {
         let mut model = crate::acp::transcript::TranscriptModel::new();
-        model.apply_event(
+        model.apply_scoped_event(
             seq,
             &crate::acp::state::Event::AgentMessageChunk {
                 text: format!("m{seq}"),
                 message_id: None,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         );
         model.rows()[0].clone()
     }
@@ -3775,14 +4551,18 @@ mod tests {
                 *row_id = "user-seq-1".into();
             }
             Ok(WsMessage::Frame(std::sync::Arc::new(
-                crate::acp::protocol::AcpBroadcastFrame {
-                    session_id: "s-1".into(),
+                crate::acp::protocol::AcpBroadcastFrame::from_qualified(
+                    "s-1".into(),
                     seq,
-                    event: std::sync::Arc::new(event),
-                    worker_generation: None,
-                    sidebar_status: None,
-                    recorded_at: None,
-                },
+                    std::sync::Arc::new(event),
+                    &crate::acp::event_sender::EventMetadata {
+                        host_action: true,
+                        ..crate::acp::event_sender::EventMetadata::history()
+                    },
+                    None,
+                    None,
+                    None,
+                ),
             )))
         };
         let labelled =
@@ -3839,7 +4619,11 @@ mod tests {
                 let mut model = TranscriptModel::new();
                 for (seq, event) in (1..).zip(&served) {
                     if seq <= since {
-                        model.observe_prior(seq, event);
+                        model.observe_prior(
+                            seq,
+                            event,
+                            &crate::acp::event_sender::EventMetadata::history(),
+                        );
                     } else {
                         model.apply_event(seq, event);
                     }
@@ -3859,10 +4643,14 @@ mod tests {
                 async move {
                     ws.on_upgrade(move |mut socket| async move {
                         for frame in [hello, snapshot] {
-                            let _ = socket.send(Message::Text(frame.to_string().into())).await;
+                            socket
+                                .send(Message::Text(frame.to_string().into()))
+                                .await
+                                .expect("send reconnect fixture frame");
                         }
                         while let Some(Ok(Message::Text(text))) = socket.recv().await {
-                            let _ = heard_tx.send(text.contains("true"));
+                            // The test may stop listening before the socket closes.
+                            _ = heard_tx.send(text.contains("true"));
                         }
                     })
                 }

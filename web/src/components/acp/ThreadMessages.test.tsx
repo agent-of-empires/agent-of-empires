@@ -59,6 +59,106 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("AssistantMessage images", () => {
+  const at = "2026-10-06T00:00:00Z";
+  // The file-level URL stub has no constructor, which link-scheme checks need.
+  beforeEach(() => vi.unstubAllGlobals());
+  const image = (id: string, fields: { data?: string; uri?: string }): ActivityRow => ({
+    id,
+    kind: "message",
+    text: "",
+    at,
+    output: [{ kind: "image", mime_type: "image/png", ...fields }],
+  });
+
+  it("draws an image between the texts around it, and a placeholder for one with no bytes or safe link", () => {
+    const rows: ActivityRow[] = [
+      { id: "m1", kind: "message", text: "Before", at },
+      image("m2", { data: "aGk=" }),
+      { id: "m3", kind: "message", text: "After", at },
+      image("m4", { uri: "file:///tmp/a.png" }),
+    ];
+    const { container } = render(<Harness messages={activityToThreadMessages(rows, false)} />);
+
+    const images = container.querySelectorAll("img");
+    expect(Array.from(images, (img) => img.getAttribute("src"))).toEqual(["data:image/png;base64,aGk="]);
+    expect(container.textContent).toMatch(/Before.*After.*image \(image\/png\)/s);
+    expect(screen.queryByRole("link", { name: "image (image/png)" })).toBeNull();
+    const before = images[0]!.compareDocumentPosition(screen.getByText("Before"));
+    const after = images[0]!.compareDocumentPosition(screen.getByText("After"));
+    expect(before & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+    expect(after & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("links an image the browser could not load, and copies a message that is only that image", () => {
+    const uri = "https://example.com/a.png";
+    const { container, getByRole } = render(
+      <Harness messages={activityToThreadMessages([image("m1", { uri })], false)} />,
+    );
+    fireEvent.error(getByRole("img", { name: "image (image/png)" }));
+    expect(container.querySelector("img")).toBeNull();
+    expect(getByRole("link", { name: "image (image/png)" }).getAttribute("href")).toBe(uri);
+    fireEvent.click(getByRole("button", { name: "Copy message as markdown" }));
+    expect(writeClipboard).toHaveBeenLastCalledWith(`![](${uri})`);
+  });
+});
+
+describe("AssistantMessage nonterminal native tool output", () => {
+  it("renders streamed output after a correlated local failure without inventing a terminal", async () => {
+    const at = "2026-05-12T00:00:00Z";
+    const rows: ActivityRow[] = [
+      { id: "prompt", kind: "user_prompt", text: "run", at },
+      {
+        id: "start-native-tool",
+        kind: "tool_start",
+        text: "Bash",
+        at,
+        toolCallId: "native-tool",
+        tool: {
+          id: "native-tool",
+          name: "Bash",
+          kind: "execute",
+          args_preview: JSON.stringify({ command: "printf streaming" }),
+          started_at: at,
+        },
+        output: [{ kind: "text", text: "partial native output" }],
+      },
+    ];
+    const messages = activityToThreadMessages(rows, false);
+    const parts = messages.flatMap((message) => (typeof message.content === "string" ? [] : message.content));
+    const tool = parts.find((part) => part.type === "tool-call");
+    expect(tool).toBeDefined();
+    expect(tool && "result" in tool ? tool.result : undefined).toBeUndefined();
+    const { container, rerender } = render(<Harness messages={messages} />);
+    fireEvent.click(screen.getByRole("button", { name: /printf streaming/ }));
+    expect(screen.getByText("partial native output")).toBeTruthy();
+    expect(container.textContent).toContain("running");
+    expect(screen.queryByText("done")).toBeNull();
+    expect(screen.queryByText("stopped")).toBeNull();
+    expect(screen.queryByText("failed")).toBeNull();
+    rerender(
+      <Harness
+        messages={activityToThreadMessages(
+          [
+            ...rows,
+            {
+              id: "done-native-tool",
+              kind: "tool_complete",
+              text: "native final output",
+              at,
+              toolCallId: "native-tool",
+            },
+          ],
+          false,
+        )}
+      />,
+    );
+    await waitFor(() => expect(container.textContent).toContain("native final output"));
+    expect(screen.queryByText("partial native output")).toBeNull();
+    expect(screen.getByText("done")).toBeTruthy();
+  });
+});
+
 describe("UserMessage attachment bubble", () => {
   it("renders the image with its name and sizes, and the text, in one bubble, image first", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["x"]) }));

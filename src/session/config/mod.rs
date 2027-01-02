@@ -41,7 +41,8 @@ pub struct Config {
     pub skills: SkillsConfig,
     #[serde(default)]
     pub speech: SpeechConfig,
-
+    #[serde(default)]
+    pub voice: VoiceConfig,
     #[serde(default)]
     pub worktree: WorktreeConfig,
 
@@ -683,13 +684,8 @@ pub struct AcpConfig {
         summary = "If the Agent goes quiet mid-reply with nothing running, AoE cancels the turn so you can carry on. Claude gets at least 480 seconds, Codex and omp 300."
     )]
     pub silent_orphan_grace_secs: u32,
-    /// Auto-stop idle acp workers: seconds of inactivity (no acp events, no
-    /// in-flight turn, and no wakeup, Monitor or background work that may
-    /// still wake the agent) after which the daemon shuts a worker down and
-    /// marks its session dormant so the reconciler does not respawn it. The
-    /// next user prompt wakes the session and the reconciler spawns a fresh
-    /// worker. Default 3600 (1 hour); `0` disables the feature entirely, so
-    /// no worker is ever stopped for inactivity.
+    /// Seconds before automatically stopping an idle ACP worker with a verified saved conversation.
+    /// The next prompt loads the same conversation. Default 3600 (1 hour); `0` disables it.
     #[serde(default = "default_acp_auto_stop_idle_secs")]
     #[setting(
         label = "Stop Idle Structured view Sessions after",
@@ -698,7 +694,7 @@ pub struct AcpConfig {
         zero = "off",
         min = 0,
         web_tab = "idle-and-sleep",
-        summary = "Stopping frees the Agent's memory, and it starts again when you send a message."
+        summary = "Stops an idle Agent only when AoE can verify its saved conversation. The next message wakes it."
     )]
     pub auto_stop_idle_secs: u32,
     /// Opt-in auto-resume after a provider usage/rate-limit reset. When a
@@ -3471,6 +3467,21 @@ impl Default for SpeechConfig {
     }
 }
 
+/// Realtime duplex voice sessions: the feature switch (off by default).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, SettingsSection)]
+#[setting_section(name = "voice", category = "Voice")]
+pub struct VoiceConfig {
+    /// Enable the realtime voice sessions feature (calls are not available yet).
+    #[serde(default)]
+    #[setting(
+        label = "Enable voice sessions",
+        widget = "toggle",
+        global_only,
+        summary = "Realtime voice sessions. Calls are not available yet. Off by default."
+    )]
+    pub enabled: bool,
+}
+
 /// Anonymous, opt-in usage telemetry. Off by default; mirrors the privacy
 /// posture of [`UpdatesConfig`] (the only other outbound call in the tool).
 ///
@@ -4885,7 +4896,7 @@ impl Config {
             return Vec::new();
         };
         let mut ignored = Vec::new();
-        let _ = serde_ignored::deserialize::<_, _, Config>(toml::Value::Table(table), |path| {
+        _ = serde_ignored::deserialize::<_, _, Config>(toml::Value::Table(table), |path| {
             ignored.push(path.to_string());
         });
         ignored
@@ -5196,7 +5207,9 @@ const BOOTSTRAP_PROFILE: &str = "main";
 /// `profiles/` has no entries, this creates `main`. It is idempotent: calling
 /// it when `main` already exists just returns the name.
 fn ensure_bootstrap_profile() -> String {
-    let _ = super::get_profile_dir(BOOTSTRAP_PROFILE);
+    if let Err(error) = super::get_profile_dir(BOOTSTRAP_PROFILE) {
+        tracing::warn!(target: "session.profile", profile = BOOTSTRAP_PROFILE, %error, "could not bootstrap the default profile");
+    }
     BOOTSTRAP_PROFILE.to_string()
 }
 

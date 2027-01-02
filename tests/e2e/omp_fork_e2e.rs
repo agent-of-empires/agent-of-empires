@@ -215,7 +215,7 @@ impl HookDirs {
 impl Drop for HookDirs {
     fn drop(&mut self) {
         for dir in &self.0 {
-            let _ = std::fs::remove_dir_all(dir);
+            _ = std::fs::remove_dir_all(dir);
         }
     }
 }

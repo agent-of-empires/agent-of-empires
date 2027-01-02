@@ -49,7 +49,7 @@ impl Instance {
         if preflight {
             // The store holds the Structured source; the pre-flight decides as the Terminal
             // launch will.
-            self.view = View::Terminal;
+            self.runtime = View::Terminal;
             if self.terminal_rebind_pending {
                 self.rebind_for_terminal_launch()?;
             }
@@ -152,7 +152,7 @@ mod tests {
         let profile = "reconcile-preflight";
         let mut stored = Instance::new("destination", "/tmp/x");
         stored.source_profile = profile.to_string();
-        stored.view = View::Structured;
+        stored.runtime = View::Structured;
         stored.agent_name = Some("codex".into());
         stored.terminal_rebind_pending = true;
         let storage = seeded(profile, &stored);
@@ -160,13 +160,13 @@ mod tests {
         let mut preflight = disk_row(&storage, &stored.id);
         preflight.terminal_destination_preflight = true;
         preflight.reconcile_from_store(&storage).unwrap();
-        assert_eq!(preflight.view, View::Terminal);
+        assert_eq!(preflight.runtime, View::Terminal);
         assert_eq!(preflight.tool, "codex");
         assert!(!preflight.terminal_rebind_pending);
 
         let mut ordinary = disk_row(&storage, &stored.id);
         ordinary.reconcile_from_store(&storage).unwrap();
-        assert_eq!(ordinary.view, View::Structured);
+        assert_eq!(ordinary.runtime, View::Structured);
         assert!(ordinary.terminal_rebind_pending);
     }
 

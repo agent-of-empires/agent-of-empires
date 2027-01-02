@@ -47,6 +47,21 @@ impl LaunchExclusion {
         })
     }
 
+    /// Take all launch guards for maintenance that can defer a busy session.
+    pub(crate) async fn try_acquire(state: Arc<crate::server::AppState>, id: &str) -> Option<Self> {
+        let namespace = state.profile_namespace.clone().try_read_owned().ok()?;
+        let submission = state.session_service.try_prompt_submission(id).await?;
+        let instance = state.instance_lock(id).await.try_lock_owned().ok()?;
+        Some(Self {
+            state,
+            namespace: Some(namespace),
+            instance: Some(instance),
+            submission: Some(submission),
+            released: None,
+            cancelled: CancellationToken::new(),
+        })
+    }
+
     /// [`Self::acquire`] for a launch that already holds its lease. A purge keeps the guards
     /// until that lease is gone, so `cancelled` ends this wait and the one after a hook.
     /// `None` when it did.
@@ -96,6 +111,17 @@ impl LaunchExclusion {
 
     pub(crate) fn take_submission(&mut self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         self.submission.take()
+    }
+
+    pub(crate) async fn prepare_native_establishment(
+        &self,
+        supervisor: &crate::acp::supervisor::Supervisor<crate::acp::supervisor::ChannelSink>,
+        admission: &mut crate::acp::supervisor::LaunchAdmission,
+        reservation: &mut crate::acp::supervisor::ResumeReservation,
+    ) -> std::result::Result<Instance, crate::acp::supervisor::SupervisorError> {
+        supervisor
+            .prepare_launch_admission(admission, reservation, self.namespace.as_ref())
+            .await
     }
 
     /// The before-start hook of a launch under this exclusion: it mints with the guards
@@ -282,12 +308,23 @@ fn validate_launch(store: &dyn SessionStore, expected: &Instance) -> Result<()> 
         .into_iter()
         .find(|row| row.id == expected.id)
         .ok_or(crate::session::LifecycleReservationError::Superseded)?;
+    let binding = crate::acp::state::NativeBindingState::capture(expected);
+    let binding_matches = if expected.terminal_destination_preflight && row.terminal_rebind_pending
+    {
+        let mut destination = row.clone();
+        destination.rebind_for_terminal_launch()?;
+        binding.matches(&destination)
+    } else {
+        binding.matches(&row)
+    };
     anyhow::ensure!(
         store.storage().profile() == expected.source_profile
             && row.lifecycle_generation == expected.lifecycle_generation
             && row.title == expected.title
             && row.agent_provider == expected.agent_provider
             && row.is_structured()
+            && binding_matches
+            && row.acp_establishment == expected.acp_establishment
             && row.launch_is_finalized(),
         crate::session::LifecycleReservationError::Superseded
     );
@@ -433,12 +470,13 @@ find_resource() {
     return 1
 }
 case "$1" in
+    --version|info) exit 0 ;;
     image) [ "$2" = inspect ]; exit 0 ;;
     volume) [ "$2" = ls ]; exit 0 ;;
     exec) exit 1 ;;
     run)
         shift
-        name= workdir= generation= agent= fingerprint=
+        name= workdir= generation= agent= fingerprint= shared=
         while [ "$#" -gt 0 ]; do
             case "$1" in
                 --name) name=$2; shift 2 ;;
@@ -449,6 +487,7 @@ case "$1" in
                         com.agent-of-empires.agent-tool=*) agent=${2#*=} ;;
                         com.agent-of-empires.mount-fingerprint=*) fingerprint=${2#*=} ;;
                         com.agent-of-empires.workspace-root=*) wsroot=${2#*=} ;;
+                        com.agent-of-empires.shared-credential-mounts=*) shared=${2#*=} ;;
                     esac
                     shift 2 ;;
                 *) shift ;;
@@ -467,6 +506,7 @@ case "$1" in
         printf '%s' "$generation" > "$resource/generation"
         printf '%s' "$agent" > "$resource/agent"
         printf '%s' "$fingerprint" > "$resource/fingerprint"
+        if [ -n "$shared" ]; then printf '%s' "$shared" > "$resource/shared"; fi
         if [ -n "${wsroot+x}" ]; then printf '%s' "$wsroot" > "$resource/root"; fi
         printf '%s' true > "$resource/running"
         printf '%s\n' "$id"
@@ -552,7 +592,7 @@ mod tests {
     fn sandboxed(built_for: Option<&str>) -> Instance {
         let mut instance = Instance::new("claude", "/tmp/aoe-provider-stamp");
         instance.source_profile = "default".into();
-        instance.view = crate::session::View::Structured;
+        instance.runtime = crate::session::View::Structured;
         instance.agent_provider = Some("vertex".into());
         instance.sandbox_info = Some(SandboxInfo {
             provider: built_for.map(str::to_owned),
@@ -895,7 +935,7 @@ mod tests {
         );
 
         let mut terminal = instance;
-        terminal.view = crate::session::View::Terminal;
+        terminal.runtime = crate::session::View::Terminal;
         let (_built, _container, created) = construct_for_test(store, terminal).await;
         assert!(created, "a Terminal launch still replaces it");
         assert!(!runtime.path().join("resources/old").exists());
@@ -1022,7 +1062,7 @@ mod tests {
                 }
                 let (_state, store) = native(&instance).await;
                 if !structured {
-                    instance.view = crate::session::View::Terminal;
+                    instance.runtime = crate::session::View::Terminal;
                 }
                 let result = tokio::task::spawn_blocking(move || {
                     instance
@@ -1092,7 +1132,7 @@ mod tests {
             std::fs::write(old.join("running"), "false").unwrap();
             let (_state, store) = native(&instance).await;
             if !structured {
-                instance.view = crate::session::View::Terminal;
+                instance.runtime = crate::session::View::Terminal;
             }
             let probe = instance.clone();
             let result = tokio::task::spawn_blocking(move || {
@@ -1162,7 +1202,7 @@ mod tests {
             .unwrap();
             let (_state, store) = native(&instance).await;
             if !structured {
-                instance.view = crate::session::View::Terminal;
+                instance.runtime = crate::session::View::Terminal;
             }
             let result = tokio::task::spawn_blocking(move || {
                 instance

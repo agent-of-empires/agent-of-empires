@@ -25,6 +25,70 @@ pub(crate) use scheduled_prompts::{
     has_due_prompt, ScheduledPromptAction, ScheduledPromptError, DEFERRED_RATE_LIMIT_REPLAY,
 };
 
+#[derive(Clone)]
+pub(crate) struct RecoverySnapshot {
+    row: Instance,
+    pub recovery: Option<crate::session::SessionRecovery>,
+    pub context_resume_available: bool,
+    pub native_probe_pending: bool,
+}
+
+impl RecoverySnapshot {
+    pub(crate) fn matches(&self, row: &Instance) -> bool {
+        self.row.id == row.id
+            && self.row.source_profile == row.source_profile
+            && self.row.runtime == row.runtime
+            && self.row.created_at == row.created_at
+            && self.row.lifecycle_generation == row.lifecycle_generation
+            && self.row.conversation_state().matches_checkpoint(row)
+            && self.row.acp_session_id == row.acp_session_id
+            && self.row.acp_load_session_capable == row.acp_load_session_capable
+            && self.row.acp_establishment == row.acp_establishment
+            && self.row.status == row.status
+            && self.row.archived_at == row.archived_at
+            && self.row.trashed_at == row.trashed_at
+            && self.row.agent_pane == row.agent_pane
+            && self.row.agent_pane_physical == row.agent_pane_physical
+            && self.row.pending_initial_turn == row.pending_initial_turn
+            && self.row.queued_prompts == row.queued_prompts
+            && self.row.command == row.command
+            && self.row.extra_args == row.extra_args
+            && self.row.resume_probe_failed_sid == row.resume_probe_failed_sid
+            && self.row.omp_capture_generation == row.omp_capture_generation
+            && self.row.capture_started_at == row.capture_started_at
+            && self.row.tool == row.tool
+            && self.row.project_path == row.project_path
+            && self.row.has_forced_fresh_launch() == row.has_forced_fresh_launch()
+            && self.row.lifecycle_reservation == row.lifecycle_reservation
+            && self.row.terminal_handoff.is_some() == row.terminal_handoff.is_some()
+            && same_recovery_sandbox(self.row.sandbox_info.as_ref(), row.sandbox_info.as_ref())
+            && self.row.last_error == row.last_error
+            && self.row.last_error_evidence == row.last_error_evidence
+    }
+}
+
+fn same_recovery_sandbox(
+    left: Option<&crate::session::SandboxInfo>,
+    right: Option<&crate::session::SandboxInfo>,
+) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => {
+            left.enabled == right.enabled
+                && left.container_id == right.container_id
+                && left.image == right.image
+                && left.container_name == right.container_name
+                && left.extra_env == right.extra_env
+                && left.custom_instruction == right.custom_instruction
+                && left.container_workdir == right.container_workdir
+                && left.before_start_hook_env == right.before_start_hook_env
+                && left.provider == right.provider
+                && left.workspace_root_identity == right.workspace_root_identity
+        }
+        _ => false,
+    }
+}
+
 /// A create currently being built for a `(plugin_id, idempotency_key)` scope.
 /// Present only between the idempotency claim and the end of the build, so a
 /// concurrent retry of the same key waits for the winner instead of
@@ -215,6 +279,17 @@ fn enqueue_row(
     entry
 }
 
+pub(crate) struct IdleDormancy {
+    pub stamp: crate::time::Timestamp,
+    context: crate::acp::state::NativeEventContext,
+    storage: crate::session::Storage,
+    _transaction: PersistedMutation,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("idle dormancy observation changed")]
+struct IdleDormancyDeclined;
+
 /// The blocking writer owns completion and ordering even if its caller is cancelled.
 struct PersistedMutation {
     epoch: Arc<std::sync::atomic::AtomicU64>,
@@ -226,6 +301,17 @@ impl Drop for PersistedMutation {
     fn drop(&mut self) {
         self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
+}
+
+/// Why this row is being parked. Accepting durable intent never authorizes Native input.
+#[derive(Clone, Copy)]
+pub(crate) enum QueueAdmission {
+    /// The user explicitly added a queue row, without asking for dispatch.
+    Explicit,
+    /// Dispatch chose to queue; recheck selection and supersede the pending turn atomically.
+    Dispatch,
+    /// Preflight deferred the send before issuing Native input; keep the pending turn.
+    Deferred,
 }
 
 #[derive(Debug)]
@@ -253,6 +339,16 @@ enum PendingPromptOutcome {
     Scheduled {
         prompt_id: String,
     },
+    InitialReset {
+        key: String,
+        delivered: bool,
+    },
+}
+
+enum InitialResetReceipt {
+    Claim,
+    Delivered,
+    Refused,
 }
 
 struct PromptHandoffGuard {
@@ -272,6 +368,7 @@ impl Drop for PromptHandoffGuard {
 
 const PROMPT_RECEIPT_CAP: usize = 1_000;
 const SCHEDULED_PROMPT_RECEIPT_PREFIX: &str = "scheduled:";
+const INITIAL_RESET_RECEIPT_PREFIX: &str = "initial-reset:";
 
 #[derive(Clone, Copy)]
 enum PromptReceiptScope {
@@ -286,7 +383,7 @@ fn prompt_receipt_key(id: &str) -> String {
     let digest = Sha256::digest(id);
     let mut key = String::with_capacity(digest.len() * 2);
     for byte in digest {
-        let _ = write!(key, "{byte:02x}");
+        write!(key, "{byte:02x}").expect("formatting into a String is infallible");
     }
     key
 }
@@ -322,8 +419,22 @@ fn prompt_receipt(inst: &Instance, id: &str) -> Option<PromptReceipt> {
         .copied()
 }
 
+fn initial_reset_receipt_key(turn_key: &str) -> String {
+    format!(
+        "{INITIAL_RESET_RECEIPT_PREFIX}{}",
+        prompt_receipt_key(turn_key)
+    )
+}
+
+fn initial_reset_is_held(inst: &Instance, turn_key: &str) -> bool {
+    inst.prompt_receipts
+        .as_ref()
+        .is_some_and(|receipts| receipts.contains_key(&initial_reset_receipt_key(turn_key)))
+}
+
 /// `error_code` of a plugin turn whose mode is refused: see [`SendTurnError::mode_refusal`].
 const MODE_NOT_APPLIED: &str = "mode_not_applied";
+const QUEUED_ATTACHMENTS_EXPIRED: &str = "queued_attachments_expired";
 
 fn has_unconfirmed_queued_prompt(inst: &Instance) -> bool {
     inst.prompt_receipts.is_some()
@@ -520,18 +631,73 @@ fn queue_drain_batch<'a>(
         })
         .count();
     let sub = &queue[..fits.max(1)];
-    let combined = sub
-        .iter()
+    (sub, combine_queued_text(sub))
+}
+
+fn combine_queued_text(rows: &[QueuedPromptEntry]) -> String {
+    rows.iter()
         .map(|e| e.text.as_str())
         .filter(|t| !t.is_empty())
         .collect::<Vec<_>>()
-        .join("\n\n");
-    (sub, combined)
+        .join("\n\n")
+}
+
+pub(crate) struct NativeControlObservation {
+    pub projection: crate::acp::state::NativeAvailabilityProjection,
+    pub establishment_revision: Option<crate::acp::establishment::EstablishmentRevision>,
+    wait: Option<crate::acp::state::NativeObservationWait>,
+    identity: Option<(String, crate::time::Timestamp, u64)>,
+    current: Option<crate::acp::state::CurrentNativeAvailability>,
+    historical: Option<(u64, crate::acp::state::NativeEventSubject)>,
+    control_seq: u64,
+}
+
+impl NativeControlObservation {
+    #[cfg(test)]
+    pub(crate) fn is_contended(&self) -> bool {
+        self.wait.is_some()
+    }
+}
+
+const RECOVERY_PROBE_CONCURRENCY: usize = 4;
+const RECOVERY_PUBLICATION_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
+const TERMINAL_RECOVERY_SAMPLE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct TerminalRecoverySample {
+    snapshot: RecoverySnapshot,
+    mutations: bool,
+    completed_at: tokio::time::Instant,
+}
+
+impl TerminalRecoverySample {
+    fn matches_row(&self, row: &Instance, mutations: bool) -> bool {
+        self.mutations == mutations && self.snapshot.matches(row)
+    }
+
+    fn is_fresh(&self) -> bool {
+        self.completed_at.elapsed() < TERMINAL_RECOVERY_SAMPLE_TTL
+    }
+}
+
+type TerminalRecoveryProbe =
+    futures_util::future::BoxFuture<'static, (String, anyhow::Result<TerminalRecoverySample>)>;
+
+/// Terminal launch preflight can outlive a publication. Keep the assigned slots
+/// and results so the next pass starts with rows that have not had a slot yet.
+#[derive(Default)]
+struct TerminalRecoverySweep {
+    next: usize,
+    in_flight: HashSet<String>,
+    probes: futures_util::stream::FuturesUnordered<TerminalRecoveryProbe>,
+    samples: HashMap<String, TerminalRecoverySample>,
 }
 
 pub struct SessionService {
     pub(crate) work: Arc<super::runtime::RuntimeWork>,
     native_state: std::sync::OnceLock<std::sync::Weak<super::AppState>>,
+    recovery_probes: Arc<tokio::sync::Semaphore>,
+    terminal_recovery: tokio::sync::Mutex<TerminalRecoverySweep>,
+    native_recovery_start: std::sync::atomic::AtomicUsize,
     creations_by_profile: std::sync::Mutex<HashMap<String, usize>>,
     active_creations: std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<CreationEntry>>>>,
     /// Live in-memory session list, shared with `AppState.instances`.
@@ -601,6 +767,16 @@ pub struct SessionService {
     install_barrier: std::sync::Mutex<
         Option<tokio::sync::mpsc::UnboundedSender<(String, tokio::sync::oneshot::Sender<()>)>>,
     >,
+    /// Single-use gate for loss between final admission/publication and native delivery.
+    #[cfg(test)]
+    native_prompt_send_gate: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    #[cfg(test)]
+    receipt_save_gate: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     #[cfg(test)]
     creation_commit_barrier: std::sync::Mutex<
         Option<tokio::sync::mpsc::UnboundedSender<(String, tokio::sync::oneshot::Sender<()>)>>,
@@ -681,13 +857,17 @@ pub(crate) enum SendTurnError {
     /// Pre-publish: reserving the resume slot failed (includes
     /// `SupervisorError::CapacityFull`). Nothing was published.
     ResumeFailed(crate::acp::supervisor::SupervisorError),
-    /// Pre-publish: the resume's launch was refused after the prompt was admitted.
+    /// Pre-publish: the turn has no usable host worker and policy forbids launching one.
     Sandbox(SandboxRefusal),
     /// Pre-publish: the worker did not become ready within
     /// `WORKER_READY_TIMEOUT` (slow sandbox / spawn). The worker is still
     /// coming; retryable, and nothing was published, so the transcript is
     /// not left with a prompt no agent ever received. See #1748 and #3172.
     WorkerNotReady,
+    ControlStateUnavailable,
+    RecoveryRetryRefused,
+    /// Pre-publish: current qualified loss/refusal preserves the pending intent.
+    Unavailable(crate::acp::state::AcpConnectionUnavailability),
     /// Pre-publish: the ready worker runs a different agent from the one the turn was classified
     /// for (a resume picked another agent). Nothing was published; retryable.
     AgentChanged,
@@ -698,13 +878,17 @@ pub(crate) enum SendTurnError {
     ContainerMissing,
     /// Post-publish: the forward found the resumed worker gone.
     WorkerLostAfterPublish,
+    /// Post-publish: qualified channel loss refused the forward without replay.
+    UnavailableAfterPublish(crate::acp::state::AcpConnectionUnavailability),
     /// Pre-publish: resuming the worker needs the sandbox login first.
     LoginRequired(crate::session::SandboxLoginRequired),
     /// Pre-publish: the sandbox login admission ran a `host_hooks.before_start` hook and it
     /// failed; the message is the hook's own error. The caller keeps the turn.
     HookFailed(String),
     /// The handoff state could not be saved.
-    PromptReceipt { published: bool },
+    PromptReceipt {
+        published: bool,
+    },
     /// Post-publish: the forward to the agent failed.
     Send(crate::acp::supervisor::SupervisorError),
 }
@@ -725,7 +909,10 @@ impl SendTurnError {
     pub(crate) fn published(&self) -> bool {
         matches!(
             self,
-            Self::WorkerLostAfterPublish | Self::PromptReceipt { published: true } | Self::Send(_)
+            Self::WorkerLostAfterPublish
+                | Self::UnavailableAfterPublish(_)
+                | Self::PromptReceipt { published: true }
+                | Self::Send(_)
         )
     }
 }
@@ -737,19 +924,25 @@ pub(crate) enum PromptTouch {
     /// `prompt_dispatch_under_submission` and `send_turn` need.
     Touched {
         idle_dormant: bool,
+        resume_reservation: Option<crate::acp::supervisor::ResumeReservation>,
     },
     /// `no_revive` was set and the session needed snoozed/idle-dormant
     /// revival to accept this prompt; refused before any mutation.
     RevivalRefused,
     /// The session is archived or trashed; refused before any mutation.
     Blocked(crate::session::StartBlocked),
+    /// Known native/control unavailability is not permission to wake or queue.
+    Unavailable(crate::acp::state::AcpConnectionUnavailability),
+    Establishment(crate::acp::establishment::EstablishmentRefusal),
     /// The caller refuses ignored rows and this one is ignored; refused before
     /// any mutation. Checked under the per-session lock, so an ignore that
     /// committed after the caller's own read still wins.
     Ignored,
-    /// Waking the session would start a host worker; refused before any mutation.
+    /// Accepting the prompt would require a prohibited host launch.
     Sandbox(SandboxRefusal),
     WorkerNotReady,
+    ControlStateUnavailable,
+    AdmissionRefused(axum::response::Response),
 }
 
 /// Why a message that needs a new host worker is refused.
@@ -768,8 +961,15 @@ impl SandboxRefusal {
         if error.is::<crate::session::config::SandboxRequired>() {
             return Some(Self::Required);
         }
-        tracing::warn!(target: "server.session_service", %error, "cannot read sandbox.required; refusing the prompt");
+        tracing::warn!(target: "server.session_service", %error, "cannot read sandbox.required; refusing new host launches");
         Some(Self::ConfigUnreadable)
+    }
+
+    fn from_response(response: &axum::response::Response) -> Option<Self> {
+        let code = response.headers().get(crate::daemon::ERROR_CODE_HEADER)?;
+        [Self::Required, Self::ConfigUnreadable]
+            .into_iter()
+            .find(|refused| code == refused.code().as_str())
     }
 
     pub(crate) fn code(self) -> crate::daemon::ApiErrorCode {
@@ -798,6 +998,7 @@ impl std::fmt::Display for SandboxRefusal {
 /// lint.
 pub(crate) struct SendTurnRequest<'a> {
     pub resume_authority: crate::process::worker_registry::ResumeAuthority,
+    pub resume_reservation: Option<crate::acp::supervisor::ResumeReservation>,
     pub text: &'a str,
     pub attachments: &'a [crate::acp::event_store::AttachmentBlob],
     /// Forces the resume trigger even when the worker looks alive, mirroring
@@ -832,7 +1033,14 @@ impl std::fmt::Display for SendTurnError {
             Self::ResumeFailed(e) => write!(f, "worker resume failed: {e}"),
             Self::Sandbox(refused) => refused.fmt(f),
             Self::WorkerNotReady | Self::WorkerLostAfterPublish => write!(f, "worker not ready"),
+            Self::ControlStateUnavailable => write!(f, "session control state could not be read"),
+            Self::Unavailable(unavailable) | Self::UnavailableAfterPublish(unavailable) => write!(
+                f,
+                "native input unavailable ({:?}, {:?}, {:?})",
+                unavailable.source, unavailable.cause, unavailable.phase
+            ),
             Self::AgentChanged => write!(f, "the ready worker runs another agent"),
+            Self::RecoveryRetryRefused => write!(f, "the current recovery no longer allows Retry"),
             Self::RevivalRefused => write!(f, "no_revive: reviving a stopped worker is required"),
             Self::ContainerMissing => write!(f, "the session waits for its sandbox container"),
             Self::LoginRequired(blocked) => write!(f, "{blocked}"),
@@ -863,6 +1071,8 @@ struct SendTurnContext<'a> {
     observed_stop: Option<Option<crate::process::worker_registry::StopIntent>>,
     submission: Option<SubmissionHold>,
     scheduled_prompt_id: Option<&'a str>,
+    pending_initial_key: Option<&'a str>,
+    recovery_expected: Option<&'a str>,
     reclassify_plugin_turn: bool,
 }
 
@@ -879,6 +1089,9 @@ impl SessionService {
         Self {
             work: Arc::new(super::runtime::RuntimeWork::with_shutdown(shutdown)),
             native_state: std::sync::OnceLock::new(),
+            recovery_probes: Arc::new(tokio::sync::Semaphore::new(RECOVERY_PROBE_CONCURRENCY)),
+            terminal_recovery: tokio::sync::Mutex::default(),
+            native_recovery_start: std::sync::atomic::AtomicUsize::new(0),
             creations_by_profile: std::sync::Mutex::new(HashMap::new()),
             active_creations: std::sync::Mutex::new(HashMap::new()),
             withdrawn_removals: std::sync::Mutex::default(),
@@ -908,6 +1121,10 @@ impl SessionService {
             install_barrier: std::sync::Mutex::new(None),
             #[cfg(test)]
             creation_commit_barrier: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            native_prompt_send_gate: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            receipt_save_gate: std::sync::Mutex::new(None),
         }
     }
 
@@ -1249,7 +1466,7 @@ impl SessionService {
     /// (#4081 review: a client-side liveness check before this call would
     /// race a concurrent archive, snooze, or wake).
     pub(crate) async fn touch_and_wake_on_prompt(&self, id: &str, no_revive: bool) -> PromptTouch {
-        self.touch_and_wake_on_prompt_with(id, no_revive, false)
+        self.touch_and_wake_on_prompt_with(id, no_revive, false, true)
             .await
     }
 
@@ -1261,15 +1478,16 @@ impl SessionService {
         id: &str,
         no_revive: bool,
     ) -> PromptTouch {
-        self.touch_and_wake_on_prompt_with(id, no_revive, true)
+        self.touch_and_wake_on_prompt_with(id, no_revive, true, false)
             .await
     }
 
-    async fn touch_and_wake_on_prompt_with(
+    pub(crate) async fn touch_and_wake_on_prompt_with(
         &self,
         id: &str,
         no_revive: bool,
         refuse_if_ignored: bool,
+        allow_explicit_stop: bool,
     ) -> PromptTouch {
         let Ok(state) = self.native_state() else {
             return PromptTouch::WorkerNotReady;
@@ -1277,13 +1495,50 @@ impl SessionService {
         let work = state.runtime.work.clone();
         let service = state.session_service.clone();
         let id = id.to_owned();
-        work.run("server.prompt_touch", async move {
-            service
-                .touch_and_wake_on_prompt_inner(&id, no_revive, refuse_if_ignored)
-                .await
-        })
+        work.run(
+            "server.prompt_touch",
+            Box::pin(async move {
+                service
+                    .touch_and_wake_on_prompt_inner(
+                        &id,
+                        no_revive,
+                        refuse_if_ignored,
+                        allow_explicit_stop,
+                    )
+                    .await
+            }),
+        )
         .await
         .unwrap_or(PromptTouch::WorkerNotReady)
+    }
+
+    /// Reuse the common qualified projection before any prompt-side mutation.
+    pub(crate) async fn prompt_native_unavailability(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<crate::acp::state::AcpConnectionUnavailability>> {
+        Ok(match self.acp_control_cache.native_metadata(id) {
+            Some((historical, control_seq)) => {
+                self.native_control_projection(id, historical, control_seq)
+                    .await
+                    .unavailable
+            }
+            None => self.fold_control_state(id).await?.connection_unavailable,
+        })
+    }
+
+    /// A maintenance pass must distinguish contention from a worker that did not refuse.
+    pub(crate) async fn native_unblocked_for_maintenance(&self, id: &str) -> bool {
+        let (historical, seq) = match self.acp_control_cache.native_metadata(id) {
+            Some(metadata) => metadata,
+            None => match self.fold_control_history(id).await {
+                Ok(reduced) => (reduced.native_availability, reduced.native_control_seq),
+                Err(_) => return false,
+            },
+        };
+        self.try_native_control_projection(id, historical, seq)
+            .await
+            .is_some_and(|projection| projection.unavailable.is_none())
     }
 
     async fn touch_and_wake_on_prompt_inner(
@@ -1291,23 +1546,25 @@ impl SessionService {
         id: &str,
         no_revive: bool,
         refuse_if_ignored: bool,
+        allow_explicit_stop: bool,
     ) -> PromptTouch {
+        use crate::acp::establishment::EstablishmentRefusal;
+        use crate::acp::state::NativeObservationWait;
+        use crate::daemon::AcpWorkerState;
+        use crate::session::SessionStore;
         let Ok(state) = self.native_state() else {
             return PromptTouch::WorkerNotReady;
         };
+        let mut current_native = self.acp_supervisor.current_native_availability(id).await;
+        let worker_state = self.acp_supervisor.worker_state(id).await;
+        let worker_running = worker_state == AcpWorkerState::Running;
+        let can_attach = matches!(
+            worker_state,
+            AcpWorkerState::Absent | AcpWorkerState::Resuming
+        );
         let namespace = state.profile_namespace.clone().read_owned().await;
         let guard = self.instance_lock(id).await.lock_owned().await;
-        let (
-            worker_id,
-            profile,
-            title,
-            generation,
-            provider,
-            view,
-            needs_resume,
-            was_idle_dormant,
-            sandboxed,
-        ) = {
+        let (worker_id, profile, title, generation, provider, view, was_idle_dormant) = {
             let instances = self.instances.read().await;
             let Some(row) = instances.iter().find(|row| row.id == id) else {
                 return PromptTouch::WorkerNotReady;
@@ -1318,140 +1575,238 @@ impl SessionService {
                 row.title.clone(),
                 row.lifecycle_generation,
                 row.agent_provider.clone(),
-                row.view,
-                row.is_structured()
-                    && (row.status == crate::session::Status::Stopped || row.is_idle_dormant()),
+                row.runtime,
                 row.is_idle_dormant(),
-                row.is_sandboxed(),
             )
         };
-        // An unreadable global config also fails the runtime reload, so the store below can't
-        // open: refuse a prompt that would start a host worker before trying.
-        if !sandboxed && (needs_resume || !state.acp_supervisor.has_reachable_worker(&worker_id)) {
-            if let Some(refused @ SandboxRefusal::ConfigUnreadable) =
-                SandboxRefusal::for_launch(false)
-            {
+        let observation_deadline =
+            tokio::time::Instant::now() + crate::acp::supervisor::WORKER_READY_TIMEOUT;
+        // Refusal order comes from the canonical row, even when no resume is needed.
+        let (
+            native,
+            worker_id,
+            title,
+            generation,
+            provider,
+            view,
+            namespace,
+            guard,
+            resume_reservation,
+            initial_prompt,
+        ) = {
+            let probe_state = state.clone();
+            let probe_service = state.session_service.clone();
+            let prepared = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let _identity = crate::session::acquire_session_identity_lock()?;
+                let _title = crate::session::acquire_session_title_lock(&worker_id)?;
+                let native =
+                    super::session_store::NativeSessionStore::open(probe_state, &profile, None)?;
+                let _lifecycle = native
+                    .storage()
+                    .acquire_instance_lifecycle_lock(&worker_id)?;
+                let row = native
+                    .load()?
+                    .into_iter()
+                    .find(|row| row.id == worker_id)
+                    .ok_or(crate::session::SessionGone)?;
+                if refuse_if_ignored && row.is_ignored() {
+                    return Ok(Err(PromptTouch::Ignored));
+                }
+                let creating = probe_service.creation_queue_start(&row, Some(native.storage()));
+                if let Some(outcome) = prompt_touch_rejection(
+                    &row,
+                    generation,
+                    &title,
+                    provider.as_deref(),
+                    view,
+                    no_revive,
+                    creating,
+                ) {
+                    return Ok(Err(outcome));
+                }
+                if no_revive && !worker_running {
+                    return Ok(Err(PromptTouch::RevivalRefused));
+                }
+                Ok(Ok((native, row, namespace, guard, creating)))
+            })
+            .await;
+            let (native, expected, namespace, guard, creating) = match prepared {
+                Ok(Ok(Ok(prepared))) => prepared,
+                Ok(Ok(Err(outcome))) => return outcome,
+                Ok(Err(error)) => {
+                    // A malformed global config can make the native store unavailable too.
+                    if let Some(refused) = self.undeliverable_message(id).await {
+                        return PromptTouch::Sandbox(refused);
+                    }
+                    tracing::warn!(target: "server.session_service", session = %id, %error,
+                    "canonical prompt wake probe failed");
+                    return PromptTouch::WorkerNotReady;
+                }
+                Err(error) => {
+                    tracing::warn!(target: "server.session_service", session = %id, %error,
+                    "canonical prompt wake probe worker failed");
+                    return PromptTouch::WorkerNotReady;
+                }
+            };
+            let needs_resume = prompt_requires_wake(&expected);
+            let sandbox_refusal = if needs_resume {
+                SandboxRefusal::for_launch(expected.is_sandboxed())
+            } else {
+                self.undeliverable_message(id).await
+            };
+            if let Some(refused) = sandbox_refusal {
                 return PromptTouch::Sandbox(refused);
             }
-        }
-        // Ordinary live prompts retain their single existing commit producer.
-        let mut account_move = None;
-        let (native, worker_id, profile, title, generation, provider, view, namespace, guard) =
-            if needs_resume {
-                let probe_state = state.clone();
-                let prepared = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-                    let _identity = crate::session::acquire_session_identity_lock()?;
-                    let _title = crate::session::acquire_session_title_lock(&worker_id)?;
-                    let native = super::session_store::NativeSessionStore::open(
-                        probe_state,
-                        &profile,
-                        None,
-                    )?;
-                    use crate::session::SessionStore;
-                    let _lifecycle = native
-                        .storage()
-                        .acquire_instance_lifecycle_lock(&worker_id)?;
-                    let row = native
-                        .load()?
-                        .into_iter()
-                        .find(|row| row.id == worker_id)
-                        .ok_or(crate::session::SessionGone)?;
-                    if refuse_if_ignored && row.is_ignored() {
-                        return Ok(Err(PromptTouch::Ignored));
+            let control_unreadable = match self.prompt_native_unavailability(id).await {
+                Ok(Some(unavailable)) => return PromptTouch::Unavailable(unavailable),
+                Ok(None) => false,
+                Err(_) => true,
+            };
+            if control_unreadable {
+                return match self
+                    .prompt_queue_without_control(
+                        id,
+                        crate::acp::supervisor::enabled_container(expected.sandbox_info.as_ref()),
+                    )
+                    .await
+                {
+                    Some(crate::acp::dispatch::PromptDispatch::Unavailable { unavailability }) => {
+                        PromptTouch::Unavailable(unavailability)
                     }
-                    if let Some(outcome) = prompt_touch_rejection(
-                        &row,
-                        generation,
-                        &title,
-                        provider.as_deref(),
-                        view,
-                        no_revive,
-                    ) {
-                        return Ok(Err(outcome));
-                    }
-                    if let Some(refused) = SandboxRefusal::for_launch(row.is_sandboxed()) {
-                        return Ok(Err(PromptTouch::Sandbox(refused)));
-                    }
-                    Ok(Ok((native, row, namespace, guard)))
-                })
-                .await;
-                let (native, expected, namespace, guard) = match prepared {
-                    Ok(Ok(Ok(prepared))) => prepared,
-                    Ok(Ok(Err(outcome))) => return outcome,
-                    Ok(Err(error)) => {
-                        tracing::warn!(target: "server.session_service", session = %id, %error,
-                    "canonical prompt wake probe failed");
-                        return PromptTouch::WorkerNotReady;
-                    }
-                    Err(error) => {
-                        tracing::warn!(target: "server.session_service", session = %id, %error,
-                    "canonical prompt wake probe worker failed");
-                        return PromptTouch::WorkerNotReady;
-                    }
-                };
-                // No lifecycle/title flock crosses late-construction retirement.
-                let expected =
-                    match crate::server::api::sessions::resume_structured_stop(&state, expected)
-                        .await
-                    {
-                        Ok(expected) => expected,
-                        Err(refused)
-                            if refused
-                                .headers()
-                                .get(crate::daemon::ERROR_CODE_HEADER)
-                                .is_some_and(|code| code == "sandbox_required") =>
-                        {
-                            return PromptTouch::Sandbox(SandboxRefusal::Required)
+                    Some(crate::acp::dispatch::PromptDispatch::Queued { .. }) if !no_revive => {
+                        PromptTouch::Touched {
+                            idle_dormant: false,
+                            resume_reservation: None,
                         }
-                        Err(_) => return PromptTouch::WorkerNotReady,
+                    }
+                    _ => PromptTouch::ControlStateUnavailable,
+                };
+            }
+            if creating
+                && (!expected.queued_prompts.is_empty()
+                    || expected.pending_initial_turn.is_some()
+                    || !current_native.as_ref().is_some_and(|actor| {
+                        actor.client.initial_prompt_intent_available()
+                            && actor.client.initial_prompt_identity().is_none()
+                    }))
+            {
+                return PromptTouch::Touched {
+                    idle_dormant: false,
+                    resume_reservation: None,
+                };
+            }
+            // Only a foreground prompt may take a stopped, unissued creation into
+            // fenced resume. The original attempt must be admitted before dispatch.
+            let initial_prompt = if let Some(refusal) = Self::require_prompt_selection(&expected)
+                .err()
+                .filter(|_| !(allow_explicit_stop && needs_resume && expected.ready_acp_creation()))
+            {
+                if !needs_resume && self.admitted_queue_start(&expected, Some(native.storage())) {
+                    return PromptTouch::Touched {
+                        idle_dormant: false,
+                        resume_reservation: None,
                     };
-                // The wake starts the worker, so it also starts it on the account the pool
-                // order prefers. The transcript copy runs under the instance lock only; the
-                // commit below takes the move only if the row has not changed since.
-                if !no_revive {
-                    if let Some(tool) =
-                        crate::server::acp_reconciler::preferred_account(&state, &expected).await
-                    {
-                        let before = expected.clone();
-                        account_move = tokio::task::spawn_blocking(move || {
-                            crate::server::api::sessions::wake_account_move(&before, &tool)
-                                .map(|moved| (before, moved))
-                        })
-                        .await
-                        .ok()
-                        .flatten();
+                }
+                if needs_resume || !creating {
+                    return PromptTouch::Establishment(refusal);
+                }
+                let Some(current) = current_native.as_mut() else {
+                    return PromptTouch::Establishment(refusal);
+                };
+                loop {
+                    match current.initial_prompt_attempt(&expected, native.storage()) {
+                        Ok(Some(attempt)) => break Some(attempt),
+                        Ok(None) => return PromptTouch::Establishment(refusal),
+                        Err(error) => match error.downcast::<NativeObservationWait>() {
+                            Ok(wait) => {
+                                if !wait.settle_before(observation_deadline).await {
+                                    return PromptTouch::Establishment(
+                                        EstablishmentRefusal::Unconfirmed,
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                return PromptTouch::Establishment(
+                                    *error
+                                        .downcast_ref::<EstablishmentRefusal>()
+                                        .unwrap_or(&refusal),
+                                );
+                            }
+                        },
                     }
                 }
-                (
-                    Some(native),
-                    expected.id,
-                    expected.source_profile,
-                    expected.title,
-                    expected.lifecycle_generation,
-                    expected.agent_provider,
-                    expected.view,
-                    namespace,
-                    guard,
-                )
             } else {
-                (
-                    None, worker_id, profile, title, generation, provider, view, namespace, guard,
-                )
+                None
             };
-        // A row the wake did not resume reaches a worker only if one runs or is being attached.
-        let check_launch = native.is_none();
-        let supervisor = state.acp_supervisor.clone();
-        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<PromptTouch> {
-            // Runtime-owned wake retains exclusion if its HTTP/plugin caller disappears.
-            let _exclusion = (namespace, guard);
+            if needs_resume {
+                match self.waits_on_missing_container(id).await {
+                    Some(true) => {
+                        return PromptTouch::Touched {
+                            idle_dormant: false,
+                            resume_reservation: None,
+                        };
+                    }
+                    Some(false) => {}
+                    None => return PromptTouch::ControlStateUnavailable,
+                }
+            }
+            // No lifecycle/title flock crosses late-construction retirement.
+            let (expected, reservation) = if needs_resume {
+                match crate::server::api::sessions::resume_structured_prompt_wake(
+                    &state,
+                    expected,
+                    allow_explicit_stop,
+                )
+                .await
+                {
+                    Ok(prepared) => prepared,
+                    Err(response) => {
+                        if let Some(refused) = SandboxRefusal::from_response(&response) {
+                            return PromptTouch::Sandbox(refused);
+                        }
+                        if response.status() == axum::http::StatusCode::SERVICE_UNAVAILABLE {
+                            if let Some(refused) = self.host_launch_refusal(id).await {
+                                return PromptTouch::Sandbox(refused);
+                            }
+                        }
+                        return PromptTouch::AdmissionRefused(response);
+                    }
+                }
+            } else {
+                (expected, None)
+            };
+            if needs_resume && reservation.is_none() && !allow_explicit_stop {
+                return PromptTouch::Touched {
+                    idle_dormant: false,
+                    resume_reservation: None,
+                };
+            }
+            if reservation.is_some() {
+                current_native = None;
+            }
+            (
+                native,
+                expected.id,
+                expected.title,
+                expected.lifecycle_generation,
+                expected.agent_provider,
+                expected.runtime,
+                namespace,
+                guard,
+                reservation,
+                initial_prompt,
+            )
+        };
+        // Runtime-owned wake retains exclusion if its HTTP/plugin caller disappears.
+        let _exclusion = (namespace, guard);
+        let mut resume_reservation = resume_reservation;
+        let journal = Arc::clone(&self.acp_event_store);
+        let mut commit = move || -> anyhow::Result<PromptTouch> {
             let _identity = crate::session::acquire_session_identity_lock()?;
             let _title = crate::session::acquire_session_title_lock(&worker_id)?;
-            use crate::session::SessionStore;
-            let native = match native {
-                Some(native) => native,
-                None => super::session_store::NativeSessionStore::open(state, &profile, None)?,
-            };
-            let _lifecycle = native.storage().acquire_instance_lifecycle_lock(&worker_id)?;
+            let _lifecycle = native
+                .storage()
+                .acquire_instance_lifecycle_lock(&worker_id)?;
             let store: &dyn crate::session::SessionStore = &native;
             let mut refused = None;
             let committed = store.update(|rows, _| {
@@ -1462,27 +1817,98 @@ impl SessionService {
                     anyhow::bail!(crate::session::LifecycleReservationError::Superseded);
                 }
                 if let Some(outcome) = prompt_touch_rejection(
-                    row, generation, &title, provider.as_deref(), view, no_revive,
+                    row,
+                    generation,
+                    &title,
+                    provider.as_deref(),
+                    view,
+                    no_revive,
+                    false,
                 ) {
                     refused = Some(outcome);
                     anyhow::bail!(crate::session::LifecycleReservationError::Superseded);
                 }
-                if check_launch && !supervisor.has_reachable_worker(&row.id) {
-                    refused = SandboxRefusal::for_launch(row.is_sandboxed())
-                        .map(PromptTouch::Sandbox);
-                    if refused.is_some() {
+                if let Some(policy) = SandboxRefusal::for_launch(row.is_sandboxed()) {
+                    let usable = if resume_reservation.is_some() {
+                        false
+                    } else {
+                        match has_deliverable_host_owner(
+                            row,
+                            native.storage(),
+                            current_native.as_mut(),
+                            can_attach,
+                            &journal,
+                        ) {
+                            Ok(usable) => usable,
+                            Err(error) if error.is::<NativeObservationWait>() => return Err(error),
+                            Err(_) => false,
+                        }
+                    };
+                    if !usable {
+                        refused = Some(PromptTouch::Sandbox(policy));
                         anyhow::bail!(crate::session::LifecycleReservationError::Superseded);
                     }
                 }
-                if let Some((before, moved)) = &account_move {
-                    if row.tool == before.tool
-                        && row.agent_session_binding == before.agent_session_binding
-                    {
-                        crate::server::api::sessions::apply_wake_account_move(row, moved);
-                    } else {
-                        tracing::debug!(target: "server.session_service", session = %row.id, to = %moved.tool,
-                            "the row changed while the wake carried its conversation; it wakes on its account");
+                if let Some(original) = initial_prompt.as_ref() {
+                    let admitted = current_native.as_mut()
+                        .ok_or(crate::acp::establishment::EstablishmentRefusal::Superseded)?
+                        .initial_prompt_attempt(row, native.storage())?;
+                    if !admitted.as_ref().is_some_and(|admitted| {
+                        crate::acp::establishment::EstablishmentAttempt::eq(admitted, original)
+                    }) {
+                        refused = Some(PromptTouch::Establishment(
+                            crate::acp::establishment::EstablishmentRefusal::Superseded,
+                        ));
+                        anyhow::bail!(crate::acp::establishment::EstablishmentRefusal::Superseded);
                     }
+                } else if resume_reservation.is_none() {
+                    if let Err(refusal) = Self::require_prompt_selection(row) {
+                        refused = Some(PromptTouch::Establishment(refusal));
+                        return Err(refusal.into());
+                    }
+                } else {
+                    let original = resume_reservation.as_ref()
+                        .and_then(|reservation| reservation.establishment.as_ref())
+                        .ok_or(crate::acp::establishment::EstablishmentRefusal::Unresolved)?;
+                    anyhow::ensure!(
+                        matches!(&row.acp_establishment,
+                            Some(crate::acp::establishment::AcpEstablishment::Pending { attempt, .. })
+                                if attempt.same_source(original)),
+                        crate::acp::establishment::EstablishmentRefusal::Superseded
+                    );
+                }
+                let unavailable = if let Some(current) = current_native.as_mut() {
+                    let selected = current
+                        .scope
+                        .choice
+                        .as_ref()
+                        .is_some_and(|choice| choice.matches(row));
+                    let same_context = current.scope.context
+                        == crate::acp::state::NativeEventContext::capture(row, native.storage())?;
+                    let active = if same_context {
+                        match current.refresh(&worker_id, selected) {
+                            Ok(active) => active,
+                            Err(wait) if initial_prompt.is_some() => return Err(wait.into()),
+                            Err(_) => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if !active {
+                        if initial_prompt.is_some() {
+                            anyhow::bail!(EstablishmentRefusal::Superseded);
+                        }
+                        refused = Some(PromptTouch::WorkerNotReady);
+                        anyhow::bail!(crate::session::LifecycleReservationError::Superseded);
+                    }
+                    current.unavailable
+                } else {
+                    crate::process::worker_registry::control_admission(&worker_id)
+                        .err().map(|refusal| refusal.observation())
+                };
+                if let Some(unavailable) = unavailable {
+                    refused = Some(PromptTouch::Unavailable(unavailable));
+                    anyhow::bail!(crate::session::LifecycleReservationError::Superseded);
                 }
                 let idle_dormant = was_idle_dormant || row.is_idle_dormant();
                 let wake = row.is_snoozed() || idle_dormant;
@@ -1495,25 +1921,56 @@ impl SessionService {
                         tracing::info!(target: "acp.supervisor", session = %worker_id,
                             "waking idle-dormant structured view session on prompt; spawning a fresh worker");
                     }
-                    Ok(PromptTouch::Touched { idle_dormant })
+                    Ok(PromptTouch::Touched {
+                        idle_dormant,
+                        resume_reservation: resume_reservation.take(),
+                    })
                 }
                 Err(error) => match refused {
                     Some(outcome) => Ok(outcome),
                     None => Err(error),
                 },
             }
-        }).await;
-        match result {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(error)) => {
-                tracing::warn!(target: "server.session_service", session = %id, %error,
-                    "canonical prompt touch and wake failed");
-                PromptTouch::WorkerNotReady
-            }
-            Err(error) => {
-                tracing::warn!(target: "server.session_service", session = %id, %error,
-                    "canonical prompt touch worker failed");
-                PromptTouch::WorkerNotReady
+        };
+        loop {
+            let result = tokio::task::spawn_blocking(move || {
+                let outcome = commit();
+                (commit, outcome)
+            })
+            .await;
+            match result {
+                Ok((_, Ok(outcome))) => return outcome,
+                Ok((retry, Err(error))) => match error.downcast::<NativeObservationWait>() {
+                    Ok(wait) => {
+                        // No row update committed. All storage locks are free, so the
+                        // next probe can recheck the same actor and creation attempt.
+                        if !wait.settle_before(observation_deadline).await {
+                            return match self.host_launch_refusal(id).await {
+                                Some(refused) => PromptTouch::Sandbox(refused),
+                                None => {
+                                    PromptTouch::Establishment(EstablishmentRefusal::Unconfirmed)
+                                }
+                            };
+                        }
+                        commit = retry;
+                    }
+                    Err(error) => {
+                        if let Some(refused) = self.undeliverable_message(id).await {
+                            return PromptTouch::Sandbox(refused);
+                        }
+                        if let Some(refusal) = error.downcast_ref::<EstablishmentRefusal>() {
+                            return PromptTouch::Establishment(*refusal);
+                        }
+                        tracing::warn!(target: "server.session_service", session = %id, %error,
+                            "canonical prompt touch and wake failed");
+                        return PromptTouch::WorkerNotReady;
+                    }
+                },
+                Err(error) => {
+                    tracing::warn!(target: "server.session_service", session = %id, %error,
+                        "canonical prompt touch worker failed");
+                    return PromptTouch::WorkerNotReady;
+                }
             }
         }
     }
@@ -1644,6 +2101,7 @@ impl SessionService {
         turn: SendTurnRequest<'_>,
         observed_stop: Option<Option<crate::process::worker_registry::StopIntent>>,
         submission: Option<SubmissionHold>,
+        recovery_expected: Option<&str>,
     ) -> Result<Option<u64>, SendTurnError> {
         self.send_turn_inner(
             caller,
@@ -1652,6 +2110,7 @@ impl SessionService {
             SendTurnContext {
                 observed_stop,
                 submission,
+                recovery_expected,
                 ..Default::default()
             },
         )
@@ -1679,26 +2138,73 @@ impl SessionService {
         .await
     }
 
-    /// Why the session has no worker after a wait for one, if its launch is refused. A runner
-    /// still to be reattached needs no launch, so that wait can be retried.
-    pub(crate) async fn refused_launch(&self, id: &str) -> Option<SandboxRefusal> {
-        if self.acp_supervisor.worker_state(id).await != crate::daemon::AcpWorkerState::Absent
-            || self.acp_supervisor.has_reachable_worker(id)
-        {
-            return None;
-        }
-        self.host_launch_refusal(id).await
-    }
-
-    /// The refusal for a message that would wait for a host worker nothing may start.
+    /// The refusal for a message that would need a new host worker. A runner with
+    /// certified Native custody can be reattached without launching one.
     pub(crate) async fn undeliverable_message(&self, id: &str) -> Option<SandboxRefusal> {
-        let resumes = self.instances.read().await.iter().any(|row| {
-            row.id == id && (row.status == crate::session::Status::Stopped || row.is_idle_dormant())
-        });
-        if !resumes && self.acp_supervisor.has_reachable_worker(id) {
-            return None;
+        let refused = self.host_launch_refusal(id).await?;
+        let (profile, created_at, generation) = {
+            let instances = self.instances.read().await;
+            let row = instances
+                .iter()
+                .find(|row| row.id == id && row.is_structured())?;
+            (
+                row.source_profile.clone(),
+                row.created_at,
+                row.lifecycle_generation,
+            )
+        };
+        let current = self.acp_supervisor.current_native_availability(id).await;
+        let can_attach = matches!(
+            self.acp_supervisor.worker_state(id).await,
+            crate::daemon::AcpWorkerState::Absent | crate::daemon::AcpWorkerState::Resuming,
+        );
+        let journal = Arc::clone(&self.acp_event_store);
+        let id = id.to_owned();
+        let mut current = current;
+        let mut observe = move || -> anyhow::Result<bool> {
+            let fence = crate::session::NativeInputFence::capture_route(
+                &profile, &id, created_at, generation, false, None,
+            )?;
+            Ok(fence
+                .lock_observation_project(
+                    |row, storage| {
+                        if row.is_sandboxed() {
+                            return Ok(true);
+                        }
+                        has_deliverable_host_owner(
+                            row,
+                            storage,
+                            current.as_mut(),
+                            can_attach,
+                            &journal,
+                        )
+                    },
+                    false,
+                )?
+                .is_some_and(|(_, usable)| usable))
+        };
+        let deadline = tokio::time::Instant::now() + crate::acp::supervisor::WORKER_READY_TIMEOUT;
+        loop {
+            let observed = tokio::task::spawn_blocking(move || {
+                let usable = observe();
+                (observe, usable)
+            })
+            .await;
+            match observed {
+                Ok((_, Ok(true))) => return None,
+                Ok((retry, Err(error))) => {
+                    let Ok(wait) = error.downcast::<crate::acp::state::NativeObservationWait>()
+                    else {
+                        return Some(refused);
+                    };
+                    if !wait.settle_before(deadline).await {
+                        return Some(refused);
+                    }
+                    observe = retry;
+                }
+                _ => return Some(refused),
+            }
         }
-        self.host_launch_refusal(id).await
     }
 
     async fn host_launch_refusal(&self, id: &str) -> Option<SandboxRefusal> {
@@ -1709,6 +2215,107 @@ impl SessionService {
             .iter()
             .any(|row| row.id == id && row.is_structured() && !row.is_sandboxed());
         host.then(|| SandboxRefusal::for_launch(false)).flatten()
+    }
+
+    /// Preflight rejected the launch before Native input. Restore only the unissued
+    /// selection this reservation armed, keeping the original creation eligible to start.
+    async fn restore_preflight_selection(
+        &self,
+        preflight: Option<(
+            &Arc<crate::acp::establishment::EstablishmentAttempt>,
+            &crate::acp::runner_lifecycle::Lease,
+        )>,
+    ) -> Result<(), SendTurnError> {
+        use crate::acp::establishment::{
+            AcpEstablishment, AuthorityPhase, CreationStage, EstablishmentDispatch,
+            EstablishmentOrigin, EstablishmentRefusal,
+        };
+        use crate::process::worker_registry;
+        use crate::session::SessionStore;
+
+        let Some((attempt, lease)) = preflight.filter(|(attempt, _)| attempt.producer.is_none())
+        else {
+            return Ok(());
+        };
+        let creation = match attempt.origin {
+            EstablishmentOrigin::Selection => None,
+            EstablishmentOrigin::Creation {
+                stage: CreationStage::Admitted,
+            } => Some((self.acp_supervisor.clone(), lease.clone())),
+            _ => return Ok(()),
+        };
+        let attempt = Arc::clone(attempt);
+        let state = self
+            .native_state()
+            .map_err(|_| SendTurnError::ControlStateUnavailable)?;
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let store = crate::server::session_store::NativeSessionStore::open(
+                state,
+                &attempt.profile,
+                Some(attempt.session_id.clone()),
+            )?;
+            let storage = store.storage();
+            let _lifecycle = storage.acquire_instance_lifecycle_lock(&attempt.session_id)?;
+            // No launch was given this reservation. Keep a newer Stop or a
+            // different runner from racing the rollback of this creation.
+            let _registry = if let Some((supervisor, lease)) = &creation {
+                let registry = worker_registry::try_registry_lock(&attempt.session_id)?
+                    .ok_or(worker_registry::RegistryBusy)?;
+                supervisor.validate_reserved_resume(lease)?;
+                anyhow::ensure!(
+                    !lease.is_borrowed_attach()
+                        && lease.spawned_runner().is_none()
+                        && registry.stop()?.is_none()
+                        && registry.record()?.is_none(),
+                    EstablishmentRefusal::Superseded
+                );
+                Some(registry)
+            } else {
+                None
+            };
+            store.commit_unissued_selection(&mut |rows, _| {
+                let row = rows
+                    .iter_mut()
+                    .find(|row| row.id == attempt.session_id)
+                    .ok_or(crate::session::SessionGone)?;
+                anyhow::ensure!(
+                    matches!(
+                        &row.acp_establishment,
+                        Some(AcpEstablishment::Pending {
+                            dispatch: Some(EstablishmentDispatch::Unissued), ..
+                        })
+                    ) && row.unissued_acp_switch().is_none()
+                        && attempt.matches_pending(row, storage)?,
+                    EstablishmentRefusal::Superseded
+                );
+                if creation.is_some() {
+                    row.release_unissued_acp_selection(storage, &attempt)?;
+                } else {
+                    anyhow::ensure!(
+                        attempt.preimage.selection_matches(row),
+                        EstablishmentRefusal::Superseded
+                    );
+                    row.acp_establishment = match attempt.preimage.authority {
+                        None => None,
+                        Some(key) if key.phase == AuthorityPhase::Applied => {
+                            Some(AcpEstablishment::Applied { attempt_id: key.id })
+                        }
+                        Some(_) => return Err(EstablishmentRefusal::Superseded.into()),
+                    };
+                }
+                row.validate_acp_establishment(storage)
+            })
+        })
+        .await
+        .map_err(|_| SendTurnError::ControlStateUnavailable)?
+        .map_err(|error| {
+            if let Some(refusal) = error.downcast_ref::<EstablishmentRefusal>() {
+                SendTurnError::ResumeFailed((*refusal).into())
+            } else {
+                tracing::warn!(target: "acp.supervisor", %error, "could not restore preflight selection");
+                SendTurnError::ControlStateUnavailable
+            }
+        })
     }
 
     async fn send_turn_inner(
@@ -1723,10 +2330,13 @@ impl SessionService {
             observed_stop,
             submission,
             scheduled_prompt_id,
+            pending_initial_key,
+            recovery_expected,
             reclassify_plugin_turn,
         } = context;
         let SendTurnRequest {
             resume_authority,
+            resume_reservation,
             text,
             attachments,
             woke_idle_dormant,
@@ -1739,7 +2349,15 @@ impl SessionService {
         use crate::server::acp_reconciler::ResumeTrigger;
         // Ownership gate, before ANY side effect (no wake, resume, publish, or forward for
         // a denied caller).
-        let (acp_mode_id, yolo_mode, agent_key, profile, project_path) = {
+        let (
+            acp_mode_id,
+            yolo_mode,
+            agent_key,
+            profile,
+            project_path,
+            initial_candidate,
+            unresolved,
+        ) = {
             let instances = self.instances.read().await;
             let Some(inst) = instances.iter().find(|i| i.id == id) else {
                 return Err(SendTurnError::SessionNotFound);
@@ -1752,27 +2370,105 @@ impl SessionService {
             if inst.terminal_handoff.is_some() || !inst.launch_is_finalized() {
                 return Err(SendTurnError::WorkerNotReady);
             }
+            let mut initial_candidate = false;
+            let mut unresolved = None;
+            if let Err(refusal) = Self::require_prompt_selection(inst) {
+                let original = resume_reservation
+                    .as_ref()
+                    .and_then(|reservation| reservation.establishment.as_ref());
+                initial_candidate = resume_reservation.is_none()
+                    && matches!(
+                        &inst.acp_establishment,
+                        Some(crate::acp::establishment::AcpEstablishment::Pending {
+                            attempt,
+                            dispatch: Some(_),
+                        }) if matches!(attempt.origin,
+                                crate::acp::establishment::EstablishmentOrigin::Creation {
+                                    stage: crate::acp::establishment::CreationStage::Admitted
+                                })
+                    );
+                if !initial_candidate
+                    && !original.is_some_and(|original| {
+                        matches!(&inst.acp_establishment,
+                        Some(crate::acp::establishment::AcpEstablishment::Pending { attempt, .. })
+                            if attempt.same_source(original))
+                    })
+                {
+                    unresolved = Some(refusal);
+                }
+            }
             (
                 inst.acp_mode_id.clone(),
                 inst.yolo_mode,
                 inst.agent_name.clone().unwrap_or_else(|| inst.tool.clone()),
                 inst.source_profile.clone(),
                 inst.project_path.clone(),
+                initial_candidate,
+                unresolved,
             )
         };
+        if recovery_expected.is_some() && (initial_candidate || unresolved.is_some()) {
+            return Err(SendTurnError::RecoveryRetryRefused);
+        }
+        let starts_process = woke_idle_dormant
+            || resume_reservation
+                .as_ref()
+                .is_some_and(|reservation| !reservation.lease().is_borrowed_attach());
+        let sandbox_refusal = if starts_process {
+            self.host_launch_refusal(id).await
+        } else {
+            self.undeliverable_message(id).await
+        };
+        if let Some(refused) = sandbox_refusal {
+            return Err(SendTurnError::Sandbox(refused));
+        }
+        if let Some(refusal) = unresolved {
+            return Err(SendTurnError::ResumeFailed(refusal.into()));
+        }
+        let initial = if initial_candidate {
+            self.acp_supervisor
+                .prepare_initial_prompt(id, text, attachments)
+                .await
+                .map_err(SendTurnError::ResumeFailed)?
+        } else {
+            None
+        };
+        if let Some(unavailable) = self
+            .prompt_native_unavailability(id)
+            .await
+            .map_err(|_| SendTurnError::ControlStateUnavailable)?
+        {
+            return Err(SendTurnError::Unavailable(unavailable));
+        }
         if resume_authority == crate::process::worker_registry::ResumeAuthority::Automatic
             && crate::process::worker_registry::stop_requested(id)
         {
             return Err(SendTurnError::RevivalRefused);
         }
         // Resume a worker that is not currently live.
-        let needs_resume = woke_idle_dormant || !self.acp_supervisor.is_running(id).await;
+        let needs_resume = resume_reservation.is_some()
+            || woke_idle_dormant
+            || !self.acp_supervisor.is_running(id).await;
         if no_revive && needs_resume {
             return Err(SendTurnError::RevivalRefused);
         }
-        if needs_resume && self.waits_on_missing_container(id).await != Some(false) {
-            return Err(SendTurnError::ContainerMissing);
+        let preflight = resume_reservation.as_ref().and_then(|reservation| {
+            reservation
+                .establishment
+                .as_ref()
+                .map(|attempt| (attempt, reservation.lease()))
+        });
+        if needs_resume {
+            match self.waits_on_missing_container(id).await {
+                Some(true) => {
+                    self.restore_preflight_selection(preflight).await?;
+                    return Err(SendTurnError::ContainerMissing);
+                }
+                Some(false) => {}
+                None => return Err(SendTurnError::ControlStateUnavailable),
+            }
         }
+        let mut stop_refusal = None;
         if needs_resume {
             let origin = match caller {
                 SessionCaller::User | SessionCaller::Session { .. } => {
@@ -1815,7 +2511,10 @@ impl SessionService {
                         Err(e) => match e.downcast::<crate::session::BeforeStartHookError>() {
                             // The hook's own failure, not a login refusal: the caller keeps
                             // the turn and its pending turn.
-                            Ok(hook) => return Err(SendTurnError::HookFailed(hook.to_string())),
+                            Ok(hook) => {
+                                self.restore_preflight_selection(preflight).await?;
+                                return Err(SendTurnError::HookFailed(hook.to_string()));
+                            }
                             // A runtime that cannot log in is refused by the launch itself,
                             // and a store that cannot open by the container ensure.
                             Err(_) => Ok(()),
@@ -1825,23 +2524,31 @@ impl SessionService {
                     Err(_) => Ok(()),
                 };
                 if let Err(blocked) = gate {
+                    self.restore_preflight_selection(preflight).await?;
                     // The held session resumes after the login under automatic authority,
                     // which a stop token fences: admit the explicit revival now. The
                     // reservation is dropped at once; a stop landing later still wins.
                     if resume_authority
                         == crate::process::worker_registry::ResumeAuthority::Explicit
                     {
-                        if let Err(e) = self
-                            .acp_supervisor
-                            .begin_resume_observing(
-                                id,
-                                crate::acp::supervisor::ResumeKind::Attach,
-                                resume_authority,
-                                observed_stop,
-                            )
-                            .await
-                        {
-                            return Err(SendTurnError::ResumeFailed(e));
+                        let outcome = match resume_reservation {
+                            Some(reservation) => Some(reservation),
+                            None => self
+                                .acp_supervisor
+                                .begin_resume_observing(
+                                    id,
+                                    crate::acp::supervisor::ResumeKind::Attach,
+                                    resume_authority,
+                                    observed_stop,
+                                )
+                                .await
+                                .map_err(SendTurnError::ResumeFailed)?,
+                        };
+                        if let Some(mut reservation) = outcome {
+                            self.acp_supervisor
+                                .consume_resume_stop(&mut reservation)
+                                .await
+                                .map_err(SendTurnError::ResumeFailed)?;
                         }
                     }
                     tracing::info!(target: "acp.supervisor", session = %id, "turn held for the sandbox login");
@@ -1853,31 +2560,96 @@ impl SessionService {
                     return Err(SendTurnError::LoginRequired(blocked));
                 }
             }
+            let stop_refused = if observed_stop.is_some() || resume_reservation.is_some() {
+                let (reply, result) = tokio::sync::oneshot::channel();
+                stop_refusal = Some(result);
+                Some(reply)
+            } else {
+                None
+            };
             match crate::server::acp_reconciler::trigger_resume_observing(
                 self,
                 id,
                 resume_authority,
                 origin,
+                resume_reservation,
                 observed_stop,
+                stop_refused,
             )
             .await
             {
                 Ok(ResumeTrigger::NotFound) => return Err(SendTurnError::SessionNotFound),
                 Ok(_) => {}
-                Err(e) => return Err(SendTurnError::ResumeFailed(e)),
+                Err(crate::acp::supervisor::SupervisorError::Acp(
+                    crate::acp::acp_client::AcpError::ConnectionUnavailable(unavailable),
+                )) => return Err(SendTurnError::Unavailable(unavailable)),
+                Err(crate::acp::supervisor::SupervisorError::SandboxRequired(_)) => {
+                    return Err(SendTurnError::Sandbox(SandboxRefusal::Required));
+                }
+                Err(e) => {
+                    if !matches!(
+                        e,
+                        crate::acp::supervisor::SupervisorError::StopSuperseded(_)
+                    ) {
+                        if let Some(refused) = self.undeliverable_message(id).await {
+                            return Err(SendTurnError::Sandbox(refused));
+                        }
+                    }
+                    return Err(SendTurnError::ResumeFailed(e));
+                }
             }
         }
         // Gate the publish below on the worker actually being there.
-        if let Err(e) = self.acp_supervisor.wait_until_ready(id).await {
-            if let Some(refused) = self.refused_launch(id).await {
-                return Err(SendTurnError::Sandbox(refused));
-            }
-            return match e {
-                crate::acp::supervisor::SupervisorError::UnknownSession(_) => {
-                    Err(SendTurnError::WorkerNotReady)
+        let deadline = tokio::time::Instant::now() + crate::acp::supervisor::WORKER_READY_TIMEOUT;
+        if initial.is_none() {
+            if let Err(e) = self.acp_supervisor.wait_until_ready(id).await {
+                if let Some(result) = stop_refusal {
+                    if let Ok(Ok(error)) = tokio::time::timeout_at(deadline, result).await {
+                        if matches!(
+                            error,
+                            crate::acp::supervisor::SupervisorError::SandboxRequired(_)
+                        ) {
+                            return Err(SendTurnError::Sandbox(SandboxRefusal::Required));
+                        }
+                        if !matches!(
+                            error,
+                            crate::acp::supervisor::SupervisorError::StopSuperseded(_)
+                        ) {
+                            if let Some(refused) = self.undeliverable_message(id).await {
+                                return Err(SendTurnError::Sandbox(refused));
+                            }
+                        }
+                        return Err(SendTurnError::ResumeFailed(error));
+                    }
                 }
-                other => Err(SendTurnError::ResumeFailed(other)),
-            };
+                let refused = if matches!(
+                    e,
+                    crate::acp::supervisor::SupervisorError::SandboxRequired(_)
+                ) {
+                    Some(SandboxRefusal::Required)
+                } else {
+                    self.undeliverable_message(id).await
+                };
+                if let Some(refused) = refused {
+                    return Err(SendTurnError::Sandbox(refused));
+                }
+                if let Some(unavailable) = self
+                    .prompt_native_unavailability(id)
+                    .await
+                    .map_err(|_| SendTurnError::ControlStateUnavailable)?
+                {
+                    return Err(SendTurnError::Unavailable(unavailable));
+                }
+                return match e {
+                    crate::acp::supervisor::SupervisorError::UnknownSession(_) => {
+                        Err(SendTurnError::WorkerNotReady)
+                    }
+                    crate::acp::supervisor::SupervisorError::Acp(
+                        crate::acp::acp_client::AcpError::ConnectionUnavailable(unavailable),
+                    ) => Err(SendTurnError::Unavailable(unavailable)),
+                    other => Err(SendTurnError::ResumeFailed(other)),
+                };
+            }
         }
         // Classified last, so every other refusal keeps its precedence. Only a turn the plugin
         // sent (the initial turn, `sessions.turn.send`) without a stored mode, as after an agent
@@ -1920,12 +2692,18 @@ impl SessionService {
         };
         // A plugin-delivered turn must run under the session's persisted explicit mode. A queued
         // row the plugin did not send (`Plugin` without `reclassify_plugin_turn`) is the user's.
-        if matches!(caller, SessionCaller::PluginMessage { .. })
-            || (matches!(caller, SessionCaller::Plugin { .. }) && reclassify_plugin_turn)
+        if initial.is_none()
+            && (matches!(caller, SessionCaller::PluginMessage { .. })
+                || (matches!(caller, SessionCaller::Plugin { .. }) && reclassify_plugin_turn))
         {
             if let Some(mode_id) = &acp_mode_id {
                 if let Err(e) = self.acp_supervisor.set_mode_confirmed(id, mode_id).await {
-                    return Err(SendTurnError::ModeApplication(e));
+                    return Err(match e {
+                        crate::acp::supervisor::SupervisorError::Acp(
+                            crate::acp::acp_client::AcpError::ConnectionUnavailable(unavailable),
+                        ) => SendTurnError::Unavailable(unavailable),
+                        other => SendTurnError::ModeApplication(other),
+                    });
                 }
             }
         }
@@ -1933,6 +2711,13 @@ impl SessionService {
             && crate::process::worker_registry::stop_requested(id)
         {
             return Err(SendTurnError::RevivalRefused);
+        }
+        if let Some(unavailable) = self
+            .prompt_native_unavailability(id)
+            .await
+            .map_err(|_| SendTurnError::ControlStateUnavailable)?
+        {
+            return Err(SendTurnError::Unavailable(unavailable));
         }
         let mut receiver = None;
         let classified = match classified_as {
@@ -1976,19 +2761,51 @@ impl SessionService {
                     );
                     return Err(SendTurnError::AgentChanged);
                 }
+                // The carried prompt's original transcript entry can precede this launch's
+                // idle fold. Keep durable rows queued while the actor still owns that prompt.
+                if (!prompt_ids.is_empty() || scheduled_prompt_id.is_some())
+                    && client.has_carried_work()
+                {
+                    return Err(SendTurnError::WorkerNotReady);
+                }
                 receiver = Some((client, receiving, epoch));
                 Some(cut)
             }
             None => self.agent_profile(id, Some(text)).await,
         };
+        if let Some(expected) = recovery_expected {
+            let (client, agent, epoch, _) = self
+                .acp_supervisor
+                .classified_receiver(id)
+                .await
+                .ok_or(SendTurnError::RecoveryRetryRefused)?;
+            let owner = client
+                .connected_runner()
+                .ok_or(SendTurnError::RecoveryRetryRefused)?;
+            if client.has_carried_work()
+                || !self.structured_retry_allowed(id, expected, owner).await
+                || !self
+                    .acp_supervisor
+                    .classified_receiver_is_ready(id, epoch)
+                    .await
+            {
+                return Err(SendTurnError::RecoveryRetryRefused);
+            }
+            receiver = Some((client, agent, epoch));
+        }
         let execution = match (classified, caller.message_origin()) {
             (Some(classified), Some(_)) => self.plugin_message_execution(id, classified).await,
             (Some(classified), None) => classified.execution,
             (None, _) => self.acp_supervisor.execution_for_session(id, text).await,
         };
+        if recovery_expected.is_some() && execution.drives_reset(text) {
+            return Err(SendTurnError::RecoveryRetryRefused);
+        }
         let reset_yolo_mode_id = execution.yolo_mode_id.clone();
         let receipt_ids: Arc<[String]> = Arc::from(prompt_ids.as_slice());
-        if !prompt_ids.is_empty() || scheduled_prompt_id.is_some() {
+        let initial_reset_key =
+            pending_initial_key.filter(|_| initial.is_none() && execution.drives_reset(text));
+        if !prompt_ids.is_empty() || scheduled_prompt_id.is_some() || initial_reset_key.is_some() {
             self.flush_prompt_outcome(id)
                 .await
                 .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
@@ -2013,6 +2830,11 @@ impl SessionService {
             // Claim only after the worker is ready. A crash after this point
             // leaves an unconfirmed handoff for manual review.
             self.claim_scheduled_delivery(id, prompt_id)
+                .await
+                .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
+        }
+        if let Some(key) = initial_reset_key {
+            self.persist_initial_reset_receipt(id, key, InitialResetReceipt::Claim)
                 .await
                 .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
         }
@@ -2041,6 +2863,59 @@ impl SessionService {
                 },
             )
             .await;
+        if let Some(initial) = initial {
+            let seq = published.seq.ok_or(SendTurnError::WorkerLostAfterPublish)?;
+            // The journal contains the user's original input. Claim instructions
+            // only after publication, and finish the handoff even if the caller drops.
+            let commit = tokio::spawn({
+                let service = Arc::clone(self);
+                let (id, text) = (id.to_owned(), text.to_owned());
+                let submission = submission.clone();
+                async move {
+                    let _submission = submission;
+                    let forwarded = service
+                        .with_default_instructions(
+                            &id,
+                            &text,
+                            takes_default_instructions(&text, synthesized, origin),
+                        )
+                        .await;
+                    initial.commit(seq, (forwarded != text).then_some(forwarded))
+                }
+            });
+            if let Err(error) = commit
+                .await
+                .map_err(|_| SendTurnError::WorkerLostAfterPublish)?
+            {
+                self.record_failed_handoff(
+                    id,
+                    crate::acp::transcript::prompt_row_id(
+                        receipt_ids.first().map(String::as_str),
+                        seq,
+                    ),
+                    PromptHandoffFailure {
+                        outcome: crate::acp::state::PromptHandoffOutcome::Refused,
+                        reason: error.to_string(),
+                        attempt: seq,
+                    },
+                );
+                return Err(SendTurnError::Send(error.into()));
+            }
+            if !receipt_ids.is_empty() {
+                self.pending_prompt_outcomes
+                    .lock()
+                    .expect("pending prompt outcomes mutex poisoned")
+                    .insert(
+                        id.to_owned(),
+                        PendingPromptOutcome::Ordinary {
+                            ids: receipt_ids,
+                            receipt: Some(PromptReceipt::Delivered),
+                        },
+                    );
+                _ = self.flush_prompt_outcome(id).await;
+            }
+            return Ok(Some(seq));
+        }
         let journaled = published.seq.is_some();
         // Spawned before any await, so a dropped request cannot skip the claim.
         let claim = tokio::spawn({
@@ -2054,6 +2929,18 @@ impl SessionService {
             let submission = submission.clone();
             async move {
                 let _submission = submission;
+                #[cfg(test)]
+                {
+                    let gate = service
+                        .native_prompt_send_gate
+                        .lock()
+                        .expect("prompt send gate poisoned")
+                        .take();
+                    if let Some((arrived, released)) = gate {
+                        _ = arrived.send(());
+                        _ = released.await;
+                    }
+                }
                 let receiver_ready = match epoch {
                     Some(epoch) => {
                         service
@@ -2103,8 +2990,8 @@ impl SessionService {
                                 id,
                                 reset_yolo_mode_id.as_deref(),
                                 text,
-                                acp_mode_id.as_deref(),
-                                yolo_mode,
+                                (acp_mode_id.as_deref(), yolo_mode),
+                                tokio::time::Instant::now(),
                             )
                             .await
                     }
@@ -2127,10 +3014,12 @@ impl SessionService {
             }
         }
         use crate::acp::supervisor::SupervisorError;
+        // A reset can have reached Native without a confirmed outcome. Its receipt
+        // must continue to hold the original queue boundary.
         let unknown = matches!(
             outcome,
             Err(SupervisorError::Acp(
-                crate::acp::acp_client::AcpError::ResetOutcomeUnknown(_)
+                crate::acp::acp_client::AcpError::ResetOutcomeUnknown
             ))
         );
         // After the stop above, which lands only while the prompt is the latest event.
@@ -2145,7 +3034,12 @@ impl SessionService {
                     } else {
                         PromptHandoffOutcome::Refused
                     },
-                    reason: error.to_string(),
+                    reason: match error {
+                        SupervisorError::Acp(
+                            error @ crate::acp::acp_client::AcpError::ResetOutcomeUnknown,
+                        ) => error.to_string(),
+                        error => error.to_string(),
+                    },
                     attempt: seq,
                 },
             );
@@ -2153,6 +3047,11 @@ impl SessionService {
         let pending = if let Some(prompt_id) = scheduled_prompt_id {
             outcome.is_ok().then(|| PendingPromptOutcome::Scheduled {
                 prompt_id: prompt_id.to_owned(),
+            })
+        } else if let Some(key) = initial_reset_key {
+            (!unknown).then(|| PendingPromptOutcome::InitialReset {
+                key: key.to_owned(),
+                delivered: outcome.is_ok(),
             })
         } else if !receipt_ids.is_empty() && !unknown {
             Some(PendingPromptOutcome::Ordinary {
@@ -2172,7 +3071,14 @@ impl SessionService {
                 Some(submission) if outcome.is_ok() => {
                     let (service, id) = (Arc::clone(self), id.to_string());
                     self.work.spawn("acp.receipt_save", async move {
-                        let _ = service.flush_prompt_outcome(&id).await;
+                        #[cfg(test)]
+                        {
+                            let gate = service.receipt_save_gate.lock().unwrap().take();
+                            if let Some(gate) = gate {
+                                _ = gate.await;
+                            }
+                        }
+                        _ = service.flush_prompt_outcome(&id).await;
                         drop(handoff);
                         drop(submission);
                     });
@@ -2186,6 +3092,9 @@ impl SessionService {
         }
         match outcome {
             Ok(()) => Ok(published.seq),
+            Err(crate::acp::supervisor::SupervisorError::Acp(
+                crate::acp::acp_client::AcpError::ConnectionUnavailable(unavailable),
+            )) => Err(SendTurnError::UnavailableAfterPublish(unavailable)),
             Err(SupervisorError::UnknownSession(_)) if needs_resume => {
                 Err(SendTurnError::WorkerLostAfterPublish)
             }
@@ -2275,7 +3184,9 @@ impl SessionService {
             let _submission = submission;
             service.with_default_instructions(&id, "", false).await
         });
-        let _ = consumed.await;
+        if let Err(error) = consumed.await {
+            tracing::error!(target: "task.panic", %error, "default instructions claim task failed");
+        }
     }
 
     /// Whether `id` has a claim write pending; if so, re-sets the consumed flag
@@ -2508,8 +3419,10 @@ impl SessionService {
             })
             .and_then(|i| {
                 let turn = i.pending_initial_turn.as_ref()?;
-                (turn.is_creation_prompt() && self.turn_is_deliverable(id, turn))
-                    .then(|| (i.clone(), turn.clone()))
+                (turn.is_creation_prompt()
+                    && self.turn_is_deliverable(id, turn)
+                    && !initial_reset_is_held(i, &turn.key()))
+                .then(|| (i.clone(), turn.clone()))
             })
     }
 
@@ -2603,39 +3516,52 @@ impl SessionService {
     /// disk clear re-delivers after restart, which is the documented
     /// at-least-once contract.
     pub(crate) async fn drain_pending_initial_turn(self: &Arc<Self>, id: &str) {
+        let Some(submission) = self.prompt_submission_for_session(id).await else {
+            return;
+        };
+        _ = self
+            .drain_pending_initial_turn_with_submission(id, &submission, None)
+            .await;
+    }
+
+    pub(crate) async fn drain_pending_initial_turn_with_submission(
+        self: &Arc<Self>,
+        id: &str,
+        _submission: &tokio::sync::OwnedMutexGuard<()>,
+        quota: Option<&crate::server::acp_reconciler::QuotaDelivery>,
+    ) -> bool {
+        if !self.quota_delivery_allowed(id, quota, false).await {
+            return false;
+        }
         let Some(_claim) = self.claim_pending_drain(id) else {
-            return;
+            return false;
         };
-        // Non-vivifying.
-        let Some(_submission) = self.prompt_submission_for_session(id).await else {
-            return;
-        };
-        let Some((turn, profile, caller)) = ({
+        let (turn, turn_key, profile, caller) = {
             let instances = self.instances.read().await;
-            instances
+            let Some(inst) = instances
                 .iter()
                 .find(|i| i.id == id && i.launch_is_finalized() && i.terminal_handoff.is_none())
-                .and_then(|i| {
-                    i.pending_initial_turn
-                        .clone()
-                        .filter(|turn| self.turn_is_deliverable(id, turn))
-                        .map(|turn| {
-                            // Reconstruct the creator principal so plugin-created
-                            // pending turns keep plugin attribution and the plugin
-                            // mode-assertion path; user-created ones stay User.
-                            let caller = match &i.created_by_plugin {
-                                Some(plugin_id) => SessionCaller::Plugin {
-                                    plugin_id: plugin_id.clone(),
-                                },
-                                None => SessionCaller::User,
-                            };
-                            (turn, i.source_profile.clone(), caller)
-                        })
-                })
-        }) else {
-            return;
+            else {
+                return true;
+            };
+            let Some(turn) = inst.pending_initial_turn.as_ref() else {
+                return true;
+            };
+            let turn_key = turn.key();
+            if initial_reset_is_held(inst, &turn_key) {
+                return false;
+            }
+            if !self.turn_is_deliverable(id, turn) {
+                return true;
+            }
+            let caller = match &inst.created_by_plugin {
+                Some(plugin_id) => SessionCaller::Plugin {
+                    plugin_id: plugin_id.clone(),
+                },
+                None => SessionCaller::User,
+            };
+            (turn.clone(), turn_key, inst.source_profile.clone(), caller)
         };
-        let turn_key = turn.key();
         let crate::session::PendingInitialTurn {
             text,
             attachments: attachment_refs,
@@ -2651,10 +3577,10 @@ impl SessionService {
         } else {
             let store = Arc::clone(&self.acp_event_store);
             let id_load = id.to_string();
-            tokio::task::spawn_blocking(move || {
+            let loaded = tokio::task::spawn_blocking(move || {
                 attachment_refs
                     .into_iter()
-                    .filter_map(|r| {
+                    .map(|r| {
                         store
                             .load_attachment(&id_load, &r.id)
                             .map(
@@ -2667,10 +3593,15 @@ impl SessionService {
                                 },
                             )
                     })
-                    .collect::<Vec<_>>()
+                    .collect::<Option<Vec<_>>>()
             })
-            .await
-            .unwrap_or_default()
+            .await;
+            let Ok(Some(attachments)) = loaded else {
+                tracing::warn!(target: "acp.supervisor", session = %id,
+                    "pending turn attachments are unavailable; preserving the complete turn");
+                return false;
+            };
+            attachments
         };
         {
             let mut instances = self.instances.write().await;
@@ -2679,10 +3610,11 @@ impl SessionService {
             }
         }
         if let Err(e) = self
-            .send_turn(
+            .send_turn_inner(
                 &caller,
                 id,
                 SendTurnRequest {
+                    resume_reservation: None,
                     resume_authority: crate::process::worker_registry::ResumeAuthority::Automatic,
                     text: &text,
                     attachments: &attachments,
@@ -2692,6 +3624,11 @@ impl SessionService {
                     origin,
                     origin_session,
                     no_revive: false,
+                },
+                SendTurnContext {
+                    pending_initial_key: Some(&turn_key),
+                    reclassify_plugin_turn: true,
+                    ..Default::default()
                 },
             )
             .await
@@ -2715,21 +3652,31 @@ impl SessionService {
                     }
                 })
                 .await;
-                return;
+                return false;
             }
             tracing::warn!(
                 target: "acp.supervisor",
                 session = %id,
                 "pending initial turn delivery failed; the reconciler will retry: {e}"
             );
-            return;
+            return false;
         }
         {
             let mut instances = self.instances.write().await;
-            if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
-                inst.pending_initial_turn = None;
-                self.invalidate_disk_snapshots();
+            let Some(inst) = instances.iter_mut().find(|i| i.id == id) else {
+                return true;
+            };
+            // A reset settles the turn and receipt together, or leaves both for retry.
+            if initial_reset_is_held(inst, &turn_key)
+                || !inst
+                    .pending_initial_turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.key() == turn_key)
+            {
+                return true;
             }
+            inst.pending_initial_turn = None;
+            self.invalidate_disk_snapshots();
         }
         match crate::session::Storage::new(&profile, self.file_watch.clone()) {
             Ok(storage) => {
@@ -2759,6 +3706,7 @@ impl SessionService {
                 );
             }
         }
+        true
     }
 
     /// Queue `text` (with its `attachments` refs) as the session's next turn,
@@ -2825,12 +3773,21 @@ impl SessionService {
     /// rate-limit resume continuation, so the stale continuation must not
     /// replay after the newer message (#3028). No-op when nothing is queued.
     pub(crate) async fn clear_pending_initial_turn(self: &Arc<Self>, id: &str) {
+        self.clear_pending_turn(id, false).await;
+    }
+
+    /// A named queue row does not replace pending intent while selection is unresolved.
+    pub(crate) async fn clear_pending_turn_for_queued_dispatch(self: &Arc<Self>, id: &str) {
+        self.clear_pending_turn(id, true).await;
+    }
+
+    async fn clear_pending_turn(self: &Arc<Self>, id: &str, preserve_unresolved: bool) {
         let Some(turn_key) = self
             .instances
             .read()
             .await
             .iter()
-            .find(|i| i.id == id)
+            .find(|i| i.id == id && !(preserve_unresolved && i.has_unresolved_acp_establishment()))
             .and_then(|i| i.pending_initial_turn.as_ref().map(|turn| turn.key()))
         else {
             return;
@@ -2903,6 +3860,20 @@ impl SessionService {
         T: Send + 'static,
         F: FnOnce(&mut crate::session::Instance, &mut PendingTurnClear) -> (T, Option<Undo>),
     {
+        self.mutate_instance_persisted_checked(id, false, mutate)
+            .await
+    }
+
+    async fn mutate_instance_persisted_checked<T, F>(
+        self: &Arc<Self>,
+        id: &str,
+        check_queue_selection: bool,
+        mutate: F,
+    ) -> Option<(T, Result<(), QueuePersistFailed>)>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut crate::session::Instance, &mut PendingTurnClear) -> (T, Option<Undo>),
+    {
         let persist_lock = self.persist_lock(id).await;
         let ordered = persist_lock.lock_owned().await;
         let reload = Arc::clone(&self.reload_gate).read_owned().await;
@@ -2954,11 +3925,16 @@ impl SessionService {
                 Ok(storage) => storage
                     .update(|instances, _groups| {
                         if let Some(inst) = instances.iter_mut().find(|i| i.id == id_persist) {
+                            if check_queue_selection
+                                && !service.can_queue_for_selection(inst, &storage)
+                            {
+                                return Ok(false);
+                            }
                             let clear_pending = match &mirrored.pending_turn_clear {
                                 PendingTurnClear::None => false,
                                 PendingTurnClear::Any => true,
-                                PendingTurnClear::Turn(id) => inst.pending_initial_turn.as_ref()
-                                    .is_some_and(|turn| &turn.id == id),
+                                PendingTurnClear::Turn(key) => inst.pending_initial_turn.as_ref()
+                                    .is_some_and(|turn| turn.key() == *key),
                             };
                             if clear_pending {
                                 inst.pending_initial_turn = None;
@@ -3015,6 +3991,157 @@ impl SessionService {
         .await
         .unwrap_or(Err(QueuePersistFailed::Unconfirmed));
         Some((result, persisted))
+    }
+
+    pub(crate) async fn mark_idle_dormant(
+        self: &Arc<Self>,
+        id: &str,
+        scope: crate::acp::state::NativeObservationScope,
+    ) -> anyhow::Result<Option<IdleDormancy>> {
+        let ordered = self.persist_lock(id).await.lock_owned().await;
+        let reload = Arc::clone(&self.reload_gate).read_owned().await;
+        let profile = {
+            let rows = self.instances.read().await;
+            let Some(row) = rows.iter().find(|row| row.id == id) else {
+                return Ok(None);
+            };
+            if !super::acp_reconciler::is_resumable(row) || !row.queued_prompts.is_empty() {
+                return Ok(None);
+            }
+            row.source_profile.clone()
+        };
+        let state = self.native_state()?;
+        let service = self.clone();
+        let id = id.to_owned();
+        let stamp = crate::time::Timestamp::now();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let Some(_native) = scope.fence.try_lock_observation_matching(|_| true)? else {
+                return Ok(None);
+            };
+            let storage = crate::session::Storage::open_reference(&profile)?;
+            {
+                let registry = crate::process::worker_registry::try_registry_lock(&id)?
+                    .ok_or(crate::process::worker_registry::RegistryBusy)?;
+                if registry.stop()?.is_some() {
+                    return Ok(None);
+                }
+            }
+            let _publication = state.publication.blocking_write();
+            let mut memory = service.instances.blocking_write();
+            let Some(row) = memory.iter_mut().find(|row| row.id == id) else {
+                return Ok(None);
+            };
+            if crate::acp::state::NativeEventContext::capture(row, &storage)? != scope.context
+                || !super::acp_reconciler::is_resumable(row)
+                || !row.queued_prompts.is_empty()
+            {
+                return Ok(None);
+            }
+            let saved = storage.update_complete(|rows, _| {
+                let persisted = rows
+                    .iter_mut()
+                    .find(|row| row.id == id)
+                    .ok_or(IdleDormancyDeclined)?;
+                anyhow::ensure!(
+                    crate::acp::state::NativeEventContext::capture(persisted, &storage)?
+                        == scope.context
+                        && super::acp_reconciler::is_resumable(persisted)
+                        && persisted.queued_prompts.is_empty(),
+                    IdleDormancyDeclined
+                );
+                persisted.idle_dormant_since = Some(stamp);
+                Ok(())
+            });
+            if let Err(error) = saved {
+                if error.is::<IdleDormancyDeclined>() {
+                    return Ok(None);
+                }
+                // A failed post-write check may still have installed this stamp.
+                if let Err(rollback_error) = storage.update_complete(|rows, _| {
+                    let row = rows
+                        .iter_mut()
+                        .find(|row| row.id == id)
+                        .ok_or(IdleDormancyDeclined)?;
+                    anyhow::ensure!(
+                        crate::acp::state::NativeEventContext::capture(row, &storage)?
+                            == scope.context
+                            && row.idle_dormant_since == Some(stamp),
+                        IdleDormancyDeclined
+                    );
+                    row.idle_dormant_since = None;
+                    Ok(())
+                }) {
+                    if !rollback_error.is::<IdleDormancyDeclined>() {
+                        tracing::warn!(target: "acp.supervisor", session = %id, %rollback_error,
+                            "failed idle mark rollback remains unconfirmed");
+                    }
+                }
+                return Err(error);
+            }
+            row.idle_dormant_since = Some(stamp);
+            service.invalidate_disk_snapshots();
+            state.runtime.request_publish();
+            Ok(Some(IdleDormancy {
+                stamp,
+                context: scope.context,
+                storage,
+                _transaction: PersistedMutation {
+                    epoch: service.mutation_epoch.clone(),
+                    _ordered: ordered,
+                    _reload: reload,
+                },
+            }))
+        })
+        .await?
+    }
+
+    pub(crate) async fn rollback_idle_dormancy(
+        self: &Arc<Self>,
+        id: &str,
+        receipt: IdleDormancy,
+    ) -> anyhow::Result<bool> {
+        let service = self.clone();
+        let state = self.native_state()?;
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+            let _publication = state.publication.blocking_write();
+            let mut memory = service.instances.blocking_write();
+            let Some(row) = memory.iter_mut().find(|row| row.id == id) else {
+                return Ok(false);
+            };
+            if crate::acp::state::NativeEventContext::capture(row, &receipt.storage)?
+                != receipt.context
+                || row.idle_dormant_since != Some(receipt.stamp)
+            {
+                return Ok(false);
+            }
+            let saved = receipt.storage.update_complete(|rows, _| {
+                let persisted = rows
+                    .iter_mut()
+                    .find(|row| row.id == id)
+                    .ok_or(IdleDormancyDeclined)?;
+                anyhow::ensure!(
+                    crate::acp::state::NativeEventContext::capture(persisted, &receipt.storage)?
+                        == receipt.context
+                        && persisted.idle_dormant_since == Some(receipt.stamp),
+                    IdleDormancyDeclined
+                );
+                persisted.idle_dormant_since = None;
+                Ok(())
+            });
+            if let Err(error) = saved {
+                return if error.is::<IdleDormancyDeclined>() {
+                    Ok(false)
+                } else {
+                    Err(error)
+                };
+            }
+            row.idle_dormant_since = None;
+            service.invalidate_disk_snapshots();
+            state.runtime.request_publish();
+            Ok(true)
+        })
+        .await?
     }
 
     /// Whether the session's queue can take `text` as prompt `prompt_id`. Every path that
@@ -3078,12 +4205,15 @@ impl SessionService {
             attachments,
             origin_device,
             sender,
-            true,
+            QueueAdmission::Dispatch,
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the prompt identity, payload, sender, and supersession policy are inputs to one queue commit"
+    )]
     /// Commit the queue row before acknowledging it to the caller.
     pub(crate) async fn enqueue_prompt_durably(
         self: &Arc<Self>,
@@ -3093,10 +4223,11 @@ impl SessionService {
         attachments: Vec<crate::daemon::PromptAttachmentRef>,
         origin_device: Option<String>,
         sender: QueueSender,
-        supersede_pending_turn: bool,
+        admission: QueueAdmission,
     ) -> Result<Option<QueuedPromptEntry>, QueuePersistFailed> {
+        let check_selection = matches!(admission, QueueAdmission::Dispatch);
         let outcome = self
-            .mutate_instance_persisted_with(id, move |inst, clear| {
+            .mutate_instance_persisted_checked(id, check_selection, move |inst, clear| {
                 let previous_row = inst
                     .queued_prompts
                     .iter()
@@ -3104,10 +4235,12 @@ impl SessionService {
                     .cloned();
                 let previous_seq = inst.queued_prompt_next_seq;
                 let entry = enqueue_row(inst, prompt_id, text, attachments, origin_device, sender);
-                let continuation = if supersede_pending_turn {
+                let continuation = if matches!(admission, QueueAdmission::Dispatch)
+                    && !Self::pending_creation(inst)
+                {
                     *clear = PendingTurnClear::Any;
                     inst.pending_initial_turn.take()
-                } else if previous_row.is_none() {
+                } else if matches!(admission, QueueAdmission::Explicit) && previous_row.is_none() {
                     let superseded = inst
                         .pending_initial_turn
                         .as_ref()
@@ -3117,7 +4250,7 @@ impl SessionService {
                                 .is_ok_and(|at| at.as_millis() > *limit)
                         });
                     if let Some((turn, _)) = superseded {
-                        *clear = PendingTurnClear::Turn(turn.id.clone());
+                        *clear = PendingTurnClear::Turn(turn.key());
                         inst.pending_initial_turn.take()
                     } else {
                         None
@@ -3468,6 +4601,15 @@ impl SessionService {
                 PendingPromptOutcome::Scheduled { prompt_id } => {
                     self.settle_scheduled_prompt(id, &prompt_id).await?;
                 }
+                PendingPromptOutcome::InitialReset { key, delivered } => {
+                    let receipt = if delivered {
+                        InitialResetReceipt::Delivered
+                    } else {
+                        InitialResetReceipt::Refused
+                    };
+                    self.persist_initial_reset_receipt(id, &key, receipt)
+                        .await?;
+                }
             }
             self.pending_prompt_outcomes
                 .lock()
@@ -3475,6 +4617,57 @@ impl SessionService {
                 .remove(id);
         }
         Ok(())
+    }
+
+    async fn persist_initial_reset_receipt(
+        self: &Arc<Self>,
+        id: &str,
+        turn_key: &str,
+        action: InitialResetReceipt,
+    ) -> Result<(), QueuePersistFailed> {
+        let turn_key = turn_key.to_owned();
+        let receipt_key = initial_reset_receipt_key(&turn_key);
+        let outcome = self
+            .mutate_instance_persisted_with(id, move |inst, clear| {
+                let current = inst
+                    .pending_initial_turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.key() == turn_key);
+                let claim = matches!(action, InitialResetReceipt::Claim);
+                if claim && (!current || initial_reset_is_held(inst, &turn_key)) {
+                    return (false, None);
+                }
+                let previous_receipts = inst.prompt_receipts.clone();
+                let receipts = inst.prompt_receipts.get_or_insert_with(IndexMap::new);
+                let previous_turn = if claim {
+                    receipts.retain(|key, _| !key.starts_with(INITIAL_RESET_RECEIPT_PREFIX));
+                    receipts.insert(receipt_key, PromptReceipt::DeliveryUnknown);
+                    None
+                } else {
+                    receipts.shift_remove(&receipt_key);
+                    if current && matches!(action, InitialResetReceipt::Delivered) {
+                        *clear = PendingTurnClear::Turn(turn_key);
+                        inst.pending_initial_turn.take()
+                    } else {
+                        None
+                    }
+                };
+                if receipts.is_empty() {
+                    inst.prompt_receipts = None;
+                }
+                let undo: Undo = Box::new(move |inst| {
+                    inst.prompt_receipts = previous_receipts;
+                    if let Some(turn) = previous_turn {
+                        inst.pending_initial_turn = Some(turn);
+                    }
+                });
+                (true, Some(undo))
+            })
+            .await;
+        match outcome {
+            Some((true, persisted)) => persisted,
+            _ => Err(QueuePersistFailed::RolledBack),
+        }
     }
 
     /// Store the failure, or keep it for [`Self::retry_prompt_outcomes`].
@@ -3526,7 +4719,7 @@ impl SessionService {
             .collect();
         for id in ids {
             if let Some(_submission) = self.try_prompt_submission(&id).await {
-                let _ = self.flush_prompt_outcome(&id).await;
+                _ = self.flush_prompt_outcome(&id).await;
             } else if self.admits_turn(&SessionCaller::User, &id).await.is_err() {
                 self.pending_prompt_outcomes
                     .lock()
@@ -3651,25 +4844,136 @@ impl SessionService {
     /// The fold is cached because rebuilding it means reading and decoding the
     /// session's log (68ms at 20k events, 342ms at 100k). A miss starts from the
     /// persisted checkpoint and replays only the events after it.
-    pub(crate) async fn fold_control_state(&self, id: &str) -> crate::acp::state::AcpState {
-        self.try_fold_control_state(id).await.unwrap_or_else(|| {
-            use crate::acp::state::{AcpSessionId, AcpState, AgentName};
-            // The read failed or the blocking pool panicked or shut down. Assume
-            // a turn is in flight so a caller never mistakes this for idle.
-            let mut fallback =
-                AcpState::new(AcpSessionId(id.to_string()), AgentName(String::new()), None);
-            fallback.turn_active = true;
-            fallback
-        })
+    pub(crate) async fn fold_control_state(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<crate::acp::state::AcpState> {
+        let reduced = self.fold_control_history(id).await?;
+        self.project_control_state(id, reduced).await
     }
 
-    /// [`Self::fold_control_state`], but `None` when the fold could not be read.
-    /// A failed read answers with an empty fold, which a caller checking for a
-    /// pending request must not mistake for an answered one.
-    pub(crate) async fn try_fold_control_state(
+    pub(crate) async fn try_fold_maintenance_control_state(
         &self,
         id: &str,
     ) -> Option<crate::acp::state::AcpState> {
+        let mut reduced = self.fold_control_history(id).await.ok()?;
+        let projection = self
+            .try_native_control_projection(
+                id,
+                reduced.native_availability,
+                reduced.native_control_seq,
+            )
+            .await?;
+        reduced.apply_native_availability(projection);
+        self.acp_control_cache
+            .try_original_decisions(id, reduced.last_seq)
+            .await
+            .ok()?
+            .apply(&mut reduced);
+        Some(reduced)
+    }
+
+    /// Like the control fold, but queue display never waits indefinitely for Native custody.
+    /// The caller shares one settling deadline across all rows in a publication.
+    pub(crate) async fn fold_queue_control_state(
+        &self,
+        id: &str,
+        deadline: tokio::time::Instant,
+    ) -> anyhow::Result<Option<crate::acp::state::AcpState>> {
+        let (mut reduced, observation) = self.fold_control_observation(id).await?;
+        let Some((projection, _)) = self
+            .requalify_native_control_observation(id, observation, Some(deadline))
+            .await
+        else {
+            return Ok(None);
+        };
+        // Queue reasons do not depend on Original callbacks. Projecting them
+        // separately would wait for registry custody again.
+        reduced.apply_native_availability(projection);
+        Ok(Some(reduced))
+    }
+
+    // The submission guard excludes competing user/queued input and managed restart.
+    // The caller pins the ready receiving client and checks its epoch again after this fold.
+    async fn structured_retry_allowed(
+        &self,
+        id: &str,
+        expected: &str,
+        owner: crate::acp::runner_lifecycle::RunnerIdentity,
+    ) -> bool {
+        let Ok(state) = self.native_state() else {
+            return false;
+        };
+        if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
+            return false;
+        }
+        let Ok((folded, observation)) = self.fold_control_observation(id).await else {
+            return false;
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+        let Some((native, _)) = self
+            .requalify_native_control_observation(id, observation, Some(deadline))
+            .await
+        else {
+            return false;
+        };
+        if native.ready_owner() != Some(owner) {
+            return false;
+        }
+        let Ok(folded) = self.complete_control_state(id, folded, native).await else {
+            return false;
+        };
+        let Some(mut row) = self
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|row| row.id == id)
+            .cloned()
+        else {
+            return false;
+        };
+        let expected = expected.to_owned();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+            use crate::session::SessionStore;
+            let store = crate::server::session_store::NativeSessionStore::open(
+                state,
+                &row.source_profile,
+                None,
+            )?;
+            row.reconcile_from_store(&store)?;
+            Ok(row.is_structured()
+                && crate::session::projection::current_recovery(
+                    &row,
+                    store.storage(),
+                    Some(&folded),
+                    native,
+                    true,
+                )?
+                .is_some_and(|recovery| {
+                    recovery.actions.retry_operation
+                        && recovery.observe_expected.as_deref() == Some(expected.as_str())
+                }))
+        })
+        .await
+        .is_ok_and(|allowed| allowed.unwrap_or(false))
+    }
+
+    async fn fold_control_observation(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<(crate::acp::state::AcpState, NativeControlObservation)> {
+        let reduced = self.fold_control_history(id).await?;
+        let observation = self
+            .native_control_observation(id, reduced.native_availability, reduced.native_control_seq)
+            .await;
+        Ok((reduced, observation))
+    }
+
+    pub(crate) async fn fold_control_history(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<crate::acp::state::AcpState> {
         use crate::acp::state::AgentName;
         let (agent, model) = {
             let instances = self.instances.read().await;
@@ -3689,7 +4993,7 @@ impl SessionService {
         let sid = id.to_string();
         // The hydrate closure runs under the cache's per-session lock and does a locking
         // SQLite scan, so the whole thing goes off the runtime rather than just the scan.
-        let hydrated = tokio::task::spawn_blocking(move || {
+        let (mut fold, replay_boundary, read_ok) = tokio::task::spawn_blocking(move || {
             let mark = cache.unresolved_mark(&sid);
             let (fold, replay_boundary, read_ok) = cache.get_or_hydrate_checked(&sid, |gate| {
                 let (fold, at_mark) =
@@ -3702,18 +5006,538 @@ impl SessionService {
             // Keep the fold off the async stack while checking the worker.
             (Box::new(fold), replay_boundary, read_ok)
         })
-        .await;
-        // A failed read, or a blocking pool that panicked or shut down, has no verdict.
-        let Ok((mut fold, replay_boundary, read_ok)) = hydrated else {
-            return None;
-        };
-        if !read_ok {
-            return None;
-        }
+        .await?;
+        anyhow::ensure!(read_ok, "session control state could not be read");
         self.confirm_replayed_turn(id, &mut fold.state, replay_boundary)
             .await;
         let crate::acp::control_cache::ControlFold { state, .. } = *fold;
-        Some(state)
+        Ok(state)
+    }
+    async fn project_control_state(
+        &self,
+        id: &str,
+        reduced: crate::acp::state::AcpState,
+    ) -> anyhow::Result<crate::acp::state::AcpState> {
+        let projection = self
+            .native_control_projection(id, reduced.native_availability, reduced.native_control_seq)
+            .await;
+        self.complete_control_state(id, reduced, projection).await
+    }
+
+    async fn complete_control_state(
+        &self,
+        id: &str,
+        mut reduced: crate::acp::state::AcpState,
+        projection: crate::acp::state::NativeAvailabilityProjection,
+    ) -> anyhow::Result<crate::acp::state::AcpState> {
+        reduced.apply_native_availability(projection);
+        let frontier = reduced.last_seq;
+        self.acp_control_cache
+            .original_decisions(id, frontier)
+            .await?
+            .apply(&mut reduced);
+        Ok(reduced)
+    }
+
+    async fn try_native_control_projection(
+        &self,
+        id: &str,
+        historical: Option<(u64, crate::acp::state::NativeEventSubject)>,
+        control_seq: u64,
+    ) -> Option<crate::acp::state::NativeAvailabilityProjection> {
+        let observation = self
+            .native_control_observation(id, historical, control_seq)
+            .await;
+        (observation.wait.is_none() && observation.projection.context().is_some())
+            .then_some(observation.projection)
+    }
+
+    /// Sample outside publication/instance exclusion: Native observation may wait on its fence.
+    pub(crate) async fn recovery_snapshots(
+        &self,
+        mutations: bool,
+    ) -> anyhow::Result<HashMap<String, RecoverySnapshot>> {
+        let (native, terminal): (Vec<_>, Vec<_>) = self
+            .instances
+            .read()
+            .await
+            .iter()
+            .cloned()
+            .partition(Instance::is_structured);
+        let deadline = tokio::time::Instant::now() + RECOVERY_PUBLICATION_BUDGET;
+        let (native, terminal) = tokio::join!(
+            self.native_recovery_snapshots(native, mutations, deadline),
+            self.terminal_recovery_snapshots(&terminal, mutations, deadline),
+        );
+        let mut snapshots = native?;
+        snapshots.extend(terminal?);
+        Ok(snapshots)
+    }
+
+    async fn native_recovery_snapshots(
+        &self,
+        mut rows: Vec<Instance>,
+        mutations: bool,
+        deadline: tokio::time::Instant,
+    ) -> anyhow::Result<HashMap<String, RecoverySnapshot>> {
+        use futures_util::StreamExt as _;
+        let mut snapshots = HashMap::with_capacity(rows.len());
+        if !rows.is_empty() {
+            let start = self
+                .native_recovery_start
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                % rows.len();
+            rows.rotate_left(start);
+        }
+        // Retain a diagnostic from a completed fold even if live qualification
+        // or the blocking probe runs past this publication's budget.
+        let diagnostics = std::sync::Mutex::new(HashMap::new());
+        let observations = futures_util::stream::iter(rows.into_iter().map(|row| {
+            let diagnostics = &diagnostics;
+            async move {
+                let mut folded = self.fold_control_history(&row.id).await.ok();
+                if let Some(state) = folded
+                    .as_ref()
+                    .filter(|state| state.operation_diagnostic.is_some())
+                {
+                    let recovery = Self::unqualified_recovery(&row, Some(state));
+                    diagnostics
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(
+                            row.id.clone(),
+                            RecoverySnapshot {
+                                row: row.clone(),
+                                recovery,
+                                context_resume_available: false,
+                                native_probe_pending: true,
+                            },
+                        );
+                }
+                let native = if let Some(state) = folded.as_mut() {
+                    let observation = self
+                        .native_control_observation(
+                            &row.id,
+                            state.native_availability,
+                            state.native_control_seq,
+                        )
+                        .await;
+                    let qualified = self
+                        .requalify_native_control_observation(&row.id, observation, Some(deadline))
+                        .await;
+                    match self
+                        .acp_control_cache
+                        .try_original_decisions(&row.id, state.last_seq)
+                        .await
+                    {
+                        Ok(original) => original.apply(state),
+                        Err(_) => state.turn_active = true,
+                    }
+                    qualified.map(|(native, _)| native)
+                } else {
+                    None
+                };
+                let Some(native) = native else {
+                    return Ok(RecoverySnapshot {
+                        recovery: Self::unqualified_recovery(&row, folded.as_ref()),
+                        row,
+                        context_resume_available: false,
+                        native_probe_pending: true,
+                    });
+                };
+                let context_resume_available = native.ready
+                    && row.acp_load_session_capable == Some(true)
+                    && row.require_resolved_acp_selection().is_ok()
+                    && row.selected_acp_target().is_ok();
+                let (mut snapshot, _) = Self::probe_recovery(
+                    Arc::clone(&self.recovery_probes),
+                    row,
+                    folded,
+                    native,
+                    mutations,
+                )
+                .await?;
+                snapshot.context_resume_available = context_resume_available;
+                Ok::<_, anyhow::Error>(snapshot)
+            }
+        }))
+        .buffer_unordered(RECOVERY_PROBE_CONCURRENCY);
+        tokio::pin!(observations);
+        while let Ok(Some(snapshot)) = tokio::time::timeout_at(deadline, observations.next()).await
+        {
+            let snapshot = snapshot?;
+            snapshots.insert(snapshot.row.id.clone(), snapshot);
+        }
+        for (id, diagnostic) in diagnostics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain()
+        {
+            snapshots.entry(id).or_insert(diagnostic);
+        }
+        Ok(snapshots)
+    }
+
+    async fn terminal_recovery_snapshots(
+        &self,
+        rows: &[Instance],
+        mutations: bool,
+        deadline: tokio::time::Instant,
+    ) -> anyhow::Result<HashMap<String, RecoverySnapshot>> {
+        use futures_util::StreamExt as _;
+        let Ok(mut sweep) = tokio::time::timeout_at(deadline, self.terminal_recovery.lock()).await
+        else {
+            return Ok(HashMap::new());
+        };
+        let row_ids: HashSet<_> = rows.iter().map(|row| row.id.as_str()).collect();
+        sweep.samples.retain(|id, _| row_ids.contains(id.as_str()));
+        // A completion can wake this pass. Continue the sweep without refreshing expired
+        // samples for unchanged rows, or a long sweep could keep waking itself indefinitely.
+        let continuing = !sweep.probes.is_empty();
+        let start = sweep.next;
+        let mut pending = rows
+            .iter()
+            .enumerate()
+            .cycle()
+            .skip(start % rows.len().max(1))
+            .take(rows.len());
+        loop {
+            // Reserve a shared probe slot for Native observations and direct reads.
+            while sweep.probes.len() < RECOVERY_PROBE_CONCURRENCY - 1
+                && tokio::time::Instant::now() < deadline
+            {
+                let Some((index, row)) = pending.next() else {
+                    break;
+                };
+                if sweep.in_flight.contains(&row.id)
+                    || sweep.samples.get(&row.id).is_some_and(|sample| {
+                        (continuing || sample.is_fresh()) && sample.matches_row(row, mutations)
+                    })
+                {
+                    continue;
+                }
+
+                sweep.next = index + 1;
+                sweep.in_flight.insert(row.id.clone());
+                let id = row.id.clone();
+                let row = row.clone();
+                let permits = Arc::clone(&self.recovery_probes);
+                let state = self.native_state.get().cloned();
+                let (ready, result) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move {
+                    let sample =
+                        Self::probe_recovery(permits, row, None, Default::default(), mutations)
+                            .await
+                            .map(|(snapshot, completed_at)| TerminalRecoverySample {
+                                snapshot,
+                                mutations,
+                                completed_at,
+                            });
+                    let successful = sample.is_ok();
+                    // Make the result available before waking a publication. The task runs
+                    // independently of the sweep, including after its collector times out.
+                    if ready.send(sample).is_ok()
+                        && successful
+                        && tokio::time::Instant::now() >= deadline
+                    {
+                        if let Some(state) = state.and_then(|state| state.upgrade()) {
+                            state.runtime.request_publish();
+                        }
+                    }
+                });
+                sweep.probes.push(Box::pin(async move {
+                    let sample = result
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|sample| sample);
+                    (id, sample)
+                }));
+            }
+
+            // Dropping `next()` at the deadline leaves the probe itself in the sweep.
+            let Ok(Some((id, sample))) =
+                tokio::time::timeout_at(deadline, sweep.probes.next()).await
+            else {
+                break;
+            };
+            sweep.in_flight.remove(&id);
+            if row_ids.contains(id.as_str()) {
+                sweep.samples.insert(id, sample?);
+            }
+        }
+        if continuing
+            && sweep.probes.is_empty()
+            && rows.iter().any(|row| {
+                sweep
+                    .samples
+                    .get(&row.id)
+                    .is_some_and(|sample| sample.matches_row(row, mutations) && !sample.is_fresh())
+            })
+        {
+            if let Some(state) = self.native_state.get().and_then(std::sync::Weak::upgrade) {
+                state.runtime.request_publish();
+            }
+        }
+        Ok(rows
+            .iter()
+            .filter_map(|row| {
+                let sample = sweep.samples.get(&row.id)?;
+                (sample.is_fresh() && sample.matches_row(row, mutations))
+                    .then(|| (row.id.clone(), sample.snapshot.clone()))
+            })
+            .collect())
+    }
+
+    pub(crate) async fn recovery_projection(
+        &self,
+        row: &Instance,
+        folded: Option<crate::acp::state::AcpState>,
+        native: crate::acp::state::NativeAvailabilityProjection,
+        mutations: bool,
+    ) -> anyhow::Result<Option<crate::session::SessionRecovery>> {
+        Self::probe_recovery(
+            Arc::clone(&self.recovery_probes),
+            row.clone(),
+            folded,
+            native,
+            mutations,
+        )
+        .await
+        .map(|(snapshot, _)| snapshot.recovery)
+    }
+
+    async fn probe_recovery(
+        permits: Arc<tokio::sync::Semaphore>,
+        row: Instance,
+        folded: Option<crate::acp::state::AcpState>,
+        native: crate::acp::state::NativeAvailabilityProjection,
+        mutations: bool,
+    ) -> anyhow::Result<(RecoverySnapshot, tokio::time::Instant)> {
+        let permit = permits.acquire_owned().await?;
+        tokio::task::spawn_blocking(move || {
+            // A timed-out caller must not free a slot while the probe still runs.
+            let _permit = permit;
+            let observed =
+                crate::session::Storage::open_reference(&row.source_profile).and_then(|storage| {
+                    crate::session::projection::current_recovery(
+                        &row,
+                        &storage,
+                        folded.as_ref(),
+                        native,
+                        mutations,
+                    )
+                });
+            let recovery =
+                observed.unwrap_or_else(|_| Self::unqualified_recovery(&row, folded.as_ref()));
+            Ok((
+                RecoverySnapshot {
+                    row,
+                    recovery,
+                    context_resume_available: false,
+                    native_probe_pending: false,
+                },
+                tokio::time::Instant::now(),
+            ))
+        })
+        .await?
+    }
+
+    fn unqualified_recovery(
+        row: &Instance,
+        folded: Option<&crate::acp::state::AcpState>,
+    ) -> Option<crate::session::SessionRecovery> {
+        crate::session::project_recovery(
+            row,
+            crate::session::projection::RecoveryObservation {
+                managed_resume_cause: None,
+                operation_failed: folded.is_some_and(|state| state.operation_diagnostic.is_some()),
+                diagnostic: folded.and_then(|state| {
+                    state
+                        .operation_diagnostic
+                        .as_deref()
+                        .or(state.startup_diagnostic.as_deref())
+                }),
+                evidence: folded.and_then(|state| state.operation_error),
+                runtime: crate::session::RuntimeEvidence::Unknown,
+                work_in_progress: folded.is_none_or(|state| state.turn_active),
+                output_uncertain: folded.is_some_and(|state| state.operation_output_uncertain),
+                owned_input: false,
+                owned_runtime: false,
+                same_qualified: false,
+                replacement_qualified: false,
+                channel_unavailable: false,
+            },
+            String::new(),
+            false,
+        )
+    }
+
+    pub(crate) async fn native_control_projection(
+        &self,
+        id: &str,
+        historical: Option<(u64, crate::acp::state::NativeEventSubject)>,
+        control_seq: u64,
+    ) -> crate::acp::state::NativeAvailabilityProjection {
+        let observation = self
+            .native_control_observation(id, historical, control_seq)
+            .await;
+        self.settle_native_control_observation(id, observation)
+            .await
+            .0
+    }
+
+    pub(crate) async fn native_control_observation(
+        &self,
+        id: &str,
+        historical: Option<(u64, crate::acp::state::NativeEventSubject)>,
+        control_seq: u64,
+    ) -> NativeControlObservation {
+        let identity = self
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|row| row.id == id && row.is_structured())
+            .map(|row| {
+                (
+                    row.source_profile.clone(),
+                    row.created_at,
+                    row.lifecycle_generation,
+                )
+            });
+        let current = self.acp_supervisor.current_native_availability(id).await;
+        let prompt_wake_eligible = self
+            .known_prompt_wake_eligibility(id, identity.as_ref(), current.is_none())
+            .await;
+        let cache = Arc::clone(&self.acp_control_cache);
+        let sid = id.to_owned();
+        let captured_identity = identity.clone();
+        let captured_current = current.clone();
+        let supervisor = Arc::clone(&self.acp_supervisor);
+        let result = tokio::task::spawn_blocking(move || {
+            cache.native_projection(
+                &sid,
+                historical,
+                control_seq,
+                captured_identity,
+                captured_current,
+                crate::acp::control_cache::PromptWakeEvidence {
+                    known: prompt_wake_eligible,
+                    constructing: Some(&|row, attempt| {
+                        supervisor.pending_queue_start_phase(row, attempt)
+                            == Some(crate::acp::runner_lifecycle::WorkerPhase::Resuming)
+                    }),
+                },
+            )
+        })
+        .await;
+        let (projection, establishment_revision, wait) = match result {
+            Ok(Ok((projection, expected))) => (projection, expected, None),
+            Ok(Err(wait)) => (Default::default(), None, Some(wait)),
+            Err(_) => (Default::default(), None, None),
+        };
+        NativeControlObservation {
+            projection,
+            establishment_revision,
+            wait,
+            identity,
+            current,
+            historical,
+            control_seq,
+        }
+    }
+
+    pub(crate) async fn settle_native_control_observation(
+        &self,
+        id: &str,
+        observation: NativeControlObservation,
+    ) -> (
+        crate::acp::state::NativeAvailabilityProjection,
+        Option<crate::acp::establishment::EstablishmentRevision>,
+    ) {
+        self.requalify_native_control_observation(id, observation, None)
+            .await
+            .unwrap_or_default()
+    }
+
+    async fn requalify_native_control_observation(
+        &self,
+        id: &str,
+        mut observation: NativeControlObservation,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Option<(
+        crate::acp::state::NativeAvailabilityProjection,
+        Option<crate::acp::establishment::EstablishmentRevision>,
+    )> {
+        let mut context = observation.wait.as_ref().map(|wait| wait.context);
+        while let Some(wait) = observation.wait.take() {
+            let settled = match deadline {
+                Some(deadline) => wait.settle_before(deadline).await,
+                None => wait.settle().await,
+            };
+            if !settled {
+                return None;
+            }
+            let next = self
+                .native_control_observation(id, observation.historical, observation.control_seq)
+                .await;
+            let same_actor = match (&observation.current, &next.current) {
+                (Some(original), Some(current)) => original.same_actor(current),
+                (None, None) => true,
+                _ => false,
+            };
+            let next_context = next
+                .wait
+                .as_ref()
+                .map(|wait| wait.context)
+                .or_else(|| next.projection.context());
+            if observation.identity != next.identity || !same_actor || context != next_context {
+                return None;
+            }
+            observation.projection = next.projection;
+            observation.establishment_revision = next.establishment_revision;
+            observation.wait = next.wait;
+            context = next_context;
+        }
+        Some((observation.projection, observation.establishment_revision))
+    }
+
+    /// Existing WorkerDown/startup prompt-intent admission, not native health.
+    /// The qualified projection separately rejects unreadable/refused owners.
+    async fn known_prompt_wake_eligibility(
+        &self,
+        id: &str,
+        identity: Option<&(String, crate::time::Timestamp, u64)>,
+        no_current_actor: bool,
+    ) -> bool {
+        let Some((profile, created_at, generation)) = identity else {
+            return false;
+        };
+        let known = {
+            let instances = self.instances.read().await;
+            let Some(row) = instances.iter().find(|row| {
+                row.id == id
+                    && row.is_structured()
+                    && row.archived_at.is_none()
+                    && row.trashed_at.is_none()
+                    && row.source_profile == *profile
+                    && row.created_at == *created_at
+                    && row.lifecycle_generation == *generation
+            }) else {
+                return false;
+            };
+            if self.creation_queue_start(row, None) {
+                return true;
+            }
+            no_current_actor
+                && (row.require_resolved_acp_selection().is_ok()
+                    || self.admitted_queue_start(row, None))
+        };
+        known
+            && matches!(
+                self.acp_supervisor.worker_state(id).await,
+                crate::daemon::AcpWorkerState::Absent | crate::daemon::AcpWorkerState::Resuming
+            )
     }
 
     pub(super) async fn confirm_replayed_turn(
@@ -3732,52 +5556,21 @@ impl SessionService {
         }
     }
 
-    /// Whether an event that bears a status (`status_policy`, as the live listener filters) has
-    /// a seq in `(after, upto]`, where `upto` is the `last_seq` of the fold being judged: a later
-    /// event isn't in that fold's projection. A read that fails answers false, so a Retry's
-    /// Starting holds until a status-bearing frame, its rollback, or the next recovery moves it.
-    pub(crate) async fn reports_status_after(&self, id: &str, after: u64, upto: u64) -> bool {
-        const PAGE: usize = 256;
-        let store = Arc::clone(&self.acp_event_store);
-        let sid = id.to_string();
-        tokio::task::spawn_blocking(move || {
-            let mut since = after;
-            while since < upto {
-                let page = store.replay_page(&sid, since, Some(PAGE));
-                if page
-                    .events
-                    .iter()
-                    .take_while(|(seq, _)| *seq <= upto)
-                    .any(|(_, event)| crate::server::acp_events::status_policy(event).is_some())
-                {
-                    return true;
-                }
-                match page.last_scanned_seq {
-                    Some(last) if page.has_more && last > since => since = last,
-                    _ => return false,
-                }
-            }
-            false
-        })
-        .await
-        .unwrap_or(false)
-    }
-
     /// The sidebar status projected at `seq`, for a frame published while the
     /// control cache was cold or behind, so no status rode with it.
     ///
     /// A frame at the fold's last seq answers from the fold. A frame ahead of it
-    /// folds only the events through its seq. A cold session hydrates through
-    /// [`Self::fold_control_state`] first. A frame behind the fold is projected
-    /// at its own seq from the log to preserve transitions such as running to idle.
+    /// folds only the events through its seq. A cold session hydrates the raw
+    /// fold first. A frame behind the fold is projected at its own seq from the
+    /// log to preserve transitions such as running to idle.
     pub(crate) async fn sidebar_status_at(
         &self,
         id: &str,
         seq: u64,
     ) -> Option<crate::session::Status> {
         use crate::acp::state::{AcpSessionId, AcpState, AgentName};
-        let cached = self.try_fold_control_state(id).await;
-        if let Some(fold) = cached.as_ref().filter(|fold| fold.last_seq == seq) {
+        let fold = self.fold_control_history(id).await.ok()?;
+        if fold.last_seq == seq {
             tracing::debug!(
                 target: "acp.sidebar_projection",
                 session = %id,
@@ -3786,52 +5579,40 @@ impl SessionService {
                 folded = 0,
                 "projected sidebar status from the cached fold"
             );
-            return Some(fold.sidebar_status());
+            return Some(
+                self.project_control_state(id, fold)
+                    .await
+                    .ok()?
+                    .sidebar_status(),
+            );
         }
-        // After a failed hydrate the bounded replay can still succeed.
-        let fold = cached.unwrap_or_else(|| {
-            let id = AcpSessionId(id.to_string());
-            AcpState::new(id, AgentName(String::new()), None)
-        });
         let store = Arc::clone(&self.acp_event_store);
         let sid = id.to_string();
         let since = fold.last_seq;
         let behind = fold.last_seq > seq;
-        tokio::task::spawn_blocking(move || {
-            if behind {
-                let (mut state, since, tail) =
-                    match crate::acp::control_cache::checkpoint_through(&store, &sid, seq) {
-                        Some(resumed) => resumed,
-                        None => {
-                            let fresh = AcpSessionId(sid.clone());
-                            let fresh = AcpState::new(fresh, AgentName(String::new()), None);
-                            (fresh, 0, store.try_replay_through(&sid, 0, seq).ok()?)
-                        }
-                    };
-                let mut folded = 0usize;
-                let mut found_event = since > 0;
-                for (at, event) in tail {
-                    found_event = true;
-                    if state.apply_event(at, event).is_ok() {
-                        folded += 1;
+        let state = tokio::task::spawn_blocking(move || {
+            let (mut state, since, rows) = if behind {
+                if let Some(resumed) =
+                    crate::acp::control_cache::checkpoint_through(&store, &sid, seq)
+                {
+                    resumed
+                } else {
+                    let rows = store.replay_through(&sid, 0, seq)?;
+                    if rows.is_empty() {
+                        return anyhow::Ok(None);
                     }
+                    (
+                        AcpState::new(AcpSessionId(sid.clone()), AgentName(String::new()), None),
+                        0,
+                        rows,
+                    )
                 }
-                tracing::debug!(
-                    target: "acp.sidebar_projection",
-                    session = %sid,
-                    since,
-                    seq,
-                    folded,
-                    "projected sidebar status from the event log"
-                );
-                return found_event.then(|| state.sidebar_status());
-            }
-            let mut state = fold;
-            let mut folded = 0usize;
-            for (at, event) in store.try_replay_through(&sid, since, seq).ok()? {
-                if state.apply_event(at, event).is_ok() {
-                    folded += 1;
-                }
+            } else {
+                (fold, since, store.replay_through(&sid, since, seq)?)
+            };
+            let folded = rows.len();
+            for stored in rows {
+                state.apply_scoped_event(stored.seq, &stored.event, &stored.metadata)?;
             }
             tracing::debug!(
                 target: "acp.sidebar_projection",
@@ -3839,13 +5620,20 @@ impl SessionService {
                 since,
                 seq,
                 folded,
-                "projected sidebar status from the cached fold"
+                "projected sidebar status through the requested sequence"
             );
-            Some(state.sidebar_status())
+            Ok(Some(state))
         })
         .await
         .ok()
-        .flatten()
+        .and_then(Result::ok)
+        .flatten()?;
+        Some(
+            self.project_control_state(id, state)
+                .await
+                .ok()?
+                .sidebar_status(),
+        )
     }
 
     /// Drain the leading batch of a session's server-owned queue into the live
@@ -3873,57 +5661,75 @@ impl SessionService {
     /// run of non-clear rows combines into one with blank-line separators.
     /// A batch's buffered attachment bytes are reloaded and forwarded with it.
     pub(crate) async fn drain_queued_prompts_once(self: &Arc<Self>, id: &str) {
+        let Some(submission) = self.prompt_submission_for_session(id).await else {
+            return;
+        };
+        _ = self
+            .drain_queued_prompts_with_submission(id, &submission, None)
+            .await;
+    }
+
+    pub(crate) async fn drain_queued_prompts_with_submission(
+        self: &Arc<Self>,
+        id: &str,
+        _submission: &tokio::sync::OwnedMutexGuard<()>,
+        quota: Option<&crate::server::acp_reconciler::QuotaDelivery>,
+    ) -> bool {
+        if !self.quota_delivery_allowed(id, quota, true).await {
+            return false;
+        }
         {
             let mut drains = self
                 .pending_drains
                 .lock()
                 .expect("pending_drains mutex poisoned");
             if !drains.insert(id.to_string()) {
-                return;
+                return false;
             }
         }
         let _claim = PendingDrainGuard {
             service: Arc::clone(self),
             id: id.to_string(),
         };
-        // Non-vivifying, for the same reason as the pending-initial drain.
-        let Some(_submission) = self.prompt_submission_for_session(id).await else {
-            return;
-        };
         // A maintenance tick may schedule a drain after shutdown has closed admissions.
         if self.work.shutdown.is_cancelled() {
-            return;
+            return false;
         }
         if self.flush_prompt_outcome(id).await.is_err() {
-            return;
+            return false;
         }
 
-        let (caller, queue) = {
+        let (caller, mut queue) = {
             let instances = self.instances.read().await;
             let Some(inst) = instances.iter().find(|i| i.id == id) else {
-                return;
+                return false;
             };
             if inst.terminal_handoff.is_some()
                 || !inst.is_structured()
                 || inst.is_archived()
                 || inst.is_snoozed()
                 || inst.is_trashed()
-                || !matches!(
+                || !(matches!(
                     inst.status,
                     crate::session::Status::Idle
                         | crate::session::Status::Running
                         | crate::session::Status::Error
-                )
+                ) || (quota.is_some() && inst.status == crate::session::Status::Stopped))
             {
-                return;
+                return false;
             }
-            if has_unconfirmed_queued_prompt(inst) {
-                return;
+            if has_unconfirmed_queued_prompt(inst)
+                || inst.pending_initial_turn.as_ref().is_some_and(|turn| {
+                    initial_reset_is_held(inst, &turn.key())
+                        || (turn.is_creation_prompt() && self.turn_is_deliverable(id, turn))
+                })
+            {
+                return false;
             }
             let mut queue = inst.queued_prompts.clone();
             queue.sort_by_key(|e| e.seq);
             if queue.is_empty() {
-                return;
+                return false;
             }
             let caller = match &inst.created_by_plugin {
                 Some(plugin_id) => SessionCaller::Plugin {
@@ -3934,20 +5740,86 @@ impl SessionService {
             (caller, queue)
         };
 
-        let control = self.fold_control_state(id).await;
-        if !control.accepts_queue_drain() {
-            return;
+        let Ok(control) = self.fold_control_state(id).await else {
+            return false;
+        };
+        if !control.accepts_queue_drain() || (quota.is_some() && !control.connection_ready) {
+            return false;
         }
 
         // Leading batch up to a clear or compact boundary. Publication reuses this profile, so a
         // settings change during delivery cannot reclassify a row the batch already cut.
         let Some(classified) = self.agent_profile(id, None).await else {
-            return;
+            return false;
         };
-        let (sub, combined) = queue_drain_batch(&queue, &classified.execution);
+        let mut first = 0;
+        let (sub, combined, attachments) = loop {
+            let (batch, combined) = queue_drain_batch(&queue[first..], &classified.execution);
+            let batch_len = batch.len();
+            if batch_len == 0 {
+                return false;
+            }
+            let store = Arc::clone(&self.acp_event_store);
+            let session_id = id.to_string();
+            let Ok((rows, loaded)) = tokio::task::spawn_blocking(move || {
+                let loaded = (|| {
+                    let mut attachments = Vec::new();
+                    let mut ready = 0;
+                    for row in &queue[first..first + batch_len] {
+                        match store.load_pending_attachments_for_refs(
+                            &session_id,
+                            &row.id,
+                            &row.attachments,
+                        ) {
+                            Ok(blobs) => attachments.extend(blobs),
+                            Err(rusqlite::Error::QueryReturnedNoRows) => break,
+                            Err(error) => return Err(error),
+                        }
+                        ready += 1;
+                    }
+                    Ok((ready, attachments))
+                })();
+                (queue, loaded)
+            })
+            .await
+            else {
+                return false;
+            };
+            queue = rows;
+            let (ready, attachments) = match loaded {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    tracing::warn!(target: "acp.queue", session = %id, %error, "queued attachments could not be read");
+                    return false;
+                }
+            };
+            if ready != 0 {
+                let sub = &queue[first..first + ready];
+                let combined = if ready == batch_len {
+                    combined
+                } else {
+                    combine_queued_text(sub)
+                };
+                break (sub, combined, attachments);
+            }
+            let row = &queue[first];
+            if !self
+                .reject_queued_rows(
+                    id,
+                    vec![row.id.clone()],
+                    QUEUED_ATTACHMENTS_EXPIRED,
+                    row.text.clone(),
+                    &[],
+                )
+                .await
+            {
+                return false;
+            }
+            first += 1;
+        };
         if classified.execution.is_clear_command(&combined) && control.has_active_background_agent()
         {
-            return;
+            return false;
         }
         let caller = match &sub[0].origin_plugin {
             Some(plugin_id) => SessionCaller::PluginMessage {
@@ -3958,23 +5830,6 @@ impl SessionService {
         let origin_session = sub[0].origin_session.clone();
         let origin = sub[0].origin;
         let sent_ids: Vec<String> = sub.iter().map(|e| e.id.clone()).collect();
-        // Reload every buffered attachment blob for the batch, in queue order, so a queued
-        // screenshot/file is forwarded with the text (matches the client's old
-        // `snapshot.flatMap(q => q.attachments)`). Bytes live in the pending-attachment
-        // store keyed by prompt id; a locking SQLite read, so do it off the runtime.
-        let attachments: Vec<crate::acp::event_store::AttachmentBlob> = {
-            let store = Arc::clone(&self.acp_event_store);
-            let session_id = id.to_string();
-            let batch_ids = sent_ids.clone();
-            tokio::task::spawn_blocking(move || {
-                batch_ids
-                    .iter()
-                    .flat_map(|pid| store.load_pending_attachments_for_ref(&session_id, pid))
-                    .collect::<Vec<_>>()
-            })
-            .await
-            .unwrap_or_default()
-        };
         // An attachment-only batch has empty combined text but real blobs.
         if combined.trim().is_empty() && attachments.is_empty() {
             tracing::warn!(
@@ -3984,8 +5839,8 @@ impl SessionService {
                 "queued prompts have neither text nor attachment bytes (buffered bytes expired?); \
                  retiring them so the queue behind them can drain"
             );
-            let _ = self.clear_prompt_ids(id, &sent_ids).await;
-            return;
+            _ = self.clear_prompt_ids(id, &sent_ids).await;
+            return true;
         }
 
         // Deliver as a fresh turn on the live worker.
@@ -3994,6 +5849,7 @@ impl SessionService {
                 &caller,
                 id,
                 SendTurnRequest {
+                    resume_reservation: None,
                     resume_authority: crate::process::worker_registry::ResumeAuthority::Automatic,
                     text: &combined,
                     attachments: &attachments,
@@ -4012,32 +5868,14 @@ impl SessionService {
                 // A retry cannot succeed. Retire the rows only once the rejection is stored, so
                 // the prompt text survives a failed write and the next drain retries.
                 tracing::warn!(target: "acp.queue", session = %id, "queued prompts refused: {reason}");
-                if self.acp_supervisor.publish_prompt_rejected(
-                    id,
-                    MODE_NOT_APPLIED,
-                    combined,
-                    &attachments,
-                ) {
-                    if let Err(error) = self.clear_prompt_ids(id, &sent_ids).await {
-                        tracing::warn!(target: "acp.queue", session = %id, "refused queue rows not retired: {error:?}");
-                        self.pending_prompt_outcomes
-                            .lock()
-                            .expect("pending prompt outcomes mutex poisoned")
-                            .insert(
-                                id.to_string(),
-                                PendingPromptOutcome::Ordinary {
-                                    ids: sent_ids.into(),
-                                    receipt: Some(PromptReceipt::Cleared),
-                                },
-                            );
-                    }
-                }
-                return;
+                self.reject_queued_rows(id, sent_ids, MODE_NOT_APPLIED, combined, &attachments)
+                    .await;
+                return false;
             }
             if !matches!(e, SendTurnError::AgentChanged) {
                 tracing::warn!(target: "acp.queue", session = %id, "queue drain delivery failed: {e}");
             }
-            return;
+            return false;
         }
         tracing::info!(
             target: "acp.queue",
@@ -4045,6 +5883,63 @@ impl SessionService {
             rows = sent_ids.len(),
             "queued prompts delivered"
         );
+        true
+    }
+
+    async fn reject_queued_rows(
+        self: &Arc<Self>,
+        id: &str,
+        ids: Vec<String>,
+        reason: &str,
+        text: String,
+        attachments: &[crate::acp::event_store::AttachmentBlob],
+    ) -> bool {
+        if !self
+            .acp_supervisor
+            .publish_prompt_rejected(id, reason, text, attachments)
+        {
+            return false;
+        }
+        match self.clear_prompt_ids(id, &ids).await {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(target: "acp.queue", session = %id, "refused queue rows not retired: {error:?}");
+                self.pending_prompt_outcomes
+                    .lock()
+                    .expect("pending prompt outcomes mutex poisoned")
+                    .insert(
+                        id.to_string(),
+                        PendingPromptOutcome::Ordinary {
+                            ids: ids.into(),
+                            receipt: Some(PromptReceipt::Cleared),
+                        },
+                    );
+                false
+            }
+        }
+    }
+
+    async fn quota_delivery_allowed(
+        &self,
+        id: &str,
+        release: Option<&crate::server::acp_reconciler::QuotaDelivery>,
+        explicit_input: bool,
+    ) -> bool {
+        let expected = release.map(|release| release.park_seq());
+        let store = Arc::clone(&self.acp_event_store);
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || match store.rate_limit_park(&id) {
+            Ok(crate::acp::event_store::ControlKnowledge::Known(Some(park))) => {
+                expected == Some(park.seq)
+            }
+            Ok(crate::acp::event_store::ControlKnowledge::Known(None)) => expected.is_none(),
+            Ok(crate::acp::event_store::ControlKnowledge::Indeterminate) => {
+                explicit_input && expected.is_none()
+            }
+            Err(_) => false,
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// Clear the idle-dormant marker for a session that has queued work so the
@@ -4060,8 +5955,42 @@ impl SessionService {
     /// `is_idle_dormant` so a session woken by another path between the
     /// reconciler snapshot and this call is left untouched.
     pub(crate) async fn wake_dormant_for_queue_drain(self: &Arc<Self>, id: &str) {
+        if !self.instances.read().await.iter().any(|row| {
+            row.id == id
+                && row.is_idle_dormant()
+                && row.ensure_startable().is_ok()
+                && row.require_resolved_acp_selection().is_ok()
+        }) {
+            return;
+        }
+        if self.host_launch_refusal(id).await.is_some() {
+            return;
+        }
+        let Ok((reduced, observation)) = self.fold_control_observation(id).await else {
+            return;
+        };
+        let Some((projection, _)) = self
+            .requalify_native_control_observation(id, observation, None)
+            .await
+        else {
+            return;
+        };
+        // Missing or refused Native custody cannot authorize an automatic wake.
+        if !projection.prompt_wake_eligible {
+            return;
+        }
+        let Ok(control) = self.complete_control_state(id, reduced, projection).await else {
+            return;
+        };
+        if !control.accepts_dormant_queue_wake() {
+            return;
+        }
         self.mutate_instance_persisted(id, |inst| {
-            if inst.is_idle_dormant() {
+            if inst.is_idle_dormant()
+                && inst.ensure_startable().is_ok()
+                && inst.require_resolved_acp_selection().is_ok()
+                && SandboxRefusal::for_launch(inst.is_sandboxed()).is_none()
+            {
                 inst.idle_dormant_since = None;
             }
         })
@@ -4125,7 +6054,7 @@ impl SessionService {
     pub(crate) async fn prompt_submission(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
         #[cfg(test)]
         if let Some(tap) = self.submission_claims.get() {
-            let _ = tap.send(id.to_string());
+            _ = tap.send(id.to_string());
         }
         self.prompt_gate(id).await.lock_owned().await
     }
@@ -4236,6 +6165,132 @@ impl SessionService {
             .ok()
     }
 
+    fn require_prompt_selection(
+        row: &Instance,
+    ) -> Result<(), crate::acp::establishment::EstablishmentRefusal> {
+        // A Ready creation authorizes launch admission, not prompt delivery.
+        if row.has_unresolved_acp_establishment() {
+            return Err(crate::acp::establishment::EstablishmentRefusal::Unresolved);
+        }
+        row.require_resolved_acp_selection()
+    }
+
+    fn pending_creation(row: &Instance) -> bool {
+        use crate::acp::establishment::{AcpEstablishment, EstablishmentOrigin};
+        matches!(&row.acp_establishment, Some(AcpEstablishment::Pending { attempt, .. })
+            if matches!(attempt.origin, EstablishmentOrigin::Creation { .. }))
+    }
+
+    /// A creation may hold prompts before startup owns a producer. Once bound,
+    /// only the exact admitted producer may hold prompts for the pending attempt.
+    fn creation_queue_start(
+        &self,
+        row: &Instance,
+        storage: Option<&crate::session::Storage>,
+    ) -> bool {
+        use crate::acp::establishment::{
+            AcpEstablishment, CreationStage, EstablishmentDispatch, EstablishmentOrigin,
+        };
+        let Some(AcpEstablishment::Pending { attempt, dispatch }) = &row.acp_establishment else {
+            return false;
+        };
+        let EstablishmentOrigin::Creation { stage } = attempt.origin else {
+            return false;
+        };
+        if !row.is_structured()
+            || row.ensure_startable().is_err()
+            || row.terminal_handoff.is_some()
+            || prompt_requires_wake(row)
+            || attempt.generation != row.lifecycle_generation
+            || !storage.is_none_or(|storage| attempt.matches_pending(row, storage).unwrap_or(false))
+        {
+            return false;
+        }
+        if attempt.producer.is_some() {
+            return dispatch.is_some()
+                && stage == CreationStage::Admitted
+                && row.launch_is_finalized()
+                && self.matches_admitted_queue_start(row, attempt);
+        }
+        *dispatch == Some(EstablishmentDispatch::Unissued)
+            && match stage {
+                CreationStage::Preparing | CreationStage::PreparingAdmitted => {
+                    !row.launch_is_finalized()
+                }
+                CreationStage::Ready => {
+                    row.launch_is_finalized() && row.status == crate::session::Status::Starting
+                }
+                CreationStage::Admitted => {
+                    row.status == crate::session::Status::Starting
+                        && row.launch_is_finalized()
+                        && self
+                            .acp_supervisor
+                            .current_lease(&row.id)
+                            .is_some_and(|lease| !lease.cancellation().is_cancelled())
+                        && self.acp_supervisor.running_lease(&row.id).is_none()
+                }
+            }
+    }
+
+    /// A matching in-flight non-creation start may take queue entries, not deliver them.
+    fn admitted_queue_start(
+        &self,
+        row: &Instance,
+        storage: Option<&crate::session::Storage>,
+    ) -> bool {
+        use crate::acp::establishment::{AcpEstablishment, EstablishmentOrigin};
+        let Some(AcpEstablishment::Pending {
+            attempt,
+            dispatch: Some(_),
+        }) = &row.acp_establishment
+        else {
+            return false;
+        };
+        if matches!(attempt.origin, EstablishmentOrigin::Creation { .. }) {
+            return false;
+        }
+        self.matches_admitted_queue_start(row, attempt)
+            && storage.is_none_or(|storage| attempt.matches_pending(row, storage).unwrap_or(false))
+    }
+
+    pub(crate) fn explain_acp_restart_refusal(
+        &self,
+        row: &Instance,
+        refusal: crate::acp::establishment::EstablishmentRefusal,
+    ) -> crate::acp::establishment::EstablishmentRefusal {
+        use crate::acp::establishment::EstablishmentRefusal;
+        if refusal == EstablishmentRefusal::Unresolved
+            && row
+                .pending_acp_first_start()
+                .is_some_and(|attempt| self.matches_admitted_queue_start(row, attempt))
+        {
+            return EstablishmentRefusal::FirstStartInProgress;
+        }
+        refusal
+    }
+
+    fn matches_admitted_queue_start(
+        &self,
+        row: &Instance,
+        attempt: &crate::acp::establishment::EstablishmentAttempt,
+    ) -> bool {
+        self.acp_supervisor
+            .pending_queue_start_phase(row, attempt)
+            .is_some()
+    }
+
+    fn can_queue_for_selection(&self, row: &Instance, storage: &crate::session::Storage) -> bool {
+        if row
+            .acp_establishment
+            .as_ref()
+            .is_some_and(crate::acp::establishment::AcpEstablishment::unresolved)
+        {
+            return self.creation_queue_start(row, Some(storage))
+                || self.admitted_queue_start(row, Some(storage));
+        }
+        row.require_resolved_acp_selection().is_ok()
+    }
+
     /// Settle the prompt's disposition under a submission guard the caller
     /// already holds, so every turn-starting surface decides and dispatches as
     /// one step instead of dispatching unconditionally after the wait (#3649).
@@ -4251,23 +6306,85 @@ impl SessionService {
         text: &str,
         idle_dormant: bool,
         no_revive: bool,
-    ) -> crate::acp::dispatch::PromptDispatch {
-        let running = self.acp_supervisor.is_running(id).await;
-        if no_revive && !running {
-            return crate::acp::dispatch::PromptDispatch::Queued {
+    ) -> anyhow::Result<crate::acp::dispatch::PromptDispatch> {
+        let control = match self.fold_control_state(id).await {
+            Ok(control) => control,
+            Err(error) => return self.queue_dispatch_without_control(id, error).await,
+        };
+        if let Some(unavailability) = control.connection_unavailable {
+            return Ok(crate::acp::dispatch::PromptDispatch::Unavailable { unavailability });
+        }
+        let worker = self.acp_supervisor.worker_state(id).await;
+        let running = matches!(
+            worker,
+            crate::daemon::AcpWorkerState::Resuming | crate::daemon::AcpWorkerState::Running
+        );
+        if !idle_dormant {
+            let creation = self
+                .instances
+                .read()
+                .await
+                .iter()
+                .find(|row| row.id == id && self.creation_queue_start(row, None))
+                .map(|row| row.queued_prompts.is_empty() && row.pending_initial_turn.is_none());
+            if let Some(first_prompt) = creation {
+                // Keep the existing host-only fast path once the actor can accept it.
+                // Before then, or once the first prompt is held, queue in arrival order.
+                let can_hold_first = first_prompt
+                    && !control.turn_active
+                    && self
+                        .acp_supervisor
+                        .current_native_availability(id)
+                        .await
+                        .is_some_and(|actor| {
+                            actor.client.initial_prompt_intent_available()
+                                && actor.client.initial_prompt_identity().is_none()
+                        });
+                if !can_hold_first {
+                    return Ok(crate::acp::dispatch::PromptDispatch::Queued {
+                        reason: crate::acp::dispatch::QueueReason::WorkerDown,
+                    });
+                }
+            }
+        }
+        if running
+            && !idle_dormant
+            && self
+                .instances
+                .read()
+                .await
+                .iter()
+                .any(|row| row.id == id && self.admitted_queue_start(row, None))
+        {
+            return Ok(crate::acp::dispatch::PromptDispatch::Queued {
                 reason: crate::acp::dispatch::QueueReason::WorkerDown,
-            };
+            });
+        }
+        if no_revive && !running {
+            return Ok(crate::acp::dispatch::PromptDispatch::Queued {
+                reason: crate::acp::dispatch::QueueReason::WorkerDown,
+            });
         }
         // Settled here, under the guard, rather than probed by each handler before it
         // claims one.
-        let rate_limit_parked = !running && !idle_dormant && self.is_rate_limit_parked(id).await;
+        let rate_limit_parked = if running || idle_dormant {
+            false
+        } else {
+            match self.is_rate_limit_parked(id).await {
+                Ok(parked) => parked,
+                Err(error) => return self.queue_dispatch_without_control(id, error).await,
+            }
+        };
         let liveness = crate::acp::dispatch::WorkerLiveness {
             running,
             idle_dormant,
             rate_limit_parked,
         };
-        let dispatch = crate::acp::dispatch::decide(&self.fold_control_state(id).await, liveness);
-        crate::acp::dispatch::hold_solo_command(dispatch, self.is_solo_command(id, text).await)
+        let dispatch = crate::acp::dispatch::decide(&control, liveness);
+        Ok(crate::acp::dispatch::hold_solo_command(
+            dispatch,
+            self.is_solo_command(id, text).await,
+        ))
     }
 
     async fn is_solo_command(&self, id: &str, text: &str) -> bool {
@@ -4365,40 +6482,109 @@ impl SessionService {
         }
     }
 
-    /// The session's container is gone, so it waits for an explicit start or for the container
-    /// to exist again (#6971). `None` when the log can't be read.
-    pub(crate) async fn waits_on_missing_container(&self, id: &str) -> Option<bool> {
-        let container = self
-            .instances
+    async fn queue_dispatch_without_control(
+        &self,
+        id: &str,
+        error: anyhow::Error,
+    ) -> anyhow::Result<crate::acp::dispatch::PromptDispatch> {
+        self.prompt_queue_without_control(id, self.prompt_container(id).await)
+            .await
+            .ok_or(error)
+    }
+
+    /// Missing-container evidence can authorize queueing, not a wake or native input.
+    async fn prompt_queue_without_control(
+        &self,
+        id: &str,
+        container: Option<String>,
+    ) -> Option<crate::acp::dispatch::PromptDispatch> {
+        use crate::acp::dispatch::{PromptDispatch, QueueReason};
+        use crate::daemon::AcpWorkerState;
+
+        let container = container?;
+        if self.acp_supervisor.worker_state(id).await != AcpWorkerState::Absent
+            || crate::acp::supervisor::container_remains(&container).await != Some(false)
+        {
+            return None;
+        }
+        let observation = self.native_control_observation(id, None, 0).await;
+        let has_actor = observation.current.is_some();
+        let (projection, unresolved_selection) = self
+            .settle_native_control_observation(id, observation)
+            .await;
+        if let Some(unavailability) = projection.unavailable {
+            return Some(PromptDispatch::Unavailable { unavailability });
+        }
+        (!has_actor
+            && projection.context().is_some()
+            && unresolved_selection.is_none()
+            && self.prompt_container(id).await.as_deref() == Some(container.as_str())
+            && self.acp_supervisor.worker_state(id).await == AcpWorkerState::Absent)
+            .then_some(PromptDispatch::Queued {
+                reason: QueueReason::WorkerDown,
+            })
+    }
+
+    async fn prompt_container(&self, id: &str) -> Option<String> {
+        self.instances
             .read()
             .await
             .iter()
             .find(|i| i.id == id)
-            .and_then(|i| crate::acp::supervisor::enabled_container(i.sandbox_info.as_ref()));
-        let Some(container) = container else {
+            .and_then(|i| crate::acp::supervisor::enabled_container(i.sandbox_info.as_ref()))
+    }
+
+    /// `None` when the hold cannot be confirmed or ruled out.
+    pub(crate) async fn waits_on_missing_container(&self, id: &str) -> Option<bool> {
+        self.probe_missing_container(id, true).await
+    }
+
+    pub(crate) async fn try_waits_on_missing_container(&self, id: &str) -> Option<bool> {
+        self.probe_missing_container(id, false).await
+    }
+
+    async fn probe_missing_container(&self, id: &str, wait: bool) -> Option<bool> {
+        let Some(container) = self.prompt_container(id).await else {
             return Some(false);
         };
-        let logged = crate::server::acp_reconciler::query_flushed(
-            &self.acp_supervisor,
-            &self.acp_event_store,
-            id,
-            "missing container",
-            |store, id| store.logged_missing_container(id),
-        )
-        .await??;
-        if !logged {
+        let logged = if wait {
+            crate::server::acp_reconciler::query_flushed(
+                &self.acp_supervisor,
+                &self.acp_event_store,
+                id,
+                "missing container",
+                |store, id| store.logged_missing_container(id),
+            )
+            .await
+            .flatten()
+        } else {
+            crate::server::acp_reconciler::try_query_flushed(
+                self.native_state().ok()?.as_ref(),
+                id,
+                "missing container",
+                |store, id| store.logged_missing_container(id),
+            )
+            .await?
+        };
+        if logged == Some(false) {
             return Some(false);
         }
-        Some(crate::acp::supervisor::container_remains(&container).await != Some(true))
+        match crate::acp::supervisor::container_remains(&container).await {
+            Some(false) => Some(true),
+            Some(true) if logged == Some(true) => Some(false),
+            _ => None,
+        }
     }
 
     /// See [`crate::acp::dispatch::WorkerLiveness::rate_limit_parked`].
-    async fn is_rate_limit_parked(&self, id: &str) -> bool {
+    async fn is_rate_limit_parked(&self, id: &str) -> anyhow::Result<bool> {
         let store = Arc::clone(&self.acp_event_store);
         let id = id.to_string();
-        tokio::task::spawn_blocking(move || store.rate_limit_park(&id).is_some())
-            .await
-            .unwrap_or(false)
+        match tokio::task::spawn_blocking(move || store.rate_limit_park(&id)).await?? {
+            crate::acp::event_store::ControlKnowledge::Known(park) => Ok(park.is_some()),
+            crate::acp::event_store::ControlKnowledge::Indeterminate =>
+                anyhow::bail!("Conversation control history is unconfirmed; attach the retained runtime before submitting work"),
+        }
     }
 
     /// Prune unused submission authority without splitting held or queued guards.
@@ -4458,7 +6644,7 @@ impl SessionService {
         let Some(tx) = sender else { return };
         let (ack, released) = tokio::sync::oneshot::channel();
         if tx.send((id.to_string(), ack)).is_ok() {
-            let _ = released.await;
+            _ = released.await;
         }
     }
 
@@ -4490,6 +6676,28 @@ impl SessionService {
             .expect("creation commit barrier poisoned") = Some(tx);
         rx
     }
+    #[cfg(test)]
+    pub(crate) fn arm_receipt_save_gate(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (release, released) = tokio::sync::oneshot::channel();
+        *self.receipt_save_gate.lock().unwrap() = Some(released);
+        release
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_native_prompt_send_gate(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived, arrival) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        *self
+            .native_prompt_send_gate
+            .lock()
+            .expect("prompt send gate poisoned") = Some((arrived, released));
+        (arrival, release)
+    }
 }
 
 const TERMINAL_INITIAL_TURN_READY_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
@@ -4510,11 +6718,36 @@ pub(crate) enum TerminalPromptBlocker {
     OmpUnreadable,
     /// A person's unsent text is in the input box.
     InputLineBusy,
+    /// The rule-backed input box could not be read.
+    InputLineUnreadable,
     /// The agent drew a dialog of its own over the input box; the declaration's
     /// `blocked_markers` name it.
     DeclaredBlock,
     /// An owned Session's visible rows could not be read, so no dialog check ran.
     PaneUnreadable,
+}
+
+/// Recovery enters only explicitly composed text. An unknown or occupied input
+/// box cannot prove that Enter would not submit an earlier draft.
+pub(crate) fn terminal_retry_has_clear_input(
+    row: &Instance,
+    session: &crate::tmux::Session,
+    pane: &str,
+) -> anyhow::Result<bool> {
+    let capture = session.try_capture_pane_in(pane, 0).map_err(|error| {
+        if row.has_input_line_rule() {
+            anyhow::Error::from(TerminalPromptBlocker::InputLineUnreadable)
+        } else {
+            error
+        }
+    })?;
+    if row.input_line_of(&capture) != crate::tmux::InputLine::Empty {
+        return Ok(false);
+    }
+    let blocked = row.blocked_markers();
+    Ok(blocked.is_empty()
+        || TerminalPromptBlocker::declared(&blocked, &crate::tmux::utils::strip_ansi(&capture))
+            .is_none())
 }
 
 impl TerminalPromptBlocker {
@@ -4563,6 +6796,7 @@ impl TerminalPromptBlocker {
             Self::AgentWaiting => ApiErrorCode::AgentWaiting,
             Self::OmpUnreadable => ApiErrorCode::AgentWaiting,
             Self::InputLineBusy => ApiErrorCode::InputLineBusy,
+            Self::InputLineUnreadable => ApiErrorCode::InputLineUnreadable,
             Self::DeclaredBlock => ApiErrorCode::AgentBlocked,
             Self::PaneUnreadable => ApiErrorCode::AgentBlocked,
         }
@@ -4599,6 +6833,7 @@ impl std::fmt::Display for TerminalPromptBlocker {
                 "The agent's input box holds text someone typed and has not sent, so the prompt \
                  was not typed. Send it yourself once the box is clear.",
             ),
+            Self::InputLineUnreadable => f.write_str(crate::tmux::InputLine::UNREADABLE_MESSAGE),
             Self::DeclaredBlock => f.write_str(
                 "The agent is showing a dialog of its own, so the prompt was not typed. Answer it \
                  in the terminal and send the task yourself once the input box is back.",
@@ -4621,7 +6856,20 @@ fn pane_accepts_automatic_input(
     tmux: &crate::tmux::Session,
     pane: &str,
 ) -> anyhow::Result<bool> {
-    let capture = tmux.try_capture_pane_in(pane, 0)?;
+    let capture = tmux.try_capture_pane_in(pane, 0);
+    #[cfg(test)]
+    let capture = if crate::tmux::test_helpers::screen_capture_fails(pane) {
+        Err(anyhow::anyhow!("final pane capture failed in test"))
+    } else {
+        capture
+    };
+    let capture = capture.map_err(|error| {
+        if instance.has_input_line_rule() {
+            anyhow::Error::from(TerminalPromptBlocker::InputLineUnreadable)
+        } else {
+            error
+        }
+    })?;
     #[cfg(test)]
     crate::tmux::test_helpers::after_screen_captured(pane);
     let screen = crate::tmux::utils::strip_ansi(&capture);
@@ -4775,6 +7023,9 @@ fn wait_for_terminal_agent(instance: &Instance, budget: std::time::Duration) -> 
             crate::tmux::InputLineWait::Cleared => {}
             crate::tmux::InputLineWait::Busy => {
                 return Err(TerminalPromptBlocker::InputLineBusy.into())
+            }
+            crate::tmux::InputLineWait::InputUnreadable => {
+                return Err(TerminalPromptBlocker::InputLineUnreadable.into())
             }
             crate::tmux::InputLineWait::Blocked(blocker) => return Err(blocker.into()),
             crate::tmux::InputLineWait::Unreadable => {
@@ -5210,9 +7461,73 @@ fn spec_payload_hash(spec: &StructuredSessionSpec) -> String {
     let digest = hasher.finalize();
     let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {
-        let _ = write!(out, "{byte:02x}");
+        write!(out, "{byte:02x}").expect("formatting into a String is infallible");
     }
     out
+}
+
+fn prompt_requires_wake(row: &Instance) -> bool {
+    row.is_structured() && (row.status == crate::session::Status::Stopped || row.is_idle_dormant())
+}
+
+/// Called under the canonical row's Native lifecycle fence. A running phase or a
+/// socket path alone cannot exempt an unsandboxed worker from the launch policy.
+fn has_deliverable_host_owner(
+    row: &Instance,
+    storage: &crate::session::Storage,
+    current: Option<&mut crate::acp::state::CurrentNativeAvailability>,
+    can_attach: bool,
+    journal: &crate::acp::event_store::EventStore,
+) -> anyhow::Result<bool> {
+    use crate::process::worker_registry;
+    if prompt_requires_wake(row)
+        || row.ensure_startable().is_err()
+        || !row.launch_is_finalized()
+        || row.terminal_handoff.is_some()
+        || worker_registry::stop_requested(&row.id)
+    {
+        return Ok(false);
+    }
+    if let Some(current) = current {
+        if row.require_resolved_acp_selection().is_err() {
+            return Ok(current.initial_prompt_attempt(row, storage)?.is_some());
+        }
+        let selected = current
+            .scope
+            .choice
+            .as_ref()
+            .is_some_and(|choice| choice.matches(row));
+        return Ok(current.scope.context
+            == crate::acp::state::NativeEventContext::capture(row, storage)?
+            && current.refresh(&row.id, selected)?
+            && current.ready
+            && current.qualify_owner(&row.id)?);
+    }
+    if !can_attach || row.require_resolved_acp_selection().is_err() {
+        return Ok(false);
+    }
+    let Some(registry) = worker_registry::try_registry_lock(&row.id)? else {
+        return Ok(false);
+    };
+    if registry.stop()?.is_some() {
+        return Ok(false);
+    }
+    let Some(record) = registry.record()? else {
+        return Ok(false);
+    };
+    drop(registry);
+    if record.session_id != row.id
+        || record.source_profile.as_deref() != Some(row.source_profile.as_str())
+        || worker_registry::control_protocol_refusal(&record).is_some()
+        || !worker_registry::is_record_live(&record)
+        || !worker_registry::is_runner_current(&record)
+    {
+        return Ok(false);
+    }
+    let owner = crate::acp::runner_lifecycle::RunnerIdentity::from_record(&record);
+    // Qualify the stored route, not a new handshake. Actual reattachment still
+    // needs the original producer and its exact incoming Native receipt.
+    Ok(journal.certified_attach_store(row, storage, &owner).is_ok())
 }
 
 fn prompt_touch_rejection(
@@ -5222,6 +7537,7 @@ fn prompt_touch_rejection(
     provider: Option<&str>,
     view: crate::session::View,
     no_revive: bool,
+    creation_queue_start: bool,
 ) -> Option<PromptTouch> {
     if let Err(blocked) = row.ensure_startable() {
         return Some(PromptTouch::Blocked(blocked));
@@ -5229,9 +7545,9 @@ fn prompt_touch_rejection(
     if row.lifecycle_generation != generation
         || row.title != title
         || row.agent_provider.as_deref() != provider
-        || row.view != view
+        || row.runtime != view
         || row.terminal_handoff.is_some()
-        || (row.is_structured() && !row.launch_is_finalized())
+        || (row.is_structured() && !row.launch_is_finalized() && !creation_queue_start)
     {
         return Some(PromptTouch::WorkerNotReady);
     }
@@ -5295,7 +7611,157 @@ fn prepend_instructions(instructions: Option<&str>, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::supervisor::test_support::save_agent_record;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn terminal_probe_completion_publishes_recovery_after_the_budget() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("exited recovery", home.path().to_str().unwrap());
+        row.source_profile = "test".into();
+        row.status = crate::session::Status::Stopped;
+        row.agent_pane.state = crate::session::PanePresence::Dead;
+        let _storage = crate::session::Storage::new_unwatched("test").unwrap();
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        let permits = state
+            .session_service
+            .recovery_probes
+            .acquire_many(RECOVERY_PROBE_CONCURRENCY as u32)
+            .await
+            .unwrap();
+        let initial = state.runtime.publish(&state).await.unwrap();
+        assert!(initial.value.contents.sessions[0].recovery.is_none());
+
+        // No mutation or direct runtime read follows the timeout. Releasing the
+        // probe must wake the publisher before its unchanged-input safety tick.
+        let mut snapshots = state.runtime.subscribe_snapshots();
+        let publisher = tokio::spawn(super::super::runtime::publish_loop(state.clone()));
+        drop(permits);
+        let published = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            snapshots.changed().await.unwrap();
+            snapshots.borrow().clone().unwrap()
+        })
+        .await;
+        state.shutdown.cancel();
+        publisher.await.unwrap();
+
+        let published = published.expect("completed probe did not wake the publisher");
+        let recovery = published.value.contents.sessions[0]
+            .recovery
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            recovery.reason,
+            crate::session::SessionRecoveryReason::RuntimeExited
+        );
+        assert!(recovery.actions.fresh);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn native_probe_timeout_keeps_the_failure_but_not_recovery_authority() {
+        use crate::session::{RuntimeEvidence, SessionRecoveryReason, Status};
+
+        crate::server::managed::with_managed(|scope| {
+            Box::pin(async move {
+                let mut live = crate::server::test_support::managed_control_session(
+                    scope,
+                    "degraded-native-recovery",
+                    "claude",
+                    None,
+                )
+                .await;
+                let id = live.id().to_owned();
+                let state = live.state.clone();
+                let request = live.start_prompt("one explicit prompt").await;
+                live.finish_prompt(&request, Some("provider_error")).await;
+                super::super::acp_events::seed_owned_acp_status(&state, &id).await;
+                assert!(state
+                    .instances
+                    .read()
+                    .await
+                    .iter()
+                    .any(|row| row.id == id && row.status == Status::Error));
+
+                let permits = state
+                    .session_service
+                    .recovery_probes
+                    .acquire_many(RECOVERY_PROBE_CONCURRENCY as u32)
+                    .await
+                    .unwrap();
+                let published = state.runtime.publish(&state).await.unwrap();
+                let diagnostic = published
+                    .value
+                    .contents
+                    .sessions
+                    .iter()
+                    .find(|row| row.id == id)
+                    .and_then(|row| row.recovery.as_ref())
+                    .unwrap();
+                assert_eq!(diagnostic.reason, SessionRecoveryReason::OperationFailed);
+                assert_eq!(diagnostic.diagnostic, "original request failed");
+                assert_eq!(diagnostic.evidence.unwrap().reported_code, Some(-32603));
+                assert_eq!(diagnostic.runtime, RuntimeEvidence::Unknown);
+                assert!(diagnostic.expected.is_empty() && diagnostic.observe_expected.is_none());
+                assert!(diagnostic.actions.attach);
+                assert!(
+                    !diagnostic.actions.stop
+                        && !diagnostic.actions.retry_operation
+                        && !diagnostic.actions.restart_same
+                        && !diagnostic.actions.fresh
+                );
+
+                let mut snapshots = state.runtime.subscribe_snapshots();
+                drop(permits);
+                let publisher = tokio::spawn(super::super::runtime::publish_loop(state.clone()));
+                let observed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        snapshots.changed().await.unwrap();
+                        if snapshots.borrow().as_ref().is_some_and(|snapshot| {
+                            snapshot.value.contents.sessions.iter().any(|row| {
+                                row.id == id
+                                    && row.recovery.as_ref().is_some_and(|recovery| {
+                                        recovery.reason == SessionRecoveryReason::OperationFailed
+                                            && recovery.runtime
+                                                == RuntimeEvidence::AcpTransportReady
+                                    })
+                            })
+                        }) {
+                            break;
+                        }
+                    }
+                })
+                .await;
+                publisher.abort();
+                _ = publisher.await;
+                observed.expect("normal publication resamples once probe capacity returns");
+                assert_eq!(
+                    live.native
+                        .requests()
+                        .iter()
+                        .filter(|method| method.as_str() == "session/prompt")
+                        .count(),
+                    1,
+                );
+            })
+        })
+        .await;
+    }
+
+    fn save_agent_record(
+        id: &str,
+        agent: &str,
+        live: bool,
+    ) -> Option<std::os::unix::net::UnixListener> {
+        let listener = crate::acp::supervisor::test_support::save_agent_record(id, agent, live);
+        let mut record = crate::process::worker_registry::load_strict(id)
+            .unwrap()
+            .unwrap();
+        record.control_protocol_version =
+            Some(crate::acp::control_protocol::CONTROL_PROTOCOL_VERSION);
+        record.runner_identity = crate::process::process_birth_identity(record.pid).unwrap();
+        crate::process::worker_registry::save(&record).unwrap();
+        listener
+    }
 
     /// The default instructions decision is durable: once the first
     /// `UserPromptSent` is pruned, a later prompt is not prefixed.
@@ -5314,6 +7780,107 @@ mod tests {
         for (first, id, sent, expected) in cases {
             default_instructions_once_after_retention(first, id, sent, expected).await;
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn early_initial_prompt_wraps_native_input_but_not_the_transcript() {
+        use std::time::Duration;
+
+        crate::server::managed::with_managed(|scope| {
+            Box::pin(async move {
+                crate::session::config::update_config(|config| {
+                    config.session.default_instructions = Some("Be terse.".into());
+                })
+                .unwrap();
+                let project = scope.tempdir();
+                let (pending, new_request) = tokio::sync::oneshot::channel();
+                let (sent, native_prompt) = tokio::sync::oneshot::channel();
+                let (mut pending, mut sent) = (Some(pending), Some(sent));
+                let (config, native) = scope.native_peer(
+                    project.path().to_path_buf(),
+                    "claude",
+                    "claude",
+                    move |request| {
+                        let result = match request["method"].as_str()? {
+                            "initialize" => serde_json::json!({
+                                "protocolVersion": 1, "agentCapabilities": {}
+                            }),
+                            "session/new" => {
+                                pending.take().unwrap().send(request["id"].clone()).unwrap();
+                                return None;
+                            }
+                            "session/prompt" => {
+                                sent.take().unwrap().send(request.clone()).unwrap();
+                                serde_json::json!({"stopReason": "end_turn"})
+                            }
+                            method => panic!("unexpected Native method {method}"),
+                        };
+                        Some(serde_json::json!({
+                            "jsonrpc": "2.0", "id": request["id"], "result": result
+                        }))
+                    },
+                );
+                let client = scope.spawn(config, "early-instructions").await.unwrap();
+                let new_id = tokio::time::timeout(Duration::from_secs(10), new_request)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let state = client.app_state();
+                crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+                let id = &client.id;
+                let service = &state.session_service;
+                let submission =
+                    tokio::time::timeout(Duration::from_secs(10), service.prompt_submission(id))
+                        .await
+                        .expect("creator relinquishes submission while Native New is stalled");
+                assert!(state.instances.read().await.iter().any(|row| {
+                    row.id == *id
+                        && row.launch_is_finalized()
+                        && row.require_resolved_acp_selection().is_err()
+                }));
+                service
+                    .send_turn(
+                        &SessionCaller::User,
+                        id,
+                        SendTurnRequest {
+                            resume_reservation: None,
+                            resume_authority:
+                                crate::process::worker_registry::ResumeAuthority::Explicit,
+                            text: "first input",
+                            attachments: &[],
+                            woke_idle_dormant: false,
+                            prompt_ids: Vec::new(),
+                            synthesized: false,
+                            origin: crate::daemon::PromptOrigin::Dashboard,
+                            origin_session: None,
+                            no_revive: false,
+                        },
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("first input was refused: {error}"));
+                drop(submission);
+                assert!(client.initial_prompt_identity().is_some());
+                native
+                    .send(serde_json::json!({
+                        "jsonrpc": "2.0", "id": new_id, "result": {"sessionId": "early-native"}
+                    }))
+                    .await;
+                let prompt = tokio::time::timeout(Duration::from_secs(10), native_prompt)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    prompt["params"]["prompt"][0]["text"],
+                    "Be terse.\n\nfirst input"
+                );
+                assert!(state.acp_event_store.replay_from(id, 0).unwrap().iter().any(|stored| {
+                    matches!(stored.event.as_ref(), crate::acp::Event::UserPromptSent { text, .. }
+                        if text == "first input")
+                }));
+            })
+        })
+        .await;
     }
 
     struct InstructionsFixture {
@@ -5342,7 +7909,7 @@ mod tests {
             .unwrap();
         let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(3).unwrap());
         let state = crate::server::test_support::build_test_app_state_impl_with_event_store(
-            vec![row],
+            vec![row.clone()],
             Vec::new(),
             Vec::new(),
             None,
@@ -5353,7 +7920,7 @@ mod tests {
         let service = state.session_service.clone();
         let prompts = service
             .acp_supervisor
-            .test_insert_worker_prompt_recording(id)
+            .test_insert_worker_prompt_recording(&row)
             .await;
         let live = save_agent_record(id, "claude", true);
         InstructionsFixture {
@@ -5367,30 +7934,12 @@ mod tests {
         }
     }
 
-    /// Makes `sessions.json` a directory so store writes fail; dropping it
-    /// restores the file.
-    struct FailingStore {
-        path: std::path::PathBuf,
-        aside: std::path::PathBuf,
-    }
-
-    impl Drop for FailingStore {
-        fn drop(&mut self) {
-            std::fs::remove_dir(&self.path).unwrap();
-            std::fs::rename(&self.aside, &self.path).unwrap();
-        }
-    }
-
-    fn fail_store_writes(storage: &crate::session::Storage) -> FailingStore {
-        let path = storage.sessions_path().to_path_buf();
-        let aside = path.with_extension("json.aside");
-        std::fs::rename(&path, &aside).unwrap();
-        std::fs::create_dir(&path).unwrap();
-        FailingStore { path, aside }
-    }
-
     /// Delivers `text`; the prompt's journal seq, `None` when the append failed.
-    async fn send_text(service: &Arc<SessionService>, id: &str, text: &str) -> Option<u64> {
+    async fn send_text_result(
+        service: &Arc<SessionService>,
+        id: &str,
+        text: &str,
+    ) -> Result<Option<u64>, SendTurnError> {
         service
             .send_classified_turn(
                 &SessionCaller::User,
@@ -5405,12 +7954,17 @@ mod tests {
                     no_revive: false,
                     origin: crate::daemon::PromptOrigin::Unknown,
                     origin_session: None,
+                    resume_reservation: None,
                 },
                 None,
             )
             .await
-            .ok()
-            .expect("the turn is delivered")
+    }
+
+    async fn send_text(service: &Arc<SessionService>, id: &str, text: &str) -> Option<u64> {
+        send_text_result(service, id, text)
+            .await
+            .unwrap_or_else(|error| panic!("{id} {text:?}: expected delivery: {error}"))
     }
 
     async fn default_instructions_once_after_retention(
@@ -5437,7 +7991,22 @@ mod tests {
             }
         };
 
-        send(first).await;
+        if first == "/clear" {
+            let result = send_text_result(&service, id, first).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(SendTurnError::Send(
+                        crate::acp::supervisor::SupervisorError::Establishment(
+                            crate::acp::establishment::EstablishmentRefusal::Unconfirmed,
+                        )
+                    ))
+                ),
+                "unconfirmed reset must not succeed"
+            );
+        } else {
+            send(first).await;
+        }
         assert_eq!(store.first_user_prompt(id).as_deref(), Some(first));
         assert!(storage
             .load()
@@ -5472,7 +8041,7 @@ mod tests {
     async fn default_instructions_stay_consumed_across_a_reload_after_a_failed_write() {
         let id = "claim-reload";
         let fx = instructions_fixture(id, false).await;
-        let failing = fail_store_writes(&fx.storage);
+        let failing = fx.storage.fail_writes_for_test();
         send_text(&fx.service, id, "one").await;
         drop(failing);
 
@@ -5957,6 +8526,7 @@ mod tests {
                     &cron,
                     "sess-user",
                     SendTurnRequest {
+                        resume_reservation: None,
                         resume_authority:
                             crate::process::worker_registry::ResumeAuthority::Explicit,
                         text: "hi",
@@ -5978,6 +8548,7 @@ mod tests {
                     &other,
                     "sess-cron",
                     SendTurnRequest {
+                        resume_reservation: None,
                         resume_authority:
                             crate::process::worker_registry::ResumeAuthority::Explicit,
                         text: "hi",
@@ -5999,6 +8570,7 @@ mod tests {
                     &cron,
                     "sess-gone",
                     SendTurnRequest {
+                        resume_reservation: None,
                         resume_authority:
                             crate::process::worker_registry::ResumeAuthority::Explicit,
                         text: "hi",
@@ -6024,6 +8596,7 @@ mod tests {
                     &cron,
                     "sess-cron",
                     SendTurnRequest {
+                        resume_reservation: None,
                         resume_authority:
                             crate::process::worker_registry::ResumeAuthority::Explicit,
                         text: "hi",
@@ -6045,6 +8618,7 @@ mod tests {
                     &SessionCaller::User,
                     "sess-user",
                     SendTurnRequest {
+                        resume_reservation: None,
                         resume_authority:
                             crate::process::worker_registry::ResumeAuthority::Explicit,
                         text: "hi",
@@ -6137,9 +8711,11 @@ mod tests {
     fn structured_idle_row(id: &str, tool: &str) -> Instance {
         let mut row = Instance::new(id, &format!("/tmp/aoe-{id}"));
         row.id = id.into();
+        row.source_profile = "default".into();
         row.tool = tool.into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.status = crate::session::Status::Idle;
+        crate::server::test_support::seed_applied_acp_selection_for_test(&mut row);
         row
     }
 
@@ -6150,8 +8726,8 @@ mod tests {
         row_id: &str,
     ) -> Option<crate::acp::state::PromptHandoffOutcome> {
         let mut model = crate::acp::transcript::TranscriptModel::new();
-        for (seq, event) in service.acp_event_store.replay_from(id, 0) {
-            model.apply_event(seq, &event);
+        for stored in service.acp_event_store.replay_from(id, 0).unwrap() {
+            model.apply_recorded_event(stored.seq, &stored.event, None, &stored.metadata);
         }
         let row = model.rows().iter().find(|row| row.id == row_id);
         row.expect("the prompt is stored")
@@ -6179,32 +8755,554 @@ mod tests {
 
         crate::server::api::sessions::forget_structured_topic(&state, "switched", true).unwrap();
         service.retry_prompt_outcomes().await;
-        assert!(store.replay_from("switched", 0).is_empty());
-        assert_eq!(store.replay_from("kept", 0).len(), 1);
+        assert!(store.replay_from("switched", 0).unwrap().is_empty());
+        assert_eq!(store.replay_from("kept", 0).unwrap().len(), 1);
     }
 
     #[tokio::test]
-    async fn queue_handoffs_recover_when_the_outcome_write_fails() {
+    #[serial_test::serial]
+    async fn capacity_deferred_creation_keeps_first_and_second_prompts() {
+        use crate::acp::dispatch::{PromptDispatch, QueueReason};
+        use crate::acp::establishment::{AcpEstablishment, CreationStage, EstablishmentOrigin};
+
+        crate::server::managed::with_managed_capacity(1000, 1, |scope| {
+            Box::pin(async move {
+                let project = scope.tempdir();
+                let (occupant, _) = scope.native_peer(
+                    project.path().to_path_buf(),
+                    "codex",
+                    "codex",
+                    |request| {
+                        let result = match request["method"].as_str()? {
+                            "initialize" => serde_json::json!({"protocolVersion": 1, "agentCapabilities": {}}),
+                            "session/new" => serde_json::json!({"sessionId": "occupied"}),
+                            method => panic!("unexpected occupant request: {method}"),
+                        };
+                        Some(serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+                    },
+                );
+                let occupant = scope.spawn(occupant, "occupies-capacity").await.unwrap();
+                occupant.ready().await;
+                let (config, native) = scope.native_peer(
+                    project.path().to_path_buf(),
+                    "codex",
+                    "codex",
+                    |request| {
+                        let result = match request["method"].as_str()? {
+                            "initialize" => serde_json::json!({"protocolVersion": 1, "agentCapabilities": {}}),
+                            "session/new" => serde_json::json!({"sessionId": "deferred"}),
+                            method => panic!("unexpected deferred creation request: {method}"),
+                        };
+                        Some(serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+                    },
+                );
+                let (id, _) = scope.create_observed(config, "capacity-defers-creation").await;
+                let state = scope.state.clone();
+                crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+                let service = &state.session_service;
+                let submission = service.prompt_submission(&id).await;
+                for text in ["first", "second"] {
+                    assert!(matches!(
+                        service.touch_and_wake_on_prompt(&id, false).await,
+                        PromptTouch::Touched { resume_reservation: None, .. }
+                    ));
+                    assert_eq!(
+                        service.prompt_dispatch_under_submission(&id, text, false, false).await.unwrap(),
+                        PromptDispatch::Queued { reason: QueueReason::WorkerDown },
+                    );
+                    service.enqueue_prompt_durably(
+                        &id, text.into(), text.into(), vec![], None, QueueSender::default(),
+                        QueueAdmission::Dispatch,
+                    ).await.unwrap().expect("durable queue entry");
+                }
+                let storage = crate::session::Storage::open_unwatched("test").unwrap();
+                let row = storage.load().unwrap().into_iter().find(|row| row.id == id).unwrap();
+                assert!(row.launch_is_finalized());
+                assert!(matches!(
+                    row.acp_establishment,
+                    Some(AcpEstablishment::Pending { attempt, .. })
+                        if attempt.producer.is_none()
+                            && matches!(attempt.origin, EstablishmentOrigin::Creation { stage: CreationStage::Ready })
+                ));
+                assert_eq!(
+                    row.queued_prompts.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+                    ["first", "second"],
+                );
+                assert!(native.requests().is_empty());
+                drop(submission);
+                occupant.stop_session().await;
+                crate::server::acp_reconciler::trigger_resume_background(
+                    service,
+                    &id,
+                    crate::process::worker_registry::ResumeAuthority::Automatic,
+                    crate::server::sandbox_login::LaunchOrigin::Unattended,
+                    None,
+                ).await.unwrap();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    state.acp_supervisor.wait_until_ready(&id),
+                ).await.unwrap().unwrap();
+                assert_eq!(native.requests(), ["initialize", "session/new"]);
+            })
+        })
+        .await;
+    }
+
+    async fn creation_prompt_queue_case(create_payload: bool) {
+        use crate::acp::dispatch::{PromptDispatch, QueueReason};
+
+        crate::server::managed::with_managed(move |scope| {
+            Box::pin(async move {
+                let project = scope.tempdir();
+                let (new_seen, pending_new) = tokio::sync::oneshot::channel();
+                let mut new_seen = Some(new_seen);
+                let (prompt_seen, mut prompts) = tokio::sync::mpsc::unbounded_channel();
+                let (config, native) = scope.native_peer(
+                    project.path().to_path_buf(),
+                    "codex",
+                    "codex",
+                    move |request| match request["method"].as_str()? {
+                        "initialize" => Some(serde_json::json!({
+                            "jsonrpc": "2.0", "id": request["id"],
+                            "result": {"protocolVersion": 1, "agentCapabilities": {}}
+                        })),
+                        "session/new" => {
+                            new_seen.take().unwrap().send(request.clone()).unwrap();
+                            None
+                        }
+                        "session/prompt" => {
+                            let text = request["params"]["prompt"][0]["text"].as_str().unwrap();
+                            prompt_seen.send(text.to_string()).unwrap();
+                            Some(serde_json::json!({
+                                "jsonrpc": "2.0", "id": request["id"], "result": {"stopReason": "end_turn"}
+                            }))
+                        }
+                        method => panic!("unexpected creation request: {method}"),
+                    },
+                );
+                let mut client = scope.spawn(config, "creation-first-prompt-queue").await.unwrap();
+                let request = tokio::time::timeout(std::time::Duration::from_secs(10), pending_new)
+                    .await.unwrap().unwrap();
+                let id = client.id.clone();
+                let id = id.as_str();
+                let state = client.app_state();
+                crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+                let service = &state.session_service;
+                let submission = service.prompt_submission(id).await;
+                let storage = crate::session::Storage::open_unwatched("test").unwrap();
+                let intent = if create_payload {
+                    // Seed the durable payload an HTTP create would already have written.
+                    let turn = crate::session::PendingInitialTurn {
+                        text: "first".into(),
+                        attachments: Vec::new(),
+                        synthesized: false,
+                        error: None,
+                        error_code: None,
+                        id: crate::session::PendingInitialTurn::fresh_id(),
+                        origin: crate::daemon::PromptOrigin::Dashboard,
+                        origin_session: None,
+                    };
+                    storage.update(|rows, _| {
+                        rows.iter_mut().find(|row| row.id == id).unwrap().pending_initial_turn =
+                            Some(turn.clone());
+                        Ok(())
+                    }).unwrap();
+                    state.instances.write().await.iter_mut().find(|row| row.id == id)
+                        .unwrap().pending_initial_turn = Some(turn);
+                    None
+                } else {
+                    send_text(service, id, "first").await;
+                    Some(client.initial_prompt_identity().expect("first prompt is held"))
+                };
+                assert!(matches!(
+                    service.touch_and_wake_on_prompt(id, false).await,
+                    PromptTouch::Touched { resume_reservation: None, .. }
+                ));
+                assert_eq!(
+                    service.prompt_dispatch_under_submission(id, "second", false, false).await.unwrap(),
+                    PromptDispatch::Queued { reason: QueueReason::WorkerDown },
+                );
+                service.enqueue_prompt_durably(
+                    id, "second".into(), "second".into(), vec![], None, QueueSender::default(),
+                    QueueAdmission::Dispatch,
+                ).await.unwrap().expect("durable second prompt");
+                service.clear_pending_turn_for_queued_dispatch(id).await;
+                let row = storage.load().unwrap().into_iter().find(|row| row.id == id).unwrap();
+                assert_eq!(row.pending_initial_turn.as_ref().map(|turn| turn.text.as_str()),
+                    create_payload.then_some("first"));
+                assert!(matches!(row.queued_prompts.as_slice(), [second] if second.text == "second"));
+                assert_eq!(client.initial_prompt_identity(), intent);
+                assert_eq!(native.requests(), ["initialize", "session/new"]);
+                drop(submission);
+                native.send(serde_json::json!({
+                    "jsonrpc": "2.0", "id": request["id"], "result": {"sessionId": "created"}
+                })).await;
+                client.ready().await;
+                if create_payload {
+                    service.drain_pending_initial_turn(id).await;
+                }
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    assert_eq!(prompts.recv().await.as_deref(), Some("first"));
+                    loop {
+                        if matches!(client.next_event().await.unwrap(),
+                            crate::acp::state::Event::Stopped { reason, .. } if reason == "prompt_complete")
+                        {
+                            break;
+                        }
+                    }
+                    service.drain_queued_prompts_once(id).await;
+                    assert_eq!(prompts.recv().await.as_deref(), Some("second"));
+                }).await.unwrap();
+                assert_eq!(native.requests(), ["initialize", "session/new", "session/prompt", "session/prompt"]);
+                let row = storage.load().unwrap().into_iter().find(|row| row.id == id).unwrap();
+                assert!(row.pending_initial_turn.is_none());
+                assert!(row.queued_prompts.is_empty());
+            })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn creation_queues_the_second_prompt_behind_the_first() {
+        creation_prompt_queue_case(false).await;
+        creation_prompt_queue_case(true).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn prompt_queues_while_its_saved_conversation_is_loading() {
+        use crate::acp::dispatch::{PromptDispatch, QueueReason};
         use std::time::Duration;
 
-        for (confirmed_reset, events_fail) in [(true, false), (false, false), (false, true)] {
+        crate::server::managed::with_managed(|scope| {
+            Box::pin(async move {
+                let project = scope.tempdir();
+                let native_id = "queue-during-load-original";
+                let (prime, _) = scope.native_peer(
+                    project.path().to_path_buf(),
+                    "codex",
+                    "codex",
+                    move |request| {
+                        let result = match request["method"].as_str()? {
+                            "initialize" => serde_json::json!({
+                                "protocolVersion": 1, "agentCapabilities": {"loadSession": true}
+                            }),
+                            "session/new" => serde_json::json!({"sessionId": native_id}),
+                            method => panic!("unexpected Native method while establishing original: {method}"),
+                        };
+                        Some(serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+                    },
+                );
+                let original = scope.spawn(prime, "queue-during-load").await.unwrap();
+                original.ready().await;
+                original.stop_session().await;
+
+                let (load_seen, loading) = tokio::sync::oneshot::channel();
+                let mut load_seen = Some(load_seen);
+                let (config, native) = scope.native_peer(
+                    project.path().to_path_buf(),
+                    "codex",
+                    "codex",
+                    move |request| match request["method"].as_str()? {
+                        "initialize" => Some(serde_json::json!({
+                            "jsonrpc": "2.0", "id": request["id"],
+                            "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}
+                        })),
+                        "session/load" => {
+                            assert_eq!(request["params"]["sessionId"], native_id);
+                            load_seen.take().unwrap().send(request.clone()).unwrap();
+                            None
+                        }
+                        method => panic!("unexpected Native method while loading: {method}"),
+                    },
+                );
+                let client = scope.resume_stopped(&original.id, config).await;
+                let request = tokio::time::timeout(Duration::from_secs(10), loading)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let state = client.app_state();
+                crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+                let id = &client.id;
+                let service = &state.session_service;
+                let _submission = service.prompt_submission(id).await;
+                assert!(matches!(
+                    service.touch_and_wake_on_prompt(id, false).await,
+                    PromptTouch::Touched { resume_reservation: None, .. }
+                ));
+                assert_eq!(
+                    service
+                        .prompt_dispatch_under_submission(id, "after load", false, false)
+                        .await
+                        .unwrap(),
+                    PromptDispatch::Queued { reason: QueueReason::WorkerDown },
+                );
+                let queued = service
+                    .enqueue_prompt_durably(
+                        id,
+                        "during-load".into(),
+                        "after load".into(),
+                        vec![],
+                        None,
+                        QueueSender::default(),
+                        QueueAdmission::Dispatch,
+                    )
+                    .await
+                    .expect("matching in-flight Load accepts a durable queue entry")
+                    .expect("session exists");
+                assert_eq!(queued.text, "after load");
+                assert_eq!(native.requests(), ["initialize", "session/load"]);
+                native.send(serde_json::json!({
+                    "jsonrpc": "2.0", "id": request["id"], "result": {}
+                })).await;
+                client.ready().await;
+            })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn queued_reset_handoff_settles_only_after_confirmation() {
+        use crate::acp::state::PromptHandoffOutcome;
+        use std::time::Duration;
+
+        crate::server::managed::with_managed(|scope| {
+            Box::pin(async move {
+                for (name, confirmed, initial) in [
+                    ("confirmed", true, false),
+                    ("unknown", false, false),
+                    ("initial-confirmed", true, true),
+                    ("initial-unknown", false, true),
+                ] {
+                    let project = scope.tempdir();
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let mut reset_request = Some(tx);
+                    let mut first = true;
+                    let (config, native) = scope.native_peer(
+                        project.path().to_path_buf(),
+                        "claude",
+                        "claude",
+                        move |request| {
+                            let id = request.get("id")?;
+                            let result = match request["method"].as_str()? {
+                                "initialize" => serde_json::json!({
+                                    "protocolVersion": 1, "agentCapabilities": {}
+                                }),
+                                "session/new" if first => {
+                                    first = false;
+                                    serde_json::json!({"sessionId": format!("before-{name}")})
+                                }
+                                "session/new" => {
+                                    reset_request.take().unwrap().send(id.clone()).unwrap();
+                                    return None;
+                                }
+                                "session/prompt" => {
+                                    let text = &request["params"]["prompt"][0]["text"];
+                                    assert!(confirmed, "an unknown reset must hold its follow-up");
+                                    assert_eq!(text, "after the reset");
+                                    serde_json::json!({"stopReason": "end_turn"})
+                                }
+                                other => panic!("unexpected request {other}"),
+                            };
+                            Some(serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}))
+                        },
+                    );
+                    let client = scope.spawn(config, name).await.unwrap();
+                    client.ready().await;
+                    let state = client.app_state();
+                    crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+                    let stored = crate::session::Storage::open_unwatched("test").unwrap();
+                    let service = &state.session_service;
+                    let id = client.id.clone();
+                    let id = id.as_str();
+                    let mut expected = vec!["initialize", "session/new"];
+                    assert!(matches!(
+                        state.acp_event_store.rate_limit_park(id).unwrap(),
+                        crate::acp::event_store::ControlKnowledge::Known(None)
+                    ));
+                    let load_row = || {
+                        stored
+                            .load()
+                            .unwrap()
+                            .into_iter()
+                            .find(|row| row.id == id)
+                            .unwrap()
+                    };
+                    if initial {
+                        service
+                            .set_pending_initial_turn(
+                                id,
+                                "/clear".to_owned(),
+                                vec![],
+                                crate::daemon::PromptOrigin::Dashboard,
+                            )
+                            .await;
+                    }
+                    for (key, text) in [("first", "/clear"), ("after", "after the reset")] {
+                        if initial && key == "first" {
+                            continue;
+                        }
+                        service
+                            .enqueue_prompt(
+                                id,
+                                key.into(),
+                                text.into(),
+                                vec![],
+                                None,
+                                QueueSender::default(),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    let drain = scope.spawn_helper({
+                        let service = Arc::clone(service);
+                        let id = id.to_owned();
+                        async move {
+                            if initial {
+                                service.drain_pending_initial_turn(&id).await;
+                            } else {
+                                service.drain_queued_prompts_once(&id).await;
+                            }
+                        }
+                    });
+                    let request = tokio::time::timeout(Duration::from_secs(10), rx)
+                        .await
+                        .unwrap_or_else(|_| {
+                            panic!("{name} reset did not reach Native: {:?}", native.requests())
+                        })
+                        .unwrap();
+                    expected.push("session/new");
+                    let listed =
+                        tokio::time::timeout(Duration::from_secs(5), service.queued_prompt_views(id))
+                            .await
+                            .unwrap_or_else(|_| panic!("{name} queue read waited for the worker"));
+                    assert!(
+                        matches!(listed.as_slice(), [row] if row.entry.id == "after" && !row.held)
+                    );
+                    if !confirmed {
+                        native.close_stdout().await;
+                        tokio::time::timeout(Duration::from_secs(10), drain)
+                            .await
+                            .unwrap_or_else(|_| panic!("{name} native EOF did not settle the reset"))
+                            .unwrap();
+                        service.retry_prompt_outcomes().await;
+                        if initial {
+                            let row = load_row();
+                            let turn = row.pending_initial_turn.as_ref().unwrap();
+                            assert!(initial_reset_is_held(&row, &turn.key()));
+                            assert_eq!(turn.text, "/clear");
+                            assert!(
+                                matches!(row.queued_prompts.as_slice(), [after] if after.id == "after")
+                            );
+                            let submission = service.prompt_submission(id).await;
+                            assert!(!service
+                                .drain_pending_initial_turn_with_submission(id, &submission, None)
+                                .await);
+                        } else {
+                            assert_eq!(
+                                handoff_outcome(service, id, "first"),
+                                Some(PromptHandoffOutcome::Unknown)
+                            );
+                            assert!(matches!(
+                                service.prompt_admission(id, "first").await,
+                                Some(PromptAdmission::Recorded(PromptReceipt::DeliveryUnknown))
+                            ));
+                            let queued = load_row().queued_prompts;
+                            assert!(matches!(queued.as_slice(), [reset, after]
+                                if reset.id == "first" && after.id == "after"));
+                        }
+                        service.drain_queued_prompts_once(id).await;
+                        assert_eq!(native.requests(), expected, "{name}");
+                        continue;
+                    }
+                    let lock = service.persist_lock(id).await.lock_owned().await;
+                    native
+                        .send(serde_json::json!({
+                            "jsonrpc": "2.0", "id": request,
+                            "result": {"sessionId": format!("after-{name}")}
+                        }))
+                        .await;
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while service.pending_prompt_outcome(id).is_none() {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| panic!("{name} native reset did not reach receipt persistence"));
+                    let failure = stored.fail_writes_for_test();
+                    drop(lock);
+                    tokio::time::timeout(Duration::from_secs(10), drain)
+                        .await
+                        .unwrap_or_else(|_| panic!("{name} receipt write did not finish"))
+                        .unwrap();
+                    let retained = load_row();
+                    let initial_key = if initial {
+                        let turn = retained.pending_initial_turn.as_ref().unwrap();
+                        let key = turn.key();
+                        assert!(initial_reset_is_held(&retained, &key));
+                        Some(key)
+                    } else {
+                        assert_eq!(retained.queued_prompts[0].text, "/clear");
+                        assert!(matches!(
+                            service.prompt_admission(id, "first").await,
+                            Some(PromptAdmission::Recorded(PromptReceipt::DeliveryUnknown))
+                        ));
+                        None
+                    };
+
+                    drop(failure);
+                    service.retry_prompt_outcomes().await;
+                    let settled = load_row();
+                    if let Some(key) = initial_key {
+                        assert!(settled.pending_initial_turn.is_none());
+                        assert!(!initial_reset_is_held(&settled, &key));
+                    } else {
+                        assert!(matches!(
+                            service.prompt_admission(id, "first").await,
+                            Some(PromptAdmission::Recorded(PromptReceipt::Delivered))
+                        ));
+                        assert_eq!(handoff_outcome(service, id, "first"), None);
+                    }
+                    assert_eq!(settled.queued_prompts[0].id, "after");
+                    service.drain_queued_prompts_once(id).await;
+                    expected.push("session/prompt");
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while native.requests().len() < expected.len() {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| panic!("{name} follow-up did not reach Native"));
+                    assert_eq!(native.requests(), expected, "{name}");
+                    assert!(load_row().queued_prompts.is_empty());
+                    client.stop_session().await;
+                }
+            })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn queue_handoffs_recover_when_the_outcome_write_fails() {
+        use crate::acp::state::PromptHandoffOutcome;
+        use std::time::Duration;
+
+        for events_fail in [false, true] {
             let _home = crate::session::test_support::isolate_app_dir();
             let id = "queue-outcome-write";
-            let mut row = structured_idle_row(id, "claude");
-            row.source_profile = "default".into();
+            let row = structured_idle_row(id, "claude");
             let stored = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
             let service = persisted_queue_service(row);
             let _live = save_agent_record(id, "claude", true);
             let commands = service
                 .acp_supervisor
-                .test_insert_worker_cmd_recording(id)
+                .test_insert_native_worker_cmd_recording(&service.instances.read().await[0])
                 .await;
             service.acp_supervisor.test_publish_worker_attached(id);
-            let text = if confirmed_reset {
-                "/clear"
-            } else {
-                "ordinary prompt"
-            };
+            let text = "ordinary prompt";
             service
                 .enqueue_prompt(
                     id,
@@ -6216,20 +9314,6 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            if confirmed_reset {
-                service
-                    .enqueue_prompt(
-                        id,
-                        "after".into(),
-                        "after the reset".into(),
-                        vec![],
-                        None,
-                        QueueSender::default(),
-                    )
-                    .await
-                    .unwrap();
-            }
-
             let gate = Arc::new(tokio::sync::Barrier::new(2));
             service
                 .acp_supervisor
@@ -6245,12 +9329,8 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(5), service.queued_prompt_views(id))
                     .await
                     .expect("a queue read must not wait for the worker");
-            if confirmed_reset {
-                assert!(matches!(listed.as_slice(), [row] if row.entry.id == "after" && !row.held));
-            } else {
-                assert!(listed.is_empty());
-                service.acp_supervisor.test_remove_worker(id).await;
-            }
+            assert!(listed.is_empty());
+            service.acp_supervisor.test_remove_worker(id).await;
             let failure = stored.fail_writes_for_test();
             if events_fail {
                 service.acp_event_store.test_set_writes_failing(true);
@@ -6259,59 +9339,43 @@ mod tests {
                 .await
                 .unwrap();
             drain.await.unwrap();
+            assert!(commands.lock().unwrap().is_empty());
             assert_eq!(stored.load().unwrap()[0].queued_prompts[0].text, text);
             assert!(matches!(
                 service.prompt_admission(id, "first").await,
                 Some(PromptAdmission::Recorded(PromptReceipt::DeliveryUnknown))
             ));
 
-            let refused =
-                (!confirmed_reset).then_some(crate::acp::state::PromptHandoffOutcome::Refused);
             if events_fail {
                 service.retry_prompt_outcomes().await;
-                assert_eq!(handoff_outcome(&service, id, "first"), None, "not stored");
+                assert_eq!(handoff_outcome(&service, id, "first"), None);
                 service.acp_event_store.test_set_writes_failing(false);
-                // The turn's stop was refused too, and would keep holding the queue.
                 service
                     .acp_supervisor
                     .synthesize_stopped_for_orphan(id, "delivery_failed");
             } else {
-                assert_eq!(handoff_outcome(&service, id, "first"), refused);
+                assert_eq!(
+                    handoff_outcome(&service, id, "first"),
+                    Some(PromptHandoffOutcome::Refused)
+                );
             }
-
             drop(failure);
             service.retry_prompt_outcomes().await;
-            assert_eq!(handoff_outcome(&service, id, "first"), refused);
-            let commands = if confirmed_reset {
-                assert!(matches!(
-                    service.prompt_admission(id, "first").await,
-                    Some(PromptAdmission::Recorded(PromptReceipt::Delivered))
-                ));
-                assert_eq!(stored.load().unwrap()[0].queued_prompts[0].id, "after");
-                let seq = service.fold_control_state(id).await.last_seq;
-                service
-                    .acp_supervisor
-                    .publish_stopped_if_seq(id, "session_reset", seq);
-                commands
-            } else {
-                assert!(commands.lock().unwrap().is_empty());
-                assert!(matches!(
-                    service.prompt_admission(id, "first").await,
-                    Some(PromptAdmission::Queued(row)) if row.text == text
-                ));
-                service
-                    .acp_supervisor
-                    .test_insert_worker_cmd_recording(id)
-                    .await
-            };
+            assert_eq!(
+                handoff_outcome(&service, id, "first"),
+                Some(PromptHandoffOutcome::Refused)
+            );
+            assert!(matches!(
+                service.prompt_admission(id, "first").await,
+                Some(PromptAdmission::Queued(row)) if row.text == text
+            ));
+            let commands = service
+                .acp_supervisor
+                .test_insert_native_worker_cmd_recording(&service.instances.read().await[0])
+                .await;
             service.drain_queued_prompts_once(id).await;
             service.acp_supervisor.test_flush_worker_commands(id).await;
-            let expected: &[_] = if confirmed_reset {
-                &["reset_session", "prompt"]
-            } else {
-                &["prompt"]
-            };
-            assert_eq!(*commands.lock().unwrap(), expected);
+            assert_eq!(*commands.lock().unwrap(), ["prompt"]);
             assert!(stored.load().unwrap()[0].queued_prompts.is_empty());
             assert_eq!(
                 handoff_outcome(&service, id, "first"),
@@ -6322,6 +9386,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn an_unconfirmed_queued_reset_blocks_its_follow_up_after_reopening() {
         let _home = crate::session::test_support::isolate_app_dir();
         let id = "unconfirmed-reset";
@@ -6331,12 +9396,7 @@ mod tests {
         let _live = save_agent_record(id, "claude", true);
         service
             .acp_supervisor
-            .test_insert_worker_reset_error(
-                id,
-                crate::acp::acp_client::ResetSessionOutcome::Unknown {
-                    message: "reply lost".into(),
-                },
-            )
+            .test_insert_native_worker_cmd_recording(&service.instances.read().await[0])
             .await;
         service.acp_supervisor.test_publish_worker_attached(id);
         for (key, text) in [("reset", "/clear"), ("after", "after the reset")] {
@@ -6352,15 +9412,23 @@ mod tests {
                 .await
                 .unwrap();
         }
-        service.drain_queued_prompts_once(id).await;
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        service
+            .acp_supervisor
+            .test_gate_prompt_publish(gate.clone());
+        let drain = tokio::spawn({
+            let service = service.clone();
+            async move { service.drain_queued_prompts_once(id).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), gate.wait())
+            .await
+            .unwrap();
+        drain.abort();
+        assert!(drain.await.unwrap_err().is_cancelled());
         assert!(matches!(
             service.prompt_admission(id, "reset").await,
             Some(PromptAdmission::Recorded(PromptReceipt::DeliveryUnknown))
         ));
-        assert_eq!(
-            handoff_outcome(&service, id, "reset"),
-            Some(crate::acp::state::PromptHandoffOutcome::Unknown)
-        );
         let listed = service.queued_prompt_views(id).await;
         assert!(matches!(listed.as_slice(), [reset, after]
             if reset.entry.id == "reset" && reset.held && !after.held));
@@ -6373,7 +9441,7 @@ mod tests {
             .clone();
         let commands = reopened
             .acp_supervisor
-            .test_insert_worker_cmd_recording(id)
+            .test_insert_native_worker_cmd_recording(&reopened.instances.read().await[0])
             .await;
         reopened.acp_supervisor.test_publish_worker_attached(id);
         let queued_ids = || async {
@@ -6420,22 +9488,20 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn the_queue_drain_keeps_a_custom_reset_as_its_own_turn() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        declare_custom_reset("/new");
         // (session, queued rows, sending plugin, worker commands, rows left queued)
         let cases: [(&str, &[&str], Option<&str>, &[&str], &[&str]); 4] = [
             (
                 "text-first",
                 &["first", "/new", "after"],
                 None,
-                &["prompt"],
+                &["session/prompt"],
                 &["/new", "after"],
             ),
             (
                 "reset-first",
                 &["/new", "after"],
                 None,
-                &["reset_session"],
+                &["session/new"],
                 &["after"],
             ),
             // A plugin's message resets with core's `/clear` but not with a declared `/reset`.
@@ -6443,25 +9509,36 @@ mod tests {
                 "plugin-core",
                 &["/clear"],
                 Some("cron"),
-                &["reset_session"],
+                &["session/new"],
                 &[],
             ),
             (
                 "plugin-declared",
                 &["/reset"],
                 Some("cron"),
-                &["prompt"],
+                &["session/prompt"],
                 &[],
             ),
         ];
-        for (id, queued, plugin, commands, left) in cases {
-            let service = persisted_queue_service(structured_idle_row(id, "claude"));
-            let recorded = service
-                .acp_supervisor
-                .test_insert_worker_cmd_recording(id)
-                .await;
-            let agent = if plugin.is_some() { "claude" } else { "bridge" };
-            let _live = save_agent_record(id, agent, true);
+        for (label, queued, plugin, commands, left) in cases {
+            crate::server::managed::with_managed(|scope| Box::pin(async move {
+ declare_custom_reset("/new");
+ let agent = if plugin.is_some() { "claude" } else { "bridge" };
+ let project = scope.tempdir();
+ let mut generation = 0;
+ let (config, native) = scope.native_peer(project.path().into(),agent,"claude",move |request| {
+ let id = request.get("id")?;
+ let result = match request["method"].as_str().unwrap() {
+ "initialize" => serde_json::json!({"protocolVersion":1,"agentCapabilities":{}}),
+ "session/new" => { generation+=1; serde_json::json!({"sessionId":format!("queue-reset-{generation}")}) },
+ "session/prompt" => { assert_eq!(request["params"]["prompt"][0]["text"],queued[0]); serde_json::json!({"stopReason":"end_turn"}) },
+ other => panic!("unexpected ACP method: {other}"),
+ };
+ Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}))
+ });
+ let client = scope.spawn(config,label).await.unwrap();client.ready().await;
+ let state = client.app_state();crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+ let service=&state.session_service; let id=client.id.as_str();
             if plugin.is_some() {
                 let mut declared = crate::acp::agent_profiles::resolve("claude")
                     .execution
@@ -6489,8 +9566,7 @@ mod tests {
                     .unwrap();
             }
             service.drain_queued_prompts_once(id).await;
-            service.acp_supervisor.test_flush_worker_commands(id).await;
-            assert_eq!(*recorded.lock().unwrap(), commands, "{id}");
+tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.requests().len()<3 { tokio::task::yield_now().await; }}).await.expect("the queued command reached the native worker");assert_eq!(&native.requests()[2..],commands,"{id}");
             let retained: Vec<String> = service
                 .queued_prompts_snapshot(id)
                 .await
@@ -6498,25 +9574,64 @@ mod tests {
                 .map(|row| row.text)
                 .collect();
             assert_eq!(retained, left, "{id}");
-            crate::process::worker_registry::delete(id).ok();
+})).await;
         }
     }
 
     #[tokio::test]
     #[serial_test::serial]
     async fn a_lost_ready_receiver_preserves_the_batch_for_a_replacement() {
-        use crate::acp::supervisor::test_support::AgentKeyGate;
+        use crate::acp::supervisor::test_support::{spawn_request, AgentKeyGate};
+        use crate::acp::supervisor::ResumeKind;
+        use crate::process::worker_registry::ResumeAuthority;
+        use crate::server::managed::with_managed;
         use std::time::Duration;
+
         for replacement_point in 0..3 {
+            with_managed(|scope| Box::pin(async move {
             let after_publication = replacement_point == 2;
-            let _home = crate::session::test_support::isolate_app_dir();
             declare_custom_reset("/new");
-            let id = "lost-ready-receiver";
-            let service = persisted_queue_service(structured_idle_row(id, "bridge"));
+            let original = crate::server::test_support::managed_control_session_as(
+                scope, "lost-ready-receiver", "bridge", "claude", None, false, None,
+            ).await;
+            let id = original.id().to_owned();
+            let state = original.state.clone();
+            let service = state.session_service.clone();
+            original.client.retire_connection().await.unwrap();
+            let selected = original.sid;
+            let row = crate::session::Storage::open_reference("test").unwrap()
+                .load_instances_complete().unwrap().into_iter().find(|row| row.id == id).unwrap();
+            let request_for = |agent: &str| {
+                let mut request = spawn_request(&id);
+                request.agent = agent.into();
+                request.tool = "claude".into();
+                request.cwd = row.project_path.clone().into();
+                request.source_profile = Some("test".into());
+                request.expected_lifecycle_generation = row.lifecycle_generation;
+                request.stored_acp_session_id = Some(selected.clone());
+                request.prior_conversation = true;
+                request
+            };
+            let handle = |sid: String| move |request: &serde_json::Value| {
+                let result = match request["method"].as_str().unwrap() {
+                    "initialize" => serde_json::json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
+                    "session/load" => {
+                        assert_eq!(request["params"]["sessionId"], sid);
+                        serde_json::json!({})
+                    }
+                    "session/new" => serde_json::json!({"sessionId":"replacement-fresh"}),
+                    other => panic!("unexpected ACP method: {other}"),
+                };
+                Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
+            };
+            let (config, bridge_peer) = scope.native_peer(
+                row.project_path.clone().into(), "bridge", "claude", handle(selected.clone())
+            );
+            let events = scope.bind_external_launch(&id, config);
             for (n, text) in ["/clear", "after"].iter().enumerate() {
                 service
                     .enqueue_prompt(
-                        id,
+                        &id,
                         format!("q{n}"),
                         text.to_string(),
                         Vec::new(),
@@ -6526,16 +9641,14 @@ mod tests {
                     .await
                     .unwrap();
             }
-            let starting = service.acp_supervisor.test_hold_starting(id);
+            let starting = service.acp_supervisor.begin_resume(&id, ResumeKind::Spawn, ResumeAuthority::Automatic).await.unwrap().unwrap();
             let mut waits = service.acp_supervisor.watch_worker_waits();
             let drain = tokio::spawn({
                 let service = Arc::clone(&service);
-                async move { service.drain_queued_prompts_once(id).await }
+                let id = id.clone();
+                async move { service.drain_queued_prompts_once(&id).await }
             });
-            tokio::time::timeout(Duration::from_secs(10), waits.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            assert_eq!(tokio::time::timeout(Duration::from_secs(10), waits.recv()).await.unwrap().unwrap(), id);
             let before_read = Arc::new(tokio::sync::Barrier::new(2));
             let after_read = Arc::new(tokio::sync::Barrier::new(2));
             if after_publication {
@@ -6548,19 +9661,14 @@ mod tests {
                     after_read: Arc::clone(&after_read),
                 });
             }
-            let live = save_agent_record(id, "bridge", true);
-            service
-                .acp_supervisor
-                .test_land_worker_cmd_recording(id, &starting)
-                .await;
+            service.acp_supervisor.spawn_inner(request_for("bridge"), starting).await.unwrap();
+            let bridge = scope.observe_external_resume(id.clone(), events).await;
+            bridge.ready().await;
             tokio::time::timeout(Duration::from_secs(10), before_read.wait())
                 .await
                 .unwrap();
-            // Remove the ready receiver before identity validation.
             if replacement_point == 0 {
-                service.acp_supervisor.test_remove_worker(id).await;
-                drop(live);
-                crate::process::worker_registry::delete(id).unwrap();
+                bridge.retire_connection().await.unwrap();
             }
             if !after_publication {
                 tokio::time::timeout(Duration::from_secs(10), before_read.wait())
@@ -6571,16 +9679,22 @@ mod tests {
                     .unwrap();
             }
 
-            // Replace after the identity read, without taking the submission lock.
-            service.acp_supervisor.test_remove_worker(id).await;
-            crate::process::worker_registry::delete(id).ok();
-            let recorded = service
-                .acp_supervisor
-                .test_insert_worker_cmd_recording(id)
-                .await;
-            let socket = crate::process::worker_registry::socket_path_for(id).unwrap();
-            std::fs::remove_file(crate::process::worker::control_socket_sibling(&socket)).ok();
-            let _replacement = save_agent_record(id, "claude", true);
+            if replacement_point != 0 {
+                bridge.retire_connection().await.unwrap();
+            }
+            assert_eq!(bridge_peer.requests(), ["initialize", "session/load"]);
+            let (config, claude_peer) = scope.native_peer(
+                row.project_path.clone().into(), "claude", "claude", handle(selected.clone())
+            );
+            let events = scope.bind_external_launch(&id, config);
+            let launch = async {
+                let reservation = service.acp_supervisor.begin_resume(&id, ResumeKind::Spawn, ResumeAuthority::Automatic).await.unwrap().unwrap();
+                service.acp_supervisor.spawn_inner(request_for("claude"), reservation).await.unwrap();
+            };
+            tokio::pin!(launch);
+            if !after_publication {
+                launch.as_mut().await;
+            }
             let release = if after_publication {
                 &before_read
             } else {
@@ -6593,18 +9707,151 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            service.acp_supervisor.test_flush_worker_commands(id).await;
-            assert!(recorded.lock().unwrap().is_empty());
-            assert!(!service.fold_control_state(id).await.turn_active);
-            assert_eq!(service.queued_prompts_snapshot(id).await.len(), 2);
-            service.drain_queued_prompts_once(id).await;
-            service.acp_supervisor.test_flush_worker_commands(id).await;
-            assert_eq!(*recorded.lock().unwrap(), ["reset_session"]);
-            let rows = service.queued_prompts_snapshot(id).await;
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].text, "after");
-            crate::process::worker_registry::delete(id).unwrap();
+            assert!(!service.fold_control_state(&id).await.unwrap().turn_active);
+            let queued = || async {
+                service.queued_prompts_snapshot(&id).await.into_iter().map(|row| row.text).collect::<Vec<_>>()
+            };
+            assert_eq!(queued().await, ["/clear", "after"]);
+            if after_publication {
+                launch.await;
+            }
+            let replacement = scope.observe_external_resume(id.clone(), events).await;
+            replacement.ready().await;
+            assert_eq!(claude_peer.requests(), ["initialize", "session/load"]);
+            service.drain_queued_prompts_once(&id).await;
+            assert_eq!(claude_peer.requests(), ["initialize", "session/load", "session/new"]);
+            assert_eq!(queued().await, ["after"]);
+            })).await;
         }
+    }
+    /// A forwarded clear publishes `SessionCleared` after its prompt, so a delivery failure
+    /// after publication must still close the turn it opened.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn native_eof_retires_a_published_clear_without_forwarding_it() {
+        use crate::server::managed::with_managed;
+        use crate::server::test_support::managed_control_session;
+        use std::time::Duration;
+
+        with_managed(|scope| {
+            Box::pin(async move {
+                let live =
+                    managed_control_session(scope, "forwarded-clear", "opencode", None).await;
+                let id = live.id().to_owned();
+                let service = live.state.session_service.clone();
+                let before = live.native.requests();
+                let published = Arc::new(tokio::sync::Barrier::new(2));
+                service
+                    .acp_supervisor
+                    .test_gate_prompt_publish(Arc::clone(&published));
+                let send = tokio::spawn({
+                    let service = Arc::clone(&service);
+                    let id = id.clone();
+                    async move {
+                        service
+                            .send_classified_turn(
+                                &SessionCaller::User,
+                                &id,
+                                SendTurnRequest {
+                                    resume_reservation: None,
+                                    resume_authority:
+                                        crate::process::worker_registry::ResumeAuthority::Automatic,
+                                    text: "/new",
+                                    attachments: &[],
+                                    woke_idle_dormant: false,
+                                    prompt_ids: Vec::new(),
+                                    synthesized: false,
+                                    origin_session: None,
+                                    no_revive: false,
+                                    origin: crate::daemon::PromptOrigin::Unknown,
+                                },
+                                Some(crate::acp::supervisor::Classified {
+                                    agent: "opencode".into(),
+                                    execution: crate::acp::agent_profiles::resolve("opencode")
+                                        .execution
+                                        .clone(),
+                                }),
+                            )
+                            .await
+                    }
+                });
+                tokio::time::timeout(Duration::from_secs(10), published.wait())
+                    .await
+                    .unwrap();
+                let _pause = live.client.pause_drain().await;
+                live.native.close_stdout().await;
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        if service
+                            .prompt_native_unavailability(&id)
+                            .await
+                            .unwrap()
+                            .is_some()
+                        {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("physical EOF before forwarding");
+                let (_, outcome) = tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::join!(published.wait(), send)
+                })
+                .await
+                .unwrap();
+                let outcome = outcome.unwrap();
+                assert!(matches!(outcome, Err(ref e) if e.published()));
+                assert_eq!(live.native.requests(), before);
+                assert!(!service.fold_control_state(&id).await.unwrap().turn_active);
+            })
+        })
+        .await;
+    }
+
+    /// A legacy runner record selects Claude's command aliases, but grants no input authority.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_live_worker_without_an_agent_key_classifies_as_claude() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        declare_custom_reset("/new");
+        let id = "unkeyed-runner";
+        let service = crate::server::test_support::build_test_app_state(vec![structured_idle_row(
+            id, "bridge",
+        )])
+        .session_service
+        .clone();
+        assert!(service
+            .agent_profile(id, Some("/new"))
+            .await
+            .unwrap()
+            .execution
+            .is_clear_command("/new"));
+        let recorded = service
+            .acp_supervisor
+            .test_insert_worker_cmd_recording(id)
+            .await;
+        let _live = save_agent_record(id, "", true);
+        let classified = service.agent_profile(id, Some("/new")).await.unwrap();
+        assert_eq!(classified.agent, "claude");
+        assert!(!classified.execution.is_clear_command("/new"));
+        service
+            .enqueue_prompt(
+                id,
+                "q0".into(),
+                "hello".into(),
+                Vec::new(),
+                None,
+                QueueSender::default(),
+            )
+            .await
+            .unwrap();
+        service.drain_queued_prompts_once(id).await;
+        service.acp_supervisor.test_flush_worker_commands(id).await;
+        assert!(recorded.lock().unwrap().is_empty());
+        let queued = service.queued_prompts_snapshot(id).await;
+        assert_eq!(queued[0].text, "hello");
+        crate::process::worker_registry::delete(id).ok();
     }
 
     /// A batch cut with one execution is withheld from a worker pinned with another, so the
@@ -6614,16 +9861,13 @@ mod tests {
     async fn a_turn_cut_with_one_execution_is_withheld_from_a_worker_pinned_with_another() {
         let _home = crate::session::test_support::isolate_app_dir();
         let id = "pinned-reset";
-        let service = crate::server::test_support::build_test_app_state(vec![structured_idle_row(
-            id, "claude",
-        )])
-        .session_service
-        .clone();
+        let row = structured_idle_row(id, "claude");
+        let service = persisted_queue_service(row.clone());
+        let _live = save_agent_record(id, "claude", true);
         let recorded = service
             .acp_supervisor
-            .test_insert_worker_cmd_recording(id)
+            .test_insert_native_worker_cmd_recording(&row)
             .await;
-        let _live = save_agent_record(id, "claude", true);
         let core = crate::acp::agent_profiles::resolve("claude")
             .execution
             .clone();
@@ -6635,6 +9879,7 @@ mod tests {
             execution: core,
         };
         let request = SendTurnRequest {
+            resume_reservation: None,
             resume_authority: crate::process::worker_registry::ResumeAuthority::Automatic,
             text: "/reset",
             attachments: &[],
@@ -6661,7 +9906,7 @@ mod tests {
         let id = "stopped-queue";
         let mut row = Instance::new("stopped", "/tmp/aoe-stopped-queue");
         row.id = id.into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.status = crate::session::Status::Idle;
         let service = crate::server::test_support::build_test_app_state(vec![row])
             .session_service
@@ -6714,7 +9959,7 @@ mod tests {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("requeue", "/tmp/aoe-requeue-origin");
         inst.id = "sess-requeue".to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.source_profile = "default".into();
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
@@ -6772,7 +10017,7 @@ mod tests {
 
         let mut inst = Instance::new("queue-mut", "/tmp/aoe-queue-mutations");
         inst.id = "sess-mut".to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = crate::session::Status::Idle;
         let service = persisted_queue_service(inst);
         service
@@ -6850,7 +10095,7 @@ mod tests {
         let mut inst = Instance::new(title, "/tmp/aoe-term-drain");
         inst.id = id.to_string();
         inst.tool = "opencode".into();
-        inst.view = crate::session::View::Terminal;
+        inst.runtime = crate::session::View::Terminal;
         inst.status = crate::session::Status::Idle;
         inst.pending_initial_turn = Some(crate::session::PendingInitialTurn {
             text: text.to_string(),
@@ -7201,8 +10446,9 @@ mod tests {
 
     /// A draft blocks until a read of an empty box completes within the budget. An unreadable
     /// pane after a draft, a box cleared once the budget is spent, or an empty read that
-    /// completes after it, still refuses. A first read that is empty or can't tell, or an agent
-    /// with no input-line rule, passes without waiting.
+    /// completes after it, still refuses. A rule-backed capture failure refuses unless a later
+    /// readable empty box clears; a successful but unclassified read or an agent without a rule
+    /// still passes on the first read.
     #[test]
     #[serial_test::serial]
     fn a_seen_draft_blocks_until_a_clear_read_within_the_budget() {
@@ -7230,10 +10476,10 @@ mod tests {
         struct ResumeOnDrop(nix::unistd::Pid);
         impl Drop for ResumeOnDrop {
             fn drop(&mut self) {
-                let _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGCONT);
+                _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGCONT);
             }
         }
-        use crate::tmux::InputLineWait::{Busy, Cleared, Unreadable};
+        use crate::tmux::InputLineWait::{Busy, Cleared, InputUnreadable};
         for (name, tool, budget_ms, then, dialog_checks, want) in [
             (
                 "capture-fails-after-draft",
@@ -7249,7 +10495,7 @@ mod tests {
                 3_000,
                 Then::KillOnDraft,
                 true,
-                Unreadable,
+                Busy,
             ),
             (
                 "cleared-after-deadline",
@@ -7277,12 +10523,20 @@ mod tests {
             ),
             ("no-rule", "opencode", 3_000, Then::Leave, false, Cleared),
             (
+                "no-rule-unreadable-pane",
+                "opencode",
+                0,
+                Then::KillFirst,
+                false,
+                Cleared,
+            ),
+            (
                 "unknown-first",
                 "claude",
                 3_000,
                 Then::KillFirst,
                 false,
-                Cleared,
+                InputUnreadable,
             ),
             (
                 "initial-empty",
@@ -7298,7 +10552,7 @@ mod tests {
                 0,
                 Then::KillFirst,
                 false,
-                Cleared,
+                InputUnreadable,
             ),
             (
                 "initial-unknown-with-checks",
@@ -7306,7 +10560,7 @@ mod tests {
                 0,
                 Then::KillFirst,
                 true,
-                Unreadable,
+                InputUnreadable,
             ),
             // A zero budget still reads once, so a draft refuses rather than reading as unknown.
             ("zero-budget-draft", "claude", 0, Then::Leave, false, Busy),
@@ -7393,8 +10647,19 @@ mod tests {
                 }
             }
             // A first read loads the detection manifest; the budget measures only the wait.
-            let _ =
+            let initial =
                 inst.input_line_in(&session, &pane_id, &crate::tmux::TmuxCommandDeadline::new());
+            if matches!(then, Then::KillFirst) {
+                assert_eq!(
+                    initial,
+                    if tool == "claude" {
+                        crate::tmux::InputLine::Unreadable
+                    } else {
+                        crate::tmux::InputLine::Unknown
+                    },
+                    "{name}: direct read"
+                );
+            }
             let blocked = dialog_checks.then_some(|_: &str| None::<()>);
             let got = inst.wait_for_input_line_unless(
                 &session,
@@ -7519,6 +10784,86 @@ mod tests {
         let screen = crate::tmux::utils::strip_ansi(&pane_text(&pane));
         assert!(screen.contains("❯ half typed"), "{screen}");
         assert!(!screen.contains("initial-turn"), "{screen}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn an_initial_prompt_with_an_unreadable_final_capture_names_its_code() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst = terminal_turn_instance("sess-final-read", "term-final-read", "initial-turn");
+        inst.tool = "claude".into();
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            &inst.source_profile,
+            vec![inst.clone()],
+        );
+        let pane = start_terminal_pane(&inst, INPUT_BOX_SCRIPT, false);
+        wait_for_pane(&pane, |screen| screen.contains("for shortcuts"));
+        let pane_id = crate::tmux::test_helpers::only_pane_id(pane.name());
+        let tmux = crate::tmux::Session::from_name(pane.name());
+        assert_eq!(
+            inst.input_line_of(&tmux.try_capture_pane_in(&pane_id, 0).unwrap()),
+            crate::tmux::InputLine::Empty
+        );
+        let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
+        let service = state.session_service.clone();
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        // Only the final capture fails: the wait has already read a real empty box.
+        let target = pane_id.clone();
+        crate::tmux::test_helpers::on_input_captured(&pane_id, move || {
+            crate::tmux::test_helpers::fail_screen_captures(&target, 1);
+        });
+        service
+            .drain_terminal_initial_turn_within(
+                "sess-final-read",
+                std::time::Duration::from_secs(3),
+            )
+            .await;
+        let turn = pending_turn(&service, "sess-final-read").await.unwrap();
+        assert_eq!(turn.error_code.as_deref(), Some("input_line_unreadable"));
+        assert_eq!(turn.text, "initial-turn");
+        let stored = crate::session::Storage::new_unwatched(&inst.source_profile)
+            .unwrap()
+            .load_instances_complete()
+            .unwrap();
+        let stored_turn = stored[0].pending_initial_turn.as_ref().unwrap();
+        assert_eq!(
+            stored_turn.error_code.as_deref(),
+            Some("input_line_unreadable")
+        );
+        assert!(!pane_text(&pane).contains("initial-turn"));
+
+        let mut no_rule = inst.clone();
+        no_rule.tool = "no-input-line-rule".into();
+        assert!(!no_rule.has_input_line_rule());
+        crate::tmux::test_helpers::fail_screen_captures(&pane_id, 1);
+        let error = pane_accepts_automatic_input(&no_rule, &tmux, &pane_id).unwrap_err();
+        assert!(error.downcast_ref::<TerminalPromptBlocker>().is_none());
+        assert!(!pane_text(&pane).contains("initial-turn"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn terminal_retry_final_capture_failure_is_typed_for_rule_backed_agent() {
+        let mut inst = terminal_turn_instance("sess-retry-read", "term-retry-read", "unused");
+        inst.tool = "claude".into();
+        assert!(inst.has_input_line_rule());
+        let tmux = crate::tmux::Session::from_name("aoe_test_retry_missing_session");
+        let error = terminal_retry_has_clear_input(&inst, &tmux, "%999999").unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<TerminalPromptBlocker>(),
+            Some(&TerminalPromptBlocker::InputLineUnreadable)
+        );
+
+        let mut no_rule = inst.clone();
+        no_rule.tool = "no-input-line-rule".into();
+        assert!(!no_rule.has_input_line_rule());
+        let error = terminal_retry_has_clear_input(&no_rule, &tmux, "%999999").unwrap_err();
+        assert!(error.downcast_ref::<TerminalPromptBlocker>().is_none());
     }
 
     /// Capture and send address the pane that was checked. When it is gone, a
@@ -7884,7 +11229,7 @@ mod tests {
                 let screen = crate::tmux::Session::from_name(&session_name)
                     .capture_pane(20)
                     .expect("capture pane");
-                let _ = seen.send((started.elapsed(), screen));
+                _ = seen.send((started.elapsed(), screen));
             },
         );
 
@@ -8590,7 +11935,7 @@ ready_markers = ["ask anything"]
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         sender.abort();
-        let _ = sender.await;
+        _ = sender.await;
 
         assert!(
             state.profile_namespace.try_write().is_err(),
@@ -8713,7 +12058,7 @@ ready_markers = ["ask anything"]
         let stale = crate::time::Timestamp::now() - crate::time::Duration::seconds(600);
         let mut inst = Instance::new("queue", "/tmp/aoe-queue-recency");
         inst.id = "sess-recency".to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.source_profile = profile.to_string();
         inst.last_accessed_at = Some(stale);
 
@@ -8791,7 +12136,7 @@ ready_markers = ["ask anything"]
 
         let mut inst = Instance::new("queue", "/tmp/aoe-queue-concurrent");
         inst.id = "sess-cc".to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.source_profile = profile.to_string();
         let seed = inst.clone();
         crate::session::Storage::new_unwatched(profile)
@@ -8868,7 +12213,7 @@ ready_markers = ["ask anything"]
                 for cancel in [true, false] {
                     let mut inst = Instance::new("queue", "/tmp/aoe-queue-terminal");
                     inst.source_profile = "default".into();
-                    inst.view = crate::session::View::Structured;
+                    inst.runtime = crate::session::View::Structured;
                     let id = inst.id.clone();
                     let mut seed = inst.clone();
                     seed.title = "disk title".into();
@@ -9025,9 +12370,10 @@ ready_markers = ["ask anything"]
         for (name, pending_turn, dormant, mutate, check) in cases {
             let mut inst = Instance::new("race", "/tmp/aoe-reload-race");
             inst.id = "s".to_string();
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst.source_profile = "default".into();
             inst.pending_initial_turn = pending_turn;
+            crate::server::test_support::select_retained_for_test(&mut inst);
             inst.idle_dormant_since = dormant.then(crate::time::Timestamp::now);
             let storage = crate::session::Storage::new_unwatched("default").unwrap();
             storage
@@ -9171,7 +12517,7 @@ ready_markers = ["ask anything"]
             };
             let mut visible = Instance::new("prompt-wake", "/tmp/aoe-prompt-wake");
             visible.source_profile = "default".into();
-            visible.view = crate::session::View::Structured;
+            visible.runtime = crate::session::View::Structured;
             visible.idle_dormant_since = Some(crate::time::Timestamp::now());
             if reason.ends_with("_idle") {
                 // Not stopped, but no worker runs, so a prompt would start one.
@@ -9270,6 +12616,90 @@ ready_markers = ["ask anything"]
         }
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn stopped_prompt_without_dormancy_launches_its_existing_reservation_once() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let mut row = Instance::new("stopped-without-dormancy", project.path().to_str().unwrap());
+        row.source_profile = "default".into();
+        row.runtime = crate::session::View::Structured;
+        row.agent_name = Some("claude".into());
+        row.acp_session_id = Some("retain-the-native-conversation".into());
+        row.status = crate::session::Status::Stopped;
+        assert!(row.idle_dormant_since.is_none());
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
+        let state = crate::server::test_support::build_test_app_state_with_launcher(
+            vec![row.clone()],
+            launcher,
+        );
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let _submission = state.session_service.prompt_submission(&row.id).await;
+        let PromptTouch::Touched {
+            idle_dormant,
+            resume_reservation,
+        } = state
+            .session_service
+            .touch_and_wake_on_prompt(&row.id, false)
+            .await
+        else {
+            panic!("the stopped native row must prepare its explicit resume");
+        };
+        assert!(!idle_dormant);
+        assert!(resume_reservation.is_some());
+        assert!(
+            state.acp_supervisor.is_running(&row.id).await,
+            "the admitted construction already counts as coming up"
+        );
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            state.session_service.send_turn(
+                &SessionCaller::User,
+                &row.id,
+                SendTurnRequest {
+                    resume_authority: crate::process::worker_registry::ResumeAuthority::Explicit,
+                    resume_reservation,
+                    text: "one explicit wake",
+                    attachments: &[],
+                    woke_idle_dormant: false,
+                    prompt_ids: Vec::new(),
+                    synthesized: false,
+                    origin: crate::daemon::PromptOrigin::Unknown,
+                    origin_session: None,
+                    no_revive: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(
+            result.is_err(),
+            "the controlled launcher is a real construction failure"
+        );
+        assert_eq!(
+            launches.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the same admitted reservation, not a second admission or an idle wait, reaches launch"
+        );
+        assert_eq!(
+            crate::session::Storage::open_reference("default")
+                .unwrap()
+                .load()
+                .unwrap()[0]
+                .acp_session_id,
+            row.acp_session_id
+        );
+        assert!(!state
+            .acp_event_store
+            .replay_from(&row.id, 0)
+            .expect("read retained events")
+            .iter()
+            .any(|stored| matches!(
+                stored.event.as_ref(),
+                crate::acp::Event::UserPromptSent { .. }
+            )));
+    }
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
@@ -9280,8 +12710,9 @@ ready_markers = ["ask anything"]
         crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
         let mut instance = Instance::new("failed-prompt-wake", "/tmp/aoe-failed-prompt-wake");
         instance.source_profile = "default".into();
-        instance.view = crate::session::View::Structured;
+        instance.runtime = crate::session::View::Structured;
         instance.idle_dormant_since = Some(crate::time::Timestamp::now());
+        crate::server::test_support::select_retained_for_test(&mut instance);
         let storage = crate::session::Storage::new_unwatched("default").unwrap();
         storage
             .update(|rows, _| {
@@ -9311,7 +12742,7 @@ ready_markers = ["ask anything"]
             .touch_and_wake_on_prompt(&instance.id, false)
             .await;
         std::fs::set_permissions(directory, permissions).unwrap();
-        assert!(matches!(outcome, PromptTouch::WorkerNotReady));
+        assert!(!matches!(outcome, PromptTouch::Touched { .. }));
         assert_eq!(
             serde_json::to_value(&state.instances.read().await[0]).unwrap(),
             memory_before
@@ -9327,7 +12758,8 @@ ready_markers = ["ask anything"]
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("queue", "/tmp/aoe-queue-project");
         inst.id = "sess-supersede".to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
+        crate::server::test_support::select_retained_for_test(&mut inst);
         inst.pending_initial_turn = Some(crate::session::PendingInitialTurn {
             error: None,
             error_code: None,
@@ -9353,15 +12785,17 @@ ready_markers = ["ask anything"]
         };
 
         service
-            .enqueue_prompt(
+            .enqueue_prompt_durably(
                 "sess-supersede",
                 "a".into(),
                 "plain".into(),
                 vec![],
                 None,
                 QueueSender::default(),
+                QueueAdmission::Explicit,
             )
             .await
+            .expect("queue write succeeds")
             .expect("session exists");
         assert!(on_disk().pending_initial_turn.is_some());
 
@@ -9375,10 +12809,17 @@ ready_markers = ["ask anything"]
                 QueueSender::default(),
             )
             .await
+            .expect("queue write succeeds")
             .expect("session exists");
         let row = on_disk();
         assert!(row.pending_initial_turn.is_none());
-        assert_eq!(row.queued_prompts.len(), 2);
+        assert_eq!(
+            row.queued_prompts
+                .iter()
+                .map(|prompt| (prompt.id.as_str(), prompt.text.as_str()))
+                .collect::<Vec<_>>(),
+            [("a", "plain"), ("b", "fresh")]
+        );
     }
 
     /// A write that fails is reported and undone: the prompt is not left queued only in
@@ -9400,7 +12841,8 @@ ready_markers = ["ask anything"]
         };
         let mut inst = Instance::new("queue", "/tmp/aoe-queue-project");
         inst.id = "sess-undo".to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
+        crate::server::test_support::select_retained_for_test(&mut inst);
         inst.pending_initial_turn = Some(seeded.clone());
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
         let profile = state.instances.read().await[0].source_profile.clone();
@@ -9490,7 +12932,7 @@ ready_markers = ["ask anything"]
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("keep-turnover", "/tmp/aoe-queue-project");
         inst.id = "sess-turnover".to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         let service = persisted_queue_service(inst);
         let enqueue = |id: &'static str| {
             service.enqueue_prompt(
@@ -9548,7 +12990,7 @@ ready_markers = ["ask anything"]
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("queue", "/tmp/aoe-queue-project");
         inst.id = "sess-q".to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         let service = persisted_queue_service(inst);
 
         // Enqueue two.
@@ -9712,7 +13154,7 @@ ready_markers = ["ask anything"]
     async fn clear_queued_prompts_keeps_rows_and_blobs_if_persistence_fails() {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("clear", "/tmp/aoe-clear");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         let id = inst.id.clone();
         let profile = inst.source_profile.clone();
         crate::server::test_support::seed_instances_on_disk_for_test(&profile, vec![inst.clone()]);
@@ -9809,7 +13251,7 @@ ready_markers = ["ask anything"]
             let service = persisted_queue_service(row);
             let cmds = service
                 .acp_supervisor
-                .test_insert_worker_cmd_recording(id)
+                .test_insert_native_worker_cmd_recording(&service.instances.read().await[0])
                 .await;
             let _live = save_agent_record(id, "claude", true);
             let sender = QueueSender {
@@ -9826,12 +13268,73 @@ ready_markers = ["ask anything"]
                 reasserts,
                 "{plugin:?}"
             );
-            let delivered = service.acp_event_store.replay_from(id, 0).into_iter().any(|(_, e)| {
+            let delivered = service.acp_event_store.replay_from(id, 0).unwrap().into_iter().any(|stored| { let e = stored.event.as_ref();
                 matches!(e, crate::acp::Event::UserPromptSent { origin_session: Some(s), .. } if s == "peer-1")
             });
             assert!(delivered, "{plugin:?}");
             crate::process::worker_registry::delete(id).ok();
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_expired_queue_attachment_rejects_only_its_prompt_and_drains_the_next() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let id = "expired-queue-attachment";
+        let row = structured_idle_row(id, "claude");
+        let service = persisted_queue_service(row.clone());
+        let _live = save_agent_record(id, "claude", true);
+        let prompts = service
+            .acp_supervisor
+            .test_insert_worker_prompt_recording(&row)
+            .await;
+        service.acp_supervisor.test_publish_worker_attached(id);
+        let attachment = crate::daemon::PromptAttachmentRef {
+            id: "expired".into(),
+            kind: crate::daemon::PromptAttachmentKind::Image,
+            mime_type: "image/png".into(),
+            name: Some("expired.png".into()),
+            size: 12,
+        };
+        for (key, text, attachments) in [
+            ("first", "must not send without its file", vec![attachment]),
+            ("second", "send this next", vec![]),
+        ] {
+            service
+                .enqueue_prompt(
+                    id,
+                    key.into(),
+                    text.into(),
+                    attachments,
+                    None,
+                    QueueSender::default(),
+                )
+                .await
+                .unwrap();
+        }
+
+        service.drain_queued_prompts_once(id).await;
+        service.acp_supervisor.test_flush_worker_commands(id).await;
+        let events = service.acp_event_store.replay_from(id, 0).unwrap();
+        let outcomes: Vec<_> = events
+            .iter()
+            .filter_map(|stored| match stored.event.as_ref() {
+                crate::acp::Event::PromptRejected { reason, text, .. } => {
+                    Some((reason.as_str(), text.as_str()))
+                }
+                crate::acp::Event::UserPromptSent { text, .. } => Some(("sent", text.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                (QUEUED_ATTACHMENTS_EXPIRED, "must not send without its file"),
+                ("sent", "send this next"),
+            ]
+        );
+        assert_eq!(*prompts.lock().unwrap(), ["send this next"]);
+        assert!(service.queued_prompts_snapshot(id).await.is_empty());
     }
 
     /// A refused mode keeps the queued attachment with the rejection, for Retry to reload. A
@@ -9845,10 +13348,10 @@ ready_markers = ["ask anything"]
         row.created_by_plugin = Some("cron".into());
         row.acp_mode_id = Some("refused".into());
         let profile = row.source_profile.clone();
-        let service = persisted_queue_service(row);
-        service
+        let service = persisted_queue_service(row.clone());
+        let commands = service
             .acp_supervisor
-            .test_insert_worker_cmd_recording(id)
+            .test_insert_native_worker_cmd_recording(&row)
             .await;
         let _live = save_agent_record(id, "claude", true);
         let blob = crate::acp::event_store::AttachmentBlob {
@@ -9877,19 +13380,25 @@ ready_markers = ["ask anything"]
         let refs: Vec<_> = service
             .acp_event_store
             .replay_from(id, 0)
+            .unwrap()
             .into_iter()
-            .filter_map(|(_, e)| match e {
-                crate::acp::Event::PromptRejected {
-                    mut attachments, ..
-                } => attachments.pop(),
+            .filter_map(|stored| match stored.event.as_ref() {
+                crate::acp::Event::PromptRejected { attachments, .. } => {
+                    let [attachment] = attachments.as_slice() else {
+                        panic!("expected one attachment per rejection");
+                    };
+                    Some(attachment.id.clone())
+                }
                 _ => None,
             })
             .collect();
         assert!(service.queued_prompts_snapshot(id).await.is_empty());
+        service.acp_supervisor.test_flush_worker_commands(id).await;
+        assert_eq!(commands.lock().unwrap().as_slice(), &["set_mode"]);
         assert_eq!(refs.len(), 1, "{refs:?}");
-        for r in refs {
-            let stored = service.acp_event_store.load_attachment(id, &r.id);
-            assert_eq!(stored.map(|(_, data)| data), Some(blob.data.clone()));
+        for reference in refs {
+            let stored = service.acp_event_store.load_attachment(id, &reference);
+            assert_eq!(stored.as_ref().map(|(_, data)| data), Some(&blob.data));
         }
         crate::process::worker_registry::delete(id).ok();
     }
@@ -10160,8 +13669,9 @@ ready_markers = ["ask anything"]
             let id = &format!("sess-login-turn-{n}");
             let mut row = Instance::new("login", "/tmp/aoe-login-turn");
             row.id = id.to_string();
-            row.view = crate::session::View::Structured;
+            row.runtime = crate::session::View::Structured;
             crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+            crate::server::test_support::select_retained_for_test(&mut row);
             let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
             let service = &state.session_service;
 
@@ -10170,6 +13680,7 @@ ready_markers = ["ask anything"]
                     &caller,
                     id,
                     SendTurnRequest {
+                        resume_reservation: None,
                         resume_authority:
                             crate::process::worker_registry::ResumeAuthority::Explicit,
                         text: "hi",
@@ -10192,9 +13703,10 @@ ready_markers = ["ask anything"]
             let published: Vec<String> = state
                 .acp_event_store
                 .replay_from(id, 0)
+                .unwrap()
                 .into_iter()
-                .map(|(_, e)| match e {
-                    crate::acp::Event::AgentStartupError { message, .. } => message,
+                .map(|stored| match stored.event.as_ref() {
+                    crate::acp::Event::AgentStartupError { message, .. } => message.clone(),
                     other => format!("unexpected {other:?}"),
                 })
                 .collect();
@@ -10209,6 +13721,103 @@ ready_markers = ["ask anything"]
             );
         }
         assert_eq!(std::fs::read_to_string(&calls).unwrap_or_default(), "");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sandbox_login_after_explicit_wake_releases_the_same_unissued_creation() {
+        use crate::acp::establishment::{
+            insert_created_instance, AcpEstablishment, CreationStage, EstablishmentDispatch,
+            EstablishmentOrigin,
+        };
+        use crate::process::worker_registry::ResumeAuthority;
+        use crate::server::sandbox_login::LaunchOrigin;
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let _auth = crate::session::test_support::unset_claude_auth_routes();
+        let (_runtime, calls) =
+            crate::session::test_support::failing_container_runtime(home.path());
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let mut row = Instance::new("login-wake-creation", home.path().to_str().unwrap());
+        row.source_profile = "default".into();
+        row.runtime = crate::session::View::Structured;
+        row.status = crate::session::Status::Stopped;
+        crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+        insert_created_instance(&mut Vec::new(), &mut row, &storage).unwrap();
+        let preparing = row
+            .acp_establishment
+            .as_ref()
+            .and_then(AcpEstablishment::attempt)
+            .unwrap()
+            .clone();
+        let original = row.finish_acp_creation(&storage, &preparing).unwrap();
+        row.release_unissued_acp_selection(&storage, &original)
+            .unwrap();
+        let id = row.id.clone();
+        let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+        let service = &state.session_service;
+
+        let _submission = service.prompt_submission(&id).await;
+        let PromptTouch::Touched {
+            idle_dormant,
+            resume_reservation: Some(reservation),
+        } = service.touch_and_wake_on_prompt(&id, false).await
+        else {
+            panic!("the stopped creation must admit its original attempt");
+        };
+        let admitted = reservation.establishment.as_ref().unwrap();
+        assert_eq!(admitted.id, original.id);
+        assert!(matches!(
+            admitted.origin,
+            EstablishmentOrigin::Creation {
+                stage: CreationStage::Admitted,
+            }
+        ));
+        let result = service
+            .send_turn(
+                &SessionCaller::User,
+                &id,
+                SendTurnRequest {
+                    resume_reservation: Some(reservation),
+                    resume_authority: ResumeAuthority::Explicit,
+                    text: "keep this prompt",
+                    attachments: &[],
+                    woke_idle_dormant: idle_dormant,
+                    prompt_ids: Vec::new(),
+                    synthesized: false,
+                    origin_session: None,
+                    no_revive: false,
+                    origin: crate::daemon::PromptOrigin::Dashboard,
+                },
+            )
+            .await;
+        assert!(matches!(result, Err(SendTurnError::LoginRequired(_))));
+        assert_eq!(
+            service.sandbox_login.held_origin(&id),
+            Some(LaunchOrigin::Interactive)
+        );
+        assert_eq!(
+            service.acp_supervisor.worker_state(&id).await,
+            crate::daemon::AcpWorkerState::Absent
+        );
+        assert_eq!(std::fs::read_to_string(calls).unwrap_or_default(), "");
+
+        let mut stored = storage.load().unwrap().remove(0);
+        assert!(matches!(
+            &stored.acp_establishment,
+            Some(AcpEstablishment::Pending {
+                attempt,
+                dispatch: Some(EstablishmentDispatch::Unissued),
+            }) if attempt.same_source(&original)
+                && matches!(attempt.origin, EstablishmentOrigin::Creation {
+                    stage: CreationStage::Ready,
+                })
+        ));
+        let retry = stored.arm_acp_establishment(&storage, None).unwrap();
+        assert_eq!(retry.id, original.id);
+        assert_eq!(retry.target, original.target);
+        assert_eq!(retry.source_context, original.source_context);
     }
 
     async fn receipt_service(id: &str) -> Arc<crate::server::AppState> {

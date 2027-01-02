@@ -70,6 +70,8 @@ mod lifecycle;
 #[cfg(test)]
 mod managed_argv_parity;
 mod merge;
+mod native_input;
+pub use native_input::{NativeInputError, NativeInputFence};
 mod omp;
 mod pane_status;
 mod polling;
@@ -527,6 +529,10 @@ pub struct TerminalHandoffIntent {
     pub unborn_fence: Option<TerminalHandoffUnbornFence>,
     pub terminal: Option<ConversationState>,
     pub outcome: TerminalHandoffOutcome,
+    /// Explicit Fresh abandoned a failed resume target without authorizing native deletion.
+    // Historical purge journal upcasts and backup validation still decode frozen Instance snapshots.
+    #[serde(default)]
+    pub preserve_native_history: bool,
     pub launch_required: bool,
     pub launch_started: bool,
     pub launch: Option<TerminalHandoffLaunch>,
@@ -626,7 +632,7 @@ impl TerminalHandoffIntent {
         } else {
             target.prime = crate::acp::runner_lifecycle::PrimeOwnership::NotPrime;
         }
-        target.journalled = true;
+        target.claim_journal_ack();
         Ok(())
     }
 
@@ -1094,19 +1100,14 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub prior_tool_session_ids: HashMap<String, PriorToolSession>,
 
-    /// Durable loop-breaker for ambiguous resume-probe failures. When this
-    /// equals `agent_session_id`, the next default resume cascade starts fresh
-    /// instead of repeating the failed probe. Explicit pins and direct starts
-    /// may retry after shared native-context validation.
+    /// Durable loop-breaker for the target of an ambiguous resume probe.
+    /// Only a manual retry of a qualified, asserted persistent pin may
+    /// retry that target without a new assertion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_probe_failed_sid: Option<String>,
 
-    /// User intent gating `acquire_session_id`. See `ResumeIntent` for
-    /// semantics. Non-`Default` values (`Use`, `Cleared`) are written only
-    /// by user-initiated CLI commands; daemon-internal paths demote to
-    /// `Default` only (one-shot `Cleared` auto-promote, cascade Tier-1
-    /// `Use(stale_sid)` downgrade), both CAS-guarded, so a daemon restart
-    /// cannot silently undo a user-set pin.
+    /// User intent gating `acquire_session_id`. The daemon consumes one-shot
+    /// intent under CAS without dropping a persistent pin.
     #[serde(default, skip_serializing_if = "ResumeIntent::is_default")]
     pub resume_intent: ResumeIntent,
 
@@ -1211,7 +1212,7 @@ pub struct Instance {
     /// subprocess and renders structured events natively; tmux integration is
     /// bypassed for this session.
     #[serde(default, skip_serializing_if = "View::is_terminal")]
-    pub view: View,
+    pub runtime: View,
     /// Optional structured view agent name (e.g., "claude-code", "pi",
     /// "gemini"). When None, the structured view picks the default for the
     /// session's tool.
@@ -1245,14 +1246,11 @@ pub struct Instance {
     /// absent in older rows, no migration.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub acp_model_config: std::collections::BTreeMap<String, String>,
-    /// Agent-assigned ACP session id captured from `session/new`. When
-    /// the agent advertises `agent_capabilities.load_session = true`
-    /// (claude-agent-acp does), the next spawn calls `session/load`
-    /// with this id so the agent reloads its on-disk transcript and
-    /// the model retains context across `aoe serve` restarts. Cleared
-    /// on acp_disable, session delete, or `session/load` failure.
+    /// Native ACP identity selected only by a correlated establishment commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_establishment: Option<crate::acp::establishment::AcpEstablishment>,
 
     /// Set when this session was imported from an existing Claude Code
     /// session on disk, or switched to Structured view with its terminal
@@ -1410,6 +1408,9 @@ pub struct Instance {
 
     #[serde(skip)]
     pub agent_pane: PaneObservation,
+    /// Exact daemon-local witness from the same sample as `agent_pane`.
+    #[serde(skip)]
+    pub agent_pane_physical: Option<std::sync::Arc<LegacyToolObservation>>,
     #[serde(skip)]
     pub auxiliary: Vec<AuxiliaryObservation>,
 

@@ -246,6 +246,13 @@ pub struct RestartArgs {
     /// the Daemon.
     #[arg(long, conflicts_with = "all")]
     pub to_profile: Option<String>,
+    /// Explicitly reassert and restart the same qualified conversation.
+    #[arg(long, conflicts_with_all = ["fresh", "all", "tool", "to_profile"])]
+    pub same: bool,
+
+    /// Explicitly abandon AoE restore intent without replaying prior input.
+    #[arg(long, conflicts_with_all = ["same", "all", "tool", "to_profile"])]
+    pub fresh: bool,
 }
 
 #[derive(Args)]
@@ -517,7 +524,7 @@ async fn set_archived(
     daemon
         .mutate_session(&row.id, &mutation, &info.epoch)
         .await
-        .map_err(refusal)?;
+        .map_err(|error| refusal(error, &row.id))?;
     println!("{verb}: {}", super::terminal_text(&row.title));
     Ok(())
 }
@@ -528,7 +535,7 @@ async fn set_hidden(profile: &str, identifier: &str, hidden: bool) -> Result<()>
     daemon
         .mutate_session(&row.id, &mutation, &info.epoch)
         .await
-        .map_err(refusal)?;
+        .map_err(|error| refusal(error, &row.id))?;
     let verb = if hidden { "Hidden" } else { "Unhidden" };
     println!("{verb}: {}", super::terminal_text(&row.title));
     Ok(())
@@ -540,7 +547,7 @@ async fn restore_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     let receipt = daemon
         .restore_session(&row.id, &info.epoch)
         .await
-        .map_err(restore_refusal)?;
+        .map_err(|error| restore_refusal(error, &row.id))?;
     println!("Restored: {}", super::terminal_text(&row.title));
     if let RestoreOutcome::Restored {
         warning: Some(warning),
@@ -665,7 +672,7 @@ async fn snooze_session(profile: &str, args: SnoozeArgs) -> Result<()> {
     daemon
         .mutate_session(&row.id, &mutation, &info.epoch)
         .await
-        .map_err(refusal)?;
+        .map_err(|error| refusal(error, &row.id))?;
     let title = super::terminal_text(&row.title);
     match args.minutes {
         Some(minutes) => println!("Snoozed for {minutes}m: {title}"),
@@ -684,18 +691,29 @@ async fn unsnooze_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     daemon
         .mutate_session(&row.id, &mutation, &info.epoch)
         .await
-        .map_err(refusal)?;
+        .map_err(|error| refusal(error, &row.id))?;
     println!("Woke: {}", super::terminal_text(&row.title));
     Ok(())
 }
 
 /// Maps the Daemon refusals these commands can hit that carry no readable wording.
-fn refusal(error: DaemonClientError) -> anyhow::Error {
+fn refusal(error: DaemonClientError, identifier: &str) -> anyhow::Error {
     match error {
         DaemonClientError::Status {
             code: Some(ApiErrorCode::SessionTrashed),
             ..
         } => anyhow::anyhow!(crate::session::StartBlocked::Trashed),
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::SurfaceUnavailable),
+            ..
+        } => {
+            let id = super::terminal_text(identifier);
+            anyhow::anyhow!(
+                "This Session runs in Structured view only and has no terminal. Open it in the \
+                 Web dashboard, or run `aoe acp attach -- {}`. Nothing changed.",
+                shell_words::quote(&id),
+            )
+        }
         DaemonClientError::Status {
             code: Some(ApiErrorCode::SessionArchived),
             ..
@@ -713,7 +731,7 @@ fn refusal(error: DaemonClientError) -> anyhow::Error {
 }
 
 /// Names the worktree reason the Daemon's refusal body carries, when it is readable.
-fn restore_refusal(error: DaemonClientError) -> anyhow::Error {
+fn restore_refusal(error: DaemonClientError, identifier: &str) -> anyhow::Error {
     if let DaemonClientError::Status {
         code: Some(ApiErrorCode::WorktreeRestoreFailed),
         body,
@@ -727,7 +745,7 @@ fn restore_refusal(error: DaemonClientError) -> anyhow::Error {
             return anyhow::anyhow!("{}", super::terminal_text(&message));
         }
     }
-    refusal(error)
+    refusal(error, identifier)
 }
 
 async fn start_session(profile: &str, args: SessionIdArgs) -> Result<()> {
@@ -755,7 +773,6 @@ async fn start_session(profile: &str, args: SessionIdArgs) -> Result<()> {
         row_from_snapshot(daemon, Some(profile), pick_by_identifier(&args.identifier))
             .await
             .map_err(sanitize_start_error)?;
-    bail_if_structured(row.view == crate::daemon::View::Structured, "start")?;
     anyhow::ensure!(
         info.cli_terminal_start,
         "Daemon does not support CLI Terminal start; upgrade it if needed, then run `aoe serve --restart` on the Daemon host, or restart its foreground process or service"
@@ -785,17 +802,11 @@ async fn start_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     println!("✓ Started session: {title}");
     if let TerminalStartOutcome::AssociationReplaced {
         prior_session_id,
-        after_failed_resume,
         resume_command,
     } = receipt.outcome
     {
-        let reason = if after_failed_resume {
-            " after a failed resume"
-        } else {
-            ""
-        };
         println!(
-            "AoE replaced its association with conversation {}{reason}. The original transcript was not deleted.",
+            "AoE replaced its association with conversation {}. The original transcript was not deleted.",
             super::terminal_text(&prior_session_id),
         );
         if let Some(command) = resume_command {
@@ -821,7 +832,7 @@ fn start_refusal(error: DaemonClientError, id: &str) -> anyhow::Error {
         DaemonClientError::Status {
             code: Some(ApiErrorCode::StartFailed | ApiErrorCode::BeforeStartHookFailed),
             ..
-        } => refusal(error),
+        } => refusal(error, id),
         DaemonClientError::Status { status, .. }
             if status.is_server_error()
                 || status.is_redirection()
@@ -836,7 +847,7 @@ fn start_refusal(error: DaemonClientError, id: &str) -> anyhow::Error {
         | DaemonClientError::AuthenticatedDecode
         | DaemonClientError::Decode(_)
         | DaemonClientError::ResponseTooLarge { .. } => unknown_start_outcome(error, id),
-        error => refusal(error),
+        error => refusal(error, id),
     }
 }
 
@@ -848,11 +859,7 @@ fn unknown_start_outcome(error: DaemonClientError, id: &str) -> anyhow::Error {
 }
 
 fn bail_if_acp(inst: &crate::session::Instance, verb: &str) -> Result<()> {
-    bail_if_structured(inst.is_structured(), verb)
-}
-
-fn bail_if_structured(structured: bool, verb: &str) -> Result<()> {
-    if structured {
+    if inst.is_structured() {
         bail!(
             "structured view sessions are managed by `aoe serve`; \
              cannot `aoe session {verb}` from the CLI.\n\
@@ -1165,7 +1172,17 @@ async fn restart_session_dispatch(profile: &str, args: RestartArgs) -> Result<()
         println!("✓ Restarted session: {}", row.title);
         return Ok(());
     }
-    restart_terminal_session(profile, &identifier).await
+    let recovery = if args.same {
+        Some(crate::session::SessionRecoveryAction::Same)
+    } else if args.fresh {
+        Some(crate::session::SessionRecoveryAction::Fresh)
+    } else {
+        None
+    };
+    if let Some(action) = recovery {
+        return restart_session_recovery(profile, &identifier, action).await;
+    }
+    restart_current_session(profile, &identifier).await
 }
 
 /// Picks from the Daemon's rows after checking runtime readiness.
@@ -1266,10 +1283,48 @@ pub(super) async fn restart_through_daemon(
     daemon.restart_session(&row.id, &body, &info.epoch).await?;
     Ok(row)
 }
+async fn restart_session_recovery(
+    profile: &str,
+    identifier: &str,
+    action: crate::session::SessionRecoveryAction,
+) -> Result<()> {
+    let (client, info, selected) =
+        daemon_row(Some(profile), pick_by_identifier(identifier)).await?;
+    let recovery = selected.recovery.as_ref().context(
+        "Recovery availability is unknown; inspect the session and reconnect to its daemon",
+    )?;
+    let allowed = match action {
+        crate::session::SessionRecoveryAction::Same => recovery.actions.restart_same,
+        crate::session::SessionRecoveryAction::Fresh => recovery.actions.fresh,
+    };
+    anyhow::ensure!(allowed, "{}", super::terminal_text(&recovery.guidance));
+    let body = crate::daemon::RestartSessionBody {
+        recovery: Some(crate::session::SessionRecoveryRequest {
+            action,
+            expected: recovery.expected.clone(),
+        }),
+        ..Default::default()
+    };
+    let receipt = client
+        .restart_session(&selected.id, &body, &info.epoch)
+        .await?;
+    let effect = match action {
+        crate::session::SessionRecoveryAction::Same => "Same-conversation restart",
+        crate::session::SessionRecoveryAction::Fresh => "Launch without AoE restore flags",
+    };
+    println!(
+        "{effect} committed: {} (generation {})",
+        super::terminal_text(&selected.title),
+        receipt.outcome.lifecycle_generation
+    );
+    Ok(())
+}
 
 async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
     use crate::acp::client::HttpClient;
-    use crate::daemon::{RestartAllBody, RestartAllCaller, RestartAllTargetOutcome};
+    use crate::daemon::{
+        ManagedResumeCause, RestartAllBody, RestartAllCaller, RestartAllTargetOutcome,
+    };
 
     let invalid_caller = || {
         anyhow::anyhow!(
@@ -1339,10 +1394,9 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
                 | DaemonClientError::Status {
                     status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN,
                     ..
-                } => refusal(error),
-                _ => {
-                    refusal(error).context(format!("Restart batch outcome unconfirmed. {INSPECT}"))
-                }
+                } => refusal(error, profile),
+                _ => refusal(error, profile)
+                    .context(format!("Restart batch outcome unconfirmed. {INSPECT}")),
             }
         })?
         .outcome;
@@ -1377,24 +1431,7 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
     for target in outcome.targets {
         let title = super::terminal_text(&target.title);
         match target.outcome {
-            Restarted {
-                prior_session_id,
-                resume_command,
-                ..
-            } => {
-                println!("  · {title}");
-                if let Some(sid) = prior_session_id {
-                    let sid = super::terminal_text(&sid);
-                    let history = match resume_command {
-                        Some(command) => format!(
-                            "reopen the old conversation in the agent with `{}`",
-                            super::terminal_text(&command)
-                        ),
-                        None => "the old conversation remains in the agent's history".to_owned(),
-                    };
-                    println!("  · {title}: started fresh after a prior resume failed for sid {sid}; {history}");
-                }
-            }
+            Restarted { .. } => println!("  · {title}"),
             Skipped => println!("⏭ {title}: skipped; session changed before restart"),
             Failed {
                 code,
@@ -1408,6 +1445,18 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
                     println!("✗ {title}: resume failed{session}; preserved for explicit retry");
                 } else if code == "lifecycle_locked" {
                     println!("✗ {title}: session lifecycle is busy; nothing was restarted");
+                } else if let Some(cause) = [
+                    ManagedResumeCause::PreviousProbeFailed,
+                    ManagedResumeCause::PreviousProbeFailedInSandboxTranscript,
+                    ManagedResumeCause::AutomaticResumeDisabled,
+                ]
+                .into_iter()
+                .find(|cause| cause.as_str() == code)
+                {
+                    println!("✗ {title}:");
+                    for line in cause.message().lines() {
+                        println!("  {line}");
+                    }
                 } else {
                     println!(
                         "✗ {title}: restart failed ({}); check the Daemon logs",
@@ -1432,7 +1481,7 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
     Ok(())
 }
 
-async fn restart_terminal_session(profile: &str, identifier: &str) -> Result<()> {
+async fn restart_current_session(profile: &str, identifier: &str) -> Result<()> {
     use crate::acp::client::HttpClient;
     use crate::cli::daemon_start::require_config_daemon;
 
@@ -1451,41 +1500,33 @@ async fn restart_terminal_session(profile: &str, identifier: &str) -> Result<()>
     )
     .await
     .map_err(sanitize_start_error)?;
-    bail_if_structured(row.view == crate::daemon::View::Structured, "restart")?;
     let size = crate::terminal::get_size().and_then(|(cols, rows)| {
         Some(crate::daemon::TerminalSize {
             cols: std::num::NonZeroU16::new(cols)?,
             rows: std::num::NonZeroU16::new(rows)?,
         })
     });
-    let receipt = daemon
+    let terminal = row.view == crate::daemon::View::Terminal;
+    daemon
         .restart_session(
             &row.id,
             &RestartSessionBody {
                 size,
-                expected_terminal_profile: Some(row.profile),
+                expected_terminal_profile: terminal.then_some(row.profile),
                 ..Default::default()
             },
             &info.epoch,
         )
         .await
-        .map_err(|error| restart_terminal_refusal(error, &row.id))?;
+        .map_err(|error| {
+            if terminal {
+                restart_terminal_refusal(error, &row.id)
+            } else {
+                refusal(error, &row.id)
+            }
+        })?;
     let title = super::terminal_text(&row.title);
-    if let Some(sid) = receipt.outcome.prior_session_id {
-        let sid = super::terminal_text(&sid);
-        let history = match receipt.outcome.resume_command {
-            Some(command) => format!(
-                "reopen the old conversation in the agent with `{}`",
-                super::terminal_text(&command)
-            ),
-            None => "the old conversation remains in the agent's history".to_owned(),
-        };
-        println!(
-            "Restarted session: {title} (started fresh after a prior resume failed for sid {sid}; {history})"
-        );
-    } else {
-        println!("✓ Restarted session: {title}");
-    }
+    println!("✓ Restarted session: {title}");
     Ok(())
 }
 
@@ -1501,11 +1542,11 @@ fn restart_terminal_refusal(error: DaemonClientError, id: &str) -> anyhow::Error
         DaemonClientError::Status {
             code: Some(ApiErrorCode::StartFailed | ApiErrorCode::BeforeStartHookFailed),
             ..
-        } => refusal(error),
+        } => refusal(error, id),
         DaemonClientError::Committed { code, .. }
             if code != ApiErrorCode::LaunchIndeterminate =>
         {
-            refusal(error)
+            refusal(error, id)
         }
         DaemonClientError::Status { status, code, .. }
             if code != Some(ApiErrorCode::LaunchIndeterminate)
@@ -1515,9 +1556,9 @@ fn restart_terminal_refusal(error: DaemonClientError, id: &str) -> anyhow::Error
                 && status != StatusCode::REQUEST_TIMEOUT
                 && !(status == StatusCode::CONFLICT && code.is_none()) =>
         {
-            refusal(error)
+            refusal(error, id)
         }
-        error => refusal(error).context(format!(
+        error => refusal(error, id).context(format!(
             "Restart outcome unconfirmed for session '{}'; inspect it with `aoe session show` against the same Daemon and profile before retrying",
             super::terminal_text(id),
         )),
@@ -1539,7 +1580,10 @@ async fn attach_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     let daemon = crate::acp::client::HttpClient::new(endpoint)?
         .daemon_client()
         .await?;
-    let info = daemon.runtime_info().await.map_err(refusal)?;
+    let info = daemon
+        .runtime_info()
+        .await
+        .map_err(|error| refusal(error, &args.identifier))?;
     anyhow::ensure!(
         info.protocol_version == RUNTIME_PROTOCOL_VERSION && info.cli_terminal_attach,
         "The running Daemon does not support Terminal attach. Run `aoe serve --restart`, \
@@ -1609,7 +1653,7 @@ fn attach_refusal(error: DaemonClientError, identifier: &str) -> anyhow::Error {
         truncated,
     } = error
     else {
-        return refusal(error);
+        return refusal(error, identifier);
     };
     let message = match (code, status) {
         (Some(ApiErrorCode::SessionNotFound) | None, StatusCode::NOT_FOUND) => {
@@ -2511,6 +2555,54 @@ fn unknown_set_base_outcome(error: anyhow::Error) -> anyhow::Error {
     error.context(
         "Set-base outcome may be unknown; check the session before running the command again",
     )
+}
+
+#[cfg(test)]
+mod recovery_restart_args_tests {
+    use super::SessionCommands;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        command: SessionCommands,
+    }
+
+    #[test]
+    fn restart_recovery_requires_an_explicit_action() {
+        for (flag, expected) in [
+            (None, (false, false)),
+            (Some("--same"), (true, false)),
+            (Some("--fresh"), (false, true)),
+        ] {
+            let args = ["aoe", "restart", "session"].into_iter().chain(flag);
+            let SessionCommands::Restart(args) = Cli::try_parse_from(args).unwrap().command else {
+                panic!("expected restart");
+            };
+            assert_eq!((args.same, args.fresh), expected);
+        }
+    }
+
+    #[test]
+    fn conflicting_restart_intents_are_rejected() {
+        for argv in [
+            &["aoe", "restart", "session", "--same", "--fresh"][..],
+            &["aoe", "restart", "--all", "--same"][..],
+            &["aoe", "restart", "--all", "--fresh"][..],
+            &["aoe", "restart", "session", "--same", "--tool", "codex"][..],
+            &[
+                "aoe",
+                "restart",
+                "session",
+                "--fresh",
+                "--to-profile",
+                "other",
+            ][..],
+            &["aoe", "restart", "session", "--all"][..],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err(), "{argv:?}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -154,13 +154,14 @@ impl Instance {
             idempotency_key: None,
             base_branch_override: None,
             diff_base_generation: 0,
-            view: View::Terminal,
+            runtime: View::Terminal,
             agent_name: None,
             agent_model: None,
             agent_provider: None,
             acp_effort: None,
             acp_model_config: std::collections::BTreeMap::new(),
             acp_session_id: None,
+            acp_establishment: None,
             import_pending: None,
             fork_pending: None,
             fork_source_store: None,
@@ -193,6 +194,7 @@ impl Instance {
             retroactive_capture_excludes: HashSet::new(),
             pane_dead_observed: false,
             agent_pane: PaneObservation::default(),
+            agent_pane_physical: None,
             auxiliary: Vec::new(),
             file_watch: None,
         }
@@ -1294,22 +1296,43 @@ impl Instance {
         self.yolo_mode
             || (!self.is_structured()
                 && self.declared_agent().is_some_and(|agent| {
-                    matches!(
-                        agent
-                            .contribution()
-                            .launch
-                            .as_ref()
-                            .and_then(|launch| launch.yolo.as_ref()),
-                        Some(aoe_plugin_api::agent_integration::AgentYoloDeclaration::Always)
-                    )
+                    agent
+                        .with_definition(|definition| {
+                            let Some(yolo) = definition.yolo.as_ref() else {
+                                return false;
+                            };
+                            if !yolo.always_on() {
+                                return false;
+                            }
+                            let generation = if definition.spans_agent_generations {
+                                self.host_agent_command(definition, None).map_or(
+                                    crate::agents::AgentGeneration::Unknown,
+                                    |command| {
+                                        crate::agents::agent_generation_for(definition, &command)
+                                    },
+                                )
+                            } else {
+                                crate::agents::AgentGeneration::Current
+                            };
+                            yolo.always_on_in(generation)
+                        })
+                        .unwrap_or(false)
                 }))
     }
 
-    /// True when this session renders in the structured (ACP) view. Rows
-    /// damaged by pre-fix writers are healed on reload by the server's
+    /// True when this Session's runtime is the worker (the structured view's ACP
+    /// runner). This is a runtime fact for the Daemon; a Client reads the surface
+    /// document (`GET /api/sessions/{id}/surfaces`) for what the Session can show.
+    /// Rows damaged by pre-fix writers are healed on reload by the server's
     /// structured row repair path.
     pub fn is_structured(&self) -> bool {
-        self.view == View::Structured
+        self.runtime == View::Structured
+    }
+
+    pub fn has_unresolved_acp_establishment(&self) -> bool {
+        self.acp_establishment
+            .as_ref()
+            .is_some_and(|authority| authority.unresolved())
     }
 
     /// Require an asserted or worker-proven native store before planning a terminal handoff.
@@ -1448,42 +1471,6 @@ impl Instance {
             attested |= super::execution::attest_observed_default_store(binding, Some(observed));
         }
         attested
-    }
-
-    /// Persist the store a worker observed for the ACP id it was just assigned,
-    /// so a dormant session can still prove it at the next terminal switch.
-    pub fn record_observed_acp_store(
-        &mut self,
-        registry: &crate::acp::AgentRegistry,
-        sid: &str,
-        observed: Option<&ExecutionBinding>,
-    ) -> bool {
-        let Some(observed) = observed.filter(|o| {
-            crate::session::capture::store::transcript_layout(&o.agent).is_some()
-                && o.filesystem == "host"
-        }) else {
-            return false;
-        };
-        if self.is_sandboxed()
-            // An unshared adapter's id is not the CLI's: keep the Terminal binding.
-            || !self.acp_transcript_cli_resumable(registry, &self.effective_acp_agent())
-            || self.agent_session_binding.as_ref().is_some_and(|binding| {
-                binding.session_id == sid
-                    && (binding.provenance != ConversationProvenance::Observed
-                        || binding.execution.as_ref().is_some_and(|known| {
-                            known.stores == observed.stores && known.cwd == observed.cwd
-                        }))
-            })
-        {
-            return false;
-        }
-        self.agent_session_binding = Some(ConversationBinding {
-            session_id: sid.to_owned(),
-            execution: Some(observed.clone()),
-            provenance: ConversationProvenance::Observed,
-            transcript_path: None,
-        });
-        true
     }
 
     /// The persisted observed store for `sid`, only while its transcript still exists.
@@ -1732,7 +1719,7 @@ mod tests {
         let mut inst = Instance::new("Test Project", "/home/user/project");
         inst.group_path = "work/clients".to_string();
         inst.command = "claude --resume xyz".to_string();
-        inst.view = View::Structured;
+        inst.runtime = View::Structured;
         inst.agent_name = Some("codex".to_string());
         inst.agent_model = Some("gpt-5".to_string());
         inst.acp_session_id = Some("acp-uuid-1234".to_string());
@@ -1747,7 +1734,7 @@ mod tests {
         inst.acp_load_session_capable = Some(true);
 
         let json = serde_json::to_string(&inst).unwrap();
-        assert!(json.contains("\"view\":\"structured\""));
+        assert!(json.contains("\"runtime\":\"structured\""));
         for runtime in [
             "last_error_check",
             "last_start_time",
@@ -1775,7 +1762,7 @@ mod tests {
                 &inst.command
             )
         );
-        assert_eq!(back.view, View::Structured);
+        assert_eq!(back.runtime, View::Structured);
         assert_eq!(back.agent_name.as_deref(), Some("codex"));
         assert_eq!(back.agent_model.as_deref(), Some("gpt-5"));
         assert_eq!(back.acp_session_id.as_deref(), Some("acp-uuid-1234"));
@@ -1788,7 +1775,7 @@ mod tests {
         assert_eq!(back.acp_load_session_capable, None);
 
         let mut structured = Instance::new("Test", "/tmp/test");
-        structured.view = View::Structured;
+        structured.runtime = View::Structured;
         assert!(!serde_json::to_string(&structured)
             .unwrap()
             .contains("acp_session_id"));
@@ -1904,18 +1891,12 @@ mod tests {
             "#!/bin/sh\nexit 0\n",
         );
         let mut inst = Instance::new("claude-dormant", "/tmp");
-        inst.view = View::Structured;
+        inst.runtime = View::Structured;
         inst.acp_session_id = Some("sid-abc".to_string());
         let worker = inst.resolve_native_execution(None).unwrap().binding;
-        let agents = crate::acp::AgentRegistry::with_defaults();
-        assert!(inst.record_observed_acp_store(&agents, "sid-abc", Some(&worker)));
-        assert!(!inst.record_observed_acp_store(&agents, "sid-abc", Some(&worker)));
-        let moved = ExecutionBinding {
-            stores: vec![temp.path().join("other-store")],
-            ..worker.clone()
-        };
-        assert!(inst.record_observed_acp_store(&agents, "sid-abc", Some(&moved)));
-        assert!(inst.record_observed_acp_store(&agents, "sid-abc", Some(&worker)));
+        let mut choice = inst.conversation_state();
+        choice.establish_acp_identity("sid-abc", Some(&worker), false, false, Some(true));
+        inst.set_agent_conversation(choice.session_id, choice.binding, choice.pi_session_path);
 
         assert!(inst.terminal_keep_context_state(None).is_err());
 

@@ -324,7 +324,7 @@ impl GitWorktree {
         let Some(path_str) = path.to_str() else {
             return;
         };
-        let _ = super::command::run_git_quiet_with_timeout(
+        _ = super::command::run_git_quiet_with_timeout(
             &self.repo_path,
             ["worktree", "unlock", path_str],
             WORKTREE_MUTATION_TIMEOUT,

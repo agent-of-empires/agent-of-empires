@@ -195,7 +195,7 @@ describe("agentIntegrationDetails", () => {
     ).toEqual([
       "launch flags: yolo --yes",
       "resume: flag --resume",
-      "sandbox reports: /tmp/aoe-hooks/<session id>",
+      "sandbox report mount eligibility unavailable",
       "native replies: no",
     ]);
     expect(
@@ -210,8 +210,27 @@ describe("agentIntegrationDetails", () => {
     ).toEqual([
       "launch flags: yolo always",
       "resume: subcommand resume",
-      "sandbox reports: /tmp/aoe-hooks/<session id>",
+      "sandbox report mount eligibility unavailable",
       "native replies: yes",
+    ]);
+    expect(
+      agentIntegrationDetails(
+        {
+          tool: "agent",
+          launch: {
+            yolo: {
+              kind: "either_generation",
+              legacy: { kind: "env", key: "OPENCODE_PERMISSION", value: '{"*":"allow"}' },
+              current: { kind: "flag", flag: "--auto" },
+            },
+          },
+        },
+        "/tmp/aoe-hooks",
+      ),
+    ).toEqual([
+      'launch flags: yolo OPENCODE_PERMISSION={"*":"allow"} (old) / --auto (new)',
+      "sandbox report mount eligibility unavailable",
+      "native replies: no",
     ]);
   });
   it("discloses the ACP declaration with host-only keys marked and text escaped", () => {

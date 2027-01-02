@@ -259,9 +259,11 @@ pub fn summarize_answers(
         });
         let other = other_text(question, questions, answers);
         let answer = match (picked, other) {
-            (Some(picked), Some(other)) => format!("{picked}, {other}"),
+            (Some(picked), Some(other)) if !picked.is_empty() => {
+                format!("{picked}; Other: {other}")
+            }
+            (_, Some(other)) => other.to_string(),
             (Some(picked), None) => picked,
-            (None, Some(other)) => other.to_string(),
             (None, None) => continue,
         };
         let question = question
@@ -870,8 +872,14 @@ pub fn build_response(
             Some(AnswerValue::List(values)) => values.is_empty(),
             Some(_) => false,
         };
-        // An "Other" text answers its question, even a required one.
-        if blank && other_text(question, questions, &answers).is_some() {
+        // Only `__other` replaces a pick: `_custom` agents still check `required`.
+        if blank
+            && questions.iter().any(|q| {
+                q.other_for.as_ref() == Some(&question.field_key)
+                    && q.field_key.ends_with("__other")
+            })
+            && other_text(question, questions, &answers).is_some()
+        {
             continue;
         }
         if let Some(value) = field_content(question, answer)? {
@@ -1162,27 +1170,23 @@ mod tests {
     }
 
     #[test]
-    fn a_form_keeps_its_wire_order_and_an_other_box_answers_its_question() {
-        let choice = || serde_json::json!({"type": "string", "enum": ["pg", "sqlite"]});
-        let free = || serde_json::json!({"type": "string"});
+    fn a_form_keeps_its_wire_order_and_pairs_other_boxes() {
+        let choice = serde_json::json!({"type": "string", "enum": ["pg", "sqlite"]});
+        let free = serde_json::json!({"type": "string"});
         let params = serde_json::json!({
             "mode": "form", "sessionId": "s", "message": "Pick",
-            "requestedSchema": {
-                "type": "object",
-                "properties": {
-                    "z_store": choice(),
-                    "card": {"type": "boolean"},
-                    "z_store__other": free(),
-                    "b": choice(),
-                    "b_custom": free(),
-                    // Required or prefilled: a question of its own.
-                    "card_custom": free(),
-                    "b__other": {"type": "string", "default": "x"},
-                    "note": free(),
-                    "note_custom": free(),
-                },
-                "required": ["z_store", "card_custom"],
-            },
+            "requestedSchema": {"type": "object", "required": ["z_store", "card_custom"], "properties": {
+                "z_store": choice,
+                "card": {"type": "boolean"},
+                "z_store__other": free,
+                "b": choice,
+                "b_custom": free,
+                // Required or prefilled: a question of its own.
+                "card_custom": free,
+                "b__other": {"type": "string", "default": "x"},
+                "note": free,
+                "note_custom": free,
+            }},
         });
         let request = ElicitationRequest::parse_message("elicitation/create", &params).unwrap();
         let e = parse_elicitation(Nonce::new(), &request, Timestamp::now()).unwrap();
@@ -1204,27 +1208,75 @@ mod tests {
                 ("note_custom", None),
             ]
         );
+    }
 
-        let own = ("card_custom", text("y"));
-        let typed = vec![("z_store__other", text("redis")), own.clone()];
-        let content = respond(&e, typed.clone()).unwrap();
-        // Neither the required pick nor the untouched yes/no is made up.
-        assert_eq!(
-            content.keys().collect::<Vec<_>>(),
-            ["card_custom", "z_store__other"]
-        );
-        assert_eq!(
-            respond(&e, vec![("z_store__other", text(" ")), own]),
-            Err(E::MissingRequired("z_store".into()))
-        );
-        let mut both = typed;
-        both.push(("z_store", text("pg")));
-        let rows = summarize_answers(&e, &answers(both));
-        assert_eq!(
-            (rows[0].question.as_str(), rows[0].answer.as_str()),
-            ("z_store", "pg, redis")
-        );
-        assert_eq!(rows.len(), 2);
+    /// A required `region` choice and its "Other" box.
+    fn region_form(kind: Kind, box_key: &str) -> Elicitation {
+        form(vec![
+            ElicitationQuestion {
+                options: vec![option("eu", "Europe"), option("us", "America")],
+                ..empty_question("region", kind, true)
+            },
+            ElicitationQuestion {
+                other_for: Some("region".into()),
+                max_length: Some(5),
+                ..empty_question(box_key, Kind::FreeText, false)
+            },
+        ])
+    }
+
+    #[test]
+    fn only_a_double_underscore_other_box_replaces_a_required_pick() {
+        let missing = || E::MissingRequired("region".into());
+        for kind in [Kind::SingleSelect, Kind::MultiSelect, Kind::Boolean] {
+            for (key, replaces) in [("region_custom", false), ("region__other", true)] {
+                let e = region_form(kind, key);
+                let got = respond(&e, vec![(key, text("Asia"))])
+                    .map(|content| content.into_keys().collect::<Vec<_>>());
+                let want = replaces.then(|| vec![key.to_string()]).ok_or_else(missing);
+                assert_eq!(got, want, "{kind:?} {key}");
+                assert_eq!(respond(&e, vec![(key, text(" "))]), Err(missing()));
+            }
+        }
+        let e = region_form(Kind::SingleSelect, "region__other");
+        let both = |pick, typed| vec![("region", text(pick)), ("region__other", text(typed))];
+        assert_eq!(respond(&e, both("eu", "Asia")).unwrap().len(), 2);
+        assert!(matches!(
+            respond(&e, both("mars", "Asia")),
+            Err(E::InvalidOption { .. })
+        ));
+        assert!(matches!(
+            respond(&e, both("eu", "Oceania")),
+            Err(E::TooLong { .. })
+        ));
+        let mut e = region_form(Kind::MultiSelect, "region__other");
+        questions_mut(&mut e)[0].min_items = Some(2);
+        let one = AnswerValue::List(vec!["eu".into()]);
+        assert!(matches!(
+            respond(&e, vec![("region", one), ("region__other", text("Asia"))]),
+            Err(E::TooFewItems { .. })
+        ));
+    }
+
+    #[test]
+    fn a_summary_labels_the_text_typed_beside_a_pick() {
+        let list = |v: &[&str]| AnswerValue::List(v.iter().map(|s| s.to_string()).collect());
+        for (key, pick, typed, want) in [
+            ("region_custom", text("eu"), " Asia ", "Europe; Other: Asia"),
+            (
+                "region__other",
+                list(&["eu", "us"]),
+                "Asia",
+                "Europe, America; Other: Asia",
+            ),
+            ("region__other", text(""), "Asia", "Asia"),
+            ("region__other", text("eu"), " ", "Europe"),
+        ] {
+            let e = region_form(Kind::SingleSelect, key);
+            let rows = summarize_answers(&e, &answers(vec![("region", pick), (key, text(typed))]));
+            assert_eq!(rows[0].answer, want);
+            assert_eq!(rows.len(), 1);
+        }
     }
 
     #[test]

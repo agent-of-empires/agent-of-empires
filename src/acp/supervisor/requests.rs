@@ -11,7 +11,7 @@ use super::{
     lock_recover, BroadcastSink, Supervisor, SupervisorError, WorkerKind, WORKER_READY_TIMEOUT,
 };
 use crate::acp::acp_client::{
-    AcpClient, AcpError, CancelClaim, CancelOutcome, CarriedPrompts, PromptInput,
+    AcpClient, AcpError, CancelClaim, CancelOutcome, CarriedPrompts, ForceStopOutcome, PromptInput,
     ResetSessionOutcome, StopClaim,
 };
 use crate::acp::approvals::{ApprovalDecision, Nonce};
@@ -19,6 +19,13 @@ use crate::acp::elicitations::ElicitationResolution;
 use crate::acp::event_store::AttachmentBlob;
 use crate::acp::runner_lifecycle::{Lease, StopTerminal, WorkerPhase};
 use crate::acp::state::{Event, TurnIdentity};
+
+#[derive(Clone, Copy)]
+enum ClientEffect {
+    Observation,
+    Input,
+    TurnControl,
+}
 
 impl<S: BroadcastSink> Supervisor<S> {
     /// Wait until the session's worker is installed; false once no resume is
@@ -50,7 +57,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     let result = std::future::Future::poll(notified.as_mut(), cx);
                     if result.is_pending() && !reported {
                         reported = true;
-                        let _ = self.worker_waits.send(session_id.to_owned());
+                        _ = self.worker_waits.send(session_id.to_owned());
                     }
                     result
                 })
@@ -69,16 +76,261 @@ impl<S: BroadcastSink> Supervisor<S> {
         &self,
         session_id: &str,
     ) -> Result<Arc<AcpClient>, SupervisorError> {
-        self.workers
-            .lock()
+        self.client_for_effect(session_id, ClientEffect::Observation)
             .await
-            .get(session_id)
-            .map(|h| Arc::clone(&h.client))
-            .ok_or_else(|| SupervisorError::UnknownSession(session_id.into()))
+    }
+
+    async fn client_for_effect(
+        &self,
+        session_id: &str,
+        effect: ClientEffect,
+    ) -> Result<Arc<AcpClient>, SupervisorError> {
+        let user_input = !matches!(effect, ClientEffect::Observation);
+        let turn_control = matches!(effect, ClientEffect::TurnControl);
+        let mut waiting_on = None;
+        loop {
+            let wait = {
+                let workers = self.workers.lock().await;
+                let handle = workers.get(session_id).ok_or_else(|| {
+                    if waiting_on.is_some() {
+                        SupervisorError::Superseded(session_id.into())
+                    } else {
+                        SupervisorError::UnknownSession(session_id.into())
+                    }
+                })?;
+                if waiting_on.as_ref().is_some_and(|(lease, client)| {
+                    handle.lease != *lease || !Arc::ptr_eq(&handle.client, client)
+                }) {
+                    return Err(SupervisorError::Superseded(session_id.into()));
+                }
+                let lifecycle = lock_recover(&self.lifecycle);
+                if lifecycle.current_lease(session_id).as_ref() != Some(&handle.lease)
+                    || lifecycle.phase(session_id) != WorkerPhase::Running
+                {
+                    return Err(SupervisorError::SpawnCancelled(session_id.into()));
+                }
+                let scope = handle
+                    .lease
+                    .native_scope()
+                    .map_err(|_| SupervisorError::NativeStoreUnavailable)?;
+                match scope {
+                    Some(scope) => {
+                        let unresolved = std::cell::Cell::new(false);
+                        let matches_choice = |row: &crate::session::Instance| {
+                            let established = matches!(
+                                row.acp_establishment,
+                                Some(crate::acp::establishment::AcpEstablishment::Applied { .. })
+                            );
+                            unresolved.set(user_input && !established);
+                            (!user_input || established)
+                                && scope
+                                    .choice
+                                    .as_ref()
+                                    .is_some_and(|choice| choice.matches(row))
+                        };
+                        let guard = if turn_control {
+                            // A pane close changes the route generation but not
+                            // the runner or selected conversation. The client
+                            // still captures current permission before enqueue.
+                            scope
+                                .fence
+                                .try_lock_original_history_project(|row, _| {
+                                    anyhow::ensure!(
+                                        matches_choice(row),
+                                        crate::acp::establishment::EstablishmentRefusal::Superseded
+                                    );
+                                    Ok(())
+                                })
+                                .map(|guard| guard.map(|(guard, ())| guard))
+                        } else {
+                            scope.fence.try_lock_observation_matching(matches_choice)
+                        };
+                        match guard.map_err(|_| {
+                            if unresolved.get() {
+                                SupervisorError::Establishment(
+                                    crate::acp::establishment::EstablishmentRefusal::Unresolved,
+                                )
+                            } else {
+                                SupervisorError::SpawnCancelled(session_id.into())
+                            }
+                        })? {
+                            Some(_native) => {
+                                if user_input {
+                                    handle.client.ensure_established()?;
+                                } else {
+                                    handle.client.ensure_available()?;
+                                }
+                                return Ok(Arc::clone(&handle.client));
+                            }
+                            None => {
+                                if turn_control && waiting_on.is_none() {
+                                    waiting_on =
+                                        Some((handle.lease.clone(), Arc::clone(&handle.client)));
+                                }
+                                Arc::clone(&scope.fence)
+                            }
+                        }
+                    }
+                    None => {
+                        if self.native_admission_required {
+                            return Err(SupervisorError::NativeStoreUnavailable);
+                        }
+                        if user_input {
+                            handle.client.ensure_established()?;
+                        } else {
+                            handle.client.ensure_available()?;
+                        }
+                        return Ok(Arc::clone(&handle.client));
+                    }
+                }
+            };
+            tokio::task::spawn_blocking(move || {
+                if turn_control {
+                    wait.lock_original_history().map(drop)
+                } else {
+                    wait.lock_observation().map(drop)
+                }
+            })
+            .await
+            .map_err(|_| SupervisorError::NativeStoreUnavailable)?
+            .map_err(|_| SupervisorError::SpawnCancelled(session_id.into()))?;
+            // Reacquire and recheck the actual current actor after contention.
+        }
+    }
+
+    /// Capture the actual actor without physical admission or historical events.
+    /// Availability is qualified later under the frozen scope's native fence.
+    pub async fn current_native_availability(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::acp::state::CurrentNativeAvailability> {
+        let workers = self.workers.lock().await;
+        let handle = workers.get(session_id)?;
+        let scope = handle.lease.native_scope().ok()??;
+        Some(crate::acp::state::CurrentNativeAvailability {
+            scope,
+            owner: handle.client.connected_runner(),
+            unavailable: None,
+            ready: false,
+            client: Arc::clone(&handle.client),
+            lifecycle: Arc::clone(&self.lifecycle),
+            lease: handle.lease.clone(),
+        })
+    }
+
+    pub async fn prepare_initial_prompt(
+        &self,
+        session_id: &str,
+        text: &str,
+        attachments: &[crate::acp::event_store::AttachmentBlob],
+    ) -> Result<Option<crate::acp::acp_client::PreparedInitialPrompt>, SupervisorError> {
+        use crate::acp::establishment::EstablishmentRefusal;
+        use crate::acp::state::NativeObservationWait;
+        let unconfirmed = || AcpError::Establishment(EstablishmentRefusal::Unconfirmed);
+        let original = self
+            .current_native_availability(session_id)
+            .await
+            .ok_or(EstablishmentRefusal::Superseded)?;
+        let frozen = original
+            .lease
+            .admission()
+            .and_then(|permit| permit.establishment);
+        let deadline = tokio::time::Instant::now() + WORKER_READY_TIMEOUT;
+        let mut current = original.clone();
+        let expected = loop {
+            let fence = Arc::clone(&current.scope.fence);
+            let observed = fence.lock_observation_project(
+                |row, storage| {
+                    let expected = current.initial_prompt_attempt(row, storage)?;
+                    let admitted = current
+                        .lease
+                        .admission()
+                        .and_then(|permit| permit.establishment);
+                    anyhow::ensure!(admitted == frozen, EstablishmentRefusal::Superseded);
+                    if expected.is_some()
+                        && !(current.ready && row.require_resolved_acp_selection().is_ok())
+                    {
+                        return Ok(expected);
+                    }
+                    row.require_resolved_acp_selection()?;
+                    let selected = current
+                        .scope
+                        .choice
+                        .as_ref()
+                        .is_some_and(|choice| choice.matches(row));
+                    if !current.refresh(session_id, selected)?
+                        || !current.ready
+                        || !current.qualify_owner(session_id)?
+                    {
+                        anyhow::bail!(EstablishmentRefusal::Unconfirmed);
+                    }
+                    Ok(None)
+                },
+                true,
+            );
+            // Only lock contention can wait. Release the fence and then requalify the
+            // same client, physical runner, and durable creation permit.
+            let wait = match observed {
+                Ok(Some((_guard, expected))) => break expected,
+                Ok(None) => NativeObservationWait::native(&current.scope),
+                Err(error) => match error.downcast::<NativeObservationWait>() {
+                    Ok(wait) => wait,
+                    Err(error) => {
+                        let refusal = error.downcast_ref::<EstablishmentRefusal>().copied();
+                        if refusal.is_none() {
+                            debug!(target: "acp.supervisor", session = %session_id, %error,
+                                "could not qualify initial prompt admission");
+                        }
+                        return Err(AcpError::Establishment(
+                            refusal.unwrap_or(EstablishmentRefusal::Unconfirmed),
+                        )
+                        .into());
+                    }
+                },
+            };
+            if !wait.settle_before(deadline).await {
+                return Err(unconfirmed().into());
+            }
+            current =
+                tokio::time::timeout_at(deadline, self.current_native_availability(session_id))
+                    .await
+                    .map_err(|_| unconfirmed())?
+                    .filter(|current| original.same_actor(current))
+                    .ok_or(EstablishmentRefusal::Superseded)?;
+        };
+        let Some(expected) = expected else {
+            return Ok(None);
+        };
+        let client = Arc::clone(&current.client);
+        let cancellation = current.lease.cancellation().child_token();
+        drop(current);
+        if self
+            .execution_for_session(session_id, text)
+            .await
+            .is_clear_command(text)
+        {
+            return Err(SupervisorError::Acp(AcpError::Establishment(
+                EstablishmentRefusal::Unresolved,
+            )));
+        }
+        client
+            .prepare_initial_prompt(expected, cancellation, text, attachments)
+            .await
+            .map(Some)
+            .map_err(SupervisorError::Acp)
     }
 
     /// The session's client, after waiting out a mid-resume worker.
     async fn ready_client(&self, session_id: &str) -> Result<Arc<AcpClient>, SupervisorError> {
+        self.ready_client_for_effect(session_id, ClientEffect::Input)
+            .await
+    }
+
+    async fn ready_client_for_effect(
+        &self,
+        session_id: &str,
+        effect: ClientEffect,
+    ) -> Result<Arc<AcpClient>, SupervisorError> {
         self.wait_for_worker(session_id, WORKER_READY_TIMEOUT).await;
         if lock_recover(&self.pending_context_resets).contains(session_id) {
             return Err(AcpError::Spawn(
@@ -86,16 +338,126 @@ impl<S: BroadcastSink> Supervisor<S> {
             )
             .into());
         }
-        let client = self.client_for_session(session_id).await?;
+        let client = self.client_for_effect(session_id, effect).await?;
         if crate::process::worker_registry::stop_requested(session_id) {
             return Err(SupervisorError::spawn_cancelled(session_id));
         }
         Ok(client)
     }
 
-    /// Await worker readiness so a caller can gate a durable side effect on it.
+    /// Observe establishment and SDK usability before final physical admission.
     pub async fn wait_until_ready(&self, session_id: &str) -> Result<(), SupervisorError> {
-        self.ready_client(session_id).await.map(|_| ())
+        let deadline = tokio::time::Instant::now() + WORKER_READY_TIMEOUT;
+        self.wait_for_worker(session_id, WORKER_READY_TIMEOUT).await;
+        let (client, lease) = {
+            let workers = tokio::time::timeout_at(deadline, self.workers.lock())
+                .await
+                .map_err(|_| crate::acp::establishment::EstablishmentRefusal::Unconfirmed)?;
+            let handle = workers
+                .get(session_id)
+                .ok_or_else(|| SupervisorError::UnknownSession(session_id.into()))?;
+            let lifecycle = lock_recover(&self.lifecycle);
+            if lifecycle.current_lease(session_id).as_ref() != Some(&handle.lease)
+                || lifecycle.phase(session_id) != WorkerPhase::Running
+            {
+                return Err(SupervisorError::SpawnCancelled(session_id.into()));
+            }
+            (Arc::clone(&handle.client), handle.lease.clone())
+        };
+        let expected = if let Some(projection) = client.establishment_projection() {
+            use crate::acp::event_sender::EstablishmentResolution;
+            let attempt_id = if let Some(attempt) = projection.attempt() {
+                attempt.id
+            } else {
+                let workers = tokio::time::timeout_at(deadline, self.workers.lock())
+                    .await
+                    .map_err(|_| crate::acp::establishment::EstablishmentRefusal::Unconfirmed)?;
+                let handle = workers
+                    .get(session_id)
+                    .ok_or_else(|| SupervisorError::UnknownSession(session_id.into()))?;
+                if !Arc::ptr_eq(&client, &handle.client) {
+                    return Err(SupervisorError::Superseded(session_id.into()));
+                }
+                handle
+                    .lease
+                    .native_scope()
+                    .map_err(|_| SupervisorError::NativeStoreUnavailable)?
+                    .and_then(|scope| scope.choice.as_ref().and_then(|choice| choice.authority))
+                    .map(|authority| authority.id)
+                    .ok_or(crate::acp::establishment::EstablishmentRefusal::Unconfirmed)?
+            };
+            let settled = tokio::time::timeout_at(deadline, projection.settled())
+                .await
+                .map_err(|_| crate::acp::establishment::EstablishmentRefusal::Unconfirmed)?;
+            let applied = match settled {
+                EstablishmentResolution::Applied(postimage) => postimage,
+                EstablishmentResolution::Blocked => {
+                    if lease.defers_rate_limit_rejection() {
+                        if let Some(rejection) = client.original_establishment_rejection(attempt_id)
+                        {
+                            {
+                                let mut workers = self.workers.lock().await;
+                                let mut lifecycle = lock_recover(&self.lifecycle);
+                                if lifecycle.current_lease(session_id).as_ref() != Some(&lease)
+                                    || !workers.get(session_id).is_some_and(|handle| {
+                                        handle.lease == lease
+                                            && Arc::ptr_eq(&handle.client, &client)
+                                    })
+                                {
+                                    return Err(SupervisorError::Superseded(session_id.into()));
+                                }
+                                if !matches!(
+                                    lifecycle.begin_connection_retirement(&lease),
+                                    crate::acp::runner_lifecycle::StopDecision::TearDown { .. }
+                                ) {
+                                    return Err(SupervisorError::SpawnCancelled(session_id.into()));
+                                }
+                                let handle = workers
+                                    .remove(session_id)
+                                    .expect("the checked failed original worker is current");
+                                lease.retirement().record_worker(handle);
+                            }
+                            self.reap_failed_launch(&lease).await;
+                            return Err(SupervisorError::Acp(rejection));
+                        }
+                    }
+                    return Err(crate::acp::establishment::EstablishmentRefusal::Unresolved.into());
+                }
+                _ => {
+                    return Err(crate::acp::establishment::EstablishmentRefusal::Unconfirmed.into())
+                }
+            };
+            if applied.attempt_id != attempt_id {
+                return Err(SupervisorError::Superseded(session_id.into()));
+            }
+            tokio::time::timeout_at(deadline, client.wait_until_usable())
+                .await
+                .map_err(|_| crate::acp::establishment::EstablishmentRefusal::Unconfirmed)??;
+            let cut = projection.emission_cut();
+            if !projection.processed_through(cut, deadline).await {
+                return Err(crate::acp::establishment::EstablishmentRefusal::Unconfirmed.into());
+            }
+            Some(applied)
+        } else {
+            None
+        };
+        let current = tokio::time::timeout_at(deadline, self.ready_client(session_id))
+            .await
+            .map_err(|_| crate::acp::establishment::EstablishmentRefusal::Unconfirmed)??;
+        if !Arc::ptr_eq(&client, &current) {
+            return Err(SupervisorError::Superseded(session_id.into()));
+        }
+        if let Some(expected) = expected {
+            if current
+                .establishment_projection()
+                .and_then(|projection| projection.applied())
+                .as_deref()
+                != Some(expected.as_ref())
+            {
+                return Err(SupervisorError::Superseded(session_id.into()));
+            }
+        }
+        Ok(())
     }
 
     pub async fn send_prompt(
@@ -119,29 +481,51 @@ impl<S: BroadcastSink> Supervisor<S> {
         acp_mode_id: Option<&str>,
         yolo_mode: bool,
     ) -> Result<(), SupervisorError> {
-        let client = self.ready_client(session_id).await?;
+        let started = tokio::time::Instant::now();
+        let deadline = started + crate::acp::acp_client::SESSION_RESET_IN_TASK_TIMEOUT;
+        let client = tokio::time::timeout_at(deadline, self.ready_client(session_id))
+            .await
+            .map_err(|_| crate::acp::establishment::EstablishmentRefusal::Unconfirmed)??;
         let execution = self.execution_for_session(session_id, text).await;
         self.reset_client_context(
             &client,
             session_id,
             execution.yolo_mode_id.as_deref(),
             text,
-            acp_mode_id,
-            yolo_mode,
+            (acp_mode_id, yolo_mode),
+            started,
         )
         .await
     }
 
     pub async fn reset_client_context(
         &self,
-        client: &AcpClient,
+        client: &Arc<AcpClient>,
         session_id: &str,
         yolo_mode_id: Option<&str>,
         text: &str,
-        acp_mode_id: Option<&str>,
-        yolo_mode: bool,
+        mode: (Option<&str>, bool),
+        started: tokio::time::Instant,
     ) -> Result<(), SupervisorError> {
-        match client.reset_session(text).await? {
+        let deadline = started + crate::acp::acp_client::SESSION_RESET_IN_TASK_TIMEOUT;
+        let outer_deadline = started + crate::acp::acp_client::SESSION_RESET_TIMEOUT;
+        let proposal = tokio::time::timeout_at(
+            deadline,
+            self.prepare_live_fresh(session_id, client, deadline),
+        )
+        .await
+        .map_err(|_| crate::acp::establishment::EstablishmentRefusal::Unconfirmed)?
+        .map_err(|error| {
+            warn!(target: "acp.establishment", %error, "live Fresh proposal refused");
+            error
+                .downcast_ref::<crate::acp::establishment::EstablishmentRefusal>()
+                .copied()
+                .unwrap_or(crate::acp::establishment::EstablishmentRefusal::Unconfirmed)
+        })?;
+        match client
+            .reset_session(text, proposal, deadline, outer_deadline)
+            .await?
+        {
             ResetSessionOutcome::Reset { new_acp_session_id } => {
                 info!(
                     target: "acp.supervisor",
@@ -154,16 +538,21 @@ impl<S: BroadcastSink> Supervisor<S> {
                 return Err(SupervisorError::Acp(AcpError::ResetFailed(message)));
             }
             ResetSessionOutcome::Unknown { message } => {
-                return Err(SupervisorError::Acp(AcpError::ResetOutcomeUnknown(message)));
+                warn!(target: "acp.establishment", session = %session_id, %message, "conversation reset not confirmed");
+                return Err(SupervisorError::Acp(AcpError::ResetOutcomeUnknown));
             }
         }
         // An explicit persisted mode wins over the yolo bool, as on spawn.
-        let mode_id = match (acp_mode_id, yolo_mode) {
+        let mode_id = match mode {
             (Some(id), _) => Some(id),
             (None, true) => yolo_mode_id,
             (None, false) => None,
         };
-        apply_mode(client, session_id, mode_id, "conversation reset").await;
+        _ = tokio::time::timeout_at(
+            outer_deadline,
+            apply_mode(client, session_id, mode_id, "conversation reset"),
+        )
+        .await;
         Ok(())
     }
 
@@ -176,8 +565,65 @@ impl<S: BroadcastSink> Supervisor<S> {
         session_id: &str,
         expect: Option<TurnIdentity>,
     ) -> Result<CancelOutcome, SupervisorError> {
+        self.cancel_prompt_with_intent(session_id, expect, None)
+            .await
+    }
+
+    pub async fn cancel_prompt_with_intent(
+        &self,
+        session_id: &str,
+        expect: Option<TurnIdentity>,
+        host_prompt_intent: Option<uuid::Uuid>,
+    ) -> Result<CancelOutcome, SupervisorError> {
         debug!(target: "acp.supervisor", session = %session_id, "turn cancel requested");
-        let client = match self.ready_client(session_id).await {
+        if let Some(intent) = host_prompt_intent {
+            use crate::acp::acp_client::InitialPromptCancellation;
+            let current = self
+                .current_native_availability(session_id)
+                .await
+                .ok_or_else(|| SupervisorError::Superseded(session_id.to_owned()))?;
+            let epoch = {
+                let lifecycle = lock_recover(&self.lifecycle);
+                if lifecycle.phase(session_id) != crate::acp::runner_lifecycle::WorkerPhase::Running
+                    || lifecycle.current_lease(session_id).as_ref() != Some(&current.lease)
+                    || current.lease.cancellation().is_cancelled()
+                {
+                    return Err(SupervisorError::Superseded(session_id.to_owned()));
+                }
+                current.lease.epoch()
+            };
+            let client = Arc::clone(&current.client);
+            drop(current);
+            return match client.cancel_initial_prompt(intent).await? {
+                InitialPromptCancellation::Missing
+                | InitialPromptCancellation::BeforePublication => {
+                    Err(SupervisorError::Superseded(session_id.to_owned()))
+                }
+                InitialPromptCancellation::Pending { seq } => self
+                    .publish_initial_stopped(
+                        session_id,
+                        Arc::downgrade(&client),
+                        epoch,
+                        intent,
+                        seq,
+                    )
+                    .await
+                    .map(|()| CancelOutcome::Requested),
+                InitialPromptCancellation::ConsumerWillSettle
+                | InitialPromptCancellation::Issued => Ok(CancelOutcome::Requested),
+            };
+        }
+        let client = match self
+            .ready_client_for_effect(session_id, ClientEffect::TurnControl)
+            .await
+        {
+            Err(SupervisorError::Acp(AcpError::AgentExited | AcpError::NotRunning)) => {
+                return Ok(if expect.is_some() {
+                    CancelOutcome::Stale
+                } else {
+                    CancelOutcome::Requested
+                });
+            }
             Err(SupervisorError::UnknownSession(_)) if expect.is_some() => {
                 return Ok(CancelOutcome::Stale);
             }
@@ -186,7 +632,12 @@ impl<S: BroadcastSink> Supervisor<S> {
         match client.cancel_prompt(expect).await {
             Ok(outcome) => Ok(outcome),
             Err(AcpError::AgentExited) if expect.is_some() => Ok(CancelOutcome::Stale),
-            Err(AcpError::AgentExited) => Ok(CancelOutcome::Requested),
+            Err(AcpError::NotRunning) if expect.is_some() && client.turns().current() != expect => {
+                Ok(CancelOutcome::Stale)
+            }
+            Err(AcpError::AgentExited | AcpError::NotRunning) if expect.is_none() => {
+                Ok(CancelOutcome::Requested)
+            }
             Err(e) => Err(SupervisorError::Acp(e)),
         }
     }
@@ -234,19 +685,24 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
     }
 
-    /// Every prompt of the worker not yet consumed: those an earlier restart
-    /// carried to it, then those typed since, and whether its session was
-    /// already assigned (no client counts as unassigned). Call with the
-    /// submission barrier held, so none is accepted after.
-    pub async fn take_unconsumed_prompts(&self, session_id: &str) -> (Vec<PromptInput>, bool) {
-        let mut prompts = lock_recover(&self.lifecycle)
-            .current_lease(session_id)
-            .and_then(|lease| lease.carried_prompts())
+    /// Transfer only the original worker's undelivered prompts after Restart
+    /// has fenced its Native input. Caller holds the submission barrier.
+    pub async fn take_unconsumed_prompts(&self, original: &Lease) -> (Vec<PromptInput>, bool) {
+        let id = original.session_id();
+        let workers = self.workers.lock().await;
+        let lifecycle = lock_recover(&self.lifecycle);
+        if lifecycle.current_lease(id).as_ref() != Some(original) {
+            return (Vec::new(), false);
+        }
+        let mut prompts = original
+            .carried_prompts()
             .map(|carried| carried.take())
             .unwrap_or_default();
         let mut assigned = false;
-        if let Ok(client) = self.client_for_session(session_id).await {
-            let (unassigned, was_assigned) = client.take_unassigned_prompts();
+        if let Some(worker) = workers.get(id).filter(|worker| {
+            worker.lease == *original && lifecycle.phase(id) == WorkerPhase::Running
+        }) {
+            let (unassigned, was_assigned) = worker.client.take_unassigned_prompts();
             prompts.extend(unassigned);
             assigned = was_assigned;
         }
@@ -352,10 +808,10 @@ impl<S: BroadcastSink> Supervisor<S> {
             self.sink.as_ref(),
             &self.next_seqs,
             session_id,
-            &Event::Stopped {
+            crate::acp::event_sender::AcpEventData::from_host(Event::Stopped {
                 reason: "user_stopped".into(),
                 initiator: None,
-            },
+            }),
         )
         .1
     }
@@ -363,30 +819,75 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// User-initiated "Force stop".
     pub async fn force_end_turn(&self, session_id: &str) {
         debug!(target: "acp.supervisor", session = %session_id, "force stop requested");
-        let _ = self.drop_carried_prompts(session_id, None, false, |_| {});
-        let delivered = match self.client_for_session(session_id).await {
-            Ok(client) => {
-                client.discard_unassigned_prompts();
-                client.force_cancel().await.map_err(SupervisorError::Acp)
-            }
-            Err(error) => Err(error),
+        let (lease, captured) = {
+            let workers = self.workers.lock().await;
+            let lease = lock_recover(&self.lifecycle).current_lease(session_id);
+            let captured = workers.get(session_id).map(|handle| {
+                (
+                    handle.lease.clone(),
+                    Arc::clone(&handle.client),
+                    handle.client.turns().current(),
+                )
+            });
+            (lease, captured)
         };
-        if let Err(error) = delivered {
-            warn!(target: "acp.supervisor", session = %session_id, %error, "force stop: cancel not delivered");
+        if let Some((original_lease, original_client, expect)) = captured {
+            if lease.as_ref() != Some(&original_lease) {
+                return;
+            }
+            let submitted = match self
+                .client_for_effect(session_id, ClientEffect::TurnControl)
+                .await
+            {
+                Ok(client) if Arc::ptr_eq(&client, &original_client) => client
+                    .force_cancel(expect)
+                    .await
+                    .map_err(SupervisorError::Acp),
+                Ok(_) => Err(SupervisorError::Superseded(session_id.into())),
+                Err(error) => Err(error),
+            };
+            match submitted {
+                Ok(outcome) => {
+                    original_client.discard_unassigned_prompts();
+                    _ = self.drop_carried_prompts(session_id, lease.as_ref(), false, |_| {});
+                    if matches!(outcome, ForceStopOutcome::Active)
+                        || lock_recover(&self.lifecycle).current_lease(session_id) != lease
+                        || original_client.turns().current().is_some()
+                    {
+                        return;
+                    }
+                }
+                Err(error) => {
+                    warn!(target: "acp.supervisor", session = %session_id, %error, "force stop: cancel not submitted");
+                    return;
+                }
+            }
+        } else {
+            // No live turn was addressed. Only prompts actually abandoned
+            // from the restart handoff can justify a host terminal here.
+            let (abandoned, _) =
+                self.drop_carried_prompts(session_id, lease.as_ref(), false, |_| {});
+            if !abandoned {
+                return;
+            }
         }
         self.publish_next(
             session_id,
-            &Event::Stopped {
+            Event::Stopped {
                 reason: "user_forced".into(),
                 initiator: None,
             },
         );
     }
 
-    pub async fn set_mode(&self, session_id: &str, mode_id: &str) -> Result<(), SupervisorError> {
+    pub async fn set_mode(
+        &self,
+        session_id: &str,
+        mode_id: &str,
+        request_nonce: Option<uuid::Uuid>,
+    ) -> Result<crate::acp::establishment::NativeOperationCorrelation, SupervisorError> {
         let client = self.ready_client(session_id).await?;
-        client.set_mode(mode_id).await?;
-        Ok(())
+        Ok(client.set_mode(mode_id, request_nonce).await?)
     }
 
     /// [`Self::set_mode`], `Ok` only once the adapter accepts the mode.
@@ -406,10 +907,29 @@ impl<S: BroadcastSink> Supervisor<S> {
         config_id: &str,
         value: &str,
         remember: bool,
-    ) -> Result<(), SupervisorError> {
+        request_nonce: Option<uuid::Uuid>,
+    ) -> Result<
+        (
+            crate::acp::establishment::NativeOperationCorrelation,
+            crate::acp::runner_lifecycle::Lease,
+        ),
+        SupervisorError,
+    > {
         let client = self.ready_client(session_id).await?;
-        client.set_config_option(config_id, value, remember).await?;
-        Ok(())
+        let lease = {
+            let workers = self.workers.lock().await;
+            let handle = workers
+                .get(session_id)
+                .ok_or_else(|| SupervisorError::UnknownSession(session_id.into()))?;
+            if !Arc::ptr_eq(&client, &handle.client) {
+                return Err(SupervisorError::Superseded(session_id.into()));
+            }
+            handle.lease.clone()
+        };
+        let operation = client
+            .set_config_option(config_id, value, remember, request_nonce)
+            .await?;
+        Ok((operation, lease))
     }
 
     /// A watchdog respawn clones the cached spawn config, which the daemon's
@@ -487,7 +1007,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 #[cfg(test)]
 mod tests {
     use super::super::test_support::*;
-    use super::super::{ResumeKind, ResumeReservationOutcome, WorkerKind};
+    use super::super::{ResumeKind, WorkerKind};
     use super::*;
     use crate::acp::state::AcpSessionId;
     use crate::daemon::AcpWorkerState;
@@ -513,16 +1033,15 @@ mod tests {
             "a reservation counts as running so the reconciler skips it"
         );
         assert_eq!(sup.worker_state("s-1748").await, AcpWorkerState::Resuming);
-        assert!(matches!(
-            sup.begin_resume(
+        assert!(sup
+            .begin_resume(
                 "s-1748",
                 ResumeKind::Spawn,
                 crate::process::worker_registry::ResumeAuthority::Automatic
             )
             .await
-            .unwrap(),
-            ResumeReservationOutcome::AlreadyPresent
-        ));
+            .unwrap()
+            .is_none());
 
         let mut entered = sup.watch_worker_waits();
         let waiter = {
@@ -629,67 +1148,9 @@ mod tests {
         assert!(
             matches!(
                 sup.send_prompt("s-3401", "hi", "hi", &[]).await,
-                Err(SupervisorError::Acp(AcpError::AgentExited))
+                Err(SupervisorError::Acp(AcpError::NotRunning))
             ),
             "a prompt that did not land keeps its typed reason"
-        );
-    }
-
-    #[tokio::test]
-    async fn reset_session_context_resets_then_reasserts_mode_without_clearing_on_failure() {
-        let sink = VecSink::new();
-        let sup = Supervisor::new(sink.clone());
-        let cmds = sup.test_insert_worker_cmd_recording("s-reset").await;
-
-        sup.reset_session_context("s-reset", "/new", None, false)
-            .await
-            .expect("reset ok");
-        assert_eq!(
-            cmds.lock().unwrap().clone(),
-            vec!["reset_session"],
-            "the clear alias drives a reset, not a prompt forward"
-        );
-        cmds.lock().unwrap().clear();
-        sup.reset_session_context("s-reset", "/new", Some("plan"), false)
-            .await
-            .expect("reset ok");
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while cmds.lock().unwrap().len() < 2 && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(
-            cmds.lock().unwrap().clone(),
-            vec!["reset_session", "set_mode"],
-            "an explicit persisted mode is re-asserted after the reset"
-        );
-
-        sup.test_insert_worker_reset_error(
-            "s-reset-busy",
-            ResetSessionOutcome::Failed {
-                message: "a turn is in flight; stop it before clearing the conversation".into(),
-            },
-        )
-        .await;
-        let error = sup
-            .reset_session_context("s-reset-busy", "/new", None, false)
-            .await
-            .expect_err("busy reset must be rejected");
-        assert!(
-            matches!(
-                &error,
-                SupervisorError::Acp(AcpError::ResetFailed(message))
-                    if message.contains("turn is in flight")
-            ),
-            "the busy classification must remain visible, got {error:?}"
-        );
-        assert!(
-            !sink
-                .frames
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(_, _, event)| matches!(event, Event::SessionCleared)),
-            "a rejected reset must not publish SessionCleared"
         );
     }
 }

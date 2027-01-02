@@ -40,16 +40,19 @@ async fn scheduled_response(
                 id,
                 "scheduled wake budget",
                 move |store, id| {
-                    store.rate_limit_park(id).is_some_and(|park| {
-                        park.scheduled_wake_failures
-                            >= crate::server::acp_reconciler::MAX_SCHEDULED_WAKE_FAILURES
-                            && (park.cap_reached
-                                || !crate::session::config::profile_config::resolve_config_or_warn(
-                                    &profile,
-                                )
-                                .acp
-                                .rate_limit_auto_resume)
-                    })
+                    let Ok(crate::acp::event_store::ControlKnowledge::Known(Some(park))) =
+                        store.rate_limit_park(id)
+                    else {
+                        return false;
+                    };
+                    park.scheduled_wake_failures
+                        >= crate::server::acp_reconciler::MAX_SCHEDULED_WAKE_FAILURES
+                        && (park.cap_reached
+                            || !crate::session::config::profile_config::resolve_config_or_warn(
+                                &profile,
+                            )
+                            .acp
+                            .rate_limit_auto_resume)
                 },
             )
             .await

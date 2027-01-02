@@ -72,9 +72,11 @@ pub(crate) fn entries(transcript: &RetainedTranscript) -> Vec<Entry> {
                 out.push(entry(seq, Role::User, user_text(row)));
             }
             TranscriptRowKind::Message => match open_message {
-                Some(slot) if !row.message_start => out[slot].1.text.push_str(&row.text),
+                Some(slot) if !row.message_start => row.push_message_text(&mut out[slot].1.text),
                 _ => {
-                    out.push(entry(seq, Role::Agent, row.text.clone()));
+                    let mut text = String::new();
+                    row.push_message_text(&mut text);
+                    out.push(entry(seq, Role::Agent, text));
                     open_message = Some(out.len() - 1);
                 }
             },
@@ -257,7 +259,11 @@ mod tests {
     fn fold(events: &[Event]) -> Vec<Entry> {
         let mut model = TranscriptModel::new();
         for (i, event) in events.iter().enumerate() {
-            model.apply_event(i as u64 + 1, event);
+            model.apply_scoped_event(
+                i as u64 + 1,
+                event,
+                &crate::acp::event_sender::EventMetadata::history(),
+            );
         }
         entries(&model.into_retained())
     }

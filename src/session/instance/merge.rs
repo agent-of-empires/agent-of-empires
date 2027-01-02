@@ -26,6 +26,7 @@ impl Instance {
         }
         self.pane_dead_observed = prior.pane_dead_observed;
         self.agent_pane = std::mem::take(&mut prior.agent_pane);
+        self.agent_pane_physical = prior.agent_pane_physical.take();
         self.auxiliary = std::mem::take(&mut prior.auxiliary);
         self.capture_poller.adopt_reload(
             &prior.capture_poller,
@@ -197,6 +198,8 @@ impl Instance {
     /// A purge reservation retains its in-memory Deleting overlay.
     pub fn merge_runtime_from_reload(&mut self, previous: &Self) {
         self.agent_pane.clone_from(&previous.agent_pane);
+        self.agent_pane_physical
+            .clone_from(&previous.agent_pane_physical);
         self.auxiliary.clone_from(&previous.auxiliary);
         let purge_in_flight = previous.status == Status::Deleting
             && self.lifecycle_reservation_is_owned(
@@ -857,7 +860,7 @@ mod tests {
     fn runtime_reload_keeps_newer_disk_lifecycle_and_runtime_only_state() {
         let floor = |secs| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
         let mut previous = inst();
-        previous.view = View::Structured;
+        previous.runtime = View::Structured;
         previous.lifecycle_generation = 3;
         previous.status = Status::Error;
         previous.idle_entered_at = Some(Timestamp::now());
@@ -875,7 +878,7 @@ mod tests {
         };
 
         let mut reloaded = inst();
-        reloaded.view = View::Structured;
+        reloaded.runtime = View::Structured;
         reloaded.id = previous.id.clone();
         reloaded.lifecycle_generation = 4;
         reloaded.status = Status::Stopped;

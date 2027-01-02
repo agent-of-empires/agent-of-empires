@@ -14,6 +14,11 @@ vi.mock("./logger", async (importOriginal) => ({
 
 const fetchSpy = vi.fn<typeof fetch>();
 
+it("keeps a lost Stop response uncertain", async () => {
+  fetchSpy.mockRejectedValueOnce(new TypeError("offline"));
+  expect(await api.stopSessionWithReceipt("s1")).toBeNull();
+});
+
 beforeEach(() => {
   fetchSpy.mockReset();
   vi.mocked(reportError).mockClear();
@@ -593,6 +598,47 @@ const requestCases: RequestCase[] = [
     { respond: runtimeJson(session), result: { session, cursor } },
   ],
   ["POST /api/sessions/s1/stop", () => api.stopSession("s1"), { respond: json(session), result: session }],
+  [
+    "POST /api/sessions/s1/stop",
+    () => api.stopSessionWithReceipt("s1"),
+    { respond: runtimeJson(session), result: { session, mutation: { session, cursor } } },
+  ],
+  [
+    "POST /api/sessions/s1/stop",
+    () => api.stopSessionWithReceipt("s1"),
+    { respond: json(session), result: { session, mutation: null } },
+  ],
+  [
+    "POST /api/sessions/s1/stop",
+    () => api.stopSessionWithReceipt("s1"),
+    { respond: runtimeJson({ id: "another-session" }), result: null },
+  ],
+  [
+    "POST /api/sessions/s1/stop",
+    () => api.stopSessionWithReceipt("s1"),
+    {
+      respond: new Response("unrelated body", { status: 409, headers: { "AoE-Error-Code": "lifecycle_locked" } }),
+      result: { refused: true },
+    },
+  ],
+  [
+    "POST /api/sessions/s1/stop",
+    () => api.stopSessionWithReceipt("s1"),
+    { respond: json({ error: "lifecycle_locked" }, 409), result: null },
+  ],
+  [
+    "POST /api/sessions/s1/stop",
+    () => api.stopSessionWithReceipt("s1"),
+    {
+      respond: new Response("lifecycle_locked", { status: 500, headers: { "AoE-Error-Code": "lifecycle_locked" } }),
+      result: null,
+    },
+  ],
+  [
+    "POST /api/sessions/s1/stop",
+    () => api.stopSessionWithReceipt("s1"),
+    { respond: new Response("invalid JSON", { status: 200 }), result: null },
+  ],
   [
     "POST /api/sessions/s1/start",
     () => api.startSession("s1"),
@@ -1319,6 +1365,8 @@ describe("ensureSession", () => {
       { ok: false, error: "boom", message: "no good" },
     ],
     ["empty error body", empty(502), { ok: false, message: "Server error (502)" }],
+    ["JSON null error body", json(null, 502), { ok: false, message: "Server error (502)" }],
+    ["unknown status", json({ status: "unknown", message: "details" }), { ok: true, message: "details" }],
   ])("%s", async (_name, response, expected) => {
     fetchSpy.mockResolvedValueOnce(response);
     expect(await api.ensureSession("s1")).toEqual(expected);
@@ -1485,9 +1533,9 @@ describe("createSession", () => {
       {
         error: "hooks_need_trust",
         message: "trust me",
-        on_create: ["a"],
-        on_launch: ["b"],
-        on_destroy: ["c"],
+        on_create: ["a", 9],
+        on_launch: ["b", null],
+        on_destroy: ["c", {}],
         needs_mcp_trust: true,
       },
       { onCreate: ["a"], onLaunch: ["b"], onDestroy: ["c"], needsMcpTrust: true },
@@ -1610,6 +1658,22 @@ describe("createSession", () => {
     expect(await api.createSession(body)).toEqual({ ok: false, error: "restarted", outcomeUnknown: true });
     offline();
     expect(await api.createSession(body)).toEqual({ ok: false, error: "Network error: offline", network: true });
+  });
+
+  it("distinguishes a daemon refusal from an unconfirmed create behind a proxy", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ error: 503, message: "proxy" }, 503));
+    expect(await api.createSession(body)).toEqual({
+      ok: false,
+      error: "No answer from the server (503)",
+      network: true,
+    });
+
+    fetchSpy.mockResolvedValueOnce(json({ error: "create_failures_full", message: { detail: "not text" } }, 503));
+    expect(await api.createSession(body)).toEqual({
+      ok: false,
+      error: "Server error (503)",
+      failure: { code: "create_failures_full", message: "Server error (503)", stage: null, reference: null },
+    });
   });
 
   it("resets a preset by query, without a DELETE body", async () => {
@@ -2270,6 +2334,12 @@ it("keeps the code of a Speech refusal whose body breaks off", async () => {
   expect(await api.transcribeSpeech(new Blob(), [], "own")).toMatchObject({ ok: false, code: "speech_changed" });
 });
 
+it("leaves a Speech request unanswered if reading its successful response is aborted", async () => {
+  const cut = new ReadableStream({ pull: (body) => body.error(new DOMException("", "AbortError")) });
+  fetchSpy.mockResolvedValueOnce(new Response(cut));
+  expect(await api.transcribeSpeech(new Blob(), [], "own")).toEqual({ ok: false, code: null, message: null });
+});
+
 const speechWord = (word: string, ...heard: string[]) => ({ word, heard });
 it.each([
   ["a rename that another word stood in for", ["beta"], "alpha", [["alpha"], ["beta"]], false],
@@ -2308,4 +2378,18 @@ it("counts a delete without an answer as done while a word the Daemon keeps apar
   fetchSpy.mockRejectedValueOnce(new TypeError("network error"));
   fetchSpy.mockResolvedValueOnce(json({ words: [speechWord("ΟΔΟΣ")], hinted: 1 }));
   expect((await api.deleteSpeechWord("οδος")).ok).toBe(true);
+});
+
+describe("explicit shared recovery", () => {
+  it("uses only the server safe refusal, never raw response bodies", async () => {
+    fetchSpy.mockResolvedValueOnce(new Response("PRIVATE_PROVIDER_BODY", { status: 500 }));
+    expect(await api.recoverSession("original", "same", "opaque")).toEqual({ ok: false, message: undefined });
+    fetchSpy.mockResolvedValueOnce(json({ message: "The recovery selection changed." }, 409));
+    expect(await api.recoverSession("original", "fresh", "opaque")).toEqual({
+      ok: false,
+      message: "The recovery selection changed.",
+    });
+    offline();
+    expect(await api.recoverSession("original", "same", "opaque")).toEqual({ ok: false });
+  });
 });

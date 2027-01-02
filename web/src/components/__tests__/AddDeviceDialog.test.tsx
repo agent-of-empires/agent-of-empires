@@ -5,8 +5,10 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AddDeviceDialog } from "../AddDeviceDialog";
 import { ELEVATION_CONFIRMED_EVENT } from "../../lib/fetchInterceptor";
 import { READ_RETRY_PAUSE_MS } from "../../lib/readRetry";
+import { writeClipboard } from "../../lib/clipboard";
 import { allowDevice, closeDeviceCode, createDeviceCode, fetchDeviceCodeStatus } from "../../lib/api";
 
+vi.mock("../../lib/clipboard", () => ({ writeClipboard: vi.fn() }));
 vi.mock("../../lib/api", () => ({
   allowDevice: vi.fn(),
   closeDeviceCode: vi.fn(),
@@ -18,6 +20,7 @@ const MADE = {
   id: "one",
   code: "BCDF-GHJK",
   address: "https://aoe.example.com",
+  link: "https://aoe.example.com/login#code=BCDF-GHJK",
   qr_svg: "<svg xmlns='http://www.w3.org/2000/svg'/>",
   expires_in_secs: 120,
 };
@@ -68,6 +71,15 @@ it("goes from the passphrase to a code, the number, Allow and signed in", async 
   expect(screen.queryByText(MADE.code)).toBeNull();
   await confirmPassphrase();
   screen.getByText(MADE.code);
+  vi.mocked(writeClipboard).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  fireEvent.click(screen.getByRole("button", { name: "Copy link" }));
+  await tick();
+  screen.getByText(/Couldn't copy the link/);
+  fireEvent.click(screen.getByRole("button", { name: "Copy link" }));
+  await tick();
+  expect(writeClipboard).toHaveBeenCalledWith(MADE.link);
+  screen.getByRole("button", { name: "Copied" });
+  expect(screen.queryByText(/Couldn't copy the link/)).toBeNull();
 
   await tick(1000);
   expect(screen.getByTestId("add-device-number").textContent).toBe("47");

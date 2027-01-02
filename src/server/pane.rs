@@ -129,21 +129,33 @@ fn observe_metadata(
     }
 }
 
-fn observe_agent(
-    instance: &crate::session::Instance,
+fn sample_agent(
+    instance: &mut crate::session::Instance,
     panes: Option<&std::collections::HashMap<String, crate::tmux::PaneMetadata>>,
-) -> crate::session::PaneObservation {
-    if instance.is_structured() {
-        return observe_metadata(Ok(None));
-    }
-    let Some(panes) = panes else {
-        return Default::default();
+) {
+    let metadata = if instance.is_structured() {
+        Ok(None)
+    } else if let Some(panes) = panes {
+        crate::tmux::agent_pane_metadata_in(panes, &instance.id, &instance.title)
+    } else {
+        instance.agent_pane = Default::default();
+        instance.agent_pane_physical = None;
+        return;
     };
-    observe_metadata(
-        crate::tmux::agent_pane_metadata_in(panes, &instance.id, &instance.title).map(|metadata| {
-            metadata.map(|(name, metadata)| (std::borrow::Cow::Borrowed(name), metadata))
-        }),
-    )
+    instance.agent_pane_physical = metadata.as_ref().ok().and_then(|sample| {
+        let (_, pane) = sample.as_ref()?;
+        let server = pane.server.as_ref()?;
+        let mut identity = crate::tmux::ToolSession::legacy_identity(pane).ok()?;
+        // Unlike legacy adoption, exact capture checks the corpse PID if tmux still reports it.
+        identity.pane_pid = pane.pane_pid;
+        Some(Arc::new(crate::session::LegacyToolObservation {
+            identity,
+            server: Arc::clone(server),
+        }))
+    });
+    instance.agent_pane = observe_metadata(
+        metadata.map(|pane| pane.map(|(name, pane)| (std::borrow::Cow::Borrowed(name), pane))),
+    );
 }
 
 pub(super) fn seed_pending_tool_targets(
@@ -210,7 +222,7 @@ pub(super) fn sample_panes(
     pending: Option<&[(String, String)]>,
 ) {
     use crate::session::{AuxiliaryObservation, AuxiliaryTarget, PanePresence};
-    instance.agent_pane = observe_agent(instance, panes);
+    sample_agent(instance, panes);
     let sandboxed = instance.is_sandboxed();
     let extra = panes
         .map(|panes| live_extra_terminals(&instance.id, panes))
@@ -1016,7 +1028,7 @@ pub(crate) async fn ensure_native_container_terminal(
 
 /// Send a close frame on a socket we're about to drop before the main loop.
 pub(crate) async fn close_early(socket: &mut WebSocket, code: u16, reason: &'static str) {
-    let _ = socket
+    _ = socket
         .send(Message::Close(Some(CloseFrame {
             code,
             reason: reason.into(),
@@ -1431,14 +1443,14 @@ mod tests {
                     == Some(&self.birth)
                 {
                     if let Ok(tree) = crate::process::CapturedProcessTree::capture(self.pid) {
-                        let _ = tree.settle(std::time::Duration::ZERO);
+                        _ = tree.settle(std::time::Duration::ZERO);
                     }
                 }
                 for tree in [self.root.take(), self.descendant.take()]
                     .into_iter()
                     .flatten()
                 {
-                    let _ = tree.settle(std::time::Duration::ZERO);
+                    _ = tree.settle(std::time::Duration::ZERO);
                 }
             }
         }

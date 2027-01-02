@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 /// Registry generation and kernel birth identity of one runner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct RunnerIdentity {
     pub pid: u32,
     pub generation: u64,
@@ -135,7 +135,7 @@ fn report_exit(
     status: std::io::Result<std::process::ExitStatus>,
     exited: &tokio::sync::watch::Sender<Option<String>>,
 ) {
-    let _ = exited.send(Some(match status {
+    _ = exited.send(Some(match status {
         Ok(status) => status.to_string(),
         Err(error) => format!("wait failed: {error}"),
     }));
@@ -168,11 +168,21 @@ pub enum StopTerminal {
     Published,
 }
 
+#[repr(u8)]
+enum ChildWait {
+    Unowned,
+    Pending,
+    Reaped,
+}
+
 struct Construction {
     id: uuid::Uuid,
     cancellation: CancellationToken,
     retirement_authorized: std::sync::atomic::AtomicBool,
+    constructor_finished: std::sync::atomic::AtomicBool,
+    owned_child_wait: std::sync::atomic::AtomicU8,
     runner: Mutex<Option<RunnerIdentity>>,
+    retired_proxy_runners: Mutex<[Option<RunnerIdentity>; 2]>,
     scopes: Mutex<Vec<crate::process::worker_registry::ScopeOwnership>>,
     admission: Mutex<Option<crate::acp::supervisor::LaunchAdmission>>,
     prime: Mutex<PrimeOwnership>,
@@ -188,11 +198,14 @@ struct Construction {
     retire_previous: std::sync::atomic::AtomicBool,
     spawn_attestor:
         Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<bool>>>>,
-    /// Wall-clock ms of admission, refreshed on install so a slow start
-    /// does not read as idle; atomic only so tests can backdate it.
+    /// Admission time, refreshed on installation so slow starts do not appear idle.
     idle_baseline_ms: std::sync::atomic::AtomicI64,
     /// Prompts admitted to this epoch; an idle stop observed before one is void.
     admissions: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, debug_assertions))]
+    child_wait_completed: tokio::sync::watch::Sender<Option<bool>>,
+    original_constructor_obligations: std::sync::atomic::AtomicUsize,
+    original_constructor_notify: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
     /// Admitted prompts whose publication has not settled yet.
     unsettled_admissions: std::sync::atomic::AtomicU64,
     /// A rate limit rejecting this launch belongs to its caller, which reads it from the error.
@@ -225,6 +238,13 @@ impl Default for Construction {
             admissions: std::sync::atomic::AtomicU64::new(0),
             unsettled_admissions: std::sync::atomic::AtomicU64::new(0),
             defers_rate_limit_rejection: std::sync::atomic::AtomicBool::new(false),
+            constructor_finished: std::sync::atomic::AtomicBool::new(false),
+            retired_proxy_runners: Mutex::default(),
+            #[cfg(any(test, debug_assertions))]
+            child_wait_completed: tokio::sync::watch::channel(None).0,
+            original_constructor_obligations: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            original_constructor_notify: std::sync::OnceLock::new(),
+            owned_child_wait: std::sync::atomic::AtomicU8::new(ChildWait::Unowned as u8),
         }
     }
 }
@@ -281,6 +301,78 @@ pub(crate) struct AdapterRetirementRoute {
     pub(crate) adapter: String,
     pub(crate) gate: tokio::sync::Mutex<()>,
     pub(crate) retired: std::sync::atomic::AtomicBool,
+}
+
+/// Tracks actual original constructor work independently of Native authority and retirement.
+pub(crate) struct OriginalConstructionObligation {
+    construction: std::sync::Weak<Construction>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl OriginalConstructionObligation {
+    fn retain(construction: &Arc<Construction>) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        let notify = construction.original_constructor_notify.get()?.clone();
+        let obligations = &construction.original_constructor_obligations;
+        let mut active = obligations.load(Ordering::Acquire);
+        loop {
+            if active == 0 || active >= usize::MAX - 1 {
+                return None;
+            }
+            match obligations.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(current) => active = current,
+            }
+        }
+        Some(Self {
+            construction: Arc::downgrade(construction),
+            notify,
+        })
+    }
+
+    /// Fork only while this actual owner still holds its original obligation.
+    pub(crate) fn fork(&self) -> Self {
+        let construction = self
+            .construction
+            .upgrade()
+            .expect("live constructor owner retains its original construction");
+        Self::retain(&construction).expect("a live constructor obligation cannot be terminal")
+    }
+}
+
+impl Drop for OriginalConstructionObligation {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        let Some(construction) = self.construction.upgrade() else {
+            // No original observer remains. This is not evidence of completion.
+            return;
+        };
+        let obligations = &construction.original_constructor_obligations;
+        let mut active = obligations.load(Ordering::Acquire);
+        let previous = loop {
+            assert!(
+                active > 0 && active < usize::MAX,
+                "only an active constructor obligation can be released"
+            );
+            match obligations.compare_exchange_weak(
+                active,
+                active - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(previous) => break previous,
+                Err(current) => active = current,
+            }
+        };
+        if previous == 1 {
+            self.notify.notify_waiters();
+        }
+    }
 }
 
 /// Holds an admission unsettled until its prompt's publication ends.
@@ -348,7 +440,7 @@ impl Lease {
     }
 
     /// An attach observes the original runner until installation or an explicit stop.
-    pub(crate) fn is_borrowed_attach(&self) -> bool {
+    pub fn is_borrowed_attach(&self) -> bool {
         !self
             .construction
             .retirement_authorized
@@ -501,7 +593,7 @@ impl Lease {
             .cloned()
     }
 
-    pub(crate) fn stop_completion_pending(&self) -> bool {
+    pub fn stop_completion_pending(&self) -> bool {
         self.construction
             .stop_completion
             .lock()
@@ -556,7 +648,7 @@ impl Lease {
     }
 
     /// The original captured predecessor, only after its retirement debt is owed.
-    pub(crate) fn retirement_previous_runner(&self) -> Option<RunnerIdentity> {
+    pub fn retirement_previous_runner(&self) -> Option<RunnerIdentity> {
         self.construction
             .retire_previous
             .load(std::sync::atomic::Ordering::Acquire)
@@ -564,7 +656,7 @@ impl Lease {
             .flatten()
     }
 
-    pub(crate) fn retirement_runners(&self) -> impl Iterator<Item = RunnerIdentity> {
+    pub fn retirement_runners(&self) -> impl Iterator<Item = RunnerIdentity> {
         let current = self.spawned_runner().filter(|_| !self.is_borrowed_attach());
         let previous = self.retirement_previous_runner();
         [
@@ -614,10 +706,28 @@ impl Lease {
                 .unwrap_or_else(|error| error.into_inner());
             assert!(runner.is_none(), "one physical child per construction");
             *runner = Some(identity);
+            self.construction.owned_child_wait.store(
+                ChildWait::Pending as u8,
+                std::sync::atomic::Ordering::Release,
+            );
         }
+        #[cfg(any(test, debug_assertions))]
+        let wait_completed = self.construction.child_wait_completed.clone();
         if identity.birth_fingerprint.is_some() {
+            let construction = Arc::clone(&self.construction);
             tokio::spawn(async move {
-                report_exit(child.wait().await, &exited);
+                let outcome = child.wait().await;
+                if outcome.is_ok() {
+                    construction.owned_child_wait.store(
+                        ChildWait::Reaped as u8,
+                        std::sync::atomic::Ordering::Release,
+                    );
+                }
+                #[cfg(any(test, debug_assertions))]
+                {
+                    _ = wait_completed.send_replace(Some(outcome.is_ok()));
+                }
+                report_exit(outcome, &exited);
             });
             return;
         }
@@ -641,22 +751,53 @@ impl Lease {
                         birth_fingerprint: Some(crate::process::process_birth_fingerprint(&birth)),
                     })
                     .is_some_and(|candidate| owner.commit_owned_child_attestation(candidate));
-                let _ = reply.send(attested);
+                _ = reply.send(attested);
                 if attested {
                     break;
                 }
             }
-            report_exit(child.wait().await, &exited);
+            let outcome = child.wait().await;
+            if outcome.is_ok() {
+                owner.construction.owned_child_wait.store(
+                    ChildWait::Reaped as u8,
+                    std::sync::atomic::Ordering::Release,
+                );
+            }
+            #[cfg(any(test, debug_assertions))]
+            {
+                _ = wait_completed.send_replace(Some(outcome.is_ok()));
+            }
+            report_exit(outcome, &exited);
         });
     }
 
-    /// Forget a runner this construction already tore down, so it can launch another.
+    /// Retire the failed proxy birth without transferring a frozen Stop to the retry.
     pub(crate) fn release_torn_down_runner(&self) {
-        *self
-            .construction
-            .runner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = None;
+        {
+            let mut runner = self
+                .construction
+                .runner
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let mut retired = self
+                .construction
+                .retired_proxy_runners
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let entry = retired
+                .iter_mut()
+                .find(|entry| entry.is_none())
+                .expect("a constructor may retry the updated proxy and then boot without it");
+            *entry = Some(
+                runner
+                    .take()
+                    .expect("a proxy retry requires a retired physical runner"),
+            );
+            self.construction.owned_child_wait.store(
+                ChildWait::Unowned as u8,
+                std::sync::atomic::Ordering::Release,
+            );
+        }
         *self
             .construction
             .spawn_attestor
@@ -664,7 +805,7 @@ impl Lease {
             .unwrap_or_else(|error| error.into_inner()) = None;
     }
 
-    pub(crate) async fn attest_runner(&self) -> bool {
+    pub async fn attest_runner(&self) -> bool {
         let Some(current) = self.spawned_runner() else {
             return true;
         };
@@ -714,7 +855,7 @@ impl Lease {
         self.epoch
     }
 
-    pub(crate) fn producer_id(&self) -> uuid::Uuid {
+    pub fn producer_id(&self) -> uuid::Uuid {
         self.construction.id
     }
 
@@ -730,18 +871,21 @@ impl Lease {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    pub(crate) fn defers_rate_limit_rejection(&self) -> bool {
+    pub fn defers_rate_limit_rejection(&self) -> bool {
         self.construction
             .defers_rate_limit_rejection
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn set_admission(&self, admission: Option<crate::acp::supervisor::LaunchAdmission>) {
-        *self
+        let mut captured = self
             .construction
             .admission
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = admission;
+            .unwrap_or_else(|error| error.into_inner());
+        if captured.is_none() {
+            *captured = admission;
+        }
     }
 
     pub fn admission(&self) -> Option<crate::acp::supervisor::LaunchAdmission> {
@@ -750,6 +894,296 @@ impl Lease {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+    }
+
+    pub fn constructor_finished(&self) -> bool {
+        self.construction
+            .constructor_finished
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Arm one actual admitted original; aliases and captured-stop recreation never arm it.
+    pub(crate) fn begin_original_constructor(
+        &self,
+        notify: Arc<tokio::sync::Notify>,
+    ) -> OriginalConstructionObligation {
+        use std::sync::atomic::Ordering;
+        assert!(
+            self.construction
+                .original_constructor_notify
+                .set(notify.clone())
+                .is_ok(),
+            "each original constructor is armed exactly once"
+        );
+        assert_eq!(
+            self.construction
+                .original_constructor_obligations
+                .compare_exchange(usize::MAX, 1, Ordering::AcqRel, Ordering::Acquire,),
+            Ok(usize::MAX),
+            "completed original construction cannot be reopened"
+        );
+        OriginalConstructionObligation {
+            construction: Arc::downgrade(&self.construction),
+            notify,
+        }
+    }
+
+    /// An SDK/deferred child can retain only an already active original.
+    pub(crate) fn retain_original_constructor(&self) -> Option<OriginalConstructionObligation> {
+        OriginalConstructionObligation::retain(&self.construction)
+    }
+
+    /// NeverStarted is deliberately not completed. This proves no physical or metadata fact.
+    pub fn original_constructor_completed(&self) -> bool {
+        self.construction
+            .original_constructor_obligations
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_child_wait_completed(&self) -> tokio::sync::watch::Receiver<Option<bool>> {
+        self.construction.child_wait_completed.subscribe()
+    }
+
+    pub fn native_scope(
+        &self,
+    ) -> anyhow::Result<Option<crate::acp::state::NativeObservationScope>> {
+        let admission = self
+            .construction
+            .admission
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match admission.as_ref() {
+            None => Ok(None),
+            Some(admission) => admission
+                .native_scope
+                .clone()
+                .map(Some)
+                .ok_or_else(|| anyhow::anyhow!("native observation scope is unavailable")),
+        }
+    }
+
+    pub(crate) fn bind_establishment_admission(
+        &self,
+        prepared: &crate::acp::supervisor::LaunchAdmission,
+    ) -> bool {
+        let mut admission = self
+            .construction
+            .admission
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(current) = admission.as_mut() else {
+            return false;
+        };
+        let (Some(old), Some(new), Some(source), Some(destination)) = (
+            current.establishment.as_ref(),
+            prepared.establishment.as_ref(),
+            current.native_scope.as_ref(),
+            prepared.native_scope.as_ref(),
+        ) else {
+            return false;
+        };
+        if !old.same_attempt(new)
+            || old.context != new.context
+            || old.generation != new.generation
+            || old.destination != new.destination
+            || new.producer != Some(self.producer_id())
+            || old
+                .producer
+                .is_some_and(|producer| producer != self.producer_id())
+            || source.context != destination.context
+            || source.choice != destination.choice
+            || current.generation != prepared.generation
+            || !Arc::ptr_eq(&current.store, &prepared.store)
+        {
+            return false;
+        }
+        current.establishment = prepared.establishment.clone();
+        current.native_scope = prepared.native_scope.clone();
+        true
+    }
+
+    fn replace_fresh_admission(
+        &self,
+        expected: &crate::acp::supervisor::LaunchAdmission,
+        prepared: crate::acp::supervisor::LaunchAdmission,
+    ) -> bool {
+        use crate::acp::establishment::{EstablishmentOrigin, EstablishmentTarget};
+        self.replace_applied_admission(expected, prepared, None, |attempt| {
+            attempt.origin == EstablishmentOrigin::LiveFresh
+                && attempt.target == EstablishmentTarget::New
+        })
+    }
+
+    pub(crate) fn bind_crash_reload_admission(
+        &self,
+        expected: &crate::acp::supervisor::LaunchAdmission,
+        prepared: crate::acp::supervisor::LaunchAdmission,
+        terminal: Option<crate::acp::state::NativeEventOrigin>,
+    ) -> bool {
+        use crate::acp::establishment::{EstablishmentOrigin, EstablishmentTarget};
+        self.replace_applied_admission(expected, prepared, terminal, |attempt| {
+            attempt.origin == EstablishmentOrigin::Selection
+                && attempt.preimage.same_selection(&attempt.destination)
+                && matches!(&attempt.target, EstablishmentTarget::Load { session_id, import: false }
+                    if attempt.preimage.acp_session_id.as_ref() == Some(session_id))
+        })
+    }
+
+    fn replace_applied_admission(
+        &self,
+        expected: &crate::acp::supervisor::LaunchAdmission,
+        prepared: crate::acp::supervisor::LaunchAdmission,
+        terminal: Option<crate::acp::state::NativeEventOrigin>,
+        accepts: impl FnOnce(&crate::acp::establishment::EstablishmentAttempt) -> bool,
+    ) -> bool {
+        use crate::acp::establishment::AuthorityPhase;
+        let mut slot = self
+            .construction
+            .admission
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(current) = slot.as_ref() else {
+            return false;
+        };
+        let (Some(new), Some(source), Some(expected_scope), Some(destination)) = (
+            prepared.establishment.as_ref(),
+            current.native_scope.as_ref(),
+            expected.native_scope.as_ref(),
+            prepared.native_scope.as_ref(),
+        ) else {
+            return false;
+        };
+        let Some(old_authority) = source
+            .choice
+            .as_ref()
+            .and_then(|choice| choice.authority)
+            .filter(|authority| authority.phase == AuthorityPhase::Applied)
+        else {
+            return false;
+        };
+        let same_namespace = match (&current.namespace, &prepared.namespace, &expected.namespace) {
+            (None, None, None) => true,
+            (Some(current), Some(prepared), Some(expected)) => {
+                Arc::ptr_eq(current, prepared) && Arc::ptr_eq(current, expected)
+            }
+            _ => false,
+        };
+        let same_context = if current.generation == prepared.generation {
+            new.context == source.context
+        } else {
+            terminal.is_some_and(|origin| {
+                prepared.generation > current.generation
+                    && origin.generation == prepared.generation
+                    && origin.context == new.context
+                    && origin.attempt_id == old_authority.id
+                    && origin.owner.is_some()
+                    && origin.owner == self.previous_runner()
+            })
+        };
+        if self.cancellation().is_cancelled()
+            || !same_namespace
+            || !same_context
+            || !Arc::ptr_eq(&current.store, &expected.store)
+            || !Arc::ptr_eq(&current.store, &prepared.store)
+            || current.generation != expected.generation
+            || current.establishment != expected.establishment
+            || source.context != expected_scope.context
+            || source.choice != expected_scope.choice
+            || new.id == old_authority.id
+            || !accepts(new)
+            || new.producer != Some(self.producer_id())
+            || new.profile != current.store.storage().profile()
+            || new.session_id != self.session_id()
+            || current
+                .establishment
+                .as_ref()
+                .is_some_and(|old| old.id != old_authority.id || old.created_at != new.created_at)
+            || new.generation != prepared.generation
+            || new.source_context != new.context
+            || !source.choice.as_ref().is_some_and(|choice| {
+                choice
+                    .authority
+                    .is_some_and(|authority| authority == old_authority)
+                    && choice.as_ref() == &new.preimage
+            })
+            || destination.context != new.context
+            || !destination.choice.as_ref().is_some_and(|choice| {
+                choice.as_ref() == &new.destination
+                    && choice.authority.is_some_and(|authority| {
+                        authority.id == new.id && authority.phase == AuthorityPhase::Pending
+                    })
+            })
+        {
+            return false;
+        }
+        *slot = Some(prepared);
+        true
+    }
+
+    pub(crate) fn resolve_establishment_scope(
+        &self,
+        source: &crate::acp::state::NativeObservationScope,
+        destination: crate::acp::state::NativeObservationScope,
+        generation: u64,
+    ) -> bool {
+        let mut admission = self
+            .construction
+            .admission
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(admission) = admission.as_mut() else {
+            return false;
+        };
+        let Some(current) = admission.native_scope.as_ref() else {
+            return false;
+        };
+        if current.context != source.context || current.choice != source.choice {
+            return false;
+        }
+        admission.generation = generation;
+        admission.native_scope = Some(destination);
+        true
+    }
+
+    pub fn owned_child_wait_pending(&self) -> bool {
+        self.construction
+            .owned_child_wait
+            .load(std::sync::atomic::Ordering::Acquire)
+            == ChildWait::Pending as u8
+    }
+
+    pub(crate) fn owned_child_reaped(&self) -> bool {
+        self.construction
+            .owned_child_wait
+            .load(std::sync::atomic::Ordering::Acquire)
+            == ChildWait::Reaped as u8
+    }
+
+    pub(crate) fn has_retired_proxy_birth(&self) -> bool {
+        self.construction
+            .retired_proxy_runners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .any(Option::is_some)
+    }
+
+    pub fn captured_retired_proxy(&self, captured: RunnerIdentity) -> bool {
+        self.construction
+            .retired_proxy_runners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .flatten()
+            .any(|retired| {
+                captured.pid == retired.pid
+                    && captured.generation == retired.generation
+                    && captured
+                        .birth_fingerprint
+                        .is_none_or(|birth| retired.birth_fingerprint == Some(birth))
+            })
     }
 
     pub fn record_scope(&self, scope: crate::process::worker_registry::ScopeOwnership) {
@@ -805,7 +1239,7 @@ impl Lease {
             .unwrap_or_else(|error| error.into_inner())
     }
 
-    pub(crate) fn record_prime(&self, ownership: PrimeOwnership) {
+    pub fn record_prime(&self, ownership: PrimeOwnership) {
         let mut prime = self
             .construction
             .prime
@@ -824,7 +1258,7 @@ impl Lease {
             .clone()
     }
 
-    pub(crate) fn constructed_ownership(&self) -> (Option<RunnerIdentity>, PrimeOwnership) {
+    pub fn constructed_ownership(&self) -> (Option<RunnerIdentity>, PrimeOwnership) {
         let _birth = self.lock_birth();
         let identity = *self
             .construction
@@ -836,6 +1270,11 @@ impl Lease {
 
     fn cancel_before_birth(&self) -> bool {
         self.cancellation().cancel();
+        self.seal_unborn()
+    }
+
+    /// Keep a born construction untouched when a caller can only abandon an unborn one.
+    fn seal_unborn(&self) -> bool {
         let _birth = self.lock_birth();
         if self
             .construction
@@ -846,6 +1285,7 @@ impl Lease {
         {
             return false;
         }
+        self.cancellation().cancel();
         let mut prime = self
             .construction
             .prime
@@ -1032,7 +1472,7 @@ impl ProcessControl for SystemProcessControl {
         if identity.pid == 0 {
             return;
         }
-        let _ = self.with_guard(identity, |guard| {
+        _ = self.with_guard(identity, |guard| {
             guard.capture_stop();
             Ok(())
         });
@@ -1102,14 +1542,20 @@ pub struct RetryClaim {
     pub attempts: u32,
 }
 
+#[derive(Default)]
+struct SessionEpochs {
+    slot: u64,
+    runner: u64,
+}
+
 pub struct LifecycleTable {
     entries: HashMap<String, Entry>,
     /// Also the generation stamped on the next spawned runner, so it must
     /// stay unique across daemon restarts; the supervisor seeds it from
     /// the wall clock.
     next_epoch: u64,
-    /// Highest generation ever admitted or observed per session.
-    last_generation: HashMap<String, u64>,
+    /// Keep the slot epoch even after detach. It is not the physical runner's generation.
+    epochs: HashMap<String, SessionEpochs>,
     /// Stops asked of resumes that were abandoned before they installed,
     /// consumed by the next `admit` so the reconciler cannot spawn over
     /// the user's stop.
@@ -1121,7 +1567,7 @@ impl LifecycleTable {
         Self {
             entries: HashMap::new(),
             next_epoch: seed_epoch.max(1),
-            last_generation: HashMap::new(),
+            epochs: HashMap::new(),
             stale_cancels: HashMap::new(),
         }
     }
@@ -1130,8 +1576,10 @@ impl LifecycleTable {
     fn mint(&mut self, session_id: &str, stamped: bool) -> u64 {
         let epoch = self.next_epoch;
         self.next_epoch += 1;
+        let epochs = self.epochs.entry(session_id.to_owned()).or_default();
+        epochs.slot = epoch;
         if stamped {
-            self.note_generation(session_id, epoch);
+            epochs.runner = epochs.runner.max(epoch);
         }
         epoch
     }
@@ -1159,6 +1607,41 @@ impl LifecycleTable {
             .get(session_id)
             .map(|entry| self.lease(session_id, entry.epoch))
     }
+
+    /// Caller has committed the exact native Fresh CAS outside this table.
+    /// No new lease, producer, actor, store, or projection is introduced here.
+    pub(crate) fn replace_live_fresh_admission(
+        &self,
+        lease: &Lease,
+        owner: RunnerIdentity,
+        expected: &crate::acp::supervisor::LaunchAdmission,
+        prepared: crate::acp::supervisor::LaunchAdmission,
+    ) -> bool {
+        let Some(entry) = self.entries.get(lease.session_id()) else {
+            return false;
+        };
+        if entry.epoch != lease.epoch()
+            || !Arc::ptr_eq(&entry.construction, &lease.construction)
+            || !matches!(entry.phase, Phase::Running { identity: Some(current) } if current == owner)
+            || owner.birth_fingerprint.is_none()
+            || !lease.constructor_finished()
+            || lease.cancellation().is_cancelled()
+            || lease.stop_completion_pending()
+            || entry.journal_ack_required
+            || lease.retirement().binding_checkpoint().is_some()
+            || lease.retirement().has_deferred()
+            || lease.retirement().deferred_is_claimed()
+        {
+            return false;
+        }
+        lease.replace_fresh_admission(expected, prepared)
+    }
+    pub fn owned_leases(&self) -> Vec<Lease> {
+        self.entries
+            .keys()
+            .filter_map(|id| self.current_lease(id))
+            .collect()
+    }
     fn current(&mut self, lease: &Lease) -> Option<&mut Entry> {
         self.entries.get_mut(&lease.session_id).filter(|entry| {
             entry.epoch == lease.epoch && Arc::ptr_eq(&entry.construction, &lease.construction)
@@ -1168,11 +1651,8 @@ impl LifecycleTable {
     /// Record a generation observed on disk so marker authority tracks
     /// runners this daemon did not spawn.
     pub fn note_generation(&mut self, session_id: &str, generation: u64) {
-        let slot = self
-            .last_generation
-            .entry(session_id.to_string())
-            .or_default();
-        *slot = (*slot).max(generation);
+        let epochs = self.epochs.entry(session_id.to_owned()).or_default();
+        epochs.runner = epochs.runner.max(generation);
     }
 
     pub fn forget_stale_cancel(&mut self, session_id: &str) {
@@ -1183,13 +1663,19 @@ impl LifecycleTable {
         if self.entries.contains_key(session_id) {
             return false;
         }
-        self.last_generation.remove(session_id);
+        self.epochs.remove(session_id);
         self.stale_cancels.remove(session_id);
         true
     }
 
     pub fn last_generation(&self, session_id: &str) -> u64 {
-        self.last_generation.get(session_id).copied().unwrap_or(0)
+        self.epochs
+            .get(session_id)
+            .map_or(0, |epochs| epochs.runner)
+    }
+
+    pub(crate) fn slot_epoch(&self, session_id: &str) -> u64 {
+        self.epochs.get(session_id).map_or(0, |epochs| epochs.slot)
     }
 
     /// Reserve the session for a spawn or attach.
@@ -1306,6 +1792,17 @@ impl LifecycleTable {
             }
             return true;
         }
+        if lease.was_cancelled_before_birth() {
+            if let Some(projection) = lease.retirement().establishment_projection() {
+                projection.seal_retirement();
+                if projection.retirement_checkpoint_pending() {
+                    if !entry.journal_ack_required {
+                        lease.retirement().delegate_binding_checkpoint(true);
+                    }
+                    entry.journal_ack_required = true;
+                }
+            }
+        }
         if entry.journal_ack_required && lease.was_cancelled_before_birth() {
             entry.phase = Phase::RetirementComplete;
             return true;
@@ -1393,6 +1890,56 @@ impl LifecycleTable {
         self.begin_stop_with_initiator(session_id, reason, None, delete_adapter_state, terminal)
     }
 
+    /// The installed reservation has dropped after completing its deferred work.
+    /// This records constructor completion only, not native retirement authority.
+    /// Incomplete registration cannot reach Running; any deferred work there is
+    /// a complete installation/post-install obligation checked below.
+    pub(crate) fn finish_installed_construction(&mut self, lease: &Lease) -> bool {
+        let Some(entry) = self.current(lease) else {
+            return false;
+        };
+        if !matches!(
+            entry.phase,
+            Phase::Running { identity: Some(identity) }
+                if lease.spawned_runner() == Some(identity)
+        ) || lease.retirement().has_deferred()
+            || lease.retirement().deferred_is_claimed()
+        {
+            return false;
+        }
+        entry
+            .construction
+            .constructor_finished
+            .store(true, std::sync::atomic::Ordering::Release);
+        true
+    }
+
+    pub(crate) fn finish_preserved_construction(&mut self, lease: &Lease) -> bool {
+        let Some(entry) = self.current(lease) else {
+            return false;
+        };
+        if !matches!(
+            entry.phase,
+            Phase::Starting { .. } | Phase::Respawning { .. }
+        ) || lease.is_borrowed_attach()
+            || lease.spawned_runner().is_none()
+        {
+            return false;
+        }
+        entry
+            .construction
+            .constructor_finished
+            .store(true, std::sync::atomic::Ordering::Release);
+        if lease.cancellation().is_cancelled() {
+            entry.sweep_owed = true;
+            entry.phase = Phase::TeardownRetry {
+                identity: lease.spawned_runner(),
+                attempts: 0,
+            };
+        }
+        true
+    }
+
     pub(crate) fn begin_stop_with_initiator(
         &mut self,
         session_id: &str,
@@ -1415,11 +1962,22 @@ impl LifecycleTable {
         lease.claim_runner_ownership();
         lease.owe_stop_completion_with_initiator(Some(reason), initiator, terminal);
         lease.owe_previous_retirement();
+        lease.retirement().cancel_deferred_driver();
         match &mut entry.phase {
             Phase::Starting { cancel, .. } | Phase::Respawning { cancel, .. } => {
                 cancel.get_or_insert_with(|| reason.to_string());
                 lease.cancellation().cancel();
-                StopDecision::CancelRequested
+                if lease.constructor_finished() || lease.retirement().has_deferred() {
+                    let identity = lease.spawned_runner().or_else(|| lease.previous_runner());
+                    entry.phase = Phase::Stopping {
+                        attempts: 0,
+                        since: Instant::now(),
+                    };
+                    entry.sweep_owed = true;
+                    StopDecision::TearDown { lease, identity }
+                } else {
+                    StopDecision::CancelRequested
+                }
             }
             Phase::Running { identity } => {
                 let identity = *identity;
@@ -1430,7 +1988,17 @@ impl LifecycleTable {
                 entry.sweep_owed = true;
                 StopDecision::TearDown { lease, identity }
             }
-            Phase::Stopping { .. } | Phase::TeardownRetry { .. } => {
+            Phase::TeardownRetry { identity, attempts } => {
+                let identity = *identity;
+                let attempts = *attempts;
+                entry.phase = Phase::Stopping {
+                    attempts,
+                    since: Instant::now(),
+                };
+                entry.sweep_owed = true;
+                StopDecision::TearDown { lease, identity }
+            }
+            Phase::Stopping { .. } => {
                 entry.sweep_owed = true;
                 StopDecision::AlreadyStopping
             }
@@ -1454,6 +2022,10 @@ impl LifecycleTable {
         let Some(entry) = self.current(&lease) else {
             return false;
         };
+        lease.retirement().cancel_deferred_driver();
+        if lease.retirement().has_deferred() || lease.retirement().deferred_is_claimed() {
+            lease.cancellation().cancel();
+        }
         let cancel = match &mut entry.phase {
             Phase::Starting { cancel, .. } | Phase::Respawning { cancel, .. } => cancel,
             _ => return false,
@@ -1496,8 +2068,19 @@ impl LifecycleTable {
         true
     }
 
+    pub fn retirement_ack_required(&self, lease: &Lease) -> bool {
+        self.entries.get(lease.session_id()).is_some_and(|entry| {
+            entry.epoch == lease.epoch()
+                && Arc::ptr_eq(&entry.construction, &lease.construction)
+                && entry.journal_ack_required
+        })
+    }
+
     /// The caller has durably acknowledged this exact completed construction.
     pub fn acknowledge_retirement(&mut self, lease: &Lease) -> bool {
+        if lease.retirement().shutdown_pending() {
+            return false;
+        }
         match self.entries.get(lease.session_id()) {
             None => return true,
             Some(entry)
@@ -1505,6 +2088,13 @@ impl LifecycleTable {
                     && Arc::ptr_eq(&entry.construction, &lease.construction)
                     && matches!(entry.phase, Phase::RetirementComplete) => {}
             Some(_) => return false,
+        }
+        if lease
+            .retirement()
+            .establishment_projection()
+            .is_some_and(|projection| projection.retirement_checkpoint_pending())
+        {
+            return false;
         }
         self.entries.remove(lease.session_id());
         true
@@ -1545,6 +2135,7 @@ impl LifecycleTable {
         match settlement {
             Settlement::Proven => {
                 if lease.stop_completion_pending()
+                    || lease.retirement().shutdown_pending()
                     || (entry.delete_adapter_state
                         && !entry
                             .construction
@@ -1642,6 +2233,38 @@ impl LifecycleTable {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = prime;
         Ok((self.lease(&session_id, epoch), identity))
+    }
+
+    /// Restore the exact installed lease after a refused respawn that never
+    /// crossed the birth gate. The caller retags the same worker under its lock.
+    pub(crate) fn rollback_unborn_respawn(&mut self, lease: &Lease, original: &Lease) -> bool {
+        if lease.session_id != original.session_id {
+            return false;
+        }
+        let Some(entry) = self.current(lease) else {
+            return false;
+        };
+        if !matches!(entry.phase, Phase::Respawning { cancel: None, .. })
+            || lease.stop_completion_pending()
+            || !lease.seal_unborn()
+        {
+            return false;
+        }
+        entry.epoch = original.epoch;
+        entry.construction = Arc::clone(&original.construction);
+        entry.phase = Phase::Running {
+            identity: lease.previous_runner(),
+        };
+        true
+    }
+
+    /// Discard a refused respawn after its predecessor was already retired.
+    pub(crate) fn abandon_unborn_respawn(&mut self, lease: &Lease) -> bool {
+        self.current(lease)
+            .is_some_and(|entry| matches!(entry.phase, Phase::Respawning { cancel: None, .. }))
+            && !lease.stop_completion_pending()
+            && lease.seal_unborn()
+            && self.abandon(lease)
     }
 
     /// Turn a starting or respawning epoch that did build a runner into a
@@ -1810,6 +2433,14 @@ impl LifecycleTable {
         }
     }
 
+    /// Unlike `phase`, this distinguishes an empty slot from one awaiting retirement ACK.
+    pub(crate) fn can_reuse_or_admit(&self, session_id: &str) -> bool {
+        matches!(
+            self.entries.get(session_id).map(|entry| &entry.phase),
+            None | Some(Phase::Running { .. })
+        )
+    }
+
     /// The start of a worker that is coming up, `None` in every other phase.
     pub fn start(&self, session_id: &str) -> Option<WorkerStart> {
         match self.entries.get(session_id).map(|e| &e.phase) {
@@ -1849,7 +2480,7 @@ impl LifecycleTable {
     }
 
     /// Whether `lease` still owns a live entry, so its debts have a retry owner.
-    pub(crate) fn is_live(&self, lease: &Lease) -> bool {
+    pub fn is_live(&self, lease: &Lease) -> bool {
         self.entries.get(lease.session_id()).is_some_and(|entry| {
             entry.epoch == lease.epoch()
                 && Arc::ptr_eq(&entry.construction, &lease.construction)
@@ -1857,7 +2488,7 @@ impl LifecycleTable {
         })
     }
 
-    pub(crate) fn construction_is_pending(&self, lease: &Lease) -> bool {
+    pub fn construction_is_pending(&self, lease: &Lease) -> bool {
         self.entries.get(lease.session_id()).is_some_and(|entry| {
             entry.epoch == lease.epoch()
                 && Arc::ptr_eq(&entry.construction, &lease.construction)
@@ -1868,7 +2499,7 @@ impl LifecycleTable {
         })
     }
 
-    pub(crate) fn pending_attach(&self, lease: &Lease) -> bool {
+    pub fn pending_attach(&self, lease: &Lease) -> bool {
         self.entries.get(lease.session_id()).is_some_and(|entry| {
             entry.epoch == lease.epoch()
                 && Arc::ptr_eq(&entry.construction, &lease.construction)
@@ -1886,9 +2517,19 @@ impl LifecycleTable {
         let Some(entry) = self.current(lease) else {
             return StopDecision::NotOwned;
         };
-        let Phase::Running { identity } = entry.phase else {
-            return StopDecision::AlreadyStopping;
+        let identity = match entry.phase {
+            Phase::Running { identity } => identity,
+            Phase::Starting { .. } | Phase::Respawning { .. }
+                if !lease.is_borrowed_attach()
+                    && (lease.retirement().has_deferred()
+                        || lease.retirement().deferred_is_claimed()) =>
+            {
+                lease.cancellation().cancel();
+                lease.spawned_runner()
+            }
+            _ => return StopDecision::AlreadyStopping,
         };
+        lease.retirement().cancel_deferred_driver();
         lease.owe_stop_completion(None);
         entry.sweep_owed = true;
         entry.phase = Phase::Stopping {
@@ -2010,23 +2651,17 @@ pub mod test_support {
 
         /// Record the lifecycle phase each release observes.
         #[cfg(test)]
-        pub(crate) fn probe_phase(
-            &self,
-            probe: impl Fn(&str) -> WorkerPhase + Send + Sync + 'static,
-        ) {
+        pub fn probe_phase(&self, probe: impl Fn(&str) -> WorkerPhase + Send + Sync + 'static) {
             *self.phase_probe.lock().unwrap() = Some(Box::new(probe));
         }
 
         #[cfg(test)]
-        pub(crate) fn probe_forget(
-            &self,
-            probe: impl FnOnce(RunnerIdentity) + Send + Sync + 'static,
-        ) {
+        pub fn probe_forget(&self, probe: impl FnOnce(RunnerIdentity) + Send + Sync + 'static) {
             *self.forget_probe.lock().unwrap() = Some(Box::new(probe));
         }
 
         #[cfg(test)]
-        pub(crate) fn releases(&self) -> Vec<(String, Option<WorkerPhase>)> {
+        pub fn releases(&self) -> Vec<(String, Option<WorkerPhase>)> {
             self.releases.lock().unwrap().clone()
         }
 
@@ -2038,7 +2673,7 @@ pub mod test_support {
             self.failed_scopes.lock().unwrap().remove(unit);
         }
         #[cfg(test)]
-        pub(crate) fn scope_units(&self) -> Vec<String> {
+        pub fn scope_units(&self) -> Vec<String> {
             self.scope_units.lock().unwrap().clone()
         }
     }
@@ -2281,8 +2916,8 @@ mod tests {
     impl Drop for SetupGuard {
         fn drop(&mut self) {
             if let Some(runner) = &mut self.runner {
-                let _ = runner.kill();
-                let _ = runner.wait();
+                _ = runner.kill();
+                _ = runner.wait();
             }
             if let Some(child) = self.child {
                 unsafe { libc::kill(child as i32, libc::SIGKILL) };
@@ -2317,7 +2952,9 @@ mod tests {
             let (sender, lines) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    let _ = sender.send(line);
+                    if sender.send(line).is_err() {
+                        break;
+                    }
                 }
             });
             // The shell prints the child's pid and the child prints `ready`, in either order.
@@ -2365,8 +3002,8 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     impl Drop for Escapee {
         fn drop(&mut self) {
-            let _ = self.runner.kill();
-            let _ = self.runner.wait();
+            _ = self.runner.kill();
+            _ = self.runner.wait();
             if crate::process::process_birth_is_live(self.child, &self.birth).unwrap_or(false) {
                 unsafe { libc::kill(self.child as i32, libc::SIGKILL) };
             }
@@ -2410,6 +3047,63 @@ mod tests {
         control.kill_group(escapee.id);
         wait_until("the KILL to land", || !control.is_alive(escapee.id));
         assert!(!escapee.child_up());
+    }
+
+    /// The #7978 stall: `terminate_group` used to wait on a stalled `ps` start, miss its
+    /// capture budget and leave the `setsid` child alive. Re-exec with a `ps` on `PATH` that
+    /// records its start and blocks past the budget; the child must still be captured and
+    /// die with the stop, and `ps` must not run.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn terminate_group_captures_the_setsid_child_while_ps_stalls() {
+        const CHILD: &str = "_AOE_TERMINATE_GROUP_PS_STALL";
+        if std::env::var_os(CHILD).is_none() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("ps-started");
+            let shim = dir.path().join("ps");
+            std::fs::write(
+                &shim,
+                format!("#!/bin/sh\n: > '{}'\n/bin/sleep 5\n", marker.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = format!(
+                "{}:{}",
+                dir.path().display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let module = module_path!().split_once("::").unwrap().1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("{module}::terminate_group_captures_the_setsid_child_while_ps_stalls"),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("AOE_TEST_PS_MARKER", &marker)
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let marker = std::path::PathBuf::from(std::env::var_os("AOE_TEST_PS_MARKER").unwrap());
+        let mut escapee = Escapee::spawn(r#"$SIG{TERM}="IGNORE";"#);
+        let control = SystemProcessControl::default();
+        control.terminate_group(escapee.id);
+        wait_until("runner exit", || {
+            escapee.runner.try_wait().unwrap().is_some()
+        });
+        assert!(escapee.child_up());
+        control.kill_group(escapee.id);
+        wait_until("the stopped child to exit", || !escapee.child_up());
+        assert!(!marker.exists(), "terminate_group started ps");
     }
 
     /// A runner whose agent child starts a `setsid` child, then the agent dies as when an
@@ -2552,10 +3246,10 @@ mod tests {
             Ok((identity, control.is_alive(identity)))
         })();
         if let Some(mut member) = member {
-            let _ = member.kill();
+            _ = member.kill();
             member.wait().unwrap();
         }
-        let _ = leader.kill();
+        _ = leader.kill();
         leader.wait().unwrap();
         let (identity, observed) = observed.unwrap();
         assert!(
@@ -2747,6 +3441,37 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_respawn_cannot_rollback_a_birth_or_pending_stop() {
+        for born in [false, true] {
+            let mut table = LifecycleTable::new(10);
+            let original = table.admit(ID, ResumeKind::Spawn).unwrap();
+            table.install(&original, Some(identity(1, 10))).unwrap();
+            let (respawn, _) = table.begin_respawn(&original).unwrap();
+            if born {
+                assert!(respawn.record_runner(identity(2, 11)));
+            } else {
+                assert!(matches!(
+                    table.begin_stop(ID, "user_stopped", false),
+                    StopDecision::CancelRequested
+                ));
+            }
+
+            assert!(!table.rollback_unborn_respawn(&respawn, &original));
+            assert_eq!(table.current_lease(ID), Some(respawn.clone()));
+            if born {
+                assert_eq!(respawn.spawned_runner(), Some(identity(2, 11)));
+                assert!(!respawn.cancellation().is_cancelled());
+            } else {
+                assert_eq!(
+                    table.cancel_requested(&respawn).as_deref(),
+                    Some("user_stopped")
+                );
+                assert_eq!(respawn.retirement_previous_runner(), Some(identity(1, 10)));
+            }
+        }
+    }
+
+    #[test]
     fn respawn_mints_a_new_epoch_and_honors_a_cancel() {
         let mut table = LifecycleTable::new(10);
         let first = table.admit(ID, ResumeKind::Spawn).unwrap();
@@ -2792,18 +3517,59 @@ mod tests {
     #[test]
     fn adopt_for_stop_tracks_a_disk_only_runner() {
         let mut table = LifecycleTable::new(1);
+        let runner = identity(3, 0);
         let lease = table.adopt_for_stop(ID).unwrap();
+        assert!(lease.record_runner(runner));
         assert_eq!(table.phase(ID), WorkerPhase::Stopping);
         assert!(table.adopt_for_stop(ID).is_none());
-        table.settle(&lease, Settlement::Unproven(Some(identity(3, 0))));
+        table.settle(&lease, Settlement::Unproven(Some(runner)));
+        assert_eq!(table.phase(ID), WorkerPhase::Stopping);
         assert_eq!(
             table.retry_ids_after(Duration::from_secs(15)),
             vec![ID.to_string()]
         );
+        assert!(table.is_owned(ID));
+        assert_eq!(
+            table.admit(ID, ResumeKind::Spawn),
+            Err(AdmitError::TeardownPending)
+        );
+        let StopDecision::TearDown {
+            lease: stop,
+            identity: captured,
+        } = table.begin_stop(ID, "explicit_stop", false)
+        else {
+            panic!("available retirement custody must be claimable");
+        };
+        assert_eq!(stop, lease);
+        assert_eq!(captured, Some(runner));
+        assert!(table.current_lease(ID) == Some(lease.clone()));
         assert!(matches!(
-            table.begin_stop(ID, "x", false),
+            table.begin_stop(ID, "explicit_stop", false),
             StopDecision::AlreadyStopping
         ));
+        assert!(table.claim_retry(ID, Duration::from_secs(15)).is_none());
+        table.settle(&stop, Settlement::Proven);
+        assert!(
+            table.is_owned(ID),
+            "physical proof cannot discard unacknowledged stop completion"
+        );
+        assert_eq!(
+            table.admit(ID, ResumeKind::Spawn),
+            Err(AdmitError::TeardownPending)
+        );
+        let retry = table
+            .claim_retry(ID, Duration::from_secs(15))
+            .expect("completion debt retains claimable original custody");
+        assert_eq!(retry.lease, lease);
+        assert_eq!(retry.identity, Some(runner));
+        retry.lease.stop_completion_done();
+        table.settle(&retry.lease, Settlement::Proven);
+        assert_eq!(table.phase(ID), WorkerPhase::Absent);
+        let successor = table.admit(ID, ResumeKind::Spawn).unwrap();
+        table.install(&successor, Some(identity(4, 1))).unwrap();
+        table.settle(&lease, Settlement::Proven);
+        assert!(table.current_lease(ID) == Some(successor));
+        assert_eq!(table.phase(ID), WorkerPhase::Running);
     }
 
     #[test]
