@@ -1426,28 +1426,43 @@ fn inspect_purge_submodules(
     let paths = paths_in_use_except(&[&request.session_id]);
     let repos = cleanup_repos(&request.instance);
     let kept = kept_worktrees(request, repos, &paths, &protection, &mut Vec::new());
-    // An interrupted single-checkout purge can leave the actual object store at its aside.
-    // Do not move or unhide it just to inspect it.
-    let aside = aside_paths(request).filter(|(from, aside)| !from.exists() && aside.exists());
-    Ok(managed_checkouts(&request.instance, repos)
-        .filter(|(_, _, path)| !kept.contains(Path::new(path)))
-        .find_map(|(repo, main_repo, path)| {
-            let path = Path::new(path);
-            let path = match &aside {
-                Some((from, aside)) if from.as_path() == path => {
-                    if paths.covers(aside) {
-                        return None;
-                    }
-                    aside
+    let aside = aside_paths(request);
+    let checkout_exists = |path: &Path| {
+        path.try_exists().with_context(|| {
+            format!(
+                "Could not determine whether checkout exists at {}",
+                path.display()
+            )
+        })
+    };
+    for (repo, main_repo, path) in managed_checkouts(&request.instance, repos) {
+        let path = Path::new(path);
+        if kept.contains(path) {
+            continue;
+        }
+        // An interrupted single-checkout purge can leave its object store at the aside.
+        // Only a known absence at the original path permits looking there instead.
+        let path = match &aside {
+            Some((from, aside))
+                if from.as_path() == path && !checkout_exists(from)? && checkout_exists(aside)? =>
+            {
+                if paths.covers(aside) {
+                    continue;
                 }
-                _ => path,
-            };
-            let msg = crate::git::cleanup::unpushed_submodule_message(Path::new(main_repo), path)?;
-            Some(UnpushedSubmodules(match repo {
+                aside.as_path()
+            }
+            _ => path,
+        };
+        if let Some(msg) =
+            crate::git::cleanup::unpushed_submodule_message(Path::new(main_repo), path)
+        {
+            return Ok(Some(UnpushedSubmodules(match repo {
                 Some(repo) => format!("{repo}: {msg}"),
                 None => msg,
-            }))
-        }))
+            })));
+        }
+    }
+    Ok(None)
 }
 
 pub fn execute_deletion(request: DeletionRequest) -> DeletionResult {

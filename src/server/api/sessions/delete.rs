@@ -1975,6 +1975,58 @@ mod tests {
         use crate::session::deletion::{DeletionRequest, PurgeTransaction};
         use crate::session::{Storage, View};
 
+        const CHILD: &str = "AOE_COMMITTED_PURGE_INSPECTION_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let private = tempfile::tempdir_in("/tmp")?;
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!(
+                "{module}::committed_purge_retry_retains_transcript_and_owner_on_incomplete_inspection"
+            );
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command
+                .args(["--exact", &test, "--nocapture", "--test-threads=1"])
+                .env(CHILD, private.path())
+                .env("HOME", private.path())
+                .env("XDG_CONFIG_HOME", private.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_TEMPLATE_DIR", "")
+                .env("AOE_TMUX_SOCKET", private.path().join("tmux.sock"))
+                .env("AOE_HOOK_BASE", private.path().join("hooks"))
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE");
+            for key in [
+                "GIT_CONFIG",
+                "GIT_CONFIG_COUNT",
+                "GIT_CONFIG_PARAMETERS",
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_COMMON_DIR",
+                "GIT_INDEX_FILE",
+                "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            ] {
+                command.env_remove(key);
+            }
+            let output = crate::process::run_with_timeout_process_group(
+                &mut command,
+                std::time::Duration::from_secs(60),
+            )?
+            .ok_or_else(|| anyhow::anyhow!("committed purge inspection test child timed out"))?;
+            anyhow::ensure!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+                "committed purge inspection test child did not pass exactly one test:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+        let private = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
+        // SAFETY: this exact-test child changes libgit2's global search path before Git use.
+        unsafe { git2::opts::set_search_path(git2::ConfigLevel::System, &private)? };
+
         let root = tempfile::tempdir()?;
         let _home = crate::session::test_support::isolate_app_dir_at(&root.path().join("home"));
         let app_dir = crate::session::get_app_dir()?;
@@ -2022,6 +2074,28 @@ mod tests {
         assert_eq!(state.acp_event_store.highest_seq(&id)?, seq);
         assert!(checkout.join("sub/mid.md").is_file());
         std::fs::write(&config, original_config)?;
+
+        // Make one location indeterminate at a time, with the other known absent. In
+        // particular, a clean registration at the original must not mask an aside probe error.
+        let aside = checkout.with_file_name(format!(".aoe-purge-{id}"));
+        let parked = root.path().join("parked-checkout");
+        let blocker = root.path().join("not-a-directory");
+        std::fs::rename(&checkout, &parked)?;
+        std::fs::write(&blocker, b"")?;
+        for (indeterminate, absent) in [(&aside, &checkout), (&checkout, &aside)] {
+            std::os::unix::fs::symlink(blocker.join("checkout"), indeterminate)?;
+            assert!(!absent.try_exists()?);
+            assert_eq!(
+                indeterminate.try_exists().unwrap_err().kind(),
+                std::io::ErrorKind::NotADirectory
+            );
+            recover_pending_purges(&state).await;
+            assert_eq!(state.acp_event_store.highest_seq(&id)?, seq);
+            assert!(parked.join("sub/mid.md").is_file());
+            std::fs::remove_file(indeterminate)?;
+        }
+        std::fs::rename(parked, &checkout)?;
+
         let recovered = tokio::task::spawn_blocking(|| {
             crate::session::deletion::recover_committed_purge(&mut Default::default())
         })

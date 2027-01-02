@@ -400,8 +400,8 @@ fn admin_dir(
     let gitfile = checkout.join(".git");
     let forward = match metadata_kind(&gitfile)? {
         Some(kind) if kind.is_file() => Some(cleanup_pointer(checkout, &gitfile, b"gitdir: ")?),
-        Some(kind) if !kind.is_dir() => anyhow::bail!("unexpected checkout .git metadata"),
-        _ => None,
+        Some(_) => anyhow::bail!("unexpected checkout .git metadata"),
+        None => None,
     };
     let checkout = canonicalize_checkout(checkout)?;
     let parent = match open_repo_at(main_repo) {
@@ -1006,10 +1006,7 @@ pub fn manual_submodule_worktree_cleanup(
 
     let admin = match admin_dir(&SubmoduleInspection::new(), main_repo, worktree_path) {
         Ok(admin) => admin,
-        Err(error) => {
-            tracing::warn!(target: "git.worktree", %error, "cannot verify linked worktree registration for cleanup");
-            return vec!["Could not verify the linked worktree registration. AoE kept the worktree and its submodule data.".into()];
-        }
+        Err(error) => return registration_cleanup_refusal(&error),
     };
     let receipt = admin
         .as_deref()
@@ -1051,6 +1048,11 @@ pub fn manual_submodule_worktree_cleanup(
     }
 
     errors
+}
+
+fn registration_cleanup_refusal(error: &dyn std::fmt::Display) -> Vec<String> {
+    tracing::warn!(target: "git.worktree", %error, "cannot verify linked worktree registration for cleanup");
+    vec!["Could not verify the linked worktree registration. AoE kept the worktree and its submodule data.".into()]
 }
 
 /// Check if a git error message indicates a permission problem.
@@ -1144,7 +1146,24 @@ pub(crate) fn remove_managed_worktree(
         in_background,
     } = options;
     let mut errors = Vec::new();
-    let has_dot_git = worktree_path.join(".git").exists();
+    let gitfile = worktree_path.join(".git");
+    let has_dot_git = if force {
+        gitfile.exists()
+    } else {
+        metadata_kind(&gitfile)
+            .map_err(|error| registration_cleanup_refusal(&error))?
+            .is_some()
+    };
+    // Validate before Git or the fallback can unlock, remove, or prune anything.
+    let admin = if force && has_dot_git {
+        None
+    } else {
+        match admin_dir(&SubmoduleInspection::new(), main_repo, worktree_path) {
+            Ok(admin) => admin,
+            Err(_) if force => None,
+            Err(error) => return Err(registration_cleanup_refusal(&error)),
+        }
+    };
 
     tracing::debug!(target: "git.worktree",
         path = %worktree_path.display(),
@@ -1158,10 +1177,9 @@ pub(crate) fn remove_managed_worktree(
     let mut worktree_removed = false;
 
     if !has_dot_git {
-        let receipt = admin_dir(&SubmoduleInspection::new(), main_repo, worktree_path)
-            .ok()
-            .flatten()
-            .and_then(|admin| super::submodule_provenance::removal_receipt(&admin));
+        let receipt = admin
+            .as_deref()
+            .and_then(super::submodule_provenance::removal_receipt);
         // Preclean can leave mount-point debris after removing .git.
         // Without permission to preclean, recursive removal still requires force.
         // Unlock orphaned admin entries before pruning.
@@ -1409,6 +1427,11 @@ mod tests {
             admin_dir(&SubmoduleInspection::new(), repo, checkout).unwrap(),
             Some(admin.canonicalize().unwrap())
         );
+        std::fs::create_dir(&gitfile).unwrap();
+        assert!(unpushed_submodule_message(repo, checkout)
+            .is_some_and(|msg| msg.contains("linked worktree metadata")));
+        assert!(admin.join("modules/fixture/objects").is_dir());
+        std::fs::remove_dir(&gitfile).unwrap();
         std::fs::write(&gitfile, forward).unwrap();
         std::fs::write(&gitdir, format!("{}\n", repo.join(".git").display())).unwrap();
         assert!(unpushed_submodule_message(repo, checkout)
@@ -1663,10 +1686,46 @@ mod tests {
         }
     }
 
-    /// Counterpart: non-sandboxed sessions with a missing `.git` get
-    /// the strict behavior. A leftover non-empty dir there usually
-    /// means the user did something manual (moved files in, partial
-    /// recovery), and silently nuking it would be a regression.
+    // A missing forward pointer does not make an incomplete registration safe to remove.
+    #[test]
+    fn non_force_removal_keeps_checkout_and_locked_unverified_registration() {
+        let (repo, _) = init_repo_with_commit();
+        let parent = tempfile::tempdir().unwrap();
+        let checkout = parent.path().join("checkout");
+        let path = checkout.to_str().unwrap();
+        run_git(
+            repo.path(),
+            &["worktree", "add", "--lock", "-b", "retained", path],
+        );
+        let admin = read_linked_worktree_gitdir(&checkout).unwrap();
+        let objects = admin.join("modules/example/objects");
+        std::fs::create_dir_all(&objects).unwrap();
+        let common = admin.join("commondir");
+        std::fs::remove_file(common).unwrap();
+        std::fs::remove_file(checkout.join(".git")).unwrap();
+        let git_wt = GitWorktree::new(repo.path().to_path_buf()).unwrap();
+        let instance = Instance::new("Test", path);
+        let result = remove_managed_worktree(
+            &git_wt,
+            &checkout,
+            repo.path(),
+            &instance,
+            WorktreeCleanupOptions {
+                force: false,
+                allow_container_removal: false,
+                allow_root_cleanup: false,
+                in_background: false,
+            },
+            &[&CleanupProtection::default()],
+        );
+
+        assert!(result.unwrap_err()[0].contains("verify the linked worktree registration"));
+        assert!(checkout.is_dir());
+        assert!(admin.join("locked").is_file());
+        assert!(objects.is_dir());
+    }
+
+    // A non-sandboxed purge cannot recursively remove a leftover nonempty directory.
     #[test]
     fn test_remove_managed_worktree_non_sandboxed_preserves_strict_dir_check() {
         use crate::session::Instance;
