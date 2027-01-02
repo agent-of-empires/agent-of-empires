@@ -40,11 +40,11 @@ mod tests {
         let conn = rusqlite::Connection::open(&path)?;
         let tables: i64 = conn.query_row(
             "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table'
-             AND name IN ('acp_usage_turns', 'acp_usage_journals')",
+             AND name IN ('acp_usage_turns', 'acp_usage_journals', 'acp_usage_checkpoints')",
             [],
             |row| row.get(0),
         )?;
-        assert_eq!(tables, 2);
+        assert_eq!(tables, 3);
         Ok(())
     }
 }

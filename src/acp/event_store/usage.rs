@@ -12,6 +12,7 @@ use crate::process::usage::{
 
 pub(super) const USAGE_TURNS_TABLE: &str = "acp_usage_turns";
 const USAGE_JOURNALS_TABLE: &str = "acp_usage_journals";
+const USAGE_CHECKPOINTS_TABLE: &str = "acp_usage_checkpoints";
 
 /// Per-turn rows are kept for one year.
 const USAGE_RETENTION_MS: i64 = 365 * 24 * 3600 * 1000;
@@ -76,6 +77,13 @@ pub(crate) fn ensure_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()>
         CREATE TABLE IF NOT EXISTS {USAGE_JOURNALS_TABLE} (
             session_id TEXT    PRIMARY KEY,
             generation INTEGER NOT NULL
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS {USAGE_CHECKPOINTS_TABLE} (
+            session_id         TEXT    PRIMARY KEY,
+            journal_generation INTEGER NOT NULL,
+            journal_seq        INTEGER,
+            recorded_at_ms     INTEGER NOT NULL,
+            baseline_json      TEXT    NOT NULL
         ) WITHOUT ROWID;"
     ))?;
     Ok(())
@@ -140,15 +148,67 @@ fn insert_row(
     )
 }
 
-/// The latest ACP cumulative baseline at or before `generation`. Equal
-/// observation times order by journal generation and numeric sequence, not by
-/// text. A newer generation can still use a preserved previous baseline until
-/// its own first row is stored.
+/// Keep the latest cumulative baseline outside turn-row retention so pruning
+/// an old turn never makes the next cumulative report count in full.
+fn save_checkpoint(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    generation: i64,
+    journal_seq: i64,
+    recorded_at_ms: i64,
+    baseline_json: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!(
+            "INSERT INTO {USAGE_CHECKPOINTS_TABLE}
+                (session_id, journal_generation, journal_seq, recorded_at_ms, baseline_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(session_id) DO UPDATE SET
+                journal_generation = excluded.journal_generation,
+                journal_seq = excluded.journal_seq,
+                recorded_at_ms = excluded.recorded_at_ms,
+                baseline_json = excluded.baseline_json
+             WHERE excluded.recorded_at_ms > recorded_at_ms
+                OR (excluded.recorded_at_ms = recorded_at_ms
+                    AND (excluded.journal_generation > journal_generation
+                         OR (excluded.journal_generation = journal_generation
+                             AND COALESCE(excluded.journal_seq, 0) >= COALESCE(journal_seq, 0))))"
+        ),
+        params![
+            session_id,
+            generation,
+            journal_seq,
+            recorded_at_ms,
+            baseline_json
+        ],
+    )?;
+    Ok(())
+}
+
+/// The latest ACP cumulative baseline at or before `generation`. The durable
+/// checkpoint survives turn-row retention; rows are the fallback for stores
+/// written before the checkpoint existed. Equal observation times order by
+/// journal generation and numeric sequence, not by text. A newer generation
+/// can still use a preserved previous baseline until its own first row is
+/// stored.
 fn last_baseline(
     conn: &rusqlite::Connection,
     session_id: &str,
     generation: i64,
 ) -> rusqlite::Result<Option<UsageBaseline>> {
+    let checkpoint: Option<String> = conn
+        .query_row(
+            &format!(
+                "SELECT baseline_json FROM {USAGE_CHECKPOINTS_TABLE}
+                 WHERE session_id = ?1 AND journal_generation <= ?2"
+            ),
+            params![session_id, generation],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(json) = checkpoint {
+        return Ok(serde_json::from_str(&json).ok());
+    }
     let json: Option<String> = conn
         .query_row(
             &format!(
@@ -197,6 +257,10 @@ fn journal_generation(conn: &rusqlite::Connection, session_id: &str) -> rusqlite
 fn clear_baseline(conn: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<()> {
     conn.execute(
         &format!("UPDATE {USAGE_TURNS_TABLE} SET baseline_json = NULL WHERE session_id = ?1"),
+        params![session_id],
+    )?;
+    conn.execute(
+        &format!("DELETE FROM {USAGE_CHECKPOINTS_TABLE} WHERE session_id = ?1"),
         params![session_id],
     )?;
     Ok(())
@@ -291,6 +355,20 @@ impl EventStore {
             None => 0,
         };
         if inserted == 1 {
+            if let (Some(row), Some(baseline_json)) =
+                (&prepared.row, prepared.baseline_json.as_deref())
+            {
+                if prepared.generation == current_generation {
+                    save_checkpoint(
+                        &conn,
+                        &prepared.session_id,
+                        prepared.generation,
+                        prepared.journal_seq,
+                        row.recorded_at_ms,
+                        baseline_json,
+                    )?;
+                }
+            }
             prune(&conn, daemon_now_ms())?;
             self.bump_revision();
         }
@@ -612,7 +690,54 @@ mod tests {
             .unwrap();
         let turns = store.usage_turns(0).unwrap();
         assert_eq!(turns.len(), 1);
-        assert_eq!(turns[0].tokens.input, Some(20));
+        // The aged-out report still holds the cumulative baseline, so only the
+        // increase is recorded as new spend.
+        assert_eq!(turns[0].tokens.input, Some(10));
+    }
+
+    /// Aging out a session's turns from another session's write must not drop
+    /// its cumulative baseline; the next report records only the increase.
+    #[test]
+    fn cross_session_pruning_keeps_the_cumulative_checkpoint() {
+        let (_dir, store) = store();
+        let now = daemon_now_ms();
+        let attribution = UsageAttribution::default();
+        store
+            .record_acp_usage_turn("s-pruned", 1, &reported(100, 100.0, now), &attribution)
+            .unwrap();
+        let old = now - USAGE_RETENTION_MS - 1;
+        {
+            let conn = store.conn();
+            conn.execute(
+                "UPDATE acp_usage_turns SET recorded_at_ms = ?1 WHERE session_id = 's-pruned'",
+                params![old],
+            )
+            .unwrap();
+        }
+        store
+            .record_acp_usage_turn("s-other", 1, &reported(10, 1.0, now), &attribution)
+            .unwrap();
+        assert!(!store
+            .usage_turns(0)
+            .unwrap()
+            .iter()
+            .any(|turn| turn.session_id == "s-pruned"));
+
+        store
+            .record_acp_usage_turn(
+                "s-pruned",
+                2,
+                &reported(101, 101.0, now + 1_000),
+                &attribution,
+            )
+            .unwrap();
+        let turns = store.usage_turns(0).unwrap();
+        let resumed = turns
+            .iter()
+            .find(|turn| turn.session_id == "s-pruned")
+            .unwrap();
+        assert_eq!(resumed.tokens.input, Some(1));
+        assert!((resumed.cost.as_ref().unwrap().amount - 1.0).abs() < 1e-9);
     }
 
     /// A future-dated plugin report does not prune older rows from other

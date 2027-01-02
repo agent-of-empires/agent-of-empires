@@ -15,10 +15,12 @@ use crate::tui::styles::Theme;
 
 const HEALTH_FIXED_ROWS: u16 = 6;
 const AGENT_TABLE_HEADER_ROWS: u16 = 1;
-/// Display width of the fixed metric block on the agent table, identical on the
-/// header and on each row. The name column takes what is left, so both lines
-/// must derive it the same way or the columns drift apart.
-const AGENT_METRICS_WIDTH: usize = 37;
+/// Display widths of the fixed metric block on the agent table, identical on
+/// the header and on each row. The name column takes what is left, so both
+/// lines must derive it the same way or the columns drift apart.
+const AGENT_METRICS_WIDTH_WITH_COST: usize = 37;
+const AGENT_METRICS_WIDTH_NO_COST: usize = 24;
+const MIN_AGENT_NAME_WIDTH: usize = 8;
 
 pub(crate) fn agent_table_visible_rows(preview_height: u16) -> usize {
     preview_height
@@ -39,10 +41,19 @@ fn health_padding(width: u16) -> u16 {
     }
 }
 
+fn show_cost_column(table_width: u16) -> bool {
+    (table_width as usize) >= MIN_AGENT_NAME_WIDTH + AGENT_METRICS_WIDTH_WITH_COST
+}
+
 fn agent_name_width(table_width: u16) -> usize {
+    let metrics_width = if show_cost_column(table_width) {
+        AGENT_METRICS_WIDTH_WITH_COST
+    } else {
+        AGENT_METRICS_WIDTH_NO_COST
+    };
     (table_width as usize)
-        .saturating_sub(AGENT_METRICS_WIDTH)
-        .max(8)
+        .saturating_sub(metrics_width)
+        .max(MIN_AGENT_NAME_WIDTH)
 }
 
 /// Marker on a sandboxed row, matching the session list's `[container]` badge.
@@ -76,7 +87,7 @@ fn agent_name_spans<'a>(agent: &AgentMetric, width: usize, theme: &Theme) -> Vec
 /// The fixed-width CPU / Mem / Procs / Cost block of an agent row. A figure the
 /// sampler has no reading for prints "?" rather than a zero, which would read
 /// as a measured idle; an unreported cost prints "?", never "$0".
-fn agent_metrics_cell(agent: &AgentMetric) -> String {
+fn agent_metrics_cell(agent: &AgentMetric, include_cost: bool) -> String {
     let cpu = agent
         .cpu_fraction
         .map_or_else(|| "?".to_string(), |v| format!("{:.1}%", v * 100.0));
@@ -86,6 +97,9 @@ fn agent_metrics_cell(agent: &AgentMetric) -> String {
     let procs = agent
         .procs
         .map_or_else(|| "?".to_string(), |procs| procs.to_string());
+    if !include_cost {
+        return format!(" {cpu:>6} {mem:>9} {procs:>6}");
+    }
     let cost = agent
         .usage
         .as_ref()
@@ -325,6 +339,12 @@ pub fn render_system_health(
         return;
     }
     let name_width = agent_name_width(table_area.width);
+    let show_cost = show_cost_column(table_area.width);
+    let metrics_header = if show_cost {
+        format!("{:>7} {:>9} {:>6} {:>12}", "CPU", "Mem", "Procs", "Cost")
+    } else {
+        format!("{:>7} {:>9} {:>6}", "CPU", "Mem", "Procs")
+    };
     let mut table_lines = vec![Line::from(vec![
         Span::styled(
             format!("{:<name_width$}", "Agent"),
@@ -333,15 +353,93 @@ pub fn render_system_health(
         Span::styled(
             // "Mem", not "RSS": a sandboxed row reports the container's memory
             // usage, which is not a resident-set sum.
-            format!("{:>7} {:>9} {:>6} {:>12}", "CPU", "Mem", "Procs", "Cost"),
+            metrics_header,
             Style::default().fg(theme.hint).bold(),
         ),
     ])];
     let visible = table_area.height.saturating_sub(1) as usize;
     for agent in snapshot.agents.iter().skip(scroll).take(visible) {
         let mut spans = agent_name_spans(agent, name_width, theme);
-        spans.push(Span::raw(agent_metrics_cell(agent)));
+        spans.push(Span::raw(agent_metrics_cell(agent, show_cost)));
         table_lines.push(Line::from(spans));
     }
     frame.render_widget(Paragraph::new(table_lines), table_area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::metrics::AgentCounts;
+    use crate::process::usage::{AgentUsage, UsageCost};
+    use ratatui::backend::TestBackend;
+
+    fn usage_snapshot() -> MetricsSnapshot {
+        MetricsSnapshot {
+            memory: MemorySample {
+                total_bytes: 16 << 30,
+                available_bytes: 8 << 30,
+                ..MemorySample::default()
+            },
+            counts: AgentCounts {
+                agents: 1,
+                procs: 2,
+            },
+            agents: vec![AgentMetric {
+                id: "agent-1".into(),
+                title: "costly-agent".into(),
+                cpu_fraction: Some(0.1),
+                rss_bytes: Some(1 << 30),
+                procs: Some(2),
+                sandboxed: false,
+                usage: Some(AgentUsage {
+                    tokens: Default::default(),
+                    cost: Some(UsageCost {
+                        amount: 1.25,
+                        currency: "USD".into(),
+                    }),
+                    model: None,
+                    as_of: 0,
+                    source: "acp".into(),
+                }),
+            }],
+            ..MetricsSnapshot::default()
+        }
+    }
+
+    fn render_health(width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_system_health(frame, frame.area(), &Theme::default(), &usage_snapshot(), 0)
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                screen.push_str(buffer[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+        screen
+    }
+
+    /// At 48 columns the table cannot fit the cost column, so it hides the
+    /// whole column instead of clipping an amount into a smaller figure.
+    #[test]
+    fn system_health_hides_cost_when_the_column_cannot_fit() {
+        let narrow = render_health(48, 14);
+        assert!(narrow.contains("costly-agent"));
+        assert!(narrow.contains("CPU"));
+        assert!(!narrow.contains("Cost"));
+        assert!(!narrow.contains('$'));
+        assert!(!narrow.contains("$1"));
+    }
+
+    #[test]
+    fn system_health_shows_the_full_cost_when_it_fits() {
+        let wide = render_health(60, 14);
+        assert!(wide.contains("Cost"));
+        assert!(wide.contains("$1.25"));
+    }
 }
