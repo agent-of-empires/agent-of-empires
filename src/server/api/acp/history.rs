@@ -393,6 +393,24 @@ fn prior_message_marker_for_page<'a>(
     Ok(None)
 }
 
+/// Only a quota notice that precedes local text or a new prompt needs to know
+/// whether an earlier Agent message had text.
+fn needs_prior_agent_text<'a>(
+    events: impl IntoIterator<Item = &'a crate::acp::event_store::StoredEvent>,
+) -> bool {
+    use crate::acp::state::{rate_limit_from_agent_text, Event};
+    for stored in events {
+        match stored.event.as_ref() {
+            Event::UserPromptSent { .. } | Event::UserDiffCommentsPrompt { .. } => return false,
+            Event::AgentMessageChunk { text, .. } if !text.trim().is_empty() => {
+                return rate_limit_from_agent_text(text).is_some()
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// The latest event below `before` that says which agent message a page
 /// continues: a chunk with a message id, or a user turn, which resets it.
 /// Walks retained history backward in batches until one is found.
@@ -488,6 +506,12 @@ fn page_model(
         prior_message_marker(store, session_id, lowest, ROWS_PRIOR_BATCH)
     })? {
         model.observe_prior(prior.seq, &prior.event, &prior.metadata);
+    }
+    if needs_prior_agent_text(run.iter().chain(events))
+        && store
+            .prior_agent_text_before(session_id, run.first().map_or(lowest, |stored| stored.seq))?
+    {
+        model.mark_prior_agent_text();
     }
     model.observe_run(&run);
     // Last, since the marker observed above may be older than the Turn's boundary.
@@ -1239,6 +1263,181 @@ done
                 let rows = rows_page(&state, &id, cursor, limit).await;
                 assert_eq!(rows.len(), 1, "{cursor:?}");
                 assert_follows_fold(&rows, &fold, &format!("{:?} {cursor:?}", log[1].1));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rows_page_starts_a_quota_notice_after_idless_agent_text() {
+        let mut imported_prompt = prompt("loaded");
+        if let Event::UserPromptSent { origin, .. } = &mut imported_prompt {
+            *origin = crate::daemon::PromptOrigin::History;
+        }
+        let cases = [
+            (
+                vec![prompt("go"), agent_message("Agent text.", None)],
+                true,
+                false,
+            ),
+            (
+                vec![
+                    prompt("go"),
+                    agent_message("Agent text.", None),
+                    prompt("again"),
+                ],
+                false,
+                false,
+            ),
+            (
+                vec![
+                    prompt("go"),
+                    agent_message("Agent text.", None),
+                    Event::UserDiffCommentsPrompt {
+                        intro: "again".into(),
+                        outro: String::new(),
+                        is_multi_repo: false,
+                        comments: Vec::new(),
+                        assembled_markdown: "review".into(),
+                    },
+                ],
+                false,
+                false,
+            ),
+            (
+                vec![prompt("go"), agent_message(" \u{2003} ", None)],
+                false,
+                false,
+            ),
+            (
+                vec![
+                    imported_prompt.clone(),
+                    agent_message("Imported text.", None),
+                ],
+                true,
+                true,
+            ),
+            (
+                vec![
+                    imported_prompt,
+                    agent_message("Imported text.", None),
+                    Event::AcpSessionAssigned {
+                        acp_session_id: "native".into(),
+                        connection_ready: false,
+                        native_subject: None,
+                    },
+                ],
+                true,
+                false,
+            ),
+        ];
+        for (mut prefix, expected, imported) in cases {
+            // ThinkingStarted has no visible row but ends the previous message run.
+            prefix.push(Event::ThinkingStarted);
+            prefix.push(agent_message("Usage limit reached", None));
+            let log = numbered(prefix);
+            let notice = log.last().unwrap().0;
+            let fold = folded(&log);
+            for cap in [0, 100] {
+                let (state, id) = state_with_capped_log(&log, cap);
+                assert_eq!(
+                    state
+                        .acp_event_store
+                        .transcript_grouping_before(&id, notice)
+                        .is_none(),
+                    cap != 0
+                );
+                for cursor in [Cursor::Since(notice - 1), Cursor::Before(notice + 1)] {
+                    let rows = rows_page(&state, &id, cursor, Some(1)).await;
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].message_start, expected, "cap={cap} {cursor:?}");
+                    assert_eq!(rows[0].imported, imported, "cap={cap} {cursor:?}");
+                    assert_follows_fold(&rows, &fold, "quota notice");
+                }
+            }
+        }
+    }
+
+    fn long_quota_history() -> Vec<(u64, Event)> {
+        let mut events = vec![prompt("go"), agent_message("Agent text.", None)];
+        events.extend((0..=ROWS_PRIOR_BATCH).map(|_| Event::ThinkingStarted));
+        events.push(agent_message("Usage limit reached", None));
+        numbered(events)
+    }
+
+    #[tokio::test]
+    async fn quota_page_ignores_unknown_prompts_and_legacy_discriminant_labels() {
+        let log = long_quota_history();
+        let notice = log.last().unwrap().0;
+        let fold = folded(&log);
+        for discriminant in [None, Some("ThinkingStarted")] {
+            let (state, id) = state_with_capped_log(&log, log.len() + 1);
+            let store = &state.acp_event_store;
+            {
+                let conn = store.test_conn();
+                conn.execute(
+                    "UPDATE acp_events SET discriminant=?1 WHERE session_id=?2 AND seq=2",
+                    rusqlite::params![discriminant, id],
+                )
+                .unwrap();
+                // The replay decoder skips an unknown historical payload. A stale
+                // prompt label alone must not end the search for earlier Agent text.
+                conn.execute(
+                    "UPDATE acp_events SET discriminant='UserPromptSent', event_json=?1
+                     WHERE session_id=?2 AND seq=3",
+                    rusqlite::params![r#"{"UnknownFutureEvent":{}}"#, id],
+                )
+                .unwrap();
+            }
+            assert!(store.transcript_grouping_before(&id, notice).is_none());
+            for cursor in [Cursor::Since(notice - 1), Cursor::Before(notice + 1)] {
+                let rows = rows_page(&state, &id, cursor, Some(1)).await;
+                assert_eq!(rows.len(), 1);
+                assert!(rows[0].message_start);
+                assert_follows_fold(&rows, &fold, "legacy quota notice");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn quota_page_refuses_corrupt_prior_agent_qualification() {
+        let log = long_quota_history();
+        let notice = log.last().unwrap().0;
+        for (scope, qualification) in [(1, "not-json"), (2, r#"{"availability_denial":true}"#)] {
+            let (state, id) = state_with_capped_log(&log, log.len() + 1);
+            let store = &state.acp_event_store;
+            {
+                let conn = store.test_conn();
+                conn.execute(
+                    "UPDATE acp_events SET scope=?1, qualification_json=?2
+                     WHERE session_id=?3 AND seq=2",
+                    rusqlite::params![scope, qualification, id],
+                )
+                .unwrap();
+            }
+            assert!(store.transcript_grouping_before(&id, notice).is_none());
+            // The bad row is older than chunk_run_before's first batch.
+            for (since, before) in [(notice - 1, None), (0, Some(notice + 1))] {
+                let response = acp_replay(
+                    State(Arc::clone(&state)),
+                    Path(id.clone()),
+                    axum::extract::Query(ReplayQuery {
+                        since,
+                        before,
+                        limit: Some(1),
+                        view: Some("rows".into()),
+                        history_identity: None,
+                        handoffs: None,
+                    }),
+                )
+                .await
+                .into_response();
+                assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                assert!(std::str::from_utf8(&body)
+                    .unwrap()
+                    .contains("prior history read failed"));
             }
         }
     }

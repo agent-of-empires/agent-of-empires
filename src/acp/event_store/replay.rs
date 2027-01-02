@@ -27,6 +27,32 @@ pub fn last_replay_gap_end(mut previous: u64, rows: &[StoredEvent]) -> Option<u6
     gap_end
 }
 
+/// Decode a historical event after its private qualification was decoded.
+/// Unknown legacy payloads are skipped, but a denial or invalid qualification is an error.
+fn decode_replay_payload(
+    session_id: &str,
+    seq: u64,
+    json: &str,
+    metadata: &EventMetadata,
+) -> rusqlite::Result<Option<Event>> {
+    match serde_json::from_str::<Event>(json) {
+        Ok(event) => {
+            metadata.validate_for_event(&event).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(3, Type::Text, error.into())
+            })?;
+            Ok(Some(event))
+        }
+        Err(error) if metadata.availability_denial => Err(
+            rusqlite::Error::FromSqlConversionFailure(1, Type::Text, Box::new(error)),
+        ),
+        Err(error) => {
+            warn!(target: "acp.event_store", session = %session_id, seq, %error,
+                "unknown or malformed historical event");
+            Ok(None)
+        }
+    }
+}
+
 pub struct ReplayPage {
     pub recorded_at: HashMap<u64, Timestamp>,
     pub events: Vec<StoredEvent>,
@@ -460,6 +486,40 @@ impl EventStore {
     ) -> Result<ReplaySnapshot> {
         self.snapshot(session_id, SeqBound::After(since), Order::Asc, limit, true)
     }
+
+    /// Whether retained Agent text precedes `before` after the latest user prompt.
+    /// The unindexed page fallback only asks this for a leading quota notice.
+    pub fn prior_agent_text_before(&self, session_id: &str, before: u64) -> Result<bool> {
+        let conn = self.reader();
+        let tx = conn.unchecked_transaction()?;
+        // Legacy rows may lack a trustworthy discriminant. Decode as replay does and
+        // stop at the decisive event, rather than treating an index label as a prompt.
+        let mut statement = tx.prepare(
+            "SELECT seq, event_json, scope, qualification_json FROM acp_events
+             WHERE session_id = ?1 AND seq < ?2 ORDER BY seq DESC",
+        )?;
+        let mut rows = statement.query(rusqlite::params![
+            session_id,
+            i64::try_from(before).unwrap_or(i64::MAX)
+        ])?;
+        while let Some(row) = rows.next()? {
+            let seq = u64::try_from(row.get::<_, i64>(0)?).context("negative ACP sequence")?;
+            let metadata =
+                EventMetadata::decode_private(row.get(2)?, row.get_ref(3)?.as_str_or_null()?)?;
+            let json = row.get_ref(1)?.as_str()?;
+            match decode_replay_payload(session_id, seq, json, &metadata)? {
+                Some(Event::UserPromptSent { .. } | Event::UserDiffCommentsPrompt { .. }) => {
+                    return Ok(false);
+                }
+                Some(Event::AgentMessageChunk { text, .. }) if !text.trim().is_empty() => {
+                    return Ok(true);
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
     fn page(
         &self,
         session_id: &str,
@@ -543,31 +603,19 @@ impl EventStore {
                 let json = row.get_ref(1)?.as_str().map_err(|error| {
                     rusqlite::Error::FromSqlConversionFailure(1, Type::Text, Box::new(error))
                 })?;
-                match serde_json::from_str::<Event>(json) {
-                    Ok(event) => {
-                        metadata.validate_for_event(&event).map_err(|error| {
-                            rusqlite::Error::FromSqlConversionFailure(3, Type::Text, error.into())
-                        })?;
-                        if !matches!(bound, SeqBound::AfterThrough(..)) {
-                            if let Some(at) = Timestamp::from_millis(row.get(4)?) {
-                                recorded_at.insert(seq, at);
-                            }
-                        }
-                        Ok(Some(StoredEvent {
-                            seq,
-                            event: Arc::new(event),
-                            metadata,
-                        }))
-                    }
-                    Err(error) if metadata.availability_denial => Err(
-                        rusqlite::Error::FromSqlConversionFailure(1, Type::Text, Box::new(error)),
-                    ),
-                    Err(error) => {
-                        warn!(target: "acp.event_store", session = %session_id, seq, %error,
-                            "unknown or malformed historical event");
-                        Ok(None)
+                let Some(event) = decode_replay_payload(session_id, seq, json, &metadata)? else {
+                    return Ok(None);
+                };
+                if !matches!(bound, SeqBound::AfterThrough(..)) {
+                    if let Some(at) = Timestamp::from_millis(row.get(4)?) {
+                        recorded_at.insert(seq, at);
                     }
                 }
+                Ok(Some(StoredEvent {
+                    seq,
+                    event: Arc::new(event),
+                    metadata,
+                }))
             },
         )?;
         #[cfg(test)]
