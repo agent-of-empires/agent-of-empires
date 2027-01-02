@@ -171,7 +171,8 @@ fn an_offline_daemon_takes_over_the_home_screen_as_connections() {
     assert!(!screen.contains("Runtime unavailable"), "{screen}");
 }
 
-/// Enter opens a structured Session's transcript, but goes live in its terminal.
+/// A worker row in Structured view offers the switch to terminal; a Web-only row
+/// names that it opens only in the Web dashboard; in Terminal view it goes live.
 #[test]
 #[serial]
 fn opening_hints_follow_the_view_on_screen() {
@@ -180,11 +181,104 @@ fn opening_hints_follow_the_view_on_screen() {
     env.view.mutate_instance(&id, |inst| {
         inst.runtime = crate::session::View::Structured;
     });
-    for (mode, live) in [(ViewMode::Structured, false), (ViewMode::Terminal, true)] {
+    for (mode, label, live) in [
+        (ViewMode::Structured, "Switch", false),
+        (ViewMode::Terminal, "Attach", true),
+    ] {
         env.view.view_mode = mode;
         let shown = render_home_to_string(&mut env.view, 160, 24);
         let footer = shown.lines().last().unwrap_or_default();
-        assert!(footer.contains("Attach"), "{footer}");
+        assert!(footer.contains(label), "{footer}");
         assert_eq!(footer.contains("Live"), live, "{footer}");
     }
+    env.view
+        .mutate_instance(&id, |inst| inst.tool = "worker-only".into());
+    env.view.view_mode = ViewMode::Structured;
+    let shown = render_home_to_string(&mut env.view, 160, 24);
+    let footer = shown.lines().last().unwrap_or_default();
+    assert!(footer.contains("Web only"), "{footer}");
+    assert!(!footer.contains("Switch"), "{footer}");
+
+    // A pending fork holds the switch in both the footer and the context menu.
+    env.view.mutate_instance(&id, |inst| {
+        inst.tool = "claude".into();
+        inst.fork_pending = Some("parent-acp".into());
+        inst.acp_session_id = None;
+    });
+    let shown = render_home_to_string(&mut env.view, 160, 24);
+    let footer = shown.lines().last().unwrap_or_default();
+    assert!(!footer.contains("Switch"), "{footer}");
+    assert_eq!(env.view.session_switch_view_target(&id), None);
+
+    // A worker row cannot send buffered paste, so the hint is informational.
+    env.view.pending_paste = Some("queued draft".into());
+    let shown = render_home_to_string(&mut env.view, 160, 24);
+    let footer = shown.lines().last().unwrap_or_default();
+    assert!(footer.contains("12 buffered"), "{footer}");
+    assert!(!footer.contains("send 12"), "{footer}");
+    assert!(
+        button_key(&env, KeyCode::Char('m')).is_none(),
+        "a worker row must not bind m to send"
+    );
+}
+
+/// The stopped worker placeholder points at the Web dashboard when this build
+/// and plugin can open it, otherwise at the complete CLI attach command.
+#[test]
+#[serial]
+fn stopped_worker_preview_names_the_available_destination() {
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.selected_session.clone().unwrap();
+    env.view.mutate_instance(&id, |inst| {
+        inst.runtime = crate::session::View::Structured;
+        inst.status = crate::session::Status::Stopped;
+    });
+    let shown = render_home_to_string(&mut env.view, 160, 24);
+    assert!(shown.contains("Stopped"), "{shown}");
+    if crate::tui::home::input::dashboard_available() {
+        assert!(shown.contains("Web dashboard"), "{shown}");
+    } else {
+        assert!(shown.contains(&format!("`aoe acp attach {id}`")), "{shown}");
+        assert!(!shown.contains("Web dashboard"), "{shown}");
+    }
+}
+
+/// The structured preview placeholder names the available destination with
+/// Web enabled or disabled.
+#[test]
+#[serial]
+fn structured_preview_placeholder_names_the_available_destination() {
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.selected_session.clone().unwrap();
+    env.view.mutate_instance(&id, |inst| {
+        inst.runtime = crate::session::View::Structured;
+    });
+    let shown = render_home_to_string(&mut env.view, 160, 24);
+    assert!(shown.contains("Structured view"), "{shown}");
+    if crate::tui::home::dashboard_available() {
+        assert!(shown.contains("the Web dashboard"), "{shown}");
+    } else {
+        assert!(shown.contains(&format!("`aoe acp attach {id}`")), "{shown}");
+        assert!(!shown.contains("the Web dashboard"), "{shown}");
+    }
+}
+
+/// A paired Tool view has no compose target for a worker Session, so the
+/// stored paste is informational and `m` is unbound.
+#[test]
+#[serial]
+fn worker_footer_tool_view_keeps_paste_informational() {
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.selected_session.clone().unwrap();
+    env.view.mutate_instance(&id, |inst| {
+        inst.runtime = crate::session::View::Structured;
+        inst.tool = "claude".into();
+    });
+    env.view.view_mode = ViewMode::Tool("tool".into());
+    env.view.pending_paste = Some("queued draft".into());
+    let shown = render_home_to_string(&mut env.view, 160, 24);
+    let footer = shown.lines().last().unwrap_or_default();
+    assert!(footer.contains("12 buffered"), "{footer}");
+    assert!(!footer.contains("send 12"), "{footer}");
+    assert!(button_key(&env, KeyCode::Char('m')).is_none());
 }

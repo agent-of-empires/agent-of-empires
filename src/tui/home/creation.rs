@@ -759,9 +759,9 @@ pub(super) fn wizard_create_body(
         issue_text: data.issue_text.clone(),
         suggestion: data.suggestion.clone(),
         profile: Some(data.profile.clone()),
-        // The dialog resolved this against the selected Agent's default view, so it is
-        // the view the user saw in the toggle.
-        view: Some(if data.structured {
+        // Every TUI create is a terminal session; only a structured fork continues a
+        // Structured view conversation.
+        view: Some(if structured_fork {
             crate::session::View::Structured
         } else {
             crate::session::View::Terminal
@@ -775,8 +775,7 @@ pub(super) fn wizard_create_body(
         skip_on_create: false,
         import_acp_session_id: None,
         // The wizard resolved the parent's provider conversation id; the daemon
-        // rebuilds the seed from it and re-checks fork capability, choosing the
-        // structured or terminal shape from the requested view.
+        // rebuilds the seed from it and re-checks fork capability.
         fork_from: match &data.fork_seed {
             Some(crate::session::ForkSeed::Structured {
                 parent_acp_session_id,
@@ -871,6 +870,25 @@ impl HomeView {
 mod tests {
     use super::*;
     use aoe_daemon_client::McpAccess;
+
+    #[test]
+    fn a_tui_create_asks_for_terminal_view_and_only_a_structured_fork_asks_for_structured() {
+        let data = NewSessionData::default();
+        assert_eq!(
+            wizard_create_body(&data, None, None).view,
+            Some(crate::session::View::Terminal)
+        );
+        let data = NewSessionData {
+            fork_seed: Some(crate::session::ForkSeed::Structured {
+                parent_acp_session_id: "parent".into(),
+                source_store: None,
+            }),
+            ..NewSessionData::default()
+        };
+        let body = wizard_create_body(&data, None, None);
+        assert_eq!(body.view, Some(crate::session::View::Structured));
+        assert_eq!(body.fork_from.as_deref(), Some("parent"));
+    }
 
     #[test]
     fn the_create_body_carries_a_chosen_level_and_leaves_inherit_unset() {

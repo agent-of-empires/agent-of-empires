@@ -13,10 +13,10 @@ use super::bindings::ActionId;
 use super::hover_preview::HoverBody;
 use super::update_bar::UpdateBar;
 use super::{
-    get_indent, live_send, DragKind, HomeView, TerminalMode, ViewMode, ICON_ARCHIVED_SECTION,
-    ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED, ICON_HOME_TERMINAL,
-    ICON_IDLE, ICON_PINNED, ICON_PLUGIN_PAGE, ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL,
-    ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD,
+    get_indent, live_send, DragKind, HomeView, TerminalMode, ViewMode, WorkerOpen,
+    ICON_ARCHIVED_SECTION, ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED,
+    ICON_HOME_TERMINAL, ICON_IDLE, ICON_PINNED, ICON_PLUGIN_PAGE, ICON_STOPPED, ICON_SUGGESTED,
+    ICON_TERMINAL, ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD,
 };
 use crate::plugin::ui_state::TerminalPageState;
 use crate::session::config::{GroupByMode, NarrowLayout, RowTagMode, SidebarPosition, SortOrder};
@@ -2436,7 +2436,7 @@ impl HomeView {
                     TerminalMode::Host => " [host]",
                 })
             } else if show_structured {
-                Some(" [structured]")
+                Some(" [Web]")
             } else {
                 None
             };
@@ -4033,7 +4033,7 @@ impl HomeView {
                 // border, so the banner slot stays a blank separator.
                 let geometry = view
                     .as_mut()
-                    .and_then(|v| v.render(frame, layout.output, theme));
+                    .and_then(|v| v.render(frame, layout.output, theme, self.strict_hotkeys));
                 self.structured_preview = view;
                 // The preview now carries the mounted transcript, so the live
                 // geometry no longer describes what is on screen: the link and
@@ -4793,7 +4793,7 @@ impl HomeView {
     }
 
     /// The action's primary key in the active hotkey mode, or "" when it is unbound.
-    pub(super) fn key_label(&self, id: ActionId) -> String {
+    pub(in crate::tui) fn key_label(&self, id: ActionId) -> String {
         super::bindings::label(id, self.strict_hotkeys)
     }
 
@@ -4805,7 +4805,21 @@ impl HomeView {
 
     /// Calm placeholder for a pane that is simply gone (the generic gone-error), in
     /// place of the red crash error; the row's status icon still signals the state.
+    ///
+    /// A worker row is started from the Web dashboard, so Enter is not the way
+    /// there and the hint names that instead of a start.
     fn render_stopped_preview(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let worker = self.selected_session.as_deref().filter(|id| {
+            self.get_instance(id)
+                .is_some_and(|inst| inst.is_structured())
+        });
+        let hint = match worker {
+            Some(id) => Some(Line::from(Span::styled(
+                self.structured_open_hint(id),
+                Style::default().fg(theme.hint),
+            ))),
+            None => self.activate_hint(theme, " to start it."),
+        };
         render_placeholder(
             frame,
             area,
@@ -4814,7 +4828,7 @@ impl HomeView {
                 heading: "Stopped",
                 body: "This session isn't running.".into(),
                 inst: None,
-                hint: self.activate_hint(theme, " to start it."),
+                hint,
                 wrap: false,
             },
         );
@@ -4851,11 +4865,18 @@ impl HomeView {
             } else {
                 format!("\"{title}\"")
             };
+            let open = self
+                .selected_session
+                .as_deref()
+                .map(|id| self.structured_open_hint(id))
+                .unwrap_or_default();
             match agent {
-                Some(agent) => {
-                    format!("{name} runs {agent} as a structured transcript, not a terminal pane.")
-                }
-                None => format!("{name} renders as a structured transcript, not a terminal pane."),
+                Some(agent) => format!(
+                    "{name} runs {agent} as a structured transcript, not a terminal pane. {open}"
+                ),
+                None => format!(
+                    "{name} renders as a structured transcript, not a terminal pane. {open}"
+                ),
             }
         };
         render_placeholder(
@@ -4866,8 +4887,8 @@ impl HomeView {
                 heading: "Structured view",
                 body: body.into(),
                 inst: None,
-                hint: self.activate_hint(theme, " to open the transcript."),
-                wrap: false,
+                hint: None,
+                wrap: true,
             },
         );
     }
@@ -5197,20 +5218,58 @@ impl HomeView {
                 ));
             }
 
+            // A worker row has no terminal view to open here: Enter offers the
+            // switch to terminal when the Session can run in one. An archived,
+            // Web-only, read-only or pending-fork row has no switch to offer, so
+            // the footer only names where it does open.
+            let worker_row = match self.flat_items.get(self.cursor) {
+                Some(Item::Session { id, .. }) if self.structured_view_selected(id) => {
+                    Some(self.worker_open(id))
+                }
+                _ => None,
+            };
+            // A worker Session has no compose target in Structured view (no agent
+            // pane) or Tool view (whose agent target has no pane); Terminal view
+            // composes its paired terminal.
+            let worker_no_compose = worker_row.is_some()
+                || matches!(self.view_mode, ViewMode::Tool(_))
+                    && self
+                        .flat_items
+                        .get(self.cursor)
+                        .is_some_and(|item| match item {
+                            Item::Session { id, .. } => self
+                                .get_instance(id)
+                                .is_some_and(|inst| inst.is_structured()),
+                            _ => false,
+                        });
+
             // Pending-paste indicator: text captured at the home view that couldn't be routed
             // yet (no runnable session selected). The hint says the paste didn't vanish;
-            // `m` after selecting a runnable session drains it into the compose dialog.
+            // `m` after selecting a runnable session drains it into the compose dialog. A
+            // worker row has no compose dialog here, so the held paste is informational.
             if let Some(buf) = &self.pending_paste {
                 if !buf.is_empty() {
-                    let (click, key) = bound(ActionId::SendMessage);
-                    let desc = format!("send {} buffered", buf.chars().count());
-                    let mut spans = mk(&key, &desc);
-                    spans[1] = Span::styled(desc, Style::default().fg(theme.running).bold());
-                    groups.push((0, click, spans));
+                    let count = buf.chars().count();
+                    if worker_no_compose {
+                        let desc = format!("{count} buffered");
+                        groups.push((
+                            0,
+                            None,
+                            vec![Span::styled(
+                                desc,
+                                Style::default().fg(theme.running).bold(),
+                            )],
+                        ));
+                    } else {
+                        let (click, key) = bound(ActionId::SendMessage);
+                        let desc = format!("send {count} buffered");
+                        let mut spans = mk(&key, &desc);
+                        spans[1] = Span::styled(desc, Style::default().fg(theme.running).bold());
+                        groups.push((0, click, spans));
+                    }
                 }
             }
-
-            // A structured view keeps the plain "Attach" label. Mirrors `HelpOverlay`'s wording.
+            let worker_web_only = worker_row == Some(WorkerOpen::WebOnly);
             // The Suggested row and a plugin row open with both keys, so they advertise only
             // Enter. Neither is a session: view, tool and group keys do not apply.
             let no_session_keys = self.on_suggested_row() || self.plugin_page_at_cursor().is_some();
@@ -5223,7 +5282,11 @@ impl HomeView {
                 }) => (Some("Collapse"), None),
                 Some(Item::Session { id, .. }) => {
                     if self.structured_view_selected(id) {
-                        (Some("Attach"), None)
+                        if worker_row == Some(WorkerOpen::Switch) {
+                            (Some("Switch"), None)
+                        } else {
+                            (None, None)
+                        }
                     } else {
                         (Some("Live"), Some("Attach"))
                     }
@@ -5276,6 +5339,9 @@ impl HomeView {
             if let (Some(tab_action_text), Some(_)) = (tab_action_text, ktab) {
                 groups.push((2, ktab, mk(&tab_label, tab_action_text)));
             }
+            if worker_web_only {
+                groups.push((0, None, vec![Span::styled("Web only", desc_style)]));
+            }
 
             if !no_session_keys {
                 let (click, key) = bound(ActionId::ToggleView);
@@ -5322,7 +5388,8 @@ impl HomeView {
 
             // Priority 1 is the core daily workflow (new, message, the web dashboard), which
             // survives the greedy pack at ~80 cols; del stays at p3 and can drop first.
-            if self.selected_session.is_some() {
+            // A worker row has no message to compose here: `m` opens the same switch offer.
+            if self.selected_session.is_some() && !worker_no_compose {
                 let (click, key) = bound(ActionId::SendMessage);
                 groups.push((1, click, mk(&key, "Msg")));
             }

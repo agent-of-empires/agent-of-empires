@@ -11,6 +11,19 @@ mod dialogs;
 mod file_watch_tests;
 mod hover_preview;
 pub(crate) use icons::get_indent;
+pub(in crate::tui) use input::{
+    choice_answer_hint_for, dashboard_available, pending_link_hint_for, pending_question_hint_for,
+    terminal_switch_plan, WorkerOpen,
+};
+
+/// The open Switch view dialog: the Session, its intended direction and, for a
+/// terminal switch, the plan choice the confirmation submits.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::tui) struct PendingViewSwitch {
+    pub(in crate::tui) session_id: String,
+    pub(in crate::tui) to_structured: bool,
+    pub(in crate::tui) terminal_request: Option<crate::acp::protocol::TerminalSwitchRequest>,
+}
 pub(in crate::tui) mod icons;
 mod input;
 pub(crate) mod keybinds;
@@ -384,6 +397,9 @@ pub struct HomeView {
     pub(super) group_trees: HashMap<String, GroupTree>,
     pub(super) legacy_duplicate_reports: Vec<crate::session::DuplicateIdReport>,
     pub(super) flat_items: Vec<Item>,
+    /// Cached whether each Session's agent resolves a terminal command, so a
+    /// redraw does not re-read repo config for a plugin-declared tool.
+    worker_resolve_cache: std::cell::RefCell<HashMap<String, (input::TerminalResolveKey, bool)>>,
 
     pub(super) cursor: usize,
     pub(super) selected_session: Option<String>,
@@ -570,7 +586,9 @@ pub struct HomeView {
     pub(crate) hidden_pull: Option<crate::containers::pull_progress::ProgressSnapshot>,
     /// Checkbox keys the last submitted confirm dialog had checked.
     pub(super) confirm_checked: Vec<&'static str>,
-    pub(super) pending_switch_view_session: Option<String>,
+    /// Session id, intended direction (`true` = switch to structured view) and
+    /// the terminal-switch plan choice of the open Switch view dialog.
+    pub(super) pending_switch_view_session: Option<PendingViewSwitch>,
 
     pub(in crate::tui) structured_preview:
         Option<crate::tui::structured_view::embedded::EmbeddedView>,

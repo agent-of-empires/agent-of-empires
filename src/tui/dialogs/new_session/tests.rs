@@ -851,19 +851,10 @@ fn moving_between_repos_that_map_the_agent_differently_refreshes_its_lock_and_vi
             let mut dialog = NewSessionDialog::new_with_tools(vec!["wrap"], TEST_PATH.to_string());
             dialog.more_options = true;
             dialog.set_path(from.path().to_string_lossy().to_string());
-            assert!(dialog.structured_capable, "{name}");
             assert_eq!(locked(&dialog), !to_locked, "{name}");
             arrive(&mut dialog, to.path().to_string_lossy().to_string());
             // Scratch has no repo, so `wrap` is an unknown agent again.
-            let (lock, capable) = if *name == "scratch" {
-                (false, false)
-            } else {
-                (to_locked, true)
-            };
-            assert_eq!(
-                dialog.structured_capable, capable,
-                "{name} to_locked={to_locked}"
-            );
+            let lock = *name != "scratch" && to_locked;
             assert_eq!(locked(&dialog), lock, "{name} to_locked={to_locked}");
             assert_eq!(
                 submitted(dialog.build_submit_result()).yolo_mode,
@@ -1172,8 +1163,6 @@ fn test_scratch_round_trip_does_not_count_an_unreadable_registry_as_resolved() {
     );
 
     fs::write(&registry, valid).expect("repair registry");
-    // Structured is preselected by default, and its adapter check is not under test.
-    dialog.structured_enabled = false;
     let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
     assert!(
         data.sandbox,
@@ -1242,13 +1231,9 @@ fn terminal_fork_seed() -> crate::session::ForkSeed {
 #[test]
 fn terminal_fork_hides_structured_despite_structured_default() {
     let mut dialog = single_tool_dialog();
-    dialog.structured_default = true;
-    dialog.set_structured_capable(true);
-    dialog.apply_structured_default();
-    assert!(dialog.structured_enabled);
+    dialog.structured_capable = true;
     dialog.set_fork_from(terminal_fork_seed());
     assert!(!dialog.structured_capable);
-    assert!(!dialog.structured_enabled);
 }
 
 #[test]
@@ -1299,30 +1284,6 @@ fn a_fork_left_on_the_host_without_a_runtime_stays_in_its_folder() {
     assert!(!data.sandbox && !data.worktree_enabled, "after a reload");
 }
 
-/// A structured fork's child must run the ACP `session/fork` handshake, so the
-/// dialog opens it structured under a terminal default and keeps it there.
-#[test]
-fn structured_fork_stays_structured_despite_terminal_default() {
-    let mut dialog = single_tool_dialog();
-    dialog.structured_default = false;
-    dialog.set_structured_capable(true);
-    dialog.apply_structured_default();
-    assert!(!dialog.structured_enabled);
-    dialog.set_fork_from(crate::session::ForkSeed::Structured {
-        parent_acp_session_id: "acp-parent".into(),
-        source_store: None,
-    });
-    assert!(dialog.structured_enabled);
-    dialog.set_structured(false);
-    assert!(dialog.structured_enabled, "the toggle cannot turn it off");
-    let data = submitted(dialog.build_submit_result());
-    assert!(data.structured);
-    assert!(matches!(
-        data.fork_seed,
-        Some(crate::session::ForkSeed::Structured { .. })
-    ));
-}
-
 #[test]
 #[serial_test::serial]
 fn structured_fork_asks_before_it_leaves_a_default_sandbox() {
@@ -1359,7 +1320,7 @@ fn structured_fork_asks_before_it_leaves_a_default_sandbox() {
     dialog.more_options = true;
     assert_eq!(dialog.field_indices().sandbox, FieldIndices::ABSENT);
 
-    dialog.set_structured_capable(true);
+    dialog.structured_capable = true;
     for answer in [KeyCode::Esc, KeyCode::Char('n'), KeyCode::Enter] {
         dialog.handle_key(key(KeyCode::Enter));
         assert_eq!(dialog.confirm_host_fork, Some(false), "{answer:?}");
@@ -1391,16 +1352,39 @@ fn structured_fork_asks_before_it_leaves_a_default_sandbox() {
 #[test]
 fn structured_fork_without_a_structured_capable_agent_is_refused() {
     let mut dialog = single_tool_dialog();
-    dialog.set_structured_capable(false);
     dialog.set_fork_from(crate::session::ForkSeed::Structured {
         parent_acp_session_id: "acp-parent".into(),
         source_store: None,
     });
-    assert!(!dialog.validate_structured());
+    assert!(!dialog.validate_create());
     assert!(dialog
         .error_message
         .as_deref()
         .is_some_and(|m| m.contains("structured view")));
+}
+
+/// A tool with an ACP adapter and no terminal command runs only in Structured view,
+/// so the terminal app refuses the create and names the command it needs.
+#[test]
+#[serial_test::serial]
+fn a_worker_only_tool_is_refused_and_names_custom_agents() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    crate::session::config::update_config(|config| {
+        config
+            .session
+            .agent_acp_cmd
+            .insert("worker-only".into(), "worker-only-acp".into());
+    })
+    .unwrap();
+    let mut dialog = NewSessionDialog::new_with_tools(vec!["worker-only"], TEST_PATH.to_string());
+    assert!(matches!(
+        dialog.handle_key(key(KeyCode::Enter)),
+        DialogResult::Continue
+    ));
+    let message = dialog.error_message.as_deref().unwrap_or_default();
+    assert!(message.contains("no terminal command"), "{message}");
+    assert!(message.contains("custom_agents"), "{message}");
 }
 
 #[test]
@@ -1489,18 +1473,6 @@ fn inherited_modes_stop_where_the_form_does() {
     let temp_home = tempfile::tempdir().expect("temp home");
     let _reload = crate::plugin::ReloadRegistryOnDrop;
     let _home = crate::session::test_support::isolate_home(temp_home.path());
-
-    let mut dialog = multi_tool_dialog();
-    dialog.set_structured_capable(true);
-    dialog.inherit_modes(true, false);
-    assert!(dialog.structured_enabled);
-    assert_eq!(dialog.structured_choice, Some(true));
-    dialog.set_structured_capable(false);
-    dialog.inherit_modes(true, false);
-    assert!(
-        !dialog.structured_enabled,
-        "no structured view for this agent"
-    );
 
     let mut dialog =
         NewSessionDialog::new_with_tools(vec!["claude", "hostplug"], TEST_PATH.to_string());
@@ -1726,7 +1698,7 @@ fn an_opted_out_yolo_survives_the_agent_the_form_picks() {
     assert_eq!(dialog.selected_tool(), "claude");
     assert_eq!(yolo(&dialog), (true, true), "no opt-out");
 
-    // Leaving the lock restores the opt-out: own-pi is always Yolo in the terminal view only.
+    // own-pi is always Yolo in the terminal view, so a TUI create stays locked.
     let mut dialog = with_yolo_default(vec!["own-pi"], plain_path);
     dialog
         .agent_detect_as
@@ -1734,24 +1706,12 @@ fn an_opted_out_yolo_survives_the_agent_the_form_picks() {
     dialog
         .agent_acp_cmd
         .insert("own-pi".to_string(), "own-pi-acp".to_string());
-    dialog.set_structured_capable(true);
-    let structured = |dialog: &mut NewSessionDialog| {
-        press_on(dialog, dialog.field_indices().structured);
-    };
-    structured(&mut dialog);
-    assert!(dialog.structured_enabled);
-    opt_out(&mut dialog);
-    structured(&mut dialog);
     assert_eq!(dialog.field_indices().yolo, FieldIndices::ABSENT, "locked");
     assert_eq!(yolo(&dialog), (true, true), "the lock");
-    structured(&mut dialog);
-    assert_eq!(yolo(&dialog), (false, false), "the lock lifted");
 
-    // Reselecting the current agent keeps the opt-out through the lock.
+    // Reselecting the current agent stays locked.
     dialog.set_tool("own-pi");
-    structured(&mut dialog);
-    structured(&mut dialog);
-    assert_eq!(yolo(&dialog), (false, false), "a reselected agent");
+    assert_eq!(yolo(&dialog), (true, true), "a reselected agent");
 }
 
 /// Ctrl+P on Path lists recent projects first; Tab falls through to the directory browser.

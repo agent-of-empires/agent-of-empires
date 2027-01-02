@@ -47,6 +47,8 @@ pub fn render(
     theme: &Theme,
     state: &StructuredViewState,
     active: bool,
+    strict_hotkeys: bool,
+    dashboard_available: bool,
 ) -> TranscriptGeometry {
     let layout = compute_layout(area, state);
     // Keep the previous window start so hover cannot scroll rows away.
@@ -61,10 +63,32 @@ pub fn render(
             theme,
         );
     }
-    let geometry = render_transcript(frame, layout.transcript, theme, state, active);
-    render_status(frame, layout.status, theme, state, active);
+    let geometry = render_transcript(
+        frame,
+        layout.transcript,
+        theme,
+        state,
+        active,
+        dashboard_available,
+    );
+    render_status(
+        frame,
+        layout.status,
+        theme,
+        state,
+        active,
+        dashboard_available,
+    );
     if layout.approval.height > 0 {
-        render_approval_shelf(frame, layout.approval, theme, state, active);
+        render_approval_shelf(
+            frame,
+            layout.approval,
+            theme,
+            state,
+            active,
+            strict_hotkeys,
+            dashboard_available,
+        );
     }
     // After the approval shelf, which replaces the button list wholesale.
     if layout.notices.height > 0 {
@@ -72,17 +96,33 @@ pub fn render(
         state.mouse_targets.borrow_mut().buttons.extend(close);
     }
     if layout.queue.height > 0 {
-        render_queue(frame, layout.queue, theme, state);
+        render_queue(
+            frame,
+            layout.queue,
+            theme,
+            state,
+            active,
+            dashboard_available,
+        );
     }
-    render_composer(frame, layout.composer, theme, state, active);
+    render_composer(
+        frame,
+        layout.composer,
+        theme,
+        state,
+        active,
+        dashboard_available,
+    );
     // Pickers float above the bottom-anchored composer. The choice picker owns
-    // the navigation keys while open, so it wins the pixels too.
+    // the navigation keys while open, so it wins the pixels too. The Home
+    // preview takes no keys, so its composer names the Web dashboard instead
+    // of painting the option menu.
     let prev_first = |kind| {
         prev_picker
             .filter(|p: &PickerTarget| p.kind == kind)
             .map_or(0, |p| p.first)
     };
-    if state.choice.is_some() {
+    if state.choice.is_some() && active {
         let first = prev_first(PickerKind::Choice);
         render_choice_picker(frame, layout.composer, theme, state, first);
     } else if matches!(state.focus, Focus::Composer) && state.slash_picker_open() {
@@ -659,11 +699,27 @@ fn render_notices(
     buttons
 }
 
-fn render_queue(frame: &mut Frame, area: Rect, theme: &Theme, state: &StructuredViewState) {
-    let hint = if state.queue.has_held_prompt() {
-        "Delivery unconfirmed · Ctrl+X clear all · Ctrl+O open Web"
-    } else {
-        "↑ edit latest · Ctrl+X clear · sends when ready"
+fn render_queue(
+    frame: &mut Frame,
+    area: Rect,
+    theme: &Theme,
+    state: &StructuredViewState,
+    active: bool,
+    dashboard_available: bool,
+) {
+    let hint = match (active, state.queue.has_held_prompt()) {
+        (true, true) => "Delivery unconfirmed · Ctrl+X clear all · Ctrl+O open Web".to_string(),
+        (true, false) => "↑ edit latest · Ctrl+X clear · sends when ready".to_string(),
+        (false, true) if dashboard_available => {
+            "Delivery unconfirmed · clear in the Web dashboard".to_string()
+        }
+        (false, true) => {
+            format!(
+                "`aoe acp attach {}` · delivery unconfirmed",
+                state.session_id
+            )
+        }
+        (false, false) => "sends when ready".to_string(),
     };
     let line = Line::from(vec![
         Span::styled(
@@ -695,6 +751,8 @@ fn render_approval_shelf(
     theme: &Theme,
     state: &StructuredViewState,
     active: bool,
+    strict_hotkeys: bool,
+    dashboard_available: bool,
 ) {
     let Some(row) = selected_pending_approval(state) else {
         return;
@@ -754,7 +812,10 @@ fn render_approval_shelf(
         theme,
         active,
         row.choice && !row.options.is_empty(),
+        strict_hotkeys,
         state.can_decide(&row.nonce),
+        &state.session_id,
+        dashboard_available,
     );
     frame.render_widget(Paragraph::new(actions), actions_area);
     // An open choice picker owns the keyboard, so the decision buttons go
@@ -958,7 +1019,10 @@ fn approval_actions_line(
     theme: &Theme,
     active: bool,
     choice: bool,
+    strict_hotkeys: bool,
     native_available: bool,
+    session_id: &str,
+    dashboard_available: bool,
 ) -> (Line<'static>, Vec<(u16, u16, Intent)>) {
     use crate::acp::protocol::ApprovalDecisionWire as Decision;
 
@@ -972,7 +1036,23 @@ fn approval_actions_line(
         );
     }
     if !active {
-        let hint = Span::styled("Enter to respond", Style::default().fg(theme.hint));
+        // The preview takes Home's keys, not this view's. Choice requests are
+        // answered in the Web dashboard, or the standalone option picker when
+        // this build and plugin cannot open it.
+        let hint = if choice {
+            crate::tui::home::choice_answer_hint_for(session_id, dashboard_available)
+        } else {
+            let key = crate::tui::home::bindings::label(
+                crate::tui::home::bindings::ActionId::RespondToPermission,
+                strict_hotkeys,
+            );
+            if key.is_empty() {
+                crate::tui::home::choice_answer_hint_for(session_id, dashboard_available)
+            } else {
+                format!("{key} to respond")
+            }
+        };
+        let hint = Span::styled(hint, Style::default().fg(theme.hint));
         return (Line::from(hint), Vec::new());
     }
     let resolve = Intent::ResolveApproval;
@@ -1141,6 +1221,7 @@ fn render_transcript(
     theme: &Theme,
     state: &StructuredViewState,
     active: bool,
+    dashboard_available: bool,
 ) -> TranscriptGeometry {
     let friendly_title = state
         .transcript
@@ -1200,8 +1281,14 @@ fn render_transcript(
         );
     }
 
-    let (text, groups) =
-        wrapped_transcript_rows(state, theme, text_area.width, ToolOutputMode::Compact);
+    let (text, groups) = wrapped_transcript_rows(
+        state,
+        theme,
+        text_area.width,
+        ToolOutputMode::Compact,
+        active,
+        dashboard_available,
+    );
     // Pre-wrapped at the render width, so visual rows are logical rows.
     let total = text.lines.len().min(u16::MAX as usize) as u16;
     let max = total.saturating_sub(text_area.height);
@@ -1568,8 +1655,18 @@ pub(super) fn wrapped_transcript(
     theme: &Theme,
     width: u16,
     tool_output: ToolOutputMode,
+    active: bool,
+    dashboard_available: bool,
 ) -> Text<'static> {
-    wrapped_transcript_rows(state, theme, width, tool_output).0
+    wrapped_transcript_rows(
+        state,
+        theme,
+        width,
+        tool_output,
+        active,
+        dashboard_available,
+    )
+    .0
 }
 
 /// [`wrapped_transcript`] plus, per visual row, the transcript row identity it
@@ -1580,6 +1677,8 @@ pub(super) fn wrapped_transcript_rows(
     theme: &Theme,
     width: u16,
     tool_output: ToolOutputMode,
+    active: bool,
+    dashboard_available: bool,
 ) -> (Text<'static>, Vec<Option<String>>) {
     let revision = state.transcript.projection_revision();
     // Read before projecting, so a projection that crosses midnight is rebuilt next frame.
@@ -1587,14 +1686,16 @@ pub(super) fn wrapped_transcript_rows(
     if let ToolOutputMode::Compact = tool_output {
         let cached = state.transcript_cache.borrow();
         if let Some(hit) = cached.as_ref().filter(|hit| {
-            hit.matches(
-                revision,
-                width,
-                theme,
-                state.path_roots.as_ref(),
-                state.show_full_thinking,
-                &day,
-            )
+            hit.active == active
+                && hit.dashboard_available == dashboard_available
+                && hit.matches(
+                    revision,
+                    width,
+                    theme,
+                    state.path_roots.as_ref(),
+                    state.show_full_thinking,
+                    &day,
+                )
         }) {
             return (hit.text.clone(), hit.groups.clone());
         }
@@ -1602,7 +1703,14 @@ pub(super) fn wrapped_transcript_rows(
     if let ToolOutputMode::Compact = tool_output {
         state.tool_diffs.borrow_mut().start_projection();
     }
-    let projected = project_transcript_rows(state, theme, width, tool_output);
+    let projected = project_transcript_rows(
+        state,
+        theme,
+        width,
+        tool_output,
+        active,
+        dashboard_available,
+    );
     // The retained reader builds its own cache over outputs the state does not
     // hold, so only the compact projection is stored here.
     if let ToolOutputMode::Compact = tool_output {
@@ -1614,6 +1722,8 @@ pub(super) fn wrapped_transcript_rows(
             roots: state.path_roots.clone(),
             full_thinking: state.show_full_thinking,
             message_day: day,
+            active,
+            dashboard_available,
             text: projected.0.clone(),
             groups: projected.1.clone(),
         });
@@ -1628,8 +1738,18 @@ pub(super) fn project_transcript(
     theme: &Theme,
     width: u16,
     tool_output: ToolOutputMode,
+    active: bool,
+    dashboard_available: bool,
 ) -> Text<'static> {
-    project_transcript_rows(state, theme, width, tool_output).0
+    project_transcript_rows(
+        state,
+        theme,
+        width,
+        tool_output,
+        active,
+        dashboard_available,
+    )
+    .0
 }
 
 fn project_transcript_rows(
@@ -1637,6 +1757,8 @@ fn project_transcript_rows(
     theme: &Theme,
     width: u16,
     tool_output: ToolOutputMode,
+    active: bool,
+    dashboard_available: bool,
 ) -> (Text<'static>, Vec<Option<String>>) {
     let now = crate::time::Timestamp::now();
     let zone = state.message_times.as_ref().map(MessageClock::zone);
@@ -1644,7 +1766,12 @@ fn project_transcript_rows(
         &state.transcript,
         theme,
         state.path_roots.as_ref(),
-        state.show_full_thinking,
+        ProjectionHints {
+            full_thinking: state.show_full_thinking,
+            active,
+            dashboard_available,
+            session_id: state.session_id.clone(),
+        },
         tool_output,
         zone.as_ref().map(|zone| (zone, now)),
         &state.tool_diffs,
@@ -2045,9 +2172,12 @@ fn render_status(
     theme: &Theme,
     state: &StructuredViewState,
     active: bool,
+    dashboard_available: bool,
 ) {
     let mut spans: Vec<Span> = Vec::new();
-    if let Some(toast) = &state.toast {
+    // The preview has no keys to act on a toast, and the status line below
+    // already states a pending request.
+    if let Some(toast) = state.toast.as_ref().filter(|_| active) {
         let color = match toast.kind {
             super::state::ToastKind::Info => theme.title,
             super::state::ToastKind::Error => theme.error,
@@ -2057,14 +2187,23 @@ fn render_status(
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         ));
     }
-    if state.transcript.pending_elicitations.iter().any(|p| {
+    let pending_url = state.transcript.pending_elicitations.iter().any(|p| {
         matches!(
             p.kind,
             crate::acp::elicitations::ElicitationKind::Url { .. }
         )
-    }) {
+    });
+    // A preview without Web must keep the attach command whole even on a narrow
+    // terminal, so the right-aligned hint and usage yield to it.
+    let attach_takes_priority = !active && pending_url && !dashboard_available;
+    if pending_url {
+        let text = if active {
+            "link request pending, a to review".to_string()
+        } else {
+            crate::tui::home::pending_link_hint_for(&state.session_id, dashboard_available)
+        };
         spans.push(Span::styled(
-            " link request pending, a to review ",
+            format!(" {text} "),
             Style::default().fg(theme.title),
         ));
     }
@@ -2157,7 +2296,7 @@ fn render_status(
             Style::default().fg(theme.error),
         ));
     }
-    if state.scroll_offset.get() != u16::MAX {
+    if active && state.scroll_offset.get() != u16::MAX {
         spans.push(Span::styled(
             " · G latest ",
             Style::default().fg(theme.hint),
@@ -2191,7 +2330,12 @@ fn render_status(
     }
     // Right-aligned in its own slice so a long hint can't push it off-screen.
     let mut left_area = area;
-    if let Some(usage) = &state.transcript.usage {
+    if let Some(usage) = state
+        .transcript
+        .usage
+        .as_ref()
+        .filter(|_| !attach_takes_priority)
+    {
         let text = format!(" {} ", format_usage(usage));
         let width = text.chars().count() as u16;
         if area.width > width {
@@ -2214,7 +2358,9 @@ fn render_status(
             );
         }
     }
-    let hint = if state.choice.is_some() && !state.can_accept_choice() {
+    let hint = if attach_takes_priority {
+        ""
+    } else if state.choice.is_some() && !state.can_accept_choice() {
         " The agent is not ready for an answer · Esc dismiss · Ctrl+Q exit "
     } else if active
         && state.host_prompt_intent().is_some()
@@ -2237,10 +2383,8 @@ fn render_status(
             state.can_submit_prompt_intent(),
             state.prompt_above.get().is_some(),
         )
-    } else if state.can_submit_prompt_intent() {
-        " Enter reply · wheel history "
     } else {
-        " Enter view · wheel history "
+        " wheel scrolls history "
     };
     let hint_width = hint.chars().count() as u16;
     if left_area.width > hint_width.saturating_add(24) {
@@ -2340,6 +2484,7 @@ fn render_composer(
     theme: &Theme,
     state: &StructuredViewState,
     active: bool,
+    dashboard_available: bool,
 ) {
     let context: String = if let Some(recall) = &state.recall {
         let total = state.queue.len();
@@ -2359,10 +2504,27 @@ fn render_composer(
             "Enter steers or queues"
         }
         .to_string()
-    } else if active {
-        String::new()
+    } else if let Some(pending) = state
+        .transcript
+        .pending_elicitations
+        .iter()
+        .find(|p| {
+            matches!(
+                p.kind,
+                crate::acp::elicitations::ElicitationKind::Form { .. }
+            )
+        })
+        .filter(|_| !active)
+    {
+        // Inactive is the Home preview: the composer takes no keys there, so it
+        // names the destination that can answer the question.
+        crate::tui::home::pending_question_hint_for(
+            &state.session_id,
+            dashboard_available,
+            super::answerable_standalone(&pending.kind),
+        )
     } else {
-        "Press Enter to reply".to_string()
+        String::new()
     };
     let chrome_rows = COMPOSER_CHROME_ROWS.min(area.height);
     if !context.is_empty() && chrome_rows > 0 {
@@ -2413,7 +2575,10 @@ fn render_composer(
         prompt_area,
     );
     if input_area.width > 0 {
-        frame.render_widget(&state.composer, input_area);
+        // The preview takes no keys, so its placeholder would advertise typing.
+        if active || !state.composer.is_empty() {
+            frame.render_widget(&state.composer, input_area);
+        }
     }
     // A preview must not plant a caret where the keyboard isn't routed.
     if active
@@ -2536,17 +2701,29 @@ fn message_time_line(
     )))
 }
 
+/// Per-frame projection switches: whether thinking is expanded, whether key
+/// hints are for the interactive view or the Home preview, and where a preview
+/// hint sends the user when the Web dashboard is unavailable.
+#[derive(Clone)]
+struct ProjectionHints {
+    full_thinking: bool,
+    active: bool,
+    dashboard_available: bool,
+    session_id: String,
+}
+
 /// Project the daemon's transcript rows to lines. Approvals are control state
 /// shown in the shelf, not here.
 fn transcript_lines(
     transcript: &AcpTranscript,
     theme: &Theme,
     path_roots: Option<&SessionPathRoots>,
-    full_thinking: bool,
+    hints: ProjectionHints,
     tool_output: ToolOutputMode,
     times: Option<(&jiff::tz::TimeZone, crate::time::Timestamp)>,
     tool_diffs: &RefCell<DiffMemo>,
 ) -> TranscriptText {
+    let full_thinking = hints.full_thinking;
     let rows = transcript.rows();
     // One card per tool call at its start row; the last terminal row wins.
     let mut completions: HashMap<&str, &TranscriptRow> = HashMap::new();
@@ -2582,6 +2759,7 @@ fn transcript_lines(
         path_roots,
         tool_output,
         tool_diffs,
+        hints: &hints,
     };
 
     let mut out = TranscriptText::new();
@@ -2760,6 +2938,7 @@ struct ToolBlocks<'a> {
     path_roots: Option<&'a SessionPathRoots>,
     tool_output: ToolOutputMode<'a>,
     tool_diffs: &'a RefCell<DiffMemo>,
+    hints: &'a ProjectionHints,
 }
 
 impl ToolBlocks<'_> {
@@ -2808,7 +2987,13 @@ impl ToolBlocks<'_> {
             {
                 card.name = title.clone();
             }
-            render_tool_lines(&card, self.theme, self.path_roots, self.tool_diffs)
+            render_tool_lines(
+                &card,
+                self.theme,
+                self.path_roots,
+                self.tool_diffs,
+                self.hints,
+            )
         };
         if let (Some(record), Some(header)) = (record, lines.first_mut()) {
             header.spans.push(subagent_badge(record.state, self.theme));
@@ -3049,6 +3234,7 @@ fn render_tool_lines(
     theme: &Theme,
     path_roots: Option<&SessionPathRoots>,
     tool_diffs: &RefCell<DiffMemo>,
+    hints: &ProjectionHints,
 ) -> Vec<Line<'static>> {
     if tool
         .completed
@@ -3088,19 +3274,20 @@ fn render_tool_lines(
             theme,
             path_roots,
             tool_diffs,
+            hints,
         ));
         return lines;
     }
 
     let args = parse_args_object(&tool.args);
     let body = match tool.kind.as_str() {
-        "edit" | "write" => render_edit_body(args.as_ref(), theme, path_roots, tool_diffs),
-        "execute" => render_execute_body(args.as_ref(), tool),
-        "read" => render_read_body(args.as_ref(), tool, path_roots),
+        "edit" | "write" => render_edit_body(args.as_ref(), theme, path_roots, tool_diffs, hints),
+        "execute" => render_execute_body(args.as_ref(), tool, hints),
+        "read" => render_read_body(args.as_ref(), tool, path_roots, hints),
         "delete" => render_delete_body(args.as_ref(), path_roots),
         _ => None,
     };
-    lines.extend(body.unwrap_or_else(|| render_generic_body(tool)));
+    lines.extend(body.unwrap_or_else(|| render_generic_body(tool, hints)));
     lines
 }
 
@@ -3282,6 +3469,7 @@ fn render_structured_diffs(
     theme: &Theme,
     path_roots: Option<&SessionPathRoots>,
     tool_diffs: &RefCell<DiffMemo>,
+    hints: &ProjectionHints,
 ) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     for diff in diffs {
@@ -3292,6 +3480,7 @@ fn render_structured_diffs(
             diff.new_text.as_deref().unwrap_or(""),
             theme,
             tool_diffs,
+            hints,
         ));
     }
     out
@@ -3322,6 +3511,7 @@ fn render_edit_body(
     theme: &Theme,
     path_roots: Option<&SessionPathRoots>,
     tool_diffs: &RefCell<DiffMemo>,
+    hints: &ProjectionHints,
 ) -> Option<Vec<Line<'static>>> {
     let new = pick_str(args, NEW_KEYS)?;
     let old = pick_str(args, OLD_KEYS).unwrap_or("");
@@ -3333,8 +3523,20 @@ fn render_edit_body(
         path_roots,
     );
     let mut lines = vec![Line::from(format!("  {path}"))];
-    lines.extend(diff_lines(old, new, theme, tool_diffs));
+    lines.extend(diff_lines(old, new, theme, tool_diffs, hints));
     Some(lines)
+}
+
+/// Full-output hint: the interactive view opens the detail with `o`, while the
+/// Home preview takes no keys and names the destination that has it.
+fn full_output_hint(hints: &ProjectionHints) -> String {
+    if hints.active {
+        "press `o` for full".to_string()
+    } else if hints.dashboard_available {
+        "open the Web dashboard for full output".to_string()
+    } else {
+        format!("`aoe acp attach {}` for full output", hints.session_id)
+    }
 }
 
 /// Only changed lines, capped at `TOOL_DIFF_MAX_LINES`.
@@ -3343,6 +3545,7 @@ fn diff_lines(
     new: &str,
     theme: &Theme,
     tool_diffs: &RefCell<DiffMemo>,
+    hints: &ProjectionHints,
 ) -> Vec<Line<'static>> {
     let mut memo = tool_diffs.borrow_mut();
     let diff = memo.get(old, new);
@@ -3363,7 +3566,11 @@ fn diff_lines(
         .collect();
     if diff.hidden > 0 {
         out.push(Line::from(Span::styled(
-            format!("  … +{} more diff lines; press `o` for full", diff.hidden),
+            format!(
+                "  … +{} more diff lines; {}",
+                diff.hidden,
+                full_output_hint(hints)
+            ),
             Style::default().fg(theme.dimmed),
         )));
     }
@@ -3379,6 +3586,7 @@ fn diff_lines(
 fn render_execute_body(
     args: Option<&serde_json::Map<String, serde_json::Value>>,
     tool: &ToolCallRow,
+    hints: &ProjectionHints,
 ) -> Option<Vec<Line<'static>>> {
     let command = pick_str(args, CMD_KEYS)?;
     let cmd_lines: Vec<&str> = command.lines().collect();
@@ -3392,7 +3600,7 @@ fn render_execute_body(
             Style::default().add_modifier(Modifier::DIM),
         )));
     }
-    lines.extend(output_preview_lines(tool));
+    lines.extend(output_preview_lines(tool, hints));
     Some(lines)
 }
 
@@ -3400,10 +3608,11 @@ fn render_read_body(
     args: Option<&serde_json::Map<String, serde_json::Value>>,
     tool: &ToolCallRow,
     path_roots: Option<&SessionPathRoots>,
+    hints: &ProjectionHints,
 ) -> Option<Vec<Line<'static>>> {
     let path = relative_display_path(pick_str(args, PATH_KEYS)?, path_roots);
     let mut lines = vec![Line::from(format!("  {path}"))];
-    lines.extend(output_preview_lines(tool));
+    lines.extend(output_preview_lines(tool, hints));
     Some(lines)
 }
 
@@ -3416,15 +3625,22 @@ fn render_delete_body(
 }
 
 /// A stopped call was closed by the turn-end sweep, not a failure.
-fn empty_output_note(completion: &ToolCompletion) -> &'static str {
+fn empty_output_note(completion: &ToolCompletion, hints: &ProjectionHints) -> String {
     match completion.outcome {
-        ToolOutcome::Ok => "  (no output)",
-        ToolOutcome::Stopped => "  (stopped when the turn ended)",
-        ToolOutcome::Error => "  (tool failed; press `o` for details)",
+        ToolOutcome::Ok => "  (no output)".to_string(),
+        ToolOutcome::Stopped => "  (stopped when the turn ended)".to_string(),
+        ToolOutcome::Error if hints.active => "  (tool failed; press `o` for details)".to_string(),
+        ToolOutcome::Error if hints.dashboard_available => {
+            "  (tool failed; open the Web dashboard for details)".to_string()
+        }
+        ToolOutcome::Error => format!(
+            "  (tool failed; `aoe acp attach {}` for details)",
+            hints.session_id
+        ),
     }
 }
 
-fn output_preview_lines(tool: &ToolCallRow) -> Vec<Line<'static>> {
+fn output_preview_lines(tool: &ToolCallRow, hints: &ProjectionHints) -> Vec<Line<'static>> {
     let Some(completion) = &tool.completed else {
         return vec![Line::from(Span::styled(
             "  (running…)",
@@ -3432,7 +3648,7 @@ fn output_preview_lines(tool: &ToolCallRow) -> Vec<Line<'static>> {
         ))];
     };
     if completion.content.is_empty() {
-        return vec![Line::from(empty_output_note(completion).to_string())];
+        return vec![Line::from(empty_output_note(completion, hints))];
     }
     let mut out = Vec::new();
     let styled = styled_output_lines(&completion.content);
@@ -3444,8 +3660,9 @@ fn output_preview_lines(tool: &ToolCallRow) -> Vec<Line<'static>> {
     if total > TOOL_PREVIEW_MAX_LINES {
         out.push(Line::from(Span::styled(
             format!(
-                "  … +{} more lines; press `o` for full",
-                total - TOOL_PREVIEW_MAX_LINES
+                "  … +{} more lines; {}",
+                total - TOOL_PREVIEW_MAX_LINES,
+                full_output_hint(hints)
             ),
             Style::default().add_modifier(Modifier::DIM),
         )));
@@ -3464,7 +3681,7 @@ fn styled_output_lines(content: &str) -> Vec<Line<'static>> {
 }
 
 /// Fallback for unknown kinds: truncated args and output.
-fn render_generic_body(tool: &ToolCallRow) -> Vec<Line<'static>> {
+fn render_generic_body(tool: &ToolCallRow, hints: &ProjectionHints) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if !tool.args.is_empty() {
         let truncated = match truncate_chars(&tool.args, 200) {
@@ -3475,7 +3692,7 @@ fn render_generic_body(tool: &ToolCallRow) -> Vec<Line<'static>> {
     }
     if let Some(completion) = &tool.completed {
         if completion.content.is_empty() {
-            lines.push(Line::from(empty_output_note(completion).to_string()));
+            lines.push(Line::from(empty_output_note(completion, hints)));
         } else {
             let (body, truncated) = match truncate_chars(&completion.content, 400) {
                 Some(head) => (head, true),
@@ -3486,9 +3703,10 @@ fn render_generic_body(tool: &ToolCallRow) -> Vec<Line<'static>> {
                 lines.push(line);
             }
             if truncated {
-                lines.push(Line::from(
-                    "  … (output truncated; press `o` for full)".to_string(),
-                ));
+                lines.push(Line::from(format!(
+                    "  … (output truncated; {})",
+                    full_output_hint(hints)
+                )));
             }
         }
     }
@@ -3556,11 +3774,29 @@ mod tests {
     }
 
     fn render_rows(state: &StructuredViewState, w: u16, h: u16, active: bool) -> Vec<String> {
+        render_rows_with(state, w, h, active, true)
+    }
+
+    fn render_rows_with(
+        state: &StructuredViewState,
+        w: u16,
+        h: u16,
+        active: bool,
+        dashboard_available: bool,
+    ) -> Vec<String> {
         let theme = crate::tui::styles::load_theme_with_mode("empire", false);
         let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("terminal");
         terminal
             .draw(|f| {
-                render(f, f.area(), &theme, state, active);
+                render(
+                    f,
+                    f.area(),
+                    &theme,
+                    state,
+                    active,
+                    false,
+                    dashboard_available,
+                );
             })
             .expect("draw");
         terminal
@@ -3584,7 +3820,7 @@ mod tests {
         let mut geometry = None;
         terminal
             .draw(|f| {
-                geometry = Some(render(f, f.area(), &theme, state, true));
+                geometry = Some(render(f, f.area(), &theme, state, true, false, true));
             })
             .expect("draw");
         geometry.expect("geometry")
@@ -3734,6 +3970,150 @@ mod tests {
         assert!(rendered.contains("Ctrl+X clear all"), "{rendered}");
     }
 
+    /// The Home preview takes no keys: a pending question and the queue, jump
+    /// and tool hints point at the Web dashboard instead of advertising keys.
+    #[test]
+    fn an_inactive_preview_points_questions_and_hints_to_the_web_dashboard() {
+        let mut state = test_state();
+        // A web-form question never opens the native picker.
+        state.transcript.pending_elicitations.push(
+            crate::tui::structured_view::reducer::PendingElicitation {
+                nonce: "n-1".into(),
+                message: "Sign in".into(),
+                kind: crate::acp::elicitations::ElicitationKind::Form {
+                    questions: vec![crate::acp::elicitations::ElicitationQuestion {
+                        field_key: "q0".into(),
+                        title: Some("Email".into()),
+                        description: None,
+                        required: true,
+                        kind: crate::acp::elicitations::ElicitationFieldKind::FreeText,
+                        options: Vec::new(),
+                        min_items: None,
+                        max_items: None,
+                        min_length: None,
+                        max_length: None,
+                        pattern: None,
+                        format: None,
+                        minimum: None,
+                        maximum: None,
+                        default: None,
+                        other_for: None,
+                    }],
+                },
+            },
+        );
+        let mut deadline = None;
+        super::super::auto_present_elicitation(&mut state, &mut deadline);
+        assert!(state.choice.is_none());
+        state.queue.push("queued before restart".into());
+        let mut row = state.queue.entries()[0].clone();
+        row.held = true;
+        state.set_queue_snapshot(vec![row]);
+        state.scroll_offset.set(0);
+
+        let rendered = render_rows(&state, 120, 24, false).concat();
+        for advertised in ["Enter=pick", "Esc=dismiss", "Ctrl+X", "Ctrl+O", "G latest"] {
+            assert!(!rendered.contains(advertised), "{advertised}: {rendered}");
+        }
+        assert!(
+            rendered.contains("The agent has a question. This form needs the Web dashboard."),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("clear in the Web dashboard"),
+            "{rendered}"
+        );
+    }
+
+    fn form_question(
+        title: &str,
+        kind: crate::acp::elicitations::ElicitationFieldKind,
+        options: &[&str],
+    ) -> crate::acp::elicitations::ElicitationQuestion {
+        crate::acp::elicitations::ElicitationQuestion {
+            field_key: "q0".into(),
+            title: Some(title.into()),
+            description: None,
+            required: true,
+            kind,
+            options: options
+                .iter()
+                .map(|label| crate::acp::elicitations::ElicitationOption {
+                    value: (*label).into(),
+                    label: (*label).into(),
+                    description: None,
+                    preview: None,
+                })
+                .collect(),
+            min_items: None,
+            max_items: None,
+            min_length: None,
+            max_length: None,
+            pattern: None,
+            format: None,
+            minimum: None,
+            maximum: None,
+            default: None,
+            other_for: None,
+        }
+    }
+
+    fn pending_form(
+        questions: Vec<crate::acp::elicitations::ElicitationQuestion>,
+    ) -> crate::tui::structured_view::reducer::PendingElicitation {
+        crate::tui::structured_view::reducer::PendingElicitation {
+            nonce: "n-1".into(),
+            message: "Question".into(),
+            kind: crate::acp::elicitations::ElicitationKind::Form { questions },
+        }
+    }
+
+    /// With Web disabled, the preview's answerable cases route to the standalone
+    /// client with the full Session ID, even at narrow widths, and a richer form
+    /// says it needs the unavailable Web dashboard.
+    #[test]
+    fn an_inactive_preview_without_web_gives_the_attach_route() {
+        use crate::acp::elicitations::ElicitationFieldKind as Field;
+        let id = "12345678-1234-1234-1234-123456789abc";
+        let attach = format!("`aoe acp attach {id}`");
+        let cases = [
+            (
+                crate::tui::structured_view::reducer::PendingElicitation {
+                    nonce: "u-1".into(),
+                    message: "Sign in".into(),
+                    kind: crate::acp::elicitations::ElicitationKind::Url {
+                        url: "https://example.com".into(),
+                        elicitation_id: "el-1".into(),
+                    },
+                },
+                attach.clone(),
+            ),
+            (
+                pending_form(vec![form_question(
+                    "Proceed?",
+                    Field::SingleSelect,
+                    &["Yes", "No"],
+                )]),
+                attach.clone(),
+            ),
+            (
+                pending_form(vec![form_question("Email", Field::FreeText, &[])]),
+                "This form needs the Web dashboard. It is unavailable here.".to_string(),
+            ),
+        ];
+        for (pending, want) in cases {
+            let mut state = test_state();
+            state.session_id = id.into();
+            state.transcript.pending_elicitations.push(pending);
+            let rendered = render_rows_with(&state, 60, 24, false, false).concat();
+            assert!(rendered.contains(&want), "{want}: {rendered}");
+            assert!(
+                !rendered.contains("Answer it in the Web dashboard"),
+                "{rendered}"
+            );
+        }
+    }
+
     #[test]
     fn approval_actions_and_hints() {
         use crate::acp::protocol::ApprovalDecisionWire as Decision;
@@ -3760,7 +4140,8 @@ mod tests {
                 ],
             ),
         ] {
-            let (line, buttons) = approval_actions_line(&Theme::default(), true, choice, true);
+            let (line, buttons) =
+                approval_actions_line(&Theme::default(), true, choice, false, true, "sess-1", true);
             let text = line_text(&line);
             assert!(
                 !text.contains('[') && !text.contains(']'),
@@ -3781,13 +4162,30 @@ mod tests {
                 want.into_iter().map(|(l, i)| (l.to_string(), i)).collect();
             assert_eq!(got, want, "choice={choice}");
         }
-        // The preview shelf has no keyboard, so nothing is clickable.
-        assert!(approval_actions_line(&Theme::default(), false, false, true)
-            .1
-            .is_empty());
-        assert!(approval_actions_line(&Theme::default(), true, false, false)
-            .1
-            .is_empty());
+        // The preview shelf has no keyboard, so nothing is clickable; it names
+        // Home's real approval binding and sends choice requests to the available
+        // destination.
+        for (strict, choice, dashboard, want) in [
+            (false, false, true, "a to respond"),
+            (true, false, true, "A to respond"),
+            (false, true, true, "Answer in the Web dashboard"),
+            (false, true, false, "`aoe acp attach sess-1` to answer"),
+        ] {
+            let (line, buttons) = approval_actions_line(
+                &Theme::default(),
+                false,
+                choice,
+                strict,
+                true,
+                "sess-1",
+                dashboard,
+            );
+            assert!(buttons.is_empty());
+            assert!(
+                line_text(&line).contains(want),
+                "{strict} {choice} {dashboard}: {line:?}"
+            );
+        }
         assert!(help_hint(Focus::Approval, true, false, true, true, false).contains("a answer"));
         assert!(!help_hint(Focus::Approval, true, false, true, true, false).contains("always"));
         assert!(help_hint(Focus::Approval, false, false, true, true, false).contains("A always"));
@@ -3817,7 +4215,7 @@ mod tests {
             .set_rows(server_rows(&[chunk(&"wide ".repeat(20))]));
         let theme = crate::tui::styles::load_theme_with_mode("empire", false);
         let rows = |width| {
-            wrapped_transcript(&state, &theme, width, ToolOutputMode::Compact)
+            wrapped_transcript(&state, &theme, width, ToolOutputMode::Compact, true, true)
                 .lines
                 .len()
         };
@@ -4165,7 +4563,12 @@ mod tests {
                 &t,
                 &Theme::default(),
                 None,
-                false,
+                ProjectionHints {
+                    full_thinking: false,
+                    active: true,
+                    dashboard_available: true,
+                    session_id: "s-1".into(),
+                },
                 ToolOutputMode::Compact,
                 None,
                 &RefCell::default(),
@@ -4198,7 +4601,12 @@ mod tests {
             &t,
             &Theme::default(),
             None,
-            false,
+            ProjectionHints {
+                full_thinking: false,
+                active: true,
+                dashboard_available: true,
+                session_id: "s-1".into(),
+            },
             ToolOutputMode::Compact,
             None,
             &RefCell::default(),
@@ -4221,7 +4629,12 @@ mod tests {
             &t,
             &Theme::default(),
             None,
-            true,
+            ProjectionHints {
+                full_thinking: true,
+                active: true,
+                dashboard_available: true,
+                session_id: "s-1".into(),
+            },
             ToolOutputMode::Compact,
             None,
             &RefCell::default(),
@@ -4258,7 +4671,12 @@ mod tests {
                 &t,
                 &Theme::default(),
                 None,
-                true,
+                ProjectionHints {
+                    full_thinking: true,
+                    active: true,
+                    dashboard_available: true,
+                    session_id: "s-1".into(),
+                },
                 ToolOutputMode::Compact,
                 None,
                 &RefCell::default(),
@@ -4359,7 +4777,12 @@ mod tests {
                 &t,
                 &Theme::default(),
                 None,
-                false,
+                ProjectionHints {
+                    full_thinking: false,
+                    active: true,
+                    dashboard_available: true,
+                    session_id: "s-1".into(),
+                },
                 ToolOutputMode::Compact,
                 None,
                 &RefCell::default(),
@@ -4469,7 +4892,7 @@ mod tests {
 
     fn project(state: &StructuredViewState, mode: ToolOutputMode) -> String {
         let theme = crate::tui::styles::load_theme_with_mode("empire", false);
-        joined(&wrapped_transcript(state, &theme, 100, mode).lines)
+        joined(&wrapped_transcript(state, &theme, 100, mode, true, true).lines)
     }
 
     fn memo_stats(state: &StructuredViewState) -> (usize, usize) {
@@ -4784,7 +5207,7 @@ mod tests {
                 let start = std::time::Instant::now();
                 terminal
                     .draw(|f| {
-                        render(f, f.area(), theme, state, true);
+                        render(f, f.area(), theme, state, true, false, true);
                     })
                     .expect("draw");
                 start.elapsed()
@@ -4808,7 +5231,7 @@ mod tests {
             let mut draw = || {
                 terminal
                     .draw(|f| {
-                        render(f, f.area(), &theme, &state, true);
+                        render(f, f.area(), &theme, &state, true, false, true);
                     })
                     .expect("draw");
             };

@@ -1529,19 +1529,24 @@ fn auto_present_elicitation(state: &mut StructuredViewState, toast_deadline: &mu
             .map(|e| &e.kind),
         Some(crate::acp::elicitations::ElicitationKind::Url { .. })
     ) {
-        set_toast(
-            state,
-            toast_deadline,
-            "link request pending, press a to review".into(),
-            ToastKind::Info,
-        );
+        // `opened` is true in the interactive view, false in the Home preview,
+        // which takes no keys and names the available destination.
+        let text = if state.opened {
+            "link request pending, press a to review".to_string()
+        } else {
+            crate::tui::home::pending_link_hint_for(
+                &state.session_id,
+                crate::tui::home::dashboard_available(),
+            )
+        };
+        set_toast(state, toast_deadline, text, ToastKind::Info);
         return;
     }
     start_elicitation_answer(state, toast_deadline);
 }
 
 fn start_elicitation_answer(state: &mut StructuredViewState, toast_deadline: &mut Option<Instant>) {
-    use crate::acp::elicitations::{ElicitationFieldKind, ElicitationKind};
+    use crate::acp::elicitations::ElicitationKind;
 
     let Some(pending) = state.transcript.pending_elicitations.first().cloned() else {
         return;
@@ -1553,21 +1558,28 @@ fn start_elicitation_answer(state: &mut StructuredViewState, toast_deadline: &mu
             return;
         }
     };
-    let is_select = |q: &crate::acp::elicitations::ElicitationQuestion| {
-        matches!(q.kind, ElicitationFieldKind::SingleSelect) && !q.options.is_empty()
-    };
-    let mut selects: Vec<_> = questions.iter().filter(|q| is_select(q)).cloned().collect();
-    let has_unanswerable_required = questions.iter().any(|q| q.required && !is_select(q));
-    if selects.is_empty() || has_unanswerable_required {
-        set_toast(
-            state,
-            toast_deadline,
-            "this question needs the web form; press o to open it".into(),
-            ToastKind::Info,
-        );
+    if !form_is_single_select(questions) {
+        let web = crate::tui::home::dashboard_available();
+        let text = if web && state.opened {
+            "this question needs the web form; press o to open it"
+        } else if web {
+            "this question needs the web form · answer in the Web dashboard"
+        } else {
+            "this question needs the Web dashboard, which is unavailable here"
+        };
+        set_toast(state, toast_deadline, text.into(), ToastKind::Info);
         return;
     }
-    let first = selects.remove(0);
+    let first = questions
+        .iter()
+        .find(|q| is_single_select(q))
+        .cloned()
+        .expect("a single-select form has a select question");
+    let selects: Vec<_> = questions
+        .iter()
+        .filter(|q| is_single_select(q) && q.field_key != first.field_key)
+        .cloned()
+        .collect();
     state.choice = Some(question_picker(
         pending.nonce,
         &pending.message,
@@ -1575,6 +1587,29 @@ fn start_elicitation_answer(state: &mut StructuredViewState, toast_deadline: &mu
         selects,
         std::collections::BTreeMap::new(),
     ));
+}
+
+fn is_single_select(q: &crate::acp::elicitations::ElicitationQuestion) -> bool {
+    use crate::acp::elicitations::ElicitationFieldKind;
+    matches!(q.kind, ElicitationFieldKind::SingleSelect) && !q.options.is_empty()
+}
+
+/// A form the standalone client can answer: every required question is a
+/// single-select with options, and there is at least one.
+fn form_is_single_select(questions: &[crate::acp::elicitations::ElicitationQuestion]) -> bool {
+    questions.iter().any(is_single_select)
+        && !questions.iter().any(|q| q.required && !is_single_select(q))
+}
+
+/// Whether the standalone `aoe acp attach` client can answer this request
+/// itself: URL requests and single-select forms.
+pub(super) fn answerable_standalone(kind: &crate::acp::elicitations::ElicitationKind) -> bool {
+    match kind {
+        crate::acp::elicitations::ElicitationKind::Url { .. } => true,
+        crate::acp::elicitations::ElicitationKind::Form { questions } => {
+            form_is_single_select(questions)
+        }
+    }
 }
 
 const URL_OPEN: &str = "open";
@@ -2659,7 +2694,7 @@ fn redraw(
         // attach view always has the keyboard, so `active` is true.
         state.layout = Some(render::compute_layout(f.area(), state));
         // The geometry return only matters to the embedded caller.
-        let _ = render::render(f, f.area(), theme, state, true);
+        let _ = render::render(f, f.area(), theme, state, true, false, false);
     })?;
     Ok(())
 }
@@ -3123,7 +3158,15 @@ mod tests {
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(200, 30)).unwrap();
         terminal
             .draw(|frame| {
-                render::render(frame, frame.area(), &Theme::default(), view, true);
+                render::render(
+                    frame,
+                    frame.area(),
+                    &Theme::default(),
+                    view,
+                    true,
+                    false,
+                    false,
+                );
             })
             .unwrap();
         terminal
@@ -4151,6 +4194,7 @@ mod tests {
     #[test]
     fn url_elicitation_is_not_auto_presented_but_a_opens_it() {
         let mut state = test_state();
+        state.set_opened(true);
         let mut deadline = None;
         state
             .transcript
@@ -4261,7 +4305,7 @@ mod tests {
         terminal
             .draw(|f| {
                 state.layout = Some(render::compute_layout(f.area(), state));
-                render::render(f, f.area(), &theme, state, true);
+                render::render(f, f.area(), &theme, state, true, false, false);
             })
             .expect("draw");
     }

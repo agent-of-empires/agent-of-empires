@@ -120,15 +120,14 @@ fn structured_session_env() -> (TestEnv, String) {
 fn switch_view_target_gates_by_view_and_state() {
     use crate::session::config::update_config;
     let (mut env, id) = structured_session_env();
-    env.view.prompt_switch_view_for_selected();
+    let action = env.view.prompt_switch_view_for_selected();
     assert!(
-        env.view.confirm_dialog.is_some(),
-        "switch must confirm first (history is destroyed)"
+        matches!(action, Some(Action::OpenStructuredView(ref sid)) if *sid == id),
+        "a switch to terminal runs the Daemon preflight first, got {action:?}"
     );
-    let action = env.view.dispatch_confirm_submit("switch_view");
     assert!(
-        matches!(action, Some(Action::SwitchSessionView(ref sid)) if *sid == id),
-        "expected SwitchSessionView({id}), got {action:?}"
+        env.view.confirm_dialog.is_none(),
+        "the Daemon's plan decides the dialog"
     );
     update_config(|config| {
         config.acp.structured_view = crate::session::config::StructuredView::Terminal;
@@ -140,6 +139,17 @@ fn switch_view_target_gates_by_view_and_state() {
         inst.runtime = crate::session::View::Terminal;
     });
     assert_eq!(env.view.session_switch_view_target(&id), Some(false));
+    let action = env.view.prompt_switch_view_for_selected();
+    assert!(
+        action.is_none(),
+        "the structured switch confirms first, got {action:?}"
+    );
+    assert!(env.view.confirm_dialog.is_some());
+    let action = env.view.dispatch_confirm_submit("switch_view");
+    assert!(
+        matches!(action, Some(Action::SwitchSessionView(ref sid, true, None)) if *sid == id),
+        "expected SwitchSessionView({id}, true), got {action:?}"
+    );
     // Mid-lifecycle rows are excluded.
     env.view.mutate_instance(&id, |inst| {
         inst.status = crate::session::Status::Creating;
@@ -147,24 +157,135 @@ fn switch_view_target_gates_by_view_and_state() {
     assert_eq!(env.view.session_switch_view_target(&id), None);
 }
 
-/// A second buffered paste for the same structured session appends instead of replacing:
-/// the earlier paste belongs to a failed activation still waiting to drain.
+/// A pending agent switch is judged by its destination agent, both ways: a
+/// terminal-capable destination offers the switch even when the old tool has no
+/// command, and an ACP-only destination hides it even when the old tool does.
 #[test]
 #[serial]
-fn send_message_merges_buffered_paste_for_same_session() {
+fn worker_open_uses_the_destination_agent_while_a_rebind_is_pending() {
+    use crate::tui::home::WorkerOpen;
     let (mut env, id) = structured_session_env();
-    env.view.pending_paste = Some("first ".to_string());
-    env.view.handle_key(key(KeyCode::Char('m')), None);
-    env.view.pending_paste = Some("second".to_string());
-    env.view.handle_key(key(KeyCode::Char('m')), None);
-    assert_eq!(
-        env.view
-            .pending_paste_for_structured_view
-            .get(&id)
-            .map(crate::tui::home::PendingStructuredInput::text),
-        Some("first second".to_string()),
-        "same-target paste must merge into the buffered text"
+    env.view.mutate_instance(&id, |inst| {
+        inst.tool = "worker-only".into();
+        inst.agent_name = Some("claude".into());
+        inst.terminal_rebind_pending = true;
+    });
+    assert_eq!(env.view.worker_open(&id), WorkerOpen::Switch);
+    assert_eq!(env.view.session_switch_view_target(&id), Some(true));
+    env.view.mutate_instance(&id, |inst| {
+        inst.tool = "claude".into();
+        inst.agent_name = Some("worker-only".into());
+    });
+    assert_eq!(env.view.worker_open(&id), WorkerOpen::WebOnly);
+    assert_eq!(env.view.session_switch_view_target(&id), None);
+}
+
+/// If the Session's view changes while the Switch view dialog is open (for
+/// example a switch completes in the Web dashboard), confirming must not reverse
+/// it from the updated row.
+#[test]
+#[serial]
+fn switch_view_confirmation_is_rejected_after_the_view_changes() {
+    use crate::session::config::update_config;
+    let (mut env, id) = structured_session_env();
+    update_config(|config| {
+        config.acp.structured_view = crate::session::config::StructuredView::Terminal;
+    })
+    .unwrap();
+    env.view.mutate_instance(&id, |inst| {
+        inst.runtime = crate::session::View::Terminal;
+    });
+    let action = env.view.prompt_switch_view_for_selected();
+    assert!(
+        action.is_none(),
+        "the structured switch confirms first, got {action:?}"
     );
+    assert!(env.view.confirm_dialog.is_some());
+    env.view.mutate_instance(&id, |inst| {
+        inst.runtime = crate::session::View::Structured;
+    });
+    let action = env.view.dispatch_confirm_submit("switch_view");
+    assert!(
+        action.is_none(),
+        "a stale confirmation must not reverse the switch, got {action:?}"
+    );
+    assert!(env.view.pending_switch_view_session.is_none());
+}
+
+/// Pressing m on a worker row refuses entry without draining the buffered paste:
+/// the paste stays in the home buffer, so the user can still see and use it.
+#[test]
+#[serial]
+fn send_message_on_a_worker_row_keeps_buffered_paste() {
+    let (mut env, id) = structured_session_env();
+    env.view.pending_paste = Some("queued draft".to_string());
+    let action = env.view.handle_key(key(KeyCode::Char('m')), None);
+    assert!(
+        matches!(action, Some(Action::OpenStructuredView(ref sid)) if *sid == id),
+        "expected OpenStructuredView({id}), got {action:?}"
+    );
+    assert_eq!(env.view.pending_paste.as_deref(), Some("queued draft"));
+    assert!(env.view.pending_paste_for_structured_view.is_empty());
+}
+
+/// In the paired Terminal view `m` composes that terminal, the pane on screen;
+/// only Structured view on screen refuses entry.
+#[test]
+#[serial]
+fn send_message_in_a_paired_terminal_view_composes_the_terminal() {
+    let (mut env, _id) = structured_session_env();
+    env.view.view_mode = crate::tui::home::ViewMode::Terminal;
+    env.view.pending_paste = Some("queued draft".to_string());
+    let action = env.view.handle_key(key(KeyCode::Char('m')), None);
+    assert!(action.is_none(), "{action:?}");
+    assert!(env.view.send_message_dialog.is_some());
+    assert_eq!(
+        env.view.pending_send_target,
+        crate::tui::home::live_send::LiveSendTarget::Terminal
+    );
+    assert!(env.view.pending_paste_for_structured_view.is_empty());
+}
+
+/// A failed fork, a mid-lifecycle row and a Daemon that refuses writes hold
+/// the switch offer; a healthy row still offers it.
+#[test]
+#[serial]
+fn worker_open_holds_the_switch_when_it_cannot_be_honoured() {
+    use crate::tui::home::WorkerOpen;
+    let (mut env, id) = structured_session_env();
+    env.view.mutate_instance(&id, |inst| {
+        inst.tool = "claude".into();
+        inst.status = crate::session::Status::Stopped;
+    });
+    assert_eq!(env.view.worker_open(&id), WorkerOpen::Switch);
+    env.view.mutate_instance(&id, |inst| {
+        inst.status = crate::session::Status::Error;
+        inst.fork_pending = Some("parent".into());
+    });
+    assert_eq!(env.view.worker_open(&id), WorkerOpen::ForkFailed);
+    env.view
+        .mutate_instance(&id, |inst| inst.status = crate::session::Status::Stopped);
+    assert_eq!(env.view.worker_open(&id), WorkerOpen::ForkFailed);
+    // Read-only and City Hall refuse the switch before the fork branch, so the
+    // failed-fork message never offers a Restart they cannot use.
+    env.view.session_feed.set_read_only_for_test(true);
+    assert_eq!(env.view.worker_open(&id), WorkerOpen::ReadOnly);
+    env.view.session_feed.set_read_only_for_test(false);
+    env.view.session_feed.set_cityhall_for_test(true);
+    assert_eq!(env.view.worker_open(&id), WorkerOpen::ReadOnly);
+    env.view.session_feed.set_cityhall_for_test(false);
+    env.view.mutate_instance(&id, |inst| {
+        inst.fork_pending = None;
+        inst.status = crate::session::Status::Creating;
+    });
+    assert_eq!(env.view.worker_open(&id), WorkerOpen::InTransition);
+    env.view
+        .mutate_instance(&id, |inst| inst.status = crate::session::Status::Stopped);
+    env.view.session_feed.set_read_only_for_test(true);
+    assert_eq!(env.view.worker_open(&id), WorkerOpen::ReadOnly);
+    env.view.session_feed.set_read_only_for_test(false);
+    env.view.session_feed.set_cityhall_for_test(true);
+    assert_eq!(env.view.worker_open(&id), WorkerOpen::ReadOnly);
 }
 
 /// A whitespace-only Enter freezes nothing: the composer trims the text and
@@ -183,14 +304,24 @@ fn a_whitespace_only_enter_freezes_no_segment() {
     );
 }
 
-/// A paste captured for another structured session gets its own entry, so the earlier
-/// target's unsent draft survives and neither session's draft leaks into the other.
+/// With no TUI structured view to deliver a per-Session draft, `m` on a
+/// Structured row keeps the buffered paste in the home buffer instead of
+/// moving it into a draft that nothing can drain.
 #[test]
 #[serial]
 fn send_message_keeps_buffered_paste_per_session() {
     let (mut env, id_a) = structured_session_env();
     env.view.pending_paste = Some("session a draft".to_string());
     env.view.handle_key(key(KeyCode::Char('m')), None);
+    assert_eq!(
+        env.view.pending_paste.as_deref(),
+        Some("session a draft"),
+        "the buffered paste stays in the home buffer"
+    );
+    assert!(
+        env.view.pending_paste_for_structured_view.is_empty(),
+        "no per-Session draft is created for {id_a}"
+    );
     let other = add_session(&mut env.view, "acp-two");
     env.view.mutate_instance(&other, |inst| {
         inst.runtime = crate::session::View::Structured;
@@ -201,19 +332,12 @@ fn send_message_keeps_buffered_paste_per_session() {
     env.view.select_session_by_id(&other);
     env.view.handle_key(key(KeyCode::Char('m')), None);
     assert_eq!(
-        env.view
-            .pending_paste_for_structured_view
-            .get(&other)
-            .map(crate::tui::home::PendingStructuredInput::text),
-        Some("session b draft".to_string()),
-        "the new target owns its own draft"
+        env.view.pending_paste.as_deref(),
+        Some("session b draft"),
+        "the new target's paste stays in the home buffer"
     );
-    assert_eq!(
-        env.view
-            .pending_paste_for_structured_view
-            .get(&id_a)
-            .map(crate::tui::home::PendingStructuredInput::text),
-        Some("session a draft".to_string()),
-        "the previous target's unsent draft must survive the switch"
+    assert!(
+        env.view.pending_paste_for_structured_view.is_empty(),
+        "no per-Session draft is created for {other}"
     );
 }

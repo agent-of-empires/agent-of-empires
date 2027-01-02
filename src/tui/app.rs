@@ -8,6 +8,7 @@ use crossterm::event::{
 };
 use futures_util::StreamExt;
 use ratatui::prelude::*;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -23,6 +24,7 @@ use crate::containers::image_update::ImageUpdate;
 use crate::session::config::AppStateConfig;
 use crate::session::{get_update_settings, update_app_state, Config};
 use crate::tmux::AvailableTools;
+use crate::tui::hyperlink::HyperlinkBackend;
 use crate::update::{check_for_update, UpdateInfo};
 use crate::util::open_url::open_url;
 
@@ -218,8 +220,14 @@ pub struct App {
     mosh_active: bool,
     // Actions that need the async loop, picked up after `execute_action`.
     pending_structured_view_open: Option<String>,
+    /// The worker Session whose Open action waits for the Daemon's switch plan.
+    pending_terminal_open: Option<String>,
     pending_operation_retry: Option<OperationRetryIntent>,
-    pending_view_switch: Option<String>,
+    pending_view_switch: Option<(
+        String,
+        bool,
+        Option<crate::acp::protocol::TerminalSwitchRequest>,
+    )>,
 
     pending_smart_rename: Option<String>,
     daemon_restart: Option<DaemonRestart>,
@@ -524,6 +532,7 @@ impl App {
             structured_mount_activate: None,
             structured_paste_drain: None,
 
+            pending_terminal_open: None,
             pending_view_switch: None,
             pending_smart_rename: None,
             dashboard_launch: None,
@@ -648,7 +657,10 @@ impl App {
         self.finish_startup_dialogs(true)
     }
 
-    fn sync_mouse_capture(&mut self, terminal: &mut Terminal<TuiBackend>) -> Result<()> {
+    fn sync_mouse_capture<W: Write>(
+        &mut self,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
+    ) -> Result<()> {
         let desired =
             self.mouse_capture_allowed && !self.mosh_active && !self.home.wants_text_selection();
         if desired == self.mouse_captured {
@@ -664,7 +676,10 @@ impl App {
     }
 
     /// Write OSC 0 after the frame, so it can't interleave with OSC 8 runs.
-    fn sync_host_title(&mut self, terminal: &mut Terminal<TuiBackend>) -> Result<()> {
+    fn sync_host_title<W: Write>(
+        &mut self,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
+    ) -> Result<()> {
         let Some(title) = self
             .host_title
             .sync(self.home.host_tab_title, self.home.selected_session_title())
@@ -687,7 +702,7 @@ impl App {
 
     /// Draw inside a synchronized update. The cursor is hidden first so an IME
     /// candidate window isn't dragged by transient cursor moves.
-    fn draw(&mut self, terminal: &mut Terminal<TuiBackend>) -> Result<()> {
+    fn draw<W: Write>(&mut self, terminal: &mut Terminal<HyperlinkBackend<W>>) -> Result<()> {
         super::draw_rate::note_draw();
         // A visible caret (active embedded view, or live-send without an
         // overlay) strobes if hidden before every redraw.
@@ -728,9 +743,9 @@ impl App {
 
     /// Leave TUI mode, run `f`, and restore it. The event stream is dropped so
     /// children get exclusive stdin.
-    fn with_raw_mode_disabled<F, R>(
+    fn with_raw_mode_disabled<W: Write, F, R>(
         &mut self,
-        terminal: &mut Terminal<TuiBackend>,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
         f: F,
     ) -> Result<R>
     where
@@ -1042,87 +1057,8 @@ impl App {
                                         _ => break,
                                     }
                                 }
-                                if burst_keys.len() >= PASTE_BURST_MIN_LEN
-                                    && !Self::is_auto_repeat_burst(&burst_keys)
-                                {
-                                    let (paste_text, trailing_enter) =
-                                        Self::split_trailing_enter(&burst_str, &burst_keys);
-                                    if !paste_text.is_empty() {
-                                        tracing::debug!(target: "tui.input",
-                                            "paste-burst: routed {} chars via handle_paste (chars={:?})",
-                                            paste_text.len(), paste_text
-                                        );
-                                        self.route_pasted_text(&paste_text).await;
-                                    }
-                                    if let Some(enter) = trailing_enter {
-                                        if !self.should_quit {
-                                            self.handle_key(enter, terminal).await?;
-                                        }
-                                    }
-                                } else {
-                                    for k in burst_keys {
-                                        self.handle_key(k, terminal).await?;
-                                        if self.should_quit { break; }
-                                    }
-                                }
-                                if !self.should_quit {
-                                    if let Some(evt) = deferred {
-                                        match evt {
-                                            Event::Key(k) => { self.handle_key(k, terminal).await?; }
-                                            Event::Paste(text) => { self.route_pasted_text(&text).await; }
-                                            Event::Resize(_, _) => { terminal.autoresize()?; self.needs_redraw = true; }
-                                            Event::Mouse(mouse) => {
-                                                let hit_list = self.home.hit_list(mouse.column, mouse.row);
-                                                let hit_preview = self.home.hit_preview(mouse.column, mouse.row);
-                                                let hit_diff = self.home.is_diff_open()
-                                                    && self.home.hit_diff(mouse.column, mouse.row);
-                                                let hit_scroll_target = hit_diff
-                                                    || hit_list
-                                                    || hit_preview
-                                                    || self.home.owns_wheel();
-                                                match mouse.kind {
-                                                    MouseEventKind::ScrollUp if hit_scroll_target => { self.home.handle_scroll_up(mouse.column, mouse.row); }
-                                                    MouseEventKind::ScrollDown if hit_scroll_target => { self.home.handle_scroll_down(mouse.column, mouse.row); }
-                                                    // Mid-burst a click selects and enters or
-                                                    // leaves live mode; opening a structured
-                                                    // view would race the draining keys.
-                                                    MouseEventKind::Down(MouseButton::Left) => {
-                                                        let _ = self.home.leave_live_on_click_away(mouse.column, mouse.row);
-                                                        // As on the normal path, a press on a link is not a focus.
-                                                        if self.home.preview_link_at(mouse.column, mouse.row).is_none() {
-                                                            let _ = self.home.track_pane_press(
-                                                                mouse.kind,
-                                                                mouse.modifiers,
-                                                                mouse.column,
-                                                                mouse.row,
-                                                            );
-                                                        }
-                                                        if self.home.handle_context_menu_click(mouse.column, mouse.row)
-                                                            || self.handle_home_overlay_click(mouse.column, mouse.row)
-                                                        {
-                                                        } else if self.home.handle_tips_badge_click(mouse.column, mouse.row)
-                                                            || self.home.handle_web_link_click(mouse.column, mouse.row)
-                                                        {
-                                                            let _ = self.home.clear_preview_selection();
-                                                        } else if hit_list {
-                                                            if let Some(action @ Action::EnterLiveSend(_)) =
-                                                                self.home.handle_click(mouse.column, mouse.row)
-                                                            {
-                                                                self.execute_action(action, terminal)?;
-                                                            }
-                                                        }
-                                                    }
-                                                    MouseEventKind::Drag(_) => { let _ = self.home.track_pane_press(mouse.kind, mouse.modifiers, mouse.column, mouse.row); }
-                                                    MouseEventKind::Up(MouseButton::Left) => { self.focus_pressed_pane(mouse.column, mouse.row); }
-                                                    MouseEventKind::Down(MouseButton::Right) if hit_list => { self.home.handle_right_click(mouse.column, mouse.row); }
-                                                    MouseEventKind::Moved => { self.home.handle_hover(mouse.column, mouse.row); }
-                                                    _ => {}
-                                                }
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
+                                self.replay_burst(&burst_str, &burst_keys, deferred, terminal)
+                                    .await?;
 
                                 if !self.needs_redraw {
                                     self.draw(terminal)?;
@@ -1239,8 +1175,7 @@ impl App {
                                 mouse.row,
                             ) {
                                 let _ = self.home.clear_preview_selection();
-                                self.execute_action(action, terminal)?;
-                                self.drain_pending_session_actions().await?;
+                                self.execute_and_redraw(action, terminal).await?;
                                 if self.should_quit {
                                     break;
                                 }
@@ -1414,16 +1349,11 @@ impl App {
                                 crate::tui::clipboard::copy_to_clipboard(&text);
                             }
                             if let Some(action) = click_action {
-                                self.execute_action(action, terminal)?;
-                                self.drain_pending_session_actions().await?;
+                                self.execute_and_redraw(action, terminal).await?;
                             }
                             // Actions stashed by dialog button clicks.
                             if let Some(action) = self.home.pending_dialog_click_action.take() {
-                                self.execute_action(action, terminal)?;
-                                self.drain_pending_session_actions().await?;
-                                if let Some(session_id) = self.pending_view_switch.take() {
-                                    self.perform_view_switch(&session_id, terminal).await?;
-                                }
+                                self.execute_and_redraw(action, terminal).await?;
                                 if let Some(session_id) = self.pending_smart_rename.take() {
                                     self.perform_smart_rename(&session_id);
                                 }
@@ -1633,6 +1563,7 @@ impl App {
                 .or_else(|| self.home.take_created_attach());
             if let Some(session_id) = created_attach {
                 self.dispatch_new_session_attach(&session_id, terminal)?;
+                self.drain_pending_view_actions(terminal).await?;
                 self.drain_pending_session_actions().await?;
                 needs_full_refresh = true;
             }
@@ -2264,11 +2195,11 @@ impl App {
     }
 
     /// Homebrew and sudo installs suspend the TUI so prompts can use the terminal.
-    fn spawn_update(
+    fn spawn_update<W: Write>(
         &mut self,
         method: crate::update::install::InstallMethod,
         version: String,
-        terminal: &mut Terminal<TuiBackend>,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
     ) -> Result<()> {
         use crate::update::install::InstallMethod;
 
@@ -2531,10 +2462,140 @@ pub(crate) fn e2e_render_ack(initial: bool) -> Result<()> {
 }
 
 impl App {
-    async fn handle_key(
+    /// Dispatch one key from a paste burst. A key can install a modal that rejects
+    /// pastes, such as the switch-to-terminal warning, so paint it before the next
+    /// buffered key can answer it.
+    async fn dispatch_burst_key<W: Write>(
         &mut self,
         key: KeyEvent,
-        terminal: &mut Terminal<TuiBackend>,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
+    ) -> Result<()> {
+        self.handle_key(key, terminal).await?;
+        if !self.should_quit && !self.home.wants_paste_burst() {
+            self.draw(terminal)?;
+        }
+        Ok(())
+    }
+
+    /// Replay a paste burst: a long one routes its text, then its trailing Enter,
+    /// a short one key by key, then the event that ended the burst. Every key goes
+    /// through `dispatch_burst_key`, so a dialog a key opens is painted before the
+    /// next buffered key can answer it.
+    async fn replay_burst<W: Write>(
+        &mut self,
+        burst_str: &str,
+        burst_keys: &[KeyEvent],
+        deferred: Option<Event>,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
+    ) -> Result<()> {
+        if burst_keys.len() >= PASTE_BURST_MIN_LEN && !Self::is_auto_repeat_burst(burst_keys) {
+            let (paste_text, trailing_enter) = Self::split_trailing_enter(burst_str, burst_keys);
+            if !paste_text.is_empty() {
+                tracing::debug!(target: "tui.input",
+                    "paste-burst: routed {} chars via handle_paste (chars={:?})",
+                    paste_text.len(), paste_text
+                );
+                self.route_pasted_text(&paste_text).await;
+            }
+            if let Some(enter) = trailing_enter {
+                if !self.should_quit {
+                    self.dispatch_burst_key(enter, terminal).await?;
+                }
+            }
+        } else {
+            for k in burst_keys {
+                self.dispatch_burst_key(*k, terminal).await?;
+                if self.should_quit {
+                    break;
+                }
+            }
+        }
+        if !self.should_quit {
+            if let Some(evt) = deferred {
+                match evt {
+                    Event::Key(k) => self.dispatch_burst_key(k, terminal).await?,
+                    Event::Paste(text) => self.route_pasted_text(&text).await,
+                    Event::Resize(_, _) => {
+                        terminal.autoresize()?;
+                        self.needs_redraw = true;
+                    }
+                    Event::Mouse(mouse) => {
+                        let hit_list = self.home.hit_list(mouse.column, mouse.row);
+                        let hit_preview = self.home.hit_preview(mouse.column, mouse.row);
+                        let hit_diff =
+                            self.home.is_diff_open() && self.home.hit_diff(mouse.column, mouse.row);
+                        let hit_scroll_target =
+                            hit_diff || hit_list || hit_preview || self.home.owns_wheel();
+                        match mouse.kind {
+                            MouseEventKind::ScrollUp if hit_scroll_target => {
+                                self.home.handle_scroll_up(mouse.column, mouse.row);
+                            }
+                            MouseEventKind::ScrollDown if hit_scroll_target => {
+                                self.home.handle_scroll_down(mouse.column, mouse.row);
+                            }
+                            // Mid-burst a click selects and enters or leaves live mode;
+                            // opening a structured view would race the draining keys.
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                let _ = self.home.leave_live_on_click_away(mouse.column, mouse.row);
+                                // As on the normal path, a press on a link is not a focus.
+                                if self.home.preview_link_at(mouse.column, mouse.row).is_none() {
+                                    let _ = self.home.track_pane_press(
+                                        mouse.kind,
+                                        mouse.modifiers,
+                                        mouse.column,
+                                        mouse.row,
+                                    );
+                                }
+                                if self.home.handle_context_menu_click(mouse.column, mouse.row) {
+                                    if let Some(action) =
+                                        self.home.pending_dialog_click_action.take()
+                                    {
+                                        self.execute_and_redraw(action, terminal).await?;
+                                    }
+                                } else if self.handle_home_overlay_click(mouse.column, mouse.row) {
+                                } else if self.home.handle_tips_badge_click(mouse.column, mouse.row)
+                                    || self.home.handle_web_link_click(mouse.column, mouse.row)
+                                {
+                                    let _ = self.home.clear_preview_selection();
+                                } else if hit_list {
+                                    if let Some(action @ Action::EnterLiveSend(_)) =
+                                        self.home.handle_click(mouse.column, mouse.row)
+                                    {
+                                        self.execute_action(action, terminal)?;
+                                    }
+                                }
+                            }
+                            MouseEventKind::Drag(_) => {
+                                let _ = self.home.track_pane_press(
+                                    mouse.kind,
+                                    mouse.modifiers,
+                                    mouse.column,
+                                    mouse.row,
+                                );
+                            }
+                            MouseEventKind::Up(MouseButton::Left) => {
+                                self.focus_pressed_pane(mouse.column, mouse.row);
+                            }
+                            MouseEventKind::Down(MouseButton::Right) if hit_list => {
+                                self.home.handle_right_click(mouse.column, mouse.row);
+                            }
+                            MouseEventKind::Moved => {
+                                self.home.handle_hover(mouse.column, mouse.row);
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_key<W: Write>(
+        &mut self,
+        key: KeyEvent,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
     ) -> Result<()> {
         #[cfg(debug_assertions)]
         if key.code == KeyCode::F(12) && std::env::var_os("AOE_E2E_INPUT_BARRIER").is_some() {
@@ -2676,9 +2737,7 @@ impl App {
         }
 
         // Drained after the key: `execute_action` may have just stashed them.
-        if let Some(session_id) = self.pending_view_switch.take() {
-            self.perform_view_switch(&session_id, terminal).await?;
-        }
+        self.drain_pending_view_actions(terminal).await?;
 
         self.drain_pending_session_actions().await?;
 
@@ -2705,17 +2764,18 @@ impl App {
     }
 
     /// Switch views against the located runtime without changing daemon exposure.
-    async fn perform_view_switch(
+    async fn perform_view_switch<W: Write>(
         &mut self,
         session_id: &str,
-        terminal: &mut Terminal<TuiBackend>,
+        to_structured: bool,
+        terminal_request: Option<crate::acp::protocol::TerminalSwitchRequest>,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
     ) -> Result<()> {
         use crate::acp::client::{locate_daemon, HttpClient};
 
         let Some(inst) = self.home.get_instance(session_id) else {
             return Ok(());
         };
-        let to_structured = !inst.is_structured();
         let title = inst.title.clone();
 
         self.set_status("Connecting to the daemon…");
@@ -2743,6 +2803,8 @@ impl App {
         };
         let result = if to_structured {
             http.acp_enable(session_id).await
+        } else if let Some(request) = terminal_request {
+            http.acp_disable_with_request(session_id, &request).await
         } else {
             http.acp_disable(session_id).await
         };
@@ -3764,10 +3826,10 @@ impl App {
             Some(&message),
         );
     }
-    fn execute_action(
+    fn execute_action<W: Write>(
         &mut self,
         action: Action,
-        terminal: &mut Terminal<TuiBackend>,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
     ) -> Result<()> {
         let target = match &action {
             Action::AttachSession(id)
@@ -3777,7 +3839,7 @@ impl App {
             | Action::AttachToolSession(id, _)
             | Action::RunBackgroundToolSession(id, _)
             | Action::OpenStructuredView(id)
-            | Action::SwitchSessionView(id)
+            | Action::SwitchSessionView(id, _, _)
             | Action::SmartRenameNow(id)
             | Action::StopSession(id) => Some(id),
             _ => None,
@@ -3876,8 +3938,21 @@ impl App {
                 self.run_background_tool_session(&id, &tool_name);
             }
             // These need the async loop, which drains them after this returns.
-            Action::OpenStructuredView(id) => self.pending_structured_view_open = Some(id),
-            Action::SwitchSessionView(id) => self.pending_view_switch = Some(id),
+            // The TUI draws only a terminal surface, so opening one here offers the
+            // switch to Terminal view instead. A row that is not a worker Session has
+            // no Structured view left in the TUI, so the press does nothing.
+            Action::OpenStructuredView(id) => {
+                if self
+                    .home
+                    .get_instance(&id)
+                    .is_some_and(|inst| inst.is_structured())
+                {
+                    self.offer_terminal_for_worker_session(&id);
+                }
+            }
+            Action::SwitchSessionView(id, to_structured, terminal_request) => {
+                self.pending_view_switch = Some((id, to_structured, terminal_request))
+            }
             Action::SmartRenameNow(id) => self.pending_smart_rename = Some(id),
         }
         Ok(())
@@ -3898,16 +3973,157 @@ impl App {
             return Ok(());
         };
         if structured {
-            self.pending_structured_view_open = Some(session_id.to_string());
+            self.offer_terminal_for_worker_session(session_id);
             return Ok(());
         }
         self.execute_action(Action::EnterLiveSend(session_id.to_string()), terminal)
     }
 
-    fn attach_session(
+    /// A worker-runtime Session opened in the TUI: it has no terminal surface
+    /// here, so offer the switch to Terminal view, and say why a Session cannot
+    /// be opened this way.
+    fn offer_terminal_for_worker_session(&mut self, session_id: &str) {
+        use crate::tui::home::WorkerOpen;
+
+        match self.home.worker_open(session_id) {
+            WorkerOpen::Switch => self.pending_terminal_open = Some(session_id.to_string()),
+            WorkerOpen::InTransition => {}
+            WorkerOpen::ForkPending => self.set_status(
+                "The fork of this Session's conversation is still being prepared. Try again in a moment.",
+            ),
+            WorkerOpen::ForkFailed => {
+                let key = self
+                    .home
+                    .key_label(crate::tui::home::bindings::ActionId::Restart);
+                let text = if key.is_empty() {
+                    "This fork didn't finish. Restart the Session to try again.".to_string()
+                } else {
+                    format!("This fork didn't finish. Press {key} to restart it.")
+                };
+                self.set_status(text);
+            }
+            WorkerOpen::Archived => {
+                self.set_status("This Session is archived. Unarchive it to open it.")
+            }
+            WorkerOpen::ReadOnly => {
+                let lead = if self.home.session_feed.daemon_read_only() {
+                    "Read-only Daemon: can't switch view."
+                } else {
+                    "City Hall keeps Structured view."
+                };
+                self.set_status(self.worker_open_status(session_id, lead));
+            }
+            WorkerOpen::WebOnly => {
+                let lead = "This Session runs only in Structured view.";
+                self.set_status(self.worker_open_status(session_id, lead));
+            }
+        }
+    }
+
+    /// `lead` plus how to reach the Structured conversation: the Web dashboard
+    /// when it can be opened, otherwise the CLI attach route.
+    fn worker_open_status(&self, session_id: &str, lead: &str) -> String {
+        format!("{lead} {}", self.home.structured_open_hint(session_id))
+    }
+
+    /// Check the Daemon's terminal-switch plan before showing the confirmation,
+    /// and remember the choice it submits.
+    async fn perform_terminal_open(&mut self, session_id: &str) {
+        use crate::acp::client::{locate_daemon, HttpClient};
+        use crate::acp::protocol::{TerminalExpected, TerminalSwitchRequest};
+
+        let http = match locate_daemon().await {
+            Ok(endpoint) => match HttpClient::new(endpoint) {
+                Ok(http) => http,
+                Err(e) => {
+                    self.set_status(format!("Couldn't check the switch to terminal: {e}"));
+                    return;
+                }
+            },
+            Err(e) => {
+                let first = e
+                    .to_string()
+                    .lines()
+                    .next()
+                    .unwrap_or("unknown error")
+                    .to_string();
+                self.set_status(format!("Couldn't check the switch to terminal: {first}"));
+                return;
+            }
+        };
+        let check = match http.acp_terminal_check(session_id).await {
+            Ok(check) => check,
+            Err(e) => {
+                self.set_status(format!("Couldn't check the switch to terminal: {e}"));
+                return;
+            }
+        };
+        let plan = crate::tui::home::terminal_switch_plan(&check);
+        let body = format!(
+            "{} {}",
+            plan.body,
+            self.home.structured_open_hint(session_id)
+        );
+        if plan.blocked {
+            self.home.info_dialog = Some(crate::tui::dialogs::InfoDialog::new(
+                "Can't switch to terminal",
+                &body,
+            ));
+            return;
+        }
+        let request = TerminalSwitchRequest {
+            conversation: plan.conversation,
+            expected: Some(TerminalExpected {
+                context: check.context,
+                reason: check.reason,
+            }),
+            preserve_native_history: true,
+        };
+        self.home.pending_switch_view_session = Some(crate::tui::home::PendingViewSwitch {
+            session_id: session_id.to_string(),
+            to_structured: false,
+            terminal_request: Some(request),
+        });
+        self.home.confirm_dialog = Some(crate::tui::dialogs::ConfirmDialog::new(
+            plan.title,
+            &body,
+            "switch_view",
+        ));
+    }
+
+    /// Drain the async work `execute_action` stashed for the event loop.
+    async fn drain_pending_view_actions<W: Write>(
+        &mut self,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
+    ) -> Result<()> {
+        if let Some(session_id) = self.pending_terminal_open.take() {
+            self.perform_terminal_open(&session_id).await;
+        }
+        if let Some((session_id, to_structured, terminal_request)) = self.pending_view_switch.take()
+        {
+            self.perform_view_switch(&session_id, to_structured, terminal_request, terminal)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Execute an action and ensure the view is redrawn by draining pending actions and drawing.
+    async fn execute_and_redraw<W: Write>(
+        &mut self,
+        action: Action,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
+    ) -> Result<()> {
+        self.execute_action(action, terminal)?;
+        self.drain_pending_view_actions(terminal).await?;
+        self.drain_pending_session_actions().await?;
+        self.draw(terminal)?;
+        Ok(())
+    }
+
+    fn attach_session<W: Write>(
         &mut self,
         session_id: &str,
-        terminal: &mut Terminal<TuiBackend>,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
     ) -> Result<()> {
         let instance = match self.home.get_instance(session_id) {
             Some(inst) => inst.clone(),
@@ -4005,10 +4221,10 @@ impl App {
     }
 
     /// Attach to `session_id`'s running tmux pane and settle the row on return.
-    fn attach_live_session(
+    fn attach_live_session<W: Write>(
         &mut self,
         session_id: &str,
-        terminal: &mut Terminal<TuiBackend>,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
     ) -> Result<()> {
         if !self.home.session_feed.native_interaction_available() {
             return Ok(());
@@ -4145,10 +4361,10 @@ impl App {
         self.set_status(status);
     }
 
-    fn edit_file(
+    fn edit_file<W: Write>(
         &mut self,
         path: &std::path::Path,
-        terminal: &mut Terminal<TuiBackend>,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
     ) -> Result<()> {
         let editor = std::env::var("EDITOR")
             .ok()
@@ -4339,7 +4555,13 @@ pub enum Action {
     RunBackgroundToolSession(String, String),
     // Stashed for the async loop.
     OpenStructuredView(String),
-    SwitchSessionView(String),
+    /// Session id, intended direction (`true` = to structured view) and the
+    /// terminal-switch plan choice, captured when the dialog opened.
+    SwitchSessionView(
+        String,
+        bool,
+        Option<crate::acp::protocol::TerminalSwitchRequest>,
+    ),
 
     SmartRenameNow(String),
 }
@@ -4358,11 +4580,354 @@ mod tests {
     use crate::tui::home::update_bar::PullLine;
     use crate::tui::home::PendingStructuredInput;
 
+    /// A writer that captures the bytes written to it, as `HyperlinkBackend`'s
+    /// inner writer would receive.
+    #[derive(Clone, Default)]
+    struct Tap(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Tap {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     /// An app whose selected row is a previewable structured session, with the
     /// row's id so a mount can name it.
     fn app_on_a_structured_row() -> (App, crate::session::test_support::AppDirGuard, String) {
         let (app, guard, ids) = app_on_two_structured_rows();
         (app, guard, ids[0].clone())
+    }
+
+    /// A fake Daemon that answers `terminal-check` and records `acp/disable` bodies.
+    async fn mock_terminal_daemon(
+        check: serde_json::Value,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        let posts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let checks = std::sync::Arc::new(check);
+        let check_route = {
+            let checks = checks.clone();
+            move || {
+                let checks = checks.clone();
+                async move { Json(checks.as_ref().clone()) }
+            }
+        };
+        let disable_route = {
+            let posts = posts.clone();
+            move |Json(request): Json<serde_json::Value>| {
+                let posts = posts.clone();
+                async move {
+                    posts.lock().unwrap().push(request);
+                    Json(serde_json::json!({ "view": "terminal" }))
+                }
+            }
+        };
+        let router = Router::new()
+            .route(
+                "/api/sessions",
+                get(|| async { Json(serde_json::json!([])) }),
+            )
+            .route("/api/sessions/{id}/acp/terminal-check", get(check_route))
+            .route("/api/sessions/{id}/acp/disable", post(disable_route));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (url, posts, server)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn opening_a_worker_row_uses_the_daemon_switch_plan() {
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (url, posts, server) = mock_terminal_daemon(serde_json::json!({
+            "context": "starts_fresh",
+            "reason": "conversation_not_bound",
+            "agent": "claude",
+            "container": null
+        }))
+        .await;
+        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_DAEMON_URL", url.as_str())])
+            .and_unset(&["AOE_DAEMON_TOKEN", "AOE_DAEMON_PASSPHRASE"]);
+        let backend =
+            crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
+        let options = ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 40)),
+        };
+        let mut terminal = Terminal::with_options(backend, options).unwrap();
+
+        app.execute_action(Action::OpenStructuredView(id.clone()), &mut terminal)
+            .unwrap();
+        assert!(
+            app.home.confirm_dialog.is_none(),
+            "the dialog waits for the Daemon's plan"
+        );
+        app.drain_pending_view_actions(&mut terminal).await.unwrap();
+        assert_eq!(
+            app.home.confirm_dialog.as_ref().map(|d| d.action()),
+            Some("switch_view")
+        );
+        assert!(app.update_status.is_none());
+        assert!(app.structured_mount.is_none());
+        assert!(app.home.structured_preview.is_none());
+
+        let yes = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        app.handle_key(yes, &mut terminal).await.unwrap();
+        assert_eq!(
+            posts.lock().unwrap().as_slice(),
+            &[serde_json::json!({
+                "conversation": "fresh",
+                "expected": { "context": "starts_fresh", "reason": "conversation_not_bound" },
+                "preserve_native_history": true
+            })]
+        );
+
+        app.home.confirm_dialog = None;
+        app.dispatch_new_session_attach(&id, &mut terminal).unwrap();
+        app.drain_pending_view_actions(&mut terminal).await.unwrap();
+        assert_eq!(
+            app.home.confirm_dialog.as_ref().map(|d| d.action()),
+            Some("switch_view"),
+            "the attach chord after creation offers the same switch"
+        );
+        server.abort();
+    }
+
+    /// A blocked plan (unbound conversation or stopped sandbox) never offers the
+    /// switch confirmation: the TUI explains why and sends nothing.
+    /// Choosing Switch to terminal from a worker row's context menu runs the same
+    /// Daemon preflight as Enter. A `starts_fresh` plan submits `fresh`, the shown
+    /// plan, and keeps the native history.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn context_menu_switch_to_terminal_posts_the_daemon_plan() {
+        use crate::tui::dialogs::ContextMenuAction;
+        let (mut app, _guard, _id) = app_on_a_structured_row();
+        let (url, posts, server) = mock_terminal_daemon(serde_json::json!({
+            "context": "starts_fresh",
+            "reason": "resume_unverifiable",
+            "agent": "claude",
+            "container": null
+        }))
+        .await;
+        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_DAEMON_URL", url.as_str())])
+            .and_unset(&["AOE_DAEMON_TOKEN", "AOE_DAEMON_PASSPHRASE"]);
+        let backend =
+            crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
+        let options = ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 40)),
+        };
+        let mut terminal = Terminal::with_options(backend, options).unwrap();
+
+        app.home
+            .dispatch_context_menu_action(ContextMenuAction::SwitchView);
+        let action = app
+            .home
+            .pending_dialog_click_action
+            .take()
+            .expect("the context menu asks the Daemon for the switch plan first");
+        assert!(
+            app.home.confirm_dialog.is_none(),
+            "the dialog waits for the Daemon's plan"
+        );
+        app.execute_action(action, &mut terminal).unwrap();
+        app.drain_pending_view_actions(&mut terminal).await.unwrap();
+        assert_eq!(
+            app.home.confirm_dialog.as_ref().map(|d| d.action()),
+            Some("switch_view")
+        );
+        assert!(
+            posts.lock().unwrap().is_empty(),
+            "the preflight posts nothing"
+        );
+
+        let yes = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        app.handle_key(yes, &mut terminal).await.unwrap();
+        assert_eq!(
+            posts.lock().unwrap().as_slice(),
+            &[serde_json::json!({
+                "conversation": "fresh",
+                "expected": { "context": "starts_fresh", "reason": "resume_unverifiable" },
+                "preserve_native_history": true
+            })]
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn opening_a_worker_row_with_a_blocked_plan_explains_the_refusal() {
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (url, posts, server) = mock_terminal_daemon(serde_json::json!({
+            "context": "blocked",
+            "reason": "conversation_not_bound",
+            "agent": "claude",
+            "container": null
+        }))
+        .await;
+        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_DAEMON_URL", url.as_str())])
+            .and_unset(&["AOE_DAEMON_TOKEN", "AOE_DAEMON_PASSPHRASE"]);
+        let backend =
+            crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
+        let options = ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 40)),
+        };
+        let mut terminal = Terminal::with_options(backend, options).unwrap();
+
+        app.execute_action(Action::OpenStructuredView(id), &mut terminal)
+            .unwrap();
+        app.drain_pending_view_actions(&mut terminal).await.unwrap();
+        assert!(app.home.confirm_dialog.is_none());
+        let info = app.home.info_dialog.as_ref().expect("refusal dialog");
+        assert_eq!(info.title(), "Can't switch to terminal");
+        assert!(info.message().contains("isn't linked"));
+        assert!(posts.lock().unwrap().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn opening_a_web_only_worker_row_points_to_the_web_dashboard() {
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        app.home
+            .mutate_instance(&id, |inst| inst.tool = "worker-only".into());
+        let backend =
+            crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
+        let options = ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 40)),
+        };
+        let mut terminal = Terminal::with_options(backend, options).unwrap();
+
+        app.execute_action(Action::OpenStructuredView(id.clone()), &mut terminal)
+            .unwrap();
+
+        assert!(app.home.confirm_dialog.is_none());
+        let expected = if cfg!(feature = "web") {
+            "This Session runs only in Structured view. Press R to open the Web dashboard."
+                .to_string()
+        } else {
+            format!(
+                "This Session runs only in Structured view. Run `aoe acp attach {id}` to open it."
+            )
+        };
+        assert_eq!(
+            app.update_status.as_ref().map(|s| s.text.as_str()),
+            Some(expected.as_str())
+        );
+    }
+
+    /// An archived worker Session cannot be opened, and a switch would drop a
+    /// forked conversation that has not landed yet, so both only say why.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_archived_or_unforked_worker_row_holds_the_offer() {
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let backend =
+            crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
+        let options = ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 40)),
+        };
+        let mut terminal = Terminal::with_options(backend, options).unwrap();
+
+        app.home.mutate_instance(&id, |inst| {
+            inst.archived_at = Some(crate::time::Timestamp::now());
+        });
+        app.execute_action(Action::OpenStructuredView(id.clone()), &mut terminal)
+            .unwrap();
+        assert!(app.home.confirm_dialog.is_none());
+        assert_eq!(
+            app.update_status.as_ref().map(|s| s.text.as_str()),
+            Some("This Session is archived. Unarchive it to open it.")
+        );
+
+        app.update_status = None;
+        app.home.mutate_instance(&id, |inst| {
+            inst.archived_at = None;
+            inst.fork_pending = Some("parent-acp".into());
+            inst.acp_session_id = None;
+        });
+        app.execute_action(Action::OpenStructuredView(id.clone()), &mut terminal)
+            .unwrap();
+        assert!(app.home.confirm_dialog.is_none());
+        assert_eq!(
+            app.update_status.as_ref().map(|s| s.text.as_str()),
+            Some(
+                "The fork of this Session's conversation is still being prepared. Try again in a moment."
+            )
+        );
+
+        // A failed or stopped fork stays pending and offers the Restart key.
+        app.update_status = None;
+        app.home
+            .mutate_instance(&id, |inst| inst.status = crate::session::Status::Error);
+        app.execute_action(Action::OpenStructuredView(id.clone()), &mut terminal)
+            .unwrap();
+        assert!(app.home.confirm_dialog.is_none());
+        assert_eq!(
+            app.update_status.as_ref().map(|s| s.text.as_str()),
+            Some("This fork didn't finish. Press e to restart it.")
+        );
+        app.update_status = None;
+        app.home
+            .mutate_instance(&id, |inst| inst.status = crate::session::Status::Stopped);
+        app.execute_action(Action::OpenStructuredView(id), &mut terminal)
+            .unwrap();
+        assert!(app.home.confirm_dialog.is_none());
+        assert_eq!(
+            app.update_status.as_ref().map(|s| s.text.as_str()),
+            Some("This fork didn't finish. Press e to restart it.")
+        );
+    }
+
+    /// With `serve` unbound, the Web dashboard message drops the empty key.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_web_dashboard_message_without_a_key_stays_readable() {
+        use crate::tui::home::keybinds;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let config = crate::session::Config {
+            keybinds: [("serve", Vec::<String>::new())]
+                .map(|(action, keys)| (action.to_string(), keys))
+                .into(),
+            ..Default::default()
+        };
+        let (keymap, warnings) = keybinds::from_config(&config);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        keybinds::install(keymap);
+        app.home
+            .mutate_instance(&id, |inst| inst.tool = "worker-only".into());
+        let backend =
+            crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
+        let options = ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 40)),
+        };
+        let mut terminal = Terminal::with_options(backend, options).unwrap();
+
+        app.execute_action(Action::OpenStructuredView(id.clone()), &mut terminal)
+            .unwrap();
+        keybinds::install(keybinds::Keymap::default());
+
+        let expected = if cfg!(feature = "web") {
+            "This Session runs only in Structured view. Open it in the Web dashboard.".to_string()
+        } else {
+            format!(
+                "This Session runs only in Structured view. Run `aoe acp attach {id}` to open it."
+            )
+        };
+        assert_eq!(
+            app.update_status.as_ref().map(|s| s.text.as_str()),
+            Some(expected.as_str())
+        );
     }
 
     /// Two structured rows, with the first selected.
@@ -5137,6 +5702,184 @@ mod tests {
             "the reader's text follows the segment, on its own line"
         );
         assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
+    }
+
+    /// Sidebar double-click on a structured worker row queues the switch-to-terminal
+    /// confirmation dialog and the shared execute_and_redraw helper draws its warning
+    /// frame before a queued key is handled. The test inspects the rendered warning
+    /// before sending `y`; it does not dispatch mouse events itself.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sidebar_double_click_queued_key_observes_warning_frame() {
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (url, _posts, server) = mock_terminal_daemon(serde_json::json!({
+            "context": "starts_fresh",
+            "reason": "conversation_not_bound",
+            "agent": "claude",
+            "container": null
+        }))
+        .await;
+        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_DAEMON_URL", url.as_str())])
+            .and_unset(&["AOE_DAEMON_TOKEN", "AOE_DAEMON_PASSPHRASE"]);
+        // Use HyperlinkBackend with a capturing writer for the App's mouse-path methods
+        let tap = Tap::default();
+        let backend = crate::tui::hyperlink::HyperlinkBackend::new(tap.clone(), Default::default());
+        let options = ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 40)),
+        };
+        let mut terminal = Terminal::with_options(backend, options).unwrap();
+
+        app.home.selected_session = Some(id.clone());
+        app.draw(&mut terminal).unwrap();
+
+        // Simulate the sidebar double-click action through execute_and_redraw:
+        // OpenStructuredView → drain_pending_view_actions → draw. In production this
+        // is called from all three mouse event-loop branches. The draw writes the
+        // confirm dialog's warning frame before any subsequent key event is handled.
+        let action = Action::OpenStructuredView(id.clone());
+        app.execute_and_redraw(action, &mut terminal).await.unwrap();
+
+        // The warning frame ("Switch to terminal") was written to the Tap writer
+        // by the production draw call inside execute_and_redraw. Observe it here
+        // before the queued key is handled.
+        let captured: Vec<u8> = tap.0.lock().unwrap().clone();
+        let captured_text = String::from_utf8_lossy(&captured);
+        assert!(
+            captured_text.contains("Switch to terminal"),
+            "sidebar double-click should render warning frame before queued key is handled\n\
+             captured output: {:?}",
+            String::from_utf8_lossy(&captured)
+        );
+
+        // Feed a queued key ('y' to confirm the dialog) and verify the dialog handles it.
+        // handle_key takes KeyEvent directly (not wrapped in Event::Key).
+        let key = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('y'),
+            KeyModifiers::NONE,
+        );
+        app.handle_key(key, &mut terminal).await.unwrap();
+
+        assert!(
+            app.home.confirm_dialog.is_none(),
+            "queued key 'y' should be handled by the confirm dialog, clearing it"
+        );
+        server.abort();
+    }
+
+    /// Two keys in one short burst on a worker row: `m` opens the switch
+    /// confirmation and `y` answers it. The warning frame must be painted
+    /// before the second key dispatches, so a `starts_fresh` switch never posts
+    /// without showing the warning.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn short_burst_switch_confirmation_draws_before_second_key() {
+        let (mut app, _guard, _id) = app_on_a_structured_row();
+        let (url, posts, server) = mock_terminal_daemon(serde_json::json!({
+            "context": "starts_fresh",
+            "reason": "conversation_not_bound",
+            "agent": "claude",
+            "container": null
+        }))
+        .await;
+        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_DAEMON_URL", url.as_str())])
+            .and_unset(&["AOE_DAEMON_TOKEN", "AOE_DAEMON_PASSPHRASE"]);
+        let tap = Tap::default();
+        let backend = crate::tui::hyperlink::HyperlinkBackend::new(tap.clone(), Default::default());
+        let options = ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 40)),
+        };
+        let mut terminal = Terminal::with_options(backend, options).unwrap();
+        let keys = vec![
+            KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        ];
+        app.replay_burst("", &keys, None, &mut terminal)
+            .await
+            .unwrap();
+
+        let captured: Vec<u8> = tap.0.lock().unwrap().clone();
+        let captured_text = String::from_utf8_lossy(&captured);
+        assert!(
+            captured_text.contains("Switch to terminal"),
+            "the warning frame must be drawn between the two replayed keys, got: {:?}",
+            captured_text
+        );
+        assert!(
+            app.home.confirm_dialog.is_none(),
+            "the second key answers the dialog"
+        );
+        assert_eq!(
+            posts.lock().unwrap().as_slice(),
+            &[serde_json::json!({
+                "conversation": "fresh",
+                "expected": { "context": "starts_fresh", "reason": "conversation_not_bound" },
+                "preserve_native_history": true
+            })]
+        );
+        server.abort();
+    }
+
+    /// A long burst ending in Enter opens the switch confirmation from its
+    /// trailing Enter, and the Alt+Y key that ended the burst must neither reach
+    /// the dialog before the warning frame paints nor confirm it afterwards.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn long_burst_switch_confirmation_draws_and_rejects_modified_confirm() {
+        let (mut app, _guard, _id) = app_on_a_structured_row();
+        let (url, posts, server) = mock_terminal_daemon(serde_json::json!({
+            "context": "starts_fresh",
+            "reason": "conversation_not_bound",
+            "agent": "claude",
+            "container": null
+        }))
+        .await;
+        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_DAEMON_URL", url.as_str())])
+            .and_unset(&["AOE_DAEMON_TOKEN", "AOE_DAEMON_PASSPHRASE"]);
+        let tap = Tap::default();
+        let backend = crate::tui::hyperlink::HyperlinkBackend::new(tap.clone(), Default::default());
+        let options = ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 40)),
+        };
+        let mut terminal = Terminal::with_options(backend, options).unwrap();
+        let keys = vec![
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        ];
+        let alt_y = Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT));
+        app.replay_burst("abc\n", &keys, Some(alt_y), &mut terminal)
+            .await
+            .unwrap();
+
+        let captured: Vec<u8> = tap.0.lock().unwrap().clone();
+        let captured_text = String::from_utf8_lossy(&captured);
+        assert!(
+            captured_text.contains("Switch to terminal"),
+            "the warning frame must be drawn before the deferred key, got: {:?}",
+            captured_text
+        );
+        assert!(
+            app.home.confirm_dialog.is_some(),
+            "Alt+Y must not answer the warning"
+        );
+        assert!(posts.lock().unwrap().is_empty());
+
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &mut terminal,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            posts.lock().unwrap().as_slice(),
+            &[serde_json::json!({
+                "conversation": "fresh",
+                "expected": { "context": "starts_fresh", "reason": "conversation_not_bound" },
+                "preserve_native_history": true
+            })]
+        );
+        server.abort();
     }
 
     /// A landing mount for another row replaces the mounted preview; the
