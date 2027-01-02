@@ -1561,7 +1561,12 @@ done
 
                 client
                     .actual()
-                    .send_prompt_as("Be terse.\n\n/compact", "/compact", &[])
+                    .send_prompt_as(
+                        "Be terse.\n\n/compact",
+                        "/compact",
+                        &[],
+                        &Default::default(),
+                    )
                     .await
                     .expect("send /compact");
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1580,6 +1585,7 @@ done
                         "Be terse.\n\nalso check the tests",
                         "also check the tests",
                         &[],
+                        &Default::default(),
                     )
                     .await
                     .expect("send follow-up");

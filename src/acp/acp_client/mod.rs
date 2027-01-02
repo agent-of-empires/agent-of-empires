@@ -90,9 +90,10 @@ use crate::acp::fs_handler::{FsPolicy, SandboxPathMap};
 use crate::acp::state::{AcpConnectionPhase, AcpConnectionSource, AcpSessionId, TurnIdentity};
 use crate::acp::terminal_handler::TerminalManager;
 use crate::daemon::PromptAttachmentKind;
+use crate::session::attached_files;
 use agent_client_protocol::v1::schema::{
     AudioContent, BlobResourceContents, ContentBlock, EmbeddedResource, EmbeddedResourceResource,
-    ImageContent, McpServer, TextContent, TextResourceContents,
+    ImageContent, McpServer, ResourceLink, TextContent, TextResourceContents,
 };
 use agent_client_protocol::ByteStreams;
 use std::collections::HashMap;
@@ -1068,7 +1069,7 @@ impl AcpClient {
         Self::fake_for_test_cmd_recording_with_prompts(session_id, Arc::default())
     }
 
-    /// [`Self::fake_for_test_cmd_recording`] that also appends each prompt's text to `prompts`.
+    /// [`Self::fake_for_test_cmd_recording`] that also appends each prompt's blocks to `prompts`.
     #[cfg(any(test, debug_assertions))]
     pub fn fake_for_test_cmd_recording_with_prompts(
         session_id: AcpSessionId,
@@ -1079,10 +1080,11 @@ impl AcpClient {
         let (client, event_tx) = Self::fake_with_consumer(session_id, move |cmd| {
             let name = match cmd {
                 ClientCmd::Prompt(input) => {
-                    prompts
-                        .lock()
-                        .expect("prompt record mutex")
-                        .push(steer::first_text_block(&input.blocks));
+                    let blocks = input.blocks.into_iter().map(|block| match block {
+                        ContentBlock::Text(text) => text.text,
+                        _ => "not text".into(),
+                    });
+                    prompts.lock().expect("prompt record mutex").extend(blocks);
                     "prompt"
                 }
                 ClientCmd::InitialPromptIntent(_) => "initial_prompt_intent",
@@ -2082,21 +2084,24 @@ impl AcpClient {
         text: &str,
         attachments: &[AttachmentBlob],
     ) -> Result<(), AcpError> {
-        self.send_prompt_as(text, text, attachments).await
+        self.send_prompt_as(text, text, attachments, &HashMap::new())
+            .await
     }
 
     /// Sends the augmented text while keeping the original for retry.
+    /// An attachment whose id is in `paths` goes as a link, or stays out if it has no path.
     pub async fn send_prompt_as(
         &self,
         text: &str,
         original: &str,
         attachments: &[AttachmentBlob],
+        paths: &HashMap<String, Option<PathBuf>>,
     ) -> Result<(), AcpError> {
         self.ensure_established()?;
         if self.cmd_tx.is_none() {
             return Err(AcpError::NotRunning);
         }
-        let blocks = Self::prompt_blocks(text, attachments);
+        let blocks = Self::prompt_blocks(text, attachments, paths);
         // Behind carried prompts it must keep their order and survive a second
         // restart that takes the carrier. A carried prompt has no token, and is
         // never registered, so a restart cannot take it from both lists.
@@ -2150,7 +2155,11 @@ impl AcpClient {
         self.pre_assignment.mark_assigned();
     }
 
-    fn prompt_blocks(text: &str, attachments: &[AttachmentBlob]) -> Vec<ContentBlock> {
+    fn prompt_blocks(
+        text: &str,
+        attachments: &[AttachmentBlob],
+        paths: &HashMap<String, Option<PathBuf>>,
+    ) -> Vec<ContentBlock> {
         use base64::Engine as _;
         let mut blocks = Vec::with_capacity(1 + attachments.len());
         if !text.is_empty() || attachments.is_empty() {
@@ -2159,6 +2168,16 @@ impl AcpClient {
         for att in attachments {
             let encode = || base64::engine::general_purpose::STANDARD.encode(&att.data);
             let mime = att.mime_type.clone();
+            if let Some(path) = paths.get(&att.id) {
+                if let Some(path) = path {
+                    let name = att.name.as_deref().unwrap_or("file");
+                    let link = ResourceLink::new(name, attached_files::file_uri(path))
+                        .mime_type(mime)
+                        .size(att.data.len() as i64);
+                    blocks.push(ContentBlock::ResourceLink(link));
+                }
+                continue;
+            }
             blocks.push(match att.kind {
                 PromptAttachmentKind::Image => {
                     ContentBlock::Image(ImageContent::new(encode(), mime))
@@ -2219,7 +2238,7 @@ impl AcpClient {
         self.ensure_available()?;
         let id = uuid::Uuid::new_v4();
         let input = PromptInput {
-            blocks: Self::prompt_blocks(text, attachments),
+            blocks: Self::prompt_blocks(text, attachments, &HashMap::new()),
             attachments: attachments.iter().map(AttachmentBlob::to_ref).collect(),
             original: None,
             token: 0,

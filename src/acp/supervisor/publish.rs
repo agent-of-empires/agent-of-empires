@@ -654,6 +654,21 @@ impl<S: BroadcastSink> Supervisor<S> {
         stored
     }
 
+    /// Tells the user what a prompt that nobody waited for went out without.
+    pub fn publish_sent_without_files(&self, session_id: &str, files: &[AttachmentBlob]) {
+        use crate::session::attached_files::{names, NOT_SAVED};
+        let names = names(files).join("\", \"");
+        self.publish_next(
+            session_id,
+            Event::SessionNotice {
+                severity: "error".into(),
+                title: format!("A message was sent without \"{names}\""),
+                description: Some(NOT_SAVED.into()),
+                key: None,
+            },
+        );
+    }
+
     pub fn publish_conversation_summary(
         &self,
         session_id: &str,

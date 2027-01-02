@@ -1590,9 +1590,9 @@ async fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
             tool_error("send_failed", e.to_string())
         }
         PromptSubmitError::InvalidPromptId(message) => tool_error("invalid_request", message),
-        PromptSubmitError::Turn(e @ SendTurnError::PromptReceipt { .. }) => {
-            tool_error("send_failed", e.to_string())
-        }
+        PromptSubmitError::Turn(
+            e @ (SendTurnError::AttachmentNotSaved | SendTurnError::PromptReceipt { .. }),
+        ) => tool_error("send_failed", e.to_string()),
         // Unreachable for a user caller that names no queue row and allows revival, and
         // `StopFenced` only follows a foreground-origin prompt.
         PromptSubmitError::StopFenced

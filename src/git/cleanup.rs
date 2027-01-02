@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::containers::DockerContainer;
+use crate::session::attached_files;
 use crate::session::path_identity::{canonicalize_or_raw, CleanupProtection};
 use crate::session::Instance;
 
@@ -194,11 +195,11 @@ pub fn is_not_a_worktree_error(error: &str) -> bool {
 /// libgit2. Returns a vec of `"<status> <path>"` entries (e.g.
 /// `"modified src/foo.rs"`, `"untracked debug.log"`).
 ///
-/// Returns an empty vec if the path is not a git repo or the status walk fails;
-/// the caller treats this as "no list available" and falls back to the bare
-/// stderr.
+/// Has only the edited attachments if the path is not a git repo or the status
+/// walk fails; the caller treats an empty vec as "no list available" and falls
+/// back to the bare stderr.
 pub fn list_dirty_files(worktree_path: &Path) -> Vec<String> {
-    dirty_files(worktree_path).unwrap_or_default()
+    dirty_files(worktree_path).unwrap_or_else(|_| edited_attachments(worktree_path))
 }
 
 /// Whether `worktree_path` has modified, staged or untracked files. A checkout that cannot be read
@@ -209,7 +210,6 @@ pub fn may_have_uncommitted_changes(worktree_path: &Path) -> bool {
 
 fn dirty_files(worktree_path: &Path) -> Result<Vec<String>, git2::Error> {
     let repo = open_repo_at(worktree_path)?;
-
     let mut opts = git2::StatusOptions::new();
     opts.include_untracked(true)
         .recurse_untracked_dirs(true)
@@ -219,13 +219,35 @@ fn dirty_files(worktree_path: &Path) -> Result<Vec<String>, git2::Error> {
 
     let statuses = repo.statuses(Some(&mut opts))?;
 
-    let mut out = Vec::new();
+    // First, because `git status` doesn't show them and a message may cut the list.
+    let mut out = edited_attachments(worktree_path);
     for entry in statuses.iter() {
         let path = entry.path().unwrap_or("<unreadable path>").to_string();
         let label = describe_status(entry.status());
         out.push(format!("{} {}", label, path));
     }
     Ok(out)
+}
+
+/// Git hides an attached file, also once the agent has edited it.
+fn edited_attachments(worktree_path: &Path) -> Vec<String> {
+    match attached_files::changed(worktree_path) {
+        Ok(files) => {
+            let entry = |file: &PathBuf| {
+                let shown = file.display();
+                // Not to delete the marker: something else can hide the file from git too.
+                if file.ends_with(attached_files::MARKER) {
+                    return format!("modified {shown} (it can hide files; look beside it first)");
+                }
+                format!("modified {shown} (hidden from git; to keep it, copy it elsewhere first)")
+            };
+            files.iter().map(entry).collect()
+        }
+        Err(error) => {
+            tracing::warn!(target: "git.worktree", "attached files not checked: {error:#}");
+            vec![format!("unreadable {}", attached_files::DIR)]
+        }
+    }
 }
 
 fn describe_status(status: git2::Status) -> &'static str {
@@ -429,6 +451,28 @@ pub enum SandboxCleanup {
     Blocked(String),
 }
 
+/// In a Workspace only AoE's own worktrees go. What else is at its root stays, as without a
+/// sandbox. `None` if nothing is left to delete.
+fn preclean_command(instance: &Instance) -> Option<Vec<String>> {
+    let Some(workspace) = &instance.workspace_info else {
+        let command = ["find", ".", "-mindepth", "1", "-delete"];
+        return Some(command.map(String::from).to_vec());
+    };
+    let managed = workspace.repos.iter().filter(|repo| repo.managed_by_aoe);
+    let folders: Vec<String> = managed
+        .map(|repo| Path::new(&repo.worktree_path))
+        .filter(|path| path.try_exists().unwrap_or(true))
+        .filter_map(|path| path.strip_prefix(&instance.project_path).ok())
+        .map(|path| format!("./{}", path.display()))
+        .collect();
+    // Without a folder, `find` would take the current one.
+    if folders.is_empty() {
+        return None;
+    }
+    let command = ["find".to_string()].into_iter().chain(folders);
+    Some(command.chain(["-delete".to_string()]).collect())
+}
+
 pub fn cleanup_sandbox_worktree(instance: &Instance) -> SandboxCleanup {
     let container = DockerContainer::from_session_id(&instance.id);
     match container.exists() {
@@ -473,7 +517,11 @@ pub fn cleanup_sandbox_worktree(instance: &Instance) -> SandboxCleanup {
             ));
         }
     }
-    match container.exec(&["find", ".", "-mindepth", "1", "-delete"]) {
+    let Some(command) = preclean_command(instance) else {
+        return SandboxCleanup::Cleaned;
+    };
+    let command: Vec<&str> = command.iter().map(String::as_str).collect();
+    match container.exec(&command) {
         Ok(output) if output.status.success() => SandboxCleanup::Cleaned,
         Ok(output) => SandboxCleanup::Blocked(format!(
             "Worktree preclean in {:?} container {} at {} exited with {}. AoE did not remove the container or restart the sandbox.",
@@ -724,6 +772,38 @@ mod tests {
             .to_string()
             .contains("refusing to delete"));
         assert!(path.exists());
+    }
+
+    #[test]
+    fn the_preclean_deletes_only_the_managed_worktrees_of_a_workspace() {
+        let root = tempfile::TempDir::new().unwrap();
+        let at = |path: &str| root.path().join(path);
+        let files = ["api/a", "user/b", "final/q3", ".aoe-attachments/1/q3"];
+        let mut instance = Instance::new("s", root.path().to_str().unwrap());
+        for in_workspace in [false, true] {
+            for file in files {
+                std::fs::create_dir_all(at(file).parent().unwrap()).unwrap();
+                std::fs::write(at(file), "filled in").unwrap();
+            }
+            instance.workspace_info = in_workspace.then(|| {
+                let repos = [("api", true), ("gone", true), ("user", false)];
+                let repos = repos.map(|(name, managed)| {
+                    serde_json::json!({"name": name, "source_path": "", "branch": "work",
+                        "worktree_path": at(name), "main_repo_path": "", "managed_by_aoe": managed})
+                });
+                let info = serde_json::json!({"branch": "work", "repos": repos,
+                    "workspace_dir": root.path(), "created_at": crate::time::Timestamp::now()});
+                serde_json::from_value(info).unwrap()
+            });
+            let command = preclean_command(&instance).unwrap();
+            let mut find = std::process::Command::new(&command[0]);
+            find.args(&command[1..]).current_dir(root.path());
+            assert!(find.status().unwrap().success());
+            let left = files.map(|file| at(file).exists());
+            assert_eq!(left, [false, in_workspace, in_workspace, in_workspace]);
+        }
+        assert!(!at("api").exists());
+        assert!(preclean_command(&instance).is_none());
     }
 
     // Missing `.git` permits recursive sandbox cleanup only for an unshared root.

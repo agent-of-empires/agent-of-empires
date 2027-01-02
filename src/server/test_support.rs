@@ -1125,7 +1125,9 @@ async fn managed_control_session_with_features(
                     "jsonrpc":"2.0", "id":request["id"],
                     "result":{
                         "protocolVersion":1,
-                        "agentCapabilities":{"loadSession":true},
+                        "agentCapabilities":{
+                            "loadSession":true, "promptCapabilities":{"image":true}
+                        },
                         "_meta":meta
                     }
                 }))

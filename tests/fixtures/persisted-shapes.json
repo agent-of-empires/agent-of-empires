@@ -540,6 +540,19 @@
       },
       "agent_session_id": "string",
       "archived_at": "string",
+      "attachment_roots": [
+        {
+          "admin": "string",
+          "checkout": "string",
+          "numbers": {
+            "1": {
+              "nanos_since_epoch": "number",
+              "secs_since_epoch": "number"
+            }
+          },
+          "path": "string"
+        }
+      ],
       "base_branch_override": "string",
       "callback_url": "string",
       "capture_started_at": {

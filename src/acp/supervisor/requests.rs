@@ -1,5 +1,7 @@
 //! Request-path forwarders from the API to a session's live client.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -466,9 +468,12 @@ impl<S: BroadcastSink> Supervisor<S> {
         text: &str,
         original: &str,
         attachments: &[AttachmentBlob],
+        paths: &HashMap<String, Option<PathBuf>>,
     ) -> Result<(), SupervisorError> {
         let client = self.ready_client(session_id).await?;
-        client.send_prompt_as(text, original, attachments).await?;
+        client
+            .send_prompt_as(text, original, attachments, paths)
+            .await?;
         Ok(())
     }
 
@@ -1147,7 +1152,8 @@ mod tests {
         );
         assert!(
             matches!(
-                sup.send_prompt("s-3401", "hi", "hi", &[]).await,
+                sup.send_prompt("s-3401", "hi", "hi", &[], &HashMap::new())
+                    .await,
                 Err(SupervisorError::Acp(AcpError::NotRunning))
             ),
             "a prompt that did not land keeps its typed reason"

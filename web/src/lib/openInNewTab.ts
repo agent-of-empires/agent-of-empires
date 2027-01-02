@@ -20,6 +20,11 @@ const REVOKE_DOWNLOAD_URL_MS = 40_000;
 
 // Open a same-origin file through the token-injecting fetch, since a bare navigation lacks the Authorization header. The blob URL is left to the new tab.
 export async function openInNewTab(url: string, downloadName?: string, forceDownload = false): Promise<OpenResult> {
+  // A file that the server doesn't have yet. The content policy refuses to fetch it.
+  if (url.startsWith("data:")) {
+    save(url, downloadName ?? "attachment");
+    return { ok: true };
+  }
   // Open synchronously while the click's activation is live, or the popup is blocked. `noopener` would make window.open return null.
   const tab = window.open("about:blank", "_blank");
   try {
@@ -34,10 +39,7 @@ export async function openInNewTab(url: string, downloadName?: string, forceDown
     // The phone app, which has no tabs, saves every file.
     if (forceDownload || isNativeApp() || r.headers.get("Content-Disposition")?.startsWith("attachment")) {
       tab?.close();
-      const link = document.createElement("a");
-      link.href = objectUrl;
-      link.download = downloadName ?? lastPathSegment(url);
-      link.click();
+      save(objectUrl, downloadName ?? lastPathSegment(url));
       setTimeout(() => URL.revokeObjectURL(objectUrl), REVOKE_DOWNLOAD_URL_MS);
       return { ok: true };
     }
@@ -53,6 +55,13 @@ export async function openInNewTab(url: string, downloadName?: string, forceDown
     tab?.close();
     return { ok: false };
   }
+}
+
+function save(url: string, name: string) {
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  link.click();
 }
 
 function lastPathSegment(url: string): string {

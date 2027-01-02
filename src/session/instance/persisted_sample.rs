@@ -161,6 +161,12 @@ pub(crate) fn instance() -> Value {
     });
     row["launched_startup_turns"] = json!({"command": ["a"], "extra_args": ["b"]});
     let rest = json!({
+        "attachment_roots": [{
+            "checkout": "/w",
+            "path": "app",
+            "admin": "/repo/.git/worktrees/w",
+            "numbers": {"1": {"secs_since_epoch": 1, "nanos_since_epoch": 2}},
+        }],
         "created_from": "dashboard",
         "unused_reset_at": when,
         "account_pinned": true,

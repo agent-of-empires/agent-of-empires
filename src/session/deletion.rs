@@ -1742,7 +1742,7 @@ fn perform_deletion_core(
             &mut messages,
         )
     };
-    let (container_gone, deferred) = if lifecycle_locked && removes_managed_worktree {
+    let (container_gone, files_removed, moved) = if lifecycle_locked && removes_managed_worktree {
         with_paths_in_use_locked(&request.session_id, stage)
     } else {
         stage(&PathsInUse::Known(Vec::new()))
@@ -1764,7 +1764,7 @@ fn perform_deletion_core(
         };
     }
     // The claim keeps cleanup off the moved checkout until its removal is decided.
-    if let Some((moved, _claim)) = deferred {
+    if let Some((moved, _claim)) = moved {
         #[cfg(test)]
         if let Some(hook) = BEFORE_DEFERRED_REMOVAL.with(|slot| slot.borrow_mut().take()) {
             hook();
@@ -1773,6 +1773,10 @@ fn perform_deletion_core(
     }
 
     stage_cleanup_scratch(request, protection, &mut errors, &mut messages);
+    // Late, because a refused purge can leave the Session in use.
+    if errors.is_empty() && !files_removed {
+        remove_attached_files(request, &mut errors);
+    }
     if container_gone && errors.is_empty() {
         stage_remove_agent_stores(request, config, &mut messages);
     }
@@ -1790,9 +1794,33 @@ fn perform_deletion_core(
     }
 }
 
+/// Removes the files sent with the Session's prompts, also from a checkout that stays, like the
+/// user's own.
+fn remove_attached_files(request: &DeletionRequest, errors: &mut Vec<String>) {
+    for root in &request.instance.attachment_roots {
+        let Err((path, error)) = root.remove(&request.instance.id) else {
+            continue;
+        };
+        let changed = match path.ends_with(super::attached_files::MARKER) {
+            true => ", or delete it if it was changed",
+            false => "",
+        };
+        let path = path.display();
+        tracing::warn!(target: "session.delete",
+            session_id = %request.session_id,
+            %path,
+            "perform_deletion: attached files not deleted: {error:#}"
+        );
+        errors.push(format!(
+            "The attached files could not be deleted. Check the owner or permissions of \
+             {path}{changed}."
+        ));
+    }
+}
+
 /// Container and worktree teardown, which destroys checkout contents and so must run inside the
-/// same [`PathsInUse`] check that decides what to keep. Returns whether the container is gone and
-/// any worktree moved aside for removal with its purge claim.
+/// same [`PathsInUse`] check that decides what to keep. Returns whether the container is gone,
+/// whether the attached files are, and any worktree moved aside for removal with its purge claim.
 #[expect(
     clippy::too_many_arguments,
     reason = "teardown stages workspace paths, protection and runtime results under one lock"
@@ -1806,7 +1834,11 @@ fn stage_teardown_worktrees(
     teardown: impl FnOnce(&str) -> crate::containers::Teardown,
     errors: &mut Vec<String>,
     messages: &mut Vec<String>,
-) -> (bool, Option<(DeletionRequest, crate::git::PurgeClaim)>) {
+) -> (
+    bool,
+    bool,
+    Option<(DeletionRequest, crate::git::PurgeClaim)>,
+) {
     // A retry after an interrupted removal. A checkout another session adopted before it was
     // hidden is judged where it is; otherwise restore the path every guard below checks.
     let adopted = adopted_aside(request, paths_in_use);
@@ -1817,7 +1849,7 @@ fn stage_teardown_worktrees(
                 errors.push(format!(
                     "Worktree: could not recover moved-aside checkout: {error}"
                 ));
-                return (false, None);
+                return (false, false, None);
             }
             request
         }
@@ -1860,10 +1892,11 @@ fn stage_teardown_worktrees(
         &preclean,
         Some(crate::git::cleanup::SandboxCleanup::Blocked(_))
     );
+    let mut files_removed = false;
     let worktrees_removed_early = preclean_blocked && request.delete_sandbox;
     if worktrees_removed_early {
         // Keep the stopped container until host cleanup proves its worktree removable.
-        stage_remove_worktrees_and_branches(
+        files_removed = stage_remove_worktrees_and_branches(
             request,
             repos,
             &preserved_worktree_paths,
@@ -1878,7 +1911,7 @@ fn stage_teardown_worktrees(
                     errors.push(reason);
                 }
             }
-            return (false, None);
+            return (false, false, None);
         }
     }
 
@@ -1890,17 +1923,17 @@ fn stage_teardown_worktrees(
         container_gone = !failed;
         deletion_messages_for(outcome, messages, errors);
         if failed {
-            return (false, None);
+            return (false, false, None);
         }
     }
 
     if !worktrees_removed_early {
         if root_cleanup_allowed && !preclean_blocked {
             if let Some(moved) = move_worktree_aside(request, &preserved_worktree_paths) {
-                return (container_gone, Some(moved));
+                return (container_gone, false, Some(moved));
             }
         }
-        stage_remove_worktrees_and_branches(
+        files_removed = stage_remove_worktrees_and_branches(
             request,
             repos,
             &preserved_worktree_paths,
@@ -1923,7 +1956,7 @@ fn stage_teardown_worktrees(
             }
         }
     }
-    (container_gone, None)
+    (container_gone, files_removed, None)
 }
 
 /// The original and moved-aside paths of a single managed worktree.
@@ -2296,6 +2329,7 @@ fn cleanup_options(request: &DeletionRequest, allow_root_cleanup: bool) -> Workt
     }
 }
 
+/// Returns whether the attached files were removed too.
 fn stage_remove_worktrees_and_branches(
     request: &DeletionRequest,
     repos: &[super::WorkspaceRepo],
@@ -2304,7 +2338,7 @@ fn stage_remove_worktrees_and_branches(
     protection: &[&CleanupProtection],
     errors: &mut Vec<String>,
     messages: &mut Vec<String>,
-) {
+) -> bool {
     // Worktree removal must precede deleting its checked-out branch.
     tracing::debug!(target: "session.delete", session_id = %request.session_id, stage = "worktree_remove", "perform_deletion: stage");
     let branch_to_delete = if request.delete_branch {
@@ -2321,6 +2355,7 @@ fn stage_remove_worktrees_and_branches(
         tracing::debug!(target: "session.delete", branch = %b, main_repo = %r.display(), "perform_deletion: branch_to_delete resolved");
     }
 
+    let mut files_removed = false;
     // A branch is eligible only after its own checkout was removed.
     let mut main_worktree_removed = false;
     // Keyed by worktree path, not repo name: two workspace repos can share a
@@ -2420,9 +2455,13 @@ fn stage_remove_worktrees_and_branches(
                         ws_path.display()
                     ));
                 } else if ws_path.exists() {
+                    if errors.is_empty() {
+                        remove_attached_files(request, errors);
+                        files_removed = errors.is_empty();
+                    }
                     match std::fs::remove_dir(&ws_path) {
-                        // Normally unreachable: prune_empty_parent_dirs, run after each worktree
-                        // removal, already deletes the emptied workspace dir.
+                        // Reached when files were attached here. prune_empty_parent_dirs, run after
+                        // each worktree removal, already deletes an emptied workspace dir.
                         Ok(()) => messages.push("Workspace directory removed".to_string()),
                         // A non-empty dir still holds something that is not one of the managed
                         // worktrees: unrelated content under a mislaid record, or files written at
@@ -2586,6 +2625,7 @@ fn stage_remove_worktrees_and_branches(
             }
         }
     }
+    files_removed
 }
 
 fn stage_cleanup_scratch(
@@ -2824,6 +2864,7 @@ fn run_on_destroy_hooks(instance: &Instance, detach: bool, configured_hooks: &[S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::attached_files::{tests::save_in, AttachmentRoot};
 
     /// An interrupted attach leaves the row on the old path, with both checkouts in the workspace.
     #[test]
@@ -4368,6 +4409,58 @@ mod tests {
         assert_eq!(written, instance.id);
     }
 
+    /// A worktree moves when another Session in it gets a project.
+    #[test]
+    fn attached_files_are_found_after_a_move() {
+        let (tmp, main_repo, worktree, mut owner) = test_worktree_fixture("feature/moves");
+        let moved = tmp.path().join("moved");
+        let (from, to) = (worktree.to_str().unwrap(), moved.to_str().unwrap());
+        let mut attach = |checkout: &Path| {
+            let folders = [checkout.join("packages/app"), checkout.to_path_buf()];
+            std::fs::create_dir_all(&folders[0]).unwrap();
+            let submodule = format!("gitdir: {}/.git", main_repo.display());
+            std::fs::write(folders[0].join(".git"), submodule).unwrap();
+            let root = |folder: &PathBuf| AttachmentRoot::new(folder).unwrap();
+            owner.attachment_roots = folders.each_ref().map(root).into();
+            let files = folders.map(|folder| save_in(&folder, &owner.id, None));
+            (test_request(owner.clone()), files)
+        };
+        let purge = |request: DeletionRequest| {
+            let mut errors = Vec::new();
+            remove_attached_files(&request, &mut errors);
+            assert!(errors.is_empty(), "{errors:?}");
+        };
+
+        let (request, files) = attach(&worktree);
+        let files = files.map(|file| moved.join(file.strip_prefix(&worktree).unwrap()));
+        test_git_in(&main_repo, &["worktree", "move", from, to]);
+        // While AoE can't read where the worktree is, the files aren't gone.
+        let admin = main_repo.join(".git/worktrees");
+        let admin = admin.join(worktree.file_name().unwrap());
+        let set_mode = |mode| {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            std::fs::set_permissions(admin.join("gitdir"), mode).unwrap();
+        };
+        if !nix::unistd::geteuid().is_root() {
+            set_mode(0);
+            let mut errors = Vec::new();
+            remove_attached_files(&request, &mut errors);
+            set_mode(0o600);
+            assert_eq!(errors.len(), 2);
+        }
+        // What is at the old place now can't be read.
+        std::os::unix::fs::symlink(&worktree, &worktree).unwrap();
+        assert!(files.iter().all(|file| file.exists()));
+        purge(request);
+        assert!(files.iter().all(|file| !file.exists()));
+
+        // Git no longer knows where the worktree is, until `git worktree repair`.
+        let (request, files) = attach(&moved);
+        std::fs::rename(main_repo, tmp.path().join("moved-repo")).unwrap();
+        purge(request);
+        assert!(files.iter().all(|file| !file.exists()));
+    }
+
     #[test]
     #[serial_test::serial]
     fn purge_removes_the_worktree_without_holding_store_locks() {
@@ -4423,6 +4516,11 @@ mod tests {
                 .parent()
                 .unwrap()
                 .join(format!(".aoe-purge-{}", owner.id));
+            let attached = kept_aside.then(|| {
+                owner.attachment_roots = vec![AttachmentRoot::new(&worktree).unwrap()];
+                let saved = save_in(&worktree, &owner.id, None);
+                aside.join(saved.strip_prefix(&worktree).unwrap())
+            });
             let mut rows = vec![owner.clone()];
             if case == Case::Resumed || kept_aside {
                 let (from, to) = (worktree.to_str().unwrap(), aside.to_str().unwrap());
@@ -4585,6 +4683,7 @@ mod tests {
                 Case::AdoptedBeforeHide | Case::AdoptedAfterHide => {
                     assert_eq!(result.disposition, DeletionDisposition::Removed, "{label}");
                     assert!(aside.exists(), "{label}: kept checkout was removed");
+                    assert!(!attached.unwrap().exists(), "{label}: attached file kept");
                     assert!(test_branch_exists(&main_repo, "feature/slow"), "{label}");
                     assert!(listed(), "{label}: kept checkout is still hidden");
                     assert_eq!(rows.len(), 1, "{label}");
@@ -5544,6 +5643,12 @@ mod tests {
                 let row = |title: &str, profile: &str| {
                     let mut row = Instance::new(title, workspace.to_str().unwrap());
                     row.source_profile = profile.into();
+                    let left = &repos[0].main_repo_path;
+                    let checkouts =
+                        [&row.project_path, left, &repos[0].worktree_path].map(Path::new);
+                    let attached = checkouts.map(|checkout| save_in(checkout, &row.id, None));
+                    let root = |dir| AttachmentRoot::new(dir).unwrap();
+                    row.attachment_roots = checkouts.map(root).into();
                     row.workspace_info = Some(crate::session::WorkspaceInfo {
                         branch: "work".into(),
                         workspace_dir: workspace.to_string_lossy().into_owned(),
@@ -5559,7 +5664,7 @@ mod tests {
                             Ok(())
                         })
                         .unwrap();
-                    row
+                    (row, attached)
                 };
                 let parent = ("workspace-parent", row("parent", "workspace-parent"));
                 let fork = ("workspace-fork", row("fork", "workspace-fork"));
@@ -5568,6 +5673,7 @@ mod tests {
                 } else {
                     (fork, parent)
                 };
+                let attached = [&first, &second].map(|(_, (_, files))| files.clone());
                 let all_present = |expected: bool, phase: &str| {
                     for repo in &repos {
                         let branch = git2::Repository::open(&repo.main_repo_path)
@@ -5591,9 +5697,11 @@ mod tests {
                         expected,
                         "parent_first={parent_first} {phase}: folder"
                     );
+                    assert!(attached[0].iter().all(|file| !file.exists()), "{phase}");
+                    assert!(attached[1].iter().all(|file| file.exists() == expected));
                 };
 
-                for (phase, expected, (profile, instance)) in [
+                for (phase, expected, (profile, (instance, _))) in [
                     ("first delete", true, first),
                     ("last delete", false, second),
                 ] {
@@ -5973,6 +6081,80 @@ mod tests {
             (tmp, main_repo, worktree_path, instance)
         }
 
+        #[test]
+        fn an_edited_attachment_is_uncommitted_work() {
+            let _app_guard = crate::session::test_support::isolate_app_dir();
+            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
+                .unwrap();
+            let (_tmp, main_repo, worktree, mut instance) =
+                build_sandboxed_worktree("feature/attached");
+            instance.sandbox_info = None;
+            instance.attachment_roots = vec![AttachmentRoot::new(&worktree).unwrap()];
+            save_in(&worktree, &instance.id, Some("notes.txt"));
+            let moved = save_in(&worktree, &instance.id, Some("moved.txt"));
+            std::fs::remove_file(moved).unwrap();
+            let edited = save_in(&worktree, &instance.id, Some("q3.xlsx"));
+            std::fs::write(&edited, "filled in").unwrap();
+
+            let mut request = test_request(instance);
+            request.delete_worktree = true;
+            let refused = |named: &str| {
+                let errors = perform_deletion(&request).errors.join("; ");
+                assert!(errors.contains(named), "{errors}");
+                assert!(errors.contains("(1;"), "only what changed: {errors}");
+            };
+            refused("3/q3.xlsx (hidden from git; to keep it, copy it elsewhere first)");
+            // The marker moves with its directory, and so git hides the file there too.
+            let dir = edited.parent().unwrap();
+            let marker = edited.with_file_name(".gitignore");
+            let text = std::fs::read_to_string(&marker).unwrap();
+            // Also where git doesn't look.
+            std::fs::write(main_repo.join(".git/info/exclude"), "/build\n").unwrap();
+            git2::Repository::init(worktree.join("build/repo")).unwrap();
+            std::os::unix::fs::symlink("none", worktree.join("build/.gitignore")).unwrap();
+            // One that AoE can't read, and that isn't AoE's, doesn't stop anything.
+            let unreadable = worktree.join("build/repo/.gitignore");
+            std::fs::write(&unreadable, "*.log\n").unwrap();
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o000);
+            std::fs::set_permissions(&unreadable, mode).unwrap();
+            let within = [".aoe-attachments/final", ".aoe-attachments/a/3", "a/b"];
+            let ignored = ["build/b", "build/deep/3", "build/repo/b"];
+            for moved in within.into_iter().chain(ignored) {
+                let to = worktree.join(moved);
+                std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+                std::fs::rename(dir, &to).unwrap();
+                refused(&format!("{moved}/q3.xlsx"));
+                let altered = text.replace("/.gitignore", "*.tmp\n/.gitignore");
+                // However much an agent added.
+                let grown = text.clone() + &"*.tmp\n".repeat(20_000);
+                for altered in [altered, grown] {
+                    std::fs::write(to.join(".gitignore"), altered).unwrap();
+                    refused(&format!("{moved}/.gitignore"));
+                }
+                std::fs::write(to.join(".gitignore"), &text).unwrap();
+                std::fs::rename(to, dir).unwrap();
+            }
+            // Git hides the file with an altered marker too.
+            for altered in [format!("{text}\n"), format!("\n{text}")] {
+                std::fs::write(&marker, altered).unwrap();
+                refused("3/.gitignore");
+            }
+            std::fs::write(&marker, text).unwrap();
+            // Without its pointer, git can't say what is in the worktree.
+            let pointer = std::fs::read(worktree.join(".git")).unwrap();
+            std::fs::remove_file(worktree.join(".git")).unwrap();
+            refused("q3.xlsx");
+            std::fs::write(worktree.join(".git"), pointer).unwrap();
+
+            // The refusals changed nothing, so the file is known again once the edit is undone.
+            assert_eq!(std::fs::read(&edited).unwrap(), b"filled in");
+            std::fs::write(&edited, "cells").unwrap();
+            request.delete_worktree = false;
+            let result = perform_deletion(&request);
+            assert!(result.success, "{:?}", result.errors);
+            assert!(worktree.exists() && !edited.exists());
+        }
+
         /// Regression for the silent-data-destruction bug introduced by
         /// the preclean stage (#1023): if the user has uncommitted
         /// changes in a sandboxed worktree and asks for a normal (non-
@@ -6117,6 +6299,16 @@ mod tests {
             std::fs::write(&stray, "keep me").unwrap();
 
             let mut instance = Instance::new("Workspace", workspace.to_str().unwrap());
+            instance.attachment_roots = vec![AttachmentRoot::new(&workspace).unwrap()];
+            let attached = save_in(&workspace, &instance.id, None);
+            // Not this Session's own, since that one turned up.
+            let closed = attached.parent().unwrap().with_file_name("2");
+            std::fs::create_dir(&closed).unwrap();
+            let set_mode = |mode| {
+                let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+                std::fs::set_permissions(&closed, mode).unwrap();
+            };
+            set_mode(0);
             instance.workspace_info = Some(crate::session::WorkspaceInfo {
                 branch: "feature/ws-del".to_string(),
                 workspace_dir: workspace.to_string_lossy().to_string(),
@@ -6147,6 +6339,8 @@ mod tests {
             };
 
             let result = perform_deletion(&request);
+            set_mode(0o700);
+            assert!(!attached.exists());
             assert!(
                 result.success,
                 "a stray file must not wedge the purge: {:?}",
@@ -6178,6 +6372,7 @@ mod tests {
 
             // A retry that removes the directory deletes the now-stale records.
             std::fs::remove_file(&stray).unwrap();
+            std::fs::remove_dir_all(closed.parent().unwrap()).unwrap();
             let retry = perform_deletion(&request);
             assert!(retry.success, "{:?}", retry.errors);
             assert!(!workspace.exists(), "the empty workspace dir is removed");
@@ -6191,7 +6386,7 @@ mod tests {
         }
 
         /// A refused purge keeps the session row, so it must not point a user
-        /// at a live session's workspace as a leftover.
+        /// at a live session's workspace as a leftover, nor remove its files.
         #[test]
         fn refused_workspace_purge_writes_no_kept_record() {
             let _app_guard = crate::session::test_support::isolate_app_dir();
@@ -6229,6 +6424,8 @@ mod tests {
                 created_at: crate::time::Timestamp::now(),
                 cleanup_on_delete: true,
             });
+            instance.attachment_roots = vec![AttachmentRoot::new(&workspace).unwrap()];
+            let attached = save_in(&workspace, &instance.id, None);
             let request = DeletionRequest {
                 session_id: instance.id.clone(),
                 instance,
@@ -6246,6 +6443,7 @@ mod tests {
                 "a dirty worktree must be refused"
             );
             assert!(worktree.join("uncommitted.txt").exists());
+            assert!(attached.exists());
             assert!(!kept_workspace_record_path(&request.session_id)
                 .unwrap()
                 .exists());

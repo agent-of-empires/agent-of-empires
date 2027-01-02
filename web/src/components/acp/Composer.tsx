@@ -64,7 +64,6 @@ import type { SignInContext } from "./SignInPopover";
 import { SendLaterMenu } from "./ScheduledPrompts";
 import type { useScheduledPrompts } from "./useScheduledPrompts";
 import {
-  acceptForCaps,
   composerWrapperLayout,
   decideArrowRecall,
   decideBeforeInputAction,
@@ -75,6 +74,7 @@ import {
   insertRawTextAtCaret,
   insertSlashCommand,
   IOS_ACCESSORY_BAR_PX,
+  mimeToKind,
   writeDictatedText,
 } from "./composerInput";
 import { SessionConfigControls, type ModelDefaultTarget } from "./SessionConfigControls";
@@ -174,8 +174,10 @@ const STOP_AND_SAVE = "Stop and save";
 const POPOVER_CLASS = `absolute bottom-full left-0 right-0 mb-2 z-30 overflow-hidden ${MENU} !py-0`;
 
 export function Composer(props: Props) {
-  const { sessionId, turnActive, connected, canSubmit, promptCapabilities, queuedPrompts, compositionControlRef } =
-    props;
+  const { sessionId, turnActive, connected, canSubmit, promptCapabilities, queuedPrompts, pendingAttachments } = props;
+  const { compositionControlRef } = props;
+  // The server refuses files until it knows what the agent takes inline.
+  const canAttach = !!promptCapabilities;
   const taRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const { client, composerText, draftTextRef, compositionRevisionRef } = useComposerClient();
@@ -187,8 +189,7 @@ export function Composer(props: Props) {
   }, [sessionId, props.pendingAttachments, compositionRevisionRef]);
   const loadText = useLoadText(client, taRef);
   const attachments = useAttachments(
-    promptCapabilities,
-    props.pendingAttachments,
+    pendingAttachments,
     props.setPendingAttachments,
     props.attachmentReadGenerationRef,
   );
@@ -266,7 +267,7 @@ export function Composer(props: Props) {
     !props.blockedReason &&
     !dictation.busy &&
     !offForClear &&
-    (composerText.trim().length > 0 || attachments.supported.length > 0);
+    (composerText.trim().length > 0 || pendingAttachments.length > 0);
   const saves = canSubmit && !clearing && savesRecalled(queuedPrompts, recall.recallId, composerText);
   const recalledHeld = !clearing && queuedPrompts.some((p) => p.id === recall.recallId && p.held);
   const recalledQueued = queuedPrompts.some((p) => p.id === recall.recallId && !p.held);
@@ -343,7 +344,7 @@ export function Composer(props: Props) {
     if (!scheduled || scheduled.pending || props.blockedReason || offForClear || recall.recallRef.current) return false;
     const prior = getScheduleAttempt(sessionId);
     const text = client.getState().text;
-    if (!prior && (!text.trim() || props.pendingAttachments.length > 0)) return false;
+    if (!prior && (!text.trim() || pendingAttachments.length > 0)) return false;
     const attempt = prior ?? { id: newRandomId(), text, dueAt, sessionId };
     if (!prior && !saveScheduleAttempt(attempt)) return false;
     const lifetime = scheduleLifetime.current;
@@ -394,10 +395,10 @@ export function Composer(props: Props) {
   /** Try again goes with the text it belongs to; an empty box sends nothing, and leaving a queued message drops it. */
   const retireDictation = useCallback(() => {
     const { text } = client.getState();
-    if (!text.trim() && attachments.supported.length === 0) return;
+    if (!text.trim() && pendingAttachments.length === 0) return;
     dictation.sent(text, new Promise((resolve) => settling.current.set(text.trim(), resolve)));
     dictated.current = false;
-  }, [client, attachments.supported, dictation]);
+  }, [client, pendingAttachments, dictation]);
   const submitComposer = useCallback(() => {
     if (
       props.blockedReason ||
@@ -435,7 +436,7 @@ export function Composer(props: Props) {
     if (clearing) {
       if (props.operationRetryActive) return;
       const text = client.getState().text;
-      const files = attachments.supported;
+      const files = pendingAttachments;
       if (text.trim() || files.length) pendingSend.current = { sessionId, text, files, dictated: dictation.latest() };
       return;
     }
@@ -446,7 +447,7 @@ export function Composer(props: Props) {
       client,
       props.enqueuePrompt,
       sessionId,
-      attachments.supported,
+      pendingAttachments,
       props.clearSentAttachments,
       props.operationRetryActive,
       captureOwnership(),
@@ -456,7 +457,7 @@ export function Composer(props: Props) {
     client,
     props,
     sessionId,
-    attachments.supported,
+    pendingAttachments,
     queuedPrompts,
     recall,
     clearing,
@@ -481,8 +482,8 @@ export function Composer(props: Props) {
       props.active === false ||
       clearUnconfirmed ||
       pending.text !== client.getState().text ||
-      pending.files.length !== attachments.supported.length ||
-      !pending.files.every((file, index) => file === attachments.supported[index])
+      pending.files.length !== pendingAttachments.length ||
+      !pending.files.every((file, index) => file === pendingAttachments[index])
     ) {
       pendingSend.current = null;
       return;
@@ -509,7 +510,7 @@ export function Composer(props: Props) {
     props.blockedReason,
     props.queueClearState,
     composerText,
-    attachments.supported,
+    pendingAttachments,
     dictation.busy,
   ]);
 
@@ -614,7 +615,7 @@ export function Composer(props: Props) {
       e.stopPropagation();
       return;
     }
-    const attachmentOnly = composerText.trim().length === 0 && attachments.supported.length > 0;
+    const attachmentOnly = composerText.trim().length === 0 && pendingAttachments.length > 0;
     if (
       decideEnterAction(keys, {
         isMobile,
@@ -640,7 +641,7 @@ export function Composer(props: Props) {
           const dropped = e.dataTransfer?.files;
           if (!dropped || dropped.length === 0) return;
           e.preventDefault();
-          if (attachments.enabled) addFiles(dropped);
+          if (canAttach) addFiles(dropped);
         }}
       >
         <ComposerPrimitive.Unstable_TriggerPopoverRoot>
@@ -745,12 +746,15 @@ export function Composer(props: Props) {
                 onBlur={() => dictationGuard.flushOnBlur()}
                 onKeyDown={onKeyDown}
                 onPaste={(e) => {
-                  if (!attachments.enabled) return;
+                  if (!canAttach) return;
                   const files = Array.from(e.clipboardData?.items ?? [])
                     .filter((it) => it.kind === "file")
                     .map((it) => it.getAsFile())
                     .filter((f): f is File => f != null);
                   if (files.length === 0) return;
+                  // Copied cells come with a picture of them. An agent that takes no images gets the text.
+                  const onlyImages = files.every((file) => mimeToKind(file.type) === "image");
+                  if (onlyImages && !promptCapabilities?.image && e.clipboardData.getData("text/plain")) return;
                   e.preventDefault();
                   addFiles(files);
                 }}
@@ -762,7 +766,7 @@ export function Composer(props: Props) {
             </MessageField>
 
             <AttachmentChips
-              attachments={attachments.supported}
+              attachments={pendingAttachments}
               onRemove={(index) => {
                 cancelPendingSend();
                 attachments.remove(index);
@@ -825,14 +829,8 @@ export function Composer(props: Props) {
                     />
                     <ToolbarButton
                       icon={<Paperclip className="h-3.5 w-3.5" />}
-                      label={
-                        attachments.enabled
-                          ? "Attach files (image / audio / resource)"
-                          : promptCapabilities
-                            ? "This agent does not accept attachments"
-                            : "Waiting for agent capabilities…"
-                      }
-                      disabled={!attachments.enabled}
+                      label={canAttach ? "Attach files" : "Waiting for agent capabilities…"}
+                      disabled={!canAttach}
                       onClick={() => fileInputRef.current?.click()}
                     />
                   </>
@@ -841,7 +839,6 @@ export function Composer(props: Props) {
                   ref={fileInputRef}
                   type="file"
                   multiple
-                  accept={acceptForCaps(promptCapabilities)}
                   className="hidden"
                   onChange={(e) => {
                     const picked = e.target.files;
@@ -964,10 +961,10 @@ export function Composer(props: Props) {
                       !!props.blockedReason ||
                       offForClear ||
                       !!recall.recallInfo ||
-                      (!scheduleAttempt && (!canSubmitDraft || props.pendingAttachments.length > 0))
+                      (!scheduleAttempt && (!canSubmitDraft || pendingAttachments.length > 0))
                     }
                     pending={scheduled.pending}
-                    attachments={props.pendingAttachments.length > 0}
+                    attachments={pendingAttachments.length > 0}
                     save={saveForLater}
                     retry={scheduleAttempt ? { dueAt: scheduleAttempt.dueAt } : undefined}
                   />
@@ -1001,8 +998,8 @@ export function Composer(props: Props) {
       />
       {phoneLayout && addSheetOpen && (
         <AddToMessageSheet
-          attachAvailable={attachments.enabled}
-          attachDetail={attachDetail(promptCapabilities)}
+          attachAvailable={canAttach}
+          attachDetail={canAttach ? "Photo, camera or any file" : "Waiting for agent capabilities…"}
           onAttach={() => {
             setAddSheetOpen(false);
             fileInputRef.current?.click();
@@ -1022,16 +1019,6 @@ export function Composer(props: Props) {
       )}
     </div>
   );
-}
-
-function attachDetail(caps: PromptCapabilities | null): string {
-  if (!caps) return "Waiting for agent capabilities…";
-  const kinds: string[] = [];
-  if (caps.image) kinds.push("images");
-  if (caps.audio) kinds.push("audio");
-  if (caps.embeddedContext) kinds.push("files");
-  if (kinds.length === 0) return "This agent does not accept attachments";
-  return `Photo, camera or file · ${kinds.join(", ")}`;
 }
 
 function AddToMessageSheet({

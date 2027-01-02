@@ -297,6 +297,9 @@ pub async fn acp_prompt(
             SendTurnError::ModeApplication(e) => {
                 supervisor_error_response("mode application failed", &e)
             }
+            SendTurnError::AttachmentNotSaved => {
+                (StatusCode::CONFLICT, e.to_string()).into_response()
+            }
             SendTurnError::PromptReceipt { .. } => {
                 (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
             }
@@ -1080,7 +1083,13 @@ pub async fn acp_prompt_diff_comments(
     };
     match state
         .acp_supervisor
-        .send_prompt(&id, &text, &req.assembled_markdown, &[])
+        .send_prompt(
+            &id,
+            &text,
+            &req.assembled_markdown,
+            &[],
+            &Default::default(),
+        )
         .await
     {
         Ok(()) => {
@@ -1110,18 +1119,25 @@ pub async fn acp_attachment(
     }
     use axum::http::header;
     match state.acp_event_store.load_attachment(&id, &attachment_id) {
-        Some((mime, bytes)) => (
-            [
-                (header::CONTENT_TYPE, mime),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-                (
-                    header::CACHE_CONTROL,
-                    "private, max-age=31536000, immutable".to_string(),
-                ),
-            ],
-            bytes,
-        )
-            .into_response(),
+        Some((mime, bytes)) => {
+            let (mime, disposition) = match super::attachments::viewable_mime(&mime) {
+                Some(mime) => (mime, "inline"),
+                None => ("application/octet-stream", "attachment"),
+            };
+            (
+                [
+                    (header::CONTENT_TYPE, mime),
+                    (header::CONTENT_DISPOSITION, disposition),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (
+                        header::CACHE_CONTROL,
+                        "private, max-age=31536000, immutable",
+                    ),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
         None => (StatusCode::NOT_FOUND, "attachment not found").into_response(),
     }
 }

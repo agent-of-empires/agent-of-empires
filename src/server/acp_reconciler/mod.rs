@@ -2156,6 +2156,7 @@ mod tests {
                         "same owned conversation after registry refusal",
                         "same owned conversation after registry refusal",
                         &[],
+                        &Default::default(),
                     )
                     .await
             })

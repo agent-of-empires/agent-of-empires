@@ -32,6 +32,21 @@ async fn seed_native_row(state: &Arc<AppState>) {
     crate::server::test_support::refresh_canonical_metadata_for_test(state).await;
 }
 
+/// A previous run reported the agent's capabilities, so attachments are accepted.
+fn seed_capabilities(state: &AppState, id: &str) {
+    let capabilities = Event::PromptCapabilities {
+        image: true,
+        audio: true,
+        embedded_context: true,
+        load_session: None,
+        steering: false,
+    };
+    let metadata = crate::acp::event_sender::EventMetadata::history();
+    let store = &state.acp_event_store;
+    store.record(id, 1, &capabilities, &metadata).unwrap();
+    state.acp_supervisor.hydrate_seqs([(id.to_string(), 1)]);
+}
+
 async fn bind_turn_fixture(state: &AppState, id: &str) {
     let supervisor = &state.acp_supervisor;
     let lease = supervisor.running_lease(id).expect("fixture installed");
@@ -168,7 +183,8 @@ async fn send_now_with_a_blocked_receipt_save(
         unreachable!()
     };
     req.prompt_id = Some("stable".into());
-    let mut send = std::pin::pin!(acp_prompt(
+    // Boxed: on the stack it leaves the calling test almost no room.
+    let mut send = Box::pin(acp_prompt(
         State(state.clone()),
         Path(id.to_string()),
         dashboard_headers(),
@@ -2817,6 +2833,153 @@ async fn send_now_refuses_text_that_differs_from_a_user_row_too() {
     .await;
 }
 
+/// A published prompt opens a turn that only the agent ends, so a prompt whose file cannot be
+/// saved is refused before that. A reset saves none, because the agent never gets it.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_prompt_is_published_once_its_file_is_saved() {
+    use crate::server::managed::with_managed;
+    use crate::session::attached_files::AttachmentRoot;
+    use std::os::unix::fs::PermissionsExt;
+    if nix::unistd::geteuid().is_root() {
+        return; // root saves in a folder without permissions
+    }
+    with_managed(|scope| {
+        Box::pin(async move {
+            let mut live = crate::server::test_support::managed_control_session(
+                scope,
+                "attached-file",
+                "claude",
+                None,
+            )
+            .await;
+            let id = live.id().to_owned();
+            let state = live.state.clone();
+            let row = state.instances.read().await[0].clone();
+            let project = std::path::Path::new(&row.project_path);
+            let files = project.join(".aoe-attachments");
+            std::fs::create_dir(&files).unwrap();
+            let set_mode = |mode| {
+                std::fs::set_permissions(&files, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            let recorded = || {
+                let store = crate::session::Storage::open_unwatched(&row.source_profile).unwrap();
+                let rows = store.load().unwrap();
+                let row = rows.into_iter().find(|stored| stored.id == id);
+                row.unwrap().attachment_roots
+            };
+            let send = async |text: &str| {
+                let mut request = prompt_req(text).unwrap();
+                request
+                    .attachments
+                    .push(crate::acp::protocol::PromptAttachmentUpload {
+                        kind: crate::daemon::PromptAttachmentKind::Resource,
+                        mime_type: "application/zip".into(),
+                        data: "Y2VsbHM=".into(),
+                        name: Some("cells.zip".into()),
+                    });
+                let (session, headers) = (Path(id.clone()), axum::http::HeaderMap::new());
+                let sent = acp_prompt(State(state.clone()), session, headers, Ok(request)).await;
+                sent.into_response().status()
+            };
+
+            set_mode(0);
+            assert_eq!(send("read this").await, StatusCode::CONFLICT);
+            assert!(!published(&state, &id, |event| matches!(
+                event,
+                Event::UserPromptSent { .. }
+            )));
+            assert_eq!(send("/clear").await, StatusCode::ACCEPTED);
+            // Deleting the Session fails when it can't read a folder that is recorded.
+            assert!(recorded().is_empty());
+            set_mode(0o700);
+            assert_eq!(send("read this").await, StatusCode::ACCEPTED);
+            let request = live.next_prompt().await;
+            let saved = files.join("1/cells.zip");
+            let uri = format!("file://{}", saved.display());
+            assert_eq!(request["params"]["prompt"][1]["uri"], uri);
+            assert_eq!(std::fs::read(&saved).unwrap(), b"cells");
+            live.finish_prompt(&request, None).await;
+            let mut root = AttachmentRoot::new(project).unwrap();
+            let created = files.join("1").metadata().unwrap().created().ok();
+            root.numbers = [(1, created)].into();
+            let drain = || tokio::time::timeout(Duration::from_secs(5), state.runtime.work.drain());
+            drain().await.unwrap();
+            assert_eq!(recorded(), [root.clone()]);
+
+            // An agent that is gone gets no prompt, and sending it again saves the file again.
+            let (arrived, release) = state.session_service.arm_native_prompt_send_gate();
+            let lost = async {
+                arrived.await.unwrap();
+                // Or the worker can be gone before the prompt finds out, which is a 404.
+                let pause = live.client.pause_drain().await;
+                live.native.close_stdout().await;
+                while state
+                    .session_service
+                    .prompt_native_unavailability(&id)
+                    .await
+                    .unwrap()
+                    .is_none()
+                {
+                    tokio::task::yield_now().await;
+                }
+                release.send(()).unwrap();
+                pause
+            };
+            let (status, _pause) = tokio::time::timeout(Duration::from_secs(20), async {
+                tokio::join!(send("read this"), lost)
+            })
+            .await
+            .unwrap();
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert!(!files.join("2").exists());
+            // Another Session can get that number, so it is not this one's.
+            drain().await.unwrap();
+            assert_eq!(recorded(), [root]);
+        })
+    })
+    .await;
+}
+
+/// What a new agent takes inline isn't known before it is ready.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_first_prompt_with_a_file_waits_for_the_agent() {
+    crate::server::managed::with_managed(|scope| {
+        Box::pin(async move {
+            let mut live = PendingInitialSession::new(scope, "first-file").await;
+            let (service, id) = (live.state.session_service.clone(), live.client.id.clone());
+            let file = crate::acp::event_store::AttachmentBlob {
+                id: "att-1".into(),
+                kind: crate::daemon::PromptAttachmentKind::Resource,
+                mime_type: "application/zip".into(),
+                name: Some("cells.zip".into()),
+                data: b"cells".to_vec(),
+            };
+            let turn = crate::server::session_service::SendTurnRequest {
+                resume_reservation: None,
+                resume_authority: crate::process::worker_registry::ResumeAuthority::Explicit,
+                text: "read this",
+                attachments: &[file],
+                woke_idle_dormant: false,
+                prompt_ids: Vec::new(),
+                synthesized: false,
+                origin: crate::daemon::PromptOrigin::Dashboard,
+                origin_session: None,
+                no_revive: false,
+            };
+            let sending = service.send_turn(&SessionCaller::User, &id, turn);
+            let (sent, ()) = tokio::join!(sending, live.release_new());
+            sent.unwrap_or_else(|error| panic!("the first prompt was refused: {error}"));
+            let prompt = live.next_request("session/prompt").await;
+            let uri = prompt["params"]["prompt"][1]["uri"].as_str().unwrap();
+            assert!(uri.ends_with("/.aoe-attachments/1/cells.zip"), "{uri}");
+            live.finish(&prompt).await;
+        })
+    })
+    .await;
+}
+
 fn shot_ref() -> crate::daemon::PromptAttachmentRef {
     crate::daemon::PromptAttachmentRef {
         id: "att-1".into(),
@@ -5223,6 +5386,7 @@ async fn a_repost_keeps_the_rows_attachment_bytes() {
 
 async fn state_with_attachment_row(id: &str, store_bytes: bool) -> Arc<AppState> {
     let state = structured_state(id, true).await;
+    seed_capabilities(&state, id);
     state
         .session_service
         .enqueue_prompt(

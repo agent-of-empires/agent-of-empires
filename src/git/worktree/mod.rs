@@ -7,13 +7,18 @@ mod relocate;
 pub(crate) use relocate::AttachmentRepair;
 
 use std::ffi::OsStr;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::Duration;
 
+use anyhow::Context;
+
 use super::error::{GitError, Result};
 use super::open_repo_at;
 use super::template::{resolve_template, TemplateVars};
+use crate::session::AnchoredDir;
 
 /// Remote assumed when no candidate remote can be picked from local refs.
 const FETCH_REMOTE: &str = "origin";
@@ -164,12 +169,22 @@ impl GitWorktree {
     /// `.../worktrees/<name>` to its repository root, without walking up.
     fn find_main_repo_from_linked_worktree_gitfile(path: &Path) -> Option<PathBuf> {
         let dir = if path.is_file() { path.parent()? } else { path };
-        let git_file = dir.join(".git");
-        if !git_file.is_file() {
+        Self::find_main_repo_from_worktree_gitdir(&Self::linked_admin(dir)?)
+    }
+
+    /// The canonical gitdir that a `.git` file in `dir` points to.
+    pub(crate) fn linked_admin(dir: &Path) -> Option<PathBuf> {
+        // An agent can plant a pipe there, and opening that would wait forever.
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).custom_flags(nix::libc::O_NONBLOCK);
+        let file = options.open(dir.join(".git")).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || metadata.len() > 8192 {
             return None;
         }
-        let content = std::fs::read_to_string(&git_file).ok()?;
-        Self::find_main_repo_from_worktree_gitdir(&Self::gitfile_target(dir, &content)?)
+        let mut content = String::new();
+        file.take(8192).read_to_string(&mut content).ok()?;
+        Self::gitfile_target(dir, &content)
     }
 
     /// The canonical gitdir a `.git` file at `dir` with `content` points to.
@@ -186,20 +201,34 @@ impl GitWorktree {
     /// mounted read-write into a sandbox, so its own `gitdir:` line proves nothing:
     /// only the admin dir, outside that mount, can vouch that the link is real.
     pub(super) fn admin_points_back_to(admin: &Path, workdir: &Path) -> bool {
-        let Ok(raw) = std::fs::read_to_string(admin.join("gitdir")) else {
+        let Ok(Some(back)) = Self::worktree_git_file(admin) else {
             return false;
-        };
-        let back = Path::new(raw.trim());
-        let back = if back.is_absolute() {
-            back.to_path_buf()
-        } else {
-            admin.join(back)
         };
         let git_file = workdir.join(".git");
         matches!(
             (Self::without_final_link(&back), Self::without_final_link(&git_file)),
             (Some(a), Some(b)) if a == b
         )
+    }
+
+    /// The `<workdir>/.git` that the admin dir's `gitdir` file names.
+    fn worktree_git_file(admin: &Path) -> anyhow::Result<Option<PathBuf>> {
+        // Bounded like `linked_admin`.
+        let Some(dir) = AnchoredDir::find(admin)? else {
+            return Ok(None);
+        };
+        let raw = dir.read_regular(Path::new("gitdir"), 8192)?;
+        let raw = raw.and_then(|raw| String::from_utf8(raw).ok());
+        let file = raw.map(|raw| admin.join(raw.trim()));
+        let file = file.filter(|file| file.ends_with(".git"));
+        let file = file.with_context(|| format!("no worktree named in {}", admin.display()))?;
+        Ok(Some(file))
+    }
+
+    /// The linked worktree that an admin dir belongs to, where that is now.
+    pub(crate) fn worktree_of(admin: &Path) -> anyhow::Result<Option<PathBuf>> {
+        let git_file = Self::worktree_git_file(admin)?;
+        Ok(git_file.and_then(|file| file.parent().map(Path::to_path_buf)))
     }
 
     /// `path` with its parent canonicalized and its last component left alone, so a
@@ -663,6 +692,17 @@ mod tests {
             !foreign(&resolved),
             "symlinked .git redirected: {resolved:?}"
         );
+
+        // A large file would fill the memory, and reading a pipe would wait for a writer.
+        let pointer = std::fs::read_to_string(victim_wt.join(".git")).unwrap();
+        assert!(GitWorktree::linked_admin(&victim_wt).is_some());
+        std::fs::write(victim_wt.join(".git"), pointer + &"\n".repeat(8192)).unwrap();
+        assert_eq!(GitWorktree::linked_admin(&victim_wt), None);
+        std::fs::write(admin.join("gitdir"), "").unwrap();
+        assert!(GitWorktree::worktree_of(&admin).is_err());
+        std::fs::remove_file(admin.join("gitdir")).unwrap();
+        nix::unistd::mkfifo(&admin.join("gitdir"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        assert!(GitWorktree::worktree_of(&admin).is_err());
     }
 
     #[cfg(unix)]

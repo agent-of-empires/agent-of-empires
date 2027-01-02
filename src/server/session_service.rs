@@ -15,9 +15,11 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use crate::acp::dispatch::PromptReceipt;
+use crate::acp::event_store::AttachmentBlob;
 use crate::acp::state::PromptHandoffFailure;
 use crate::daemon::{CreationPhase, CreationProgress, QueuedPromptEntry};
 use crate::server::session_spawn::{spawn_structured_session, SpawnOutcome, StructuredSessionSpec};
+use crate::session::attached_files::{AttachmentRoot, SavedFiles};
 use crate::session::{Instance, PluginCreateIdempotency, ScheduledPrompt};
 
 mod scheduled_prompts;
@@ -181,6 +183,7 @@ struct MirroredFields {
     idle_dormant_since: Option<crate::time::Timestamp>,
     /// Mirrored as `disk || memory`: the flag only ever turns on.
     default_instructions_sent: bool,
+    attachment_roots: Vec<AttachmentRoot>,
     /// Mirrored as `disk = max(disk, memory)`, not copied, because the field is
     /// documented monotone non-decreasing and disk can legitimately lead memory
     /// when a peer process touched the row.
@@ -854,6 +857,9 @@ pub(crate) enum SendTurnError {
     /// Pre-publish: the adapter did not confirm the session's persisted
     /// explicit mode before a plugin-delivered turn, so the prompt is withheld.
     ModeApplication(crate::acp::supervisor::SupervisorError),
+    /// Pre-publish: a file for the agent could not be saved where it can read it. The log has why.
+    /// An automatic prompt goes out without it instead.
+    AttachmentNotSaved,
     /// Pre-publish: reserving the resume slot failed (includes
     /// `SupervisorError::CapacityFull`). Nothing was published.
     ResumeFailed(crate::acp::supervisor::SupervisorError),
@@ -1030,6 +1036,7 @@ impl std::fmt::Display for SendTurnError {
             Self::SessionNotFound => write!(f, "session not found"),
             Self::NotOwner => write!(f, "session was not created by the calling plugin"),
             Self::ModeApplication(e) => write!(f, "mode application failed: {e}"),
+            Self::AttachmentNotSaved => f.write_str(crate::session::attached_files::NOT_SAVED),
             Self::ResumeFailed(e) => write!(f, "worker resume failed: {e}"),
             Self::Sandbox(refused) => refused.fmt(f),
             Self::WorkerNotReady | Self::WorkerLostAfterPublish => write!(f, "worker not ready"),
@@ -2334,6 +2341,9 @@ impl SessionService {
             recovery_expected,
             reclassify_plugin_turn,
         } = context;
+        // Nobody waits for the answer to a queued or pending prompt, so it goes out without
+        // a file that can't be saved.
+        let unattended = classified_as.is_some() || pending_initial_key.is_some();
         let SendTurnRequest {
             resume_authority,
             resume_reservation,
@@ -2425,7 +2435,8 @@ impl SessionService {
         if let Some(refusal) = unresolved {
             return Err(SendTurnError::ResumeFailed(refusal.into()));
         }
-        let initial = if initial_candidate {
+        // One with attachments waits for the agent, which then says what it takes inline.
+        let initial = if initial_candidate && attachments.is_empty() {
             self.acp_supervisor
                 .prepare_initial_prompt(id, text, attachments)
                 .await
@@ -2802,6 +2813,20 @@ impl SessionService {
             return Err(SendTurnError::RecoveryRetryRefused);
         }
         let reset_yolo_mode_id = execution.yolo_mode_id.clone();
+        // A reset drops every attachment.
+        let files = if execution.drives_reset(text) {
+            Arc::default()
+        } else {
+            self.files_for_agent(id, attachments)?
+        };
+        // Saved first, because publishing the prompt opens a turn that only the agent ends.
+        // Boxed: most prompts have no files, and this future is large.
+        let saving = Box::pin(self.save_files(id, Arc::clone(&files)));
+        let saved = match saving.await {
+            Err(SendTurnError::AttachmentNotSaved) if unattended => None,
+            saved => saved?,
+        };
+        let not_saved = saved.is_none() && !files.is_empty();
         let receipt_ids: Arc<[String]> = Arc::from(prompt_ids.as_slice());
         let initial_reset_key =
             pending_initial_key.filter(|_| initial.is_none() && execution.drives_reset(text));
@@ -2863,6 +2888,11 @@ impl SessionService {
                 },
             )
             .await;
+        // Where the agent finds each file. One that could not be saved has no path.
+        let mut paths: HashMap<_, _> = files.iter().map(|file| (file.id.clone(), None)).collect();
+        for (id, _, path) in saved.iter().flat_map(|(_, saved)| saved.places()) {
+            paths.insert(id.to_string(), Some(path));
+        }
         if let Some(initial) = initial {
             let seq = published.seq.ok_or(SendTurnError::WorkerLostAfterPublish)?;
             // The journal contains the user's original input. Claim instructions
@@ -2965,20 +2995,27 @@ impl SessionService {
             }
         });
         // Only a panic in the claim task fails the join; deliver nothing.
-        let (receiver_ready, forwarded) = claim.await.unwrap_or_else(|_| (false, text.to_string()));
+        let (receiver_ready, mut forwarded) =
+            claim.await.unwrap_or_else(|_| (false, text.to_string()));
+        if not_saved {
+            forwarded += &crate::session::attached_files::missing_note(&files);
+        }
         let forwarded = forwarded.as_str();
         let outcome = if !receiver_ready {
             Err(crate::acp::supervisor::SupervisorError::spawn_cancelled(id))
+        } else if not_saved && !journaled {
+            // Only the queue has the files, and it drops what was delivered.
+            Err(crate::acp::supervisor::SupervisorError::EventStoreUnavailable(id.into()))
         } else {
             match published.disposition {
                 crate::acp::supervisor::PromptDisposition::Forward => match &receiver {
                     Some((client, _, _)) => client
-                        .send_prompt_as(forwarded, text, attachments)
+                        .send_prompt_as(forwarded, text, attachments, &paths)
                         .await
                         .map_err(Into::into),
                     None => {
                         self.acp_supervisor
-                            .send_prompt(id, forwarded, text, attachments)
+                            .send_prompt(id, forwarded, text, attachments, &paths)
                             .await
                     }
                 },
@@ -3003,9 +3040,29 @@ impl SessionService {
                 },
             }
         };
+        // Sending the prompt again saves its files again.
+        if let Some((mut root, saved)) = saved.filter(|_| outcome.is_ok()) {
+            // Only of files that stay: another Session can get the number of one that is deleted.
+            root.numbers = saved.keep();
+            let (service, owner) = (Arc::clone(self), id.to_string());
+            // The agent has the prompt, so the answer doesn't wait. A shutdown does.
+            self.work.spawn("acp.attached_files", async move {
+                if let Err(error) = service.record_attached(&owner, root).await {
+                    tracing::warn!(
+                        target: "acp.supervisor",
+                        session = %owner,
+                        "directories of attached files not recorded: {error:#}"
+                    );
+                }
+            });
+        }
         if !journaled && outcome.is_ok() {
             self.consume_default_instructions_after_acceptance(id, submission.clone())
                 .await;
+        }
+        // After the handoff: the stop below lands only while the prompt is the latest event.
+        if not_saved && outcome.is_ok() {
+            self.acp_supervisor.publish_sent_without_files(id, &files);
         }
         if receiver.is_some() && outcome.is_err() {
             if let Some(seq) = published.last_seq {
@@ -3100,6 +3157,88 @@ impl SessionService {
             }
             Err(e) => Err(SendTurnError::Send(e)),
         }
+    }
+
+    /// The attachments that the agent cannot take inline.
+    fn files_for_agent(
+        &self,
+        id: &str,
+        attachments: &[AttachmentBlob],
+    ) -> Result<Arc<[AttachmentBlob]>, SendTurnError> {
+        if attachments.is_empty() {
+            return Ok(Arc::default());
+        }
+        let capabilities = self.acp_event_store.latest_prompt_capabilities(id);
+        let capabilities = capabilities.ok_or(SendTurnError::WorkerNotReady)?;
+        Ok(attachments
+            .iter()
+            .filter(|att| !crate::server::api::goes_inline(att, capabilities))
+            .cloned()
+            .collect())
+    }
+
+    async fn save_files(
+        self: &Arc<Self>,
+        id: &str,
+        files: Arc<[AttachmentBlob]>,
+    ) -> Result<Option<(AttachmentRoot, SavedFiles)>, SendTurnError> {
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let instances = self.instances.read().await;
+        let instance = instances.iter().find(|i| i.id == id).cloned();
+        drop(instances);
+        let instance = instance.ok_or(SendTurnError::SessionNotFound)?;
+        let saved = self.try_save_files(instance, files).await;
+        saved.map(Some).map_err(|error| {
+            tracing::warn!(
+                target: "acp.supervisor",
+                session = %id,
+                "attached files not saved: {error:#}"
+            );
+            SendTurnError::AttachmentNotSaved
+        })
+    }
+
+    /// The files, and the folder that they are in.
+    async fn try_save_files(
+        self: &Arc<Self>,
+        instance: Instance,
+        files: Arc<[AttachmentBlob]>,
+    ) -> anyhow::Result<(AttachmentRoot, SavedFiles)> {
+        let project = instance.project_path.clone();
+        let root = move || AttachmentRoot::new(project.as_ref());
+        let root = tokio::task::spawn_blocking(root).await??;
+        let mut known = instance.attachment_roots.iter();
+        if !known.any(|known| known.same_folder(&root)) {
+            // Before the first file is there, so that deleting the Session always finds it.
+            self.record_attached(&instance.id, root.clone()).await?;
+        }
+        let save = move || crate::server::api::save_attachments(&instance, &files);
+        let saved = tokio::task::spawn_blocking(save).await??;
+        Ok((root, saved))
+    }
+
+    /// Adds `root`, or its numbers where the Session has the folder already.
+    async fn record_attached(
+        self: &Arc<Self>,
+        id: &str,
+        root: AttachmentRoot,
+    ) -> anyhow::Result<()> {
+        let record = move |row: &mut Instance, _: &mut PendingTurnClear| {
+            let before = row.attachment_roots.clone();
+            let mut known = row.attachment_roots.iter_mut();
+            match known.find(|known| known.same_folder(&root)) {
+                Some(known) => known.numbers.extend(root.numbers),
+                None => row.attachment_roots.push(root),
+            }
+            let undo: Undo = Box::new(|row| row.attachment_roots = before);
+            ((), Some(undo))
+        };
+        let stored = self.mutate_instance_persisted_with(id, record).await;
+        let stored = matches!(stored, Some(((), Ok(()))));
+        anyhow::ensure!(stored, "the Session's record could not be written");
+        Ok(())
     }
 
     /// `text` with the configured default instructions prepended when it is the
@@ -3909,6 +4048,7 @@ impl SessionService {
                     prompt_receipts: inst.prompt_receipts.clone(),
                     idle_dormant_since: inst.idle_dormant_since,
                     default_instructions_sent: inst.default_instructions_sent,
+                    attachment_roots: inst.attachment_roots.clone(),
                     last_accessed_at: inst.last_accessed_at,
                 },
                 transaction,
@@ -3958,6 +4098,7 @@ impl SessionService {
                             inst.prompt_receipts = mirrored.prompt_receipts;
                             inst.idle_dormant_since = mirrored.idle_dormant_since;
                             inst.default_instructions_sent |= mirrored.default_instructions_sent;
+                            inst.attachment_roots = mirrored.attachment_roots;
                             // Monotone max, never `touch_last_accessed()`.
                             inst.last_accessed_at =
                                 inst.last_accessed_at.max(mirrored.last_accessed_at);
@@ -13400,6 +13541,67 @@ ready_markers = ["ask anything"]
             let stored = service.acp_event_store.load_attachment(id, &reference);
             assert_eq!(stored.as_ref().map(|(_, data)| data), Some(&blob.data));
         }
+        crate::process::worker_registry::delete(id).ok();
+    }
+
+    /// Nobody waits for the answer to a queued prompt, so it goes out without the file. The queue
+    /// keeps that file until the transcript has it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_queued_prompt_goes_out_without_a_file_that_cannot_be_saved() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let id = "session-file-not-saved";
+        let mut row = structured_idle_row(id, "claude");
+        row.project_path = home.path().join("gone").to_string_lossy().into_owned();
+        let service = persisted_queue_service(row.clone());
+        let supervisor = &service.acp_supervisor;
+        let prompts = supervisor.test_insert_worker_prompt_recording(&row).await;
+        let _live = save_agent_record(id, "claude", true);
+        let blob = AttachmentBlob {
+            id: "att-1".into(),
+            kind: crate::daemon::PromptAttachmentKind::Resource,
+            mime_type: "application/zip".into(),
+            name: Some("logs.zip".into()),
+            data: b"zip".to_vec(),
+        };
+        let store = &service.acp_event_store;
+        assert!(store.record_pending_attachment(id, "a", &blob));
+        let (files, sender) = (vec![blob.to_ref()], QueueSender::default());
+        let queued = service.enqueue_prompt(id, "a".into(), "".into(), files, None, sender);
+        queued.await.unwrap();
+
+        // First it isn't known what the agent takes inline.
+        service.drain_queued_prompts_once(id).await;
+        assert_eq!(service.queued_prompts_snapshot(id).await.len(), 1);
+        let capabilities = crate::acp::Event::PromptCapabilities {
+            image: true,
+            audio: true,
+            embedded_context: true,
+            load_session: None,
+            steering: false,
+        };
+        let metadata = crate::acp::event_sender::EventMetadata::history();
+        store.record(id, 1, &capabilities, &metadata).unwrap();
+        supervisor.hydrate_seqs([(id.to_string(), 1)]);
+
+        store.test_set_writes_failing(true);
+        service.drain_queued_prompts_once(id).await;
+        store.test_set_writes_failing(false);
+        assert_eq!(service.queued_prompts_snapshot(id).await.len(), 1);
+        assert_eq!(store.load_pending_attachments_for_ref(id, "a").len(), 1);
+
+        service.drain_queued_prompts_once(id).await;
+        assert!(service.queued_prompts_snapshot(id).await.is_empty());
+        supervisor.test_flush_worker_commands(id).await;
+        let prompts = prompts.lock().unwrap().clone();
+        // The agent gets a line with the file's name and nothing else of it, the user a notice.
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        assert!(prompts[0].contains("logs.zip"), "{prompts:?}");
+        let events = store.replay_from(id, 0).unwrap();
+        assert!(events.iter().any(|stored| matches!(
+            stored.event.as_ref(),
+            crate::acp::Event::SessionNotice { title, .. } if title.contains("logs.zip")
+        )));
         crate::process::worker_registry::delete(id).ok();
     }
 
