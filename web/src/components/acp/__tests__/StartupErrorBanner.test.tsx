@@ -644,6 +644,7 @@ describe("StartupErrorBanner Details", () => {
       trashedAt: null,
       archivedAt: null,
       snoozedUntil: null,
+      recreateContainer: { block: "not_sandboxed" as const, title: "" },
       dismissError: vi.fn(),
       onSwitchToTerminal: vi.fn(),
     };

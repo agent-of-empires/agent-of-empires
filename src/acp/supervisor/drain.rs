@@ -477,7 +477,7 @@ impl<S: BroadcastSink> Drain<S> {
             }
             let probe = self.probe_container(&lease).await;
             if matches!(probe, Some((ContainerState::Gone, _))) {
-                self.retire_closed_handle(&lease, true).await;
+                self.retire_closed_handle(&lease, true, false).await;
                 return;
             }
             let reload_unconfirmed =
@@ -1779,13 +1779,16 @@ impl<S: BroadcastSink> Drain<S> {
 
     /// Keep ownership until a native, requested, or unprovable teardown settles.
     async fn drop_handle(&self, lease: &Lease) {
-        self.retire_closed_handle(lease, false).await;
+        self.retire_closed_handle(lease, false, false).await;
     }
 
-    async fn retire_closed_handle(&self, lease: &Lease, gone: bool) {
+    async fn retire_closed_handle(&self, lease: &Lease, gone: bool, budget_burned: bool) {
         let mut detached = false;
         let (lease, gone) = loop {
-            match self.try_drop_handle(lease, gone, detached).await {
+            match self
+                .try_drop_handle(lease, gone, detached, budget_burned)
+                .await
+            {
                 Ok(ClosedHandle::Done) => return,
                 Ok(ClosedHandle::Retire(lease, gone)) => break (lease, gone),
                 Ok(ClosedHandle::DetachWork) => {
@@ -1825,6 +1828,7 @@ impl<S: BroadcastSink> Drain<S> {
         lease: &Lease,
         gone: bool,
         detached: bool,
+        budget_burned: bool,
     ) -> Result<ClosedHandle, ()> {
         let mut workers = self.workers.lock().await;
         let mut lifecycle = lock_recover(&self.lifecycle);
@@ -1869,7 +1873,17 @@ impl<S: BroadcastSink> Drain<S> {
             && identity.is_none_or(|owner| {
                 worker_registry::peek_restart_marker(&self.session_id) != Some(owner.generation)
             });
-        let needs_retirement = requested || owner_ended
+        // A burned budget must park an owned runner, not leave its live route
+        // available for immediate readoption. Normal disconnects still detach
+        // as before, and unproven births still cannot authorize a signal.
+        let budget_runner = budget_burned
+            && workers.get(&self.session_id).is_some_and(|handle| {
+                matches!(
+                    &handle.kind,
+                    WorkerKind::Runner { .. } | WorkerKind::Attached
+                )
+            });
+        let needs_retirement = requested || owner_ended || budget_runner
             || record.as_ref().is_some_and(|record|
                 record.agent_key == "prime-agent" || record.prime_runtime.is_some())
             || workers.get(&self.session_id).is_some_and(|handle| matches!(
@@ -2419,7 +2433,7 @@ impl<S: BroadcastSink> Drain<S> {
                         .2,
                     OwnedPublication::Published { .. }
                 ) {
-                    self.drop_handle(lease).await;
+                    self.retire_closed_handle(lease, false, true).await;
                 }
                 return (self, None);
             }
@@ -5084,6 +5098,239 @@ mod tests {
         assert_eq!(control.signals(), signals);
         assert_eq!(control.releases(), releases);
         assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    // Exercise the real ordered writer and durable history, not only the
+    // eventual process result. The terminal diagnosis must not be overwritten
+    // by a fabricated host-action StartupError or a synthetic Stopped.
+    fn assert_budget_diagnosis_and_notice(sink: &VecSink, id: &str) {
+        let classify = |event: &Event| match event {
+            Event::AgentStartupError {
+                message,
+                cause: Some(StartupCause::AuthRequired),
+                scheduled_wake: false,
+                ..
+            } if message == "login required" => Some("diagnosis"),
+            Event::AgentStartupError { .. } => Some("unexpected-startup-error"),
+            Event::SessionNotice {
+                key: Some(key),
+                severity,
+                title,
+                ..
+            } if key == "restart-budget"
+                && severity == "error"
+                && title == "The agent keeps stopping" =>
+            {
+                Some("budget")
+            }
+            Event::Stopped { .. } => Some("unexpected-stop"),
+            _ => None,
+        };
+        let live: Vec<_> = sink
+            .frames
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(session, _, _)| session == id)
+            .filter_map(|(_, seq, event)| classify(event).map(|kind| (*seq, kind)))
+            .collect();
+        let durable = sink
+            .establishment_store()
+            .unwrap()
+            .replay_from(id, 0)
+            .unwrap();
+        let durable: Vec<_> = durable
+            .iter()
+            .filter_map(|row| classify(row.event.as_ref()).map(|kind| (row.seq, kind)))
+            .collect();
+        assert_eq!(live, durable, "actual writer and durable event order");
+        assert_eq!(
+            live.iter().map(|(_, kind)| *kind).collect::<Vec<_>>(),
+            ["diagnosis", "budget"],
+            "preserve the actual diagnostic and publish just the budget notice"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn assert_budget_spawn_refused(
+        sup: &Supervisor<VecSink>,
+        id: &str,
+        record: &worker_registry::WorkerRecord,
+    ) {
+        use crate::acp::runner_lifecycle::{AdmitError, ResumeKind};
+
+        // Once the handle moves to retirement, public spawn checks the live
+        // registry route before consulting the lifecycle table.
+        let result = sup
+            .reserve_spawn(
+                id,
+                ResumeKind::Spawn,
+                worker_registry::ResumeAuthority::Explicit,
+            )
+            .await;
+        match result {
+            Err(SupervisorError::Acp(AcpError::RetainedRuntimeUnavailable(refusal))) => {
+                assert_eq!(
+                    *refusal,
+                    worker_registry::ControlAdmissionRefusal::from_record(
+                        record,
+                        worker_registry::ControlRefusalReason::OwnershipUnconfirmed,
+                    )
+                );
+            }
+            Err(other) => panic!("unexpected spawn refusal: {other:?}"),
+            Ok(_) => panic!("spawn admitted while the runner is still in custody"),
+        }
+        // A registry refusal alone does not prove that the lease is retained.
+        let mut lifecycle = lock_recover(&sup.lifecycle);
+        assert!(matches!(
+            lifecycle.admit(id, ResumeKind::Spawn),
+            Err(AdmitError::TeardownPending)
+        ));
+        assert_eq!(lifecycle.occupied_slots(), 1);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn assert_budget_burned_runner_park(attested: bool) {
+        use crate::acp::runner_lifecycle::test_support::FakeProcessControl;
+        let (_home, _tmp) = isolate_home();
+        let id = "s-budget-burned";
+        // A genuine live registry route, with process signals intercepted by the test control.
+        // The child's guard reaps it even on a failed assertion.
+        let child = save_child_record(id);
+        let pid = child.0.id();
+        let mut record = worker_registry::load(id).unwrap().unwrap();
+        if attested {
+            record.runner_identity = Some(
+                crate::process::process_birth_identity(pid)
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        record.control_protocol_version =
+            Some(crate::acp::control_protocol::CONTROL_PROTOCOL_VERSION);
+        record.scope = worker_registry::ScopeOwnership::Unscoped;
+        worker_registry::save(&record).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(
+            crate::process::worker::control_socket_sibling(&record.socket_path),
+        )
+        .unwrap();
+        assert!(worker_registry::is_record_live(&record));
+        let control = Arc::new(FakeProcessControl::default());
+        if attested {
+            control.immortal(pid);
+        } else {
+            control.alive(pid);
+        }
+        let sink = VecSink::new();
+        let sup = Supervisor::new(sink.clone())
+            .with_process_control(control.clone())
+            .with_launcher(Arc::new(|_, _| {
+                Box::pin(async { panic!("a budget-exhausted worker must not respawn") })
+            }));
+        let lease = sup
+            .test_install_runner(
+                id,
+                runner_config(record.socket_path.clone()),
+                Some(RunnerIdentity::from_record(&record)),
+            )
+            .await;
+        lease.record_scope(record.scope.clone());
+        for _ in 0..MAX_RESPAWNS_IN_WINDOW {
+            assert!(matches!(
+                try_restart_decision(&sup.workers, &sup.lifecycle, id, &lease, None).await,
+                Ok(RestartDecision::Respawn(_))
+            ));
+        }
+
+        let (tx, rx) = mpsc::channel(4);
+        let mut drain = sup.start_drain_task(id.into(), lease, rx, None);
+        tx.send(SdkEvent::Data(AcpEventData::from_history(
+            Event::AcpSessionAssigned {
+                acp_session_id: "native-context".into(),
+                connection_ready: true,
+                native_subject: None,
+            },
+        )))
+        .await
+        .unwrap();
+        // Keep the diagnosis in the real ordered history. A legacy unproven runner
+        // must never be given artificial current native callback authority by this fixture.
+        tx.send(SdkEvent::Data(AcpEventData::from_history(
+            Event::AgentStartupError {
+                message: "login required".into(),
+                cause: Some(StartupCause::AuthRequired),
+                scheduled_wake: false,
+                native_subject: None,
+            },
+        )))
+        .await
+        .unwrap();
+        drop(tx);
+        if attested {
+            // TERM begins retirement but the fixture's runner cannot exit until we release it.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::select! {
+                    _ = control.terminated() => {}
+                    result = &mut drain => panic!("drain ended before runner retirement: {result:?}"),
+                }
+            })
+            .await
+            .expect("drain begins attested retirement");
+            assert_budget_diagnosis_and_notice(&sink, id);
+            assert!(sup.is_owned(id).await);
+            assert_eq!(sup.worker_state(id).await, AcpWorkerState::Stopping);
+            assert!(worker_registry::load(id).unwrap().is_some());
+            assert_budget_spawn_refused(&sup, id, &record).await;
+            control.exit(pid);
+        }
+        tokio::time::timeout(Duration::from_secs(10), drain)
+            .await
+            .expect("drain finishes its budget decision")
+            .unwrap();
+        assert_budget_diagnosis_and_notice(&sink, id);
+        assert!(stopped_reasons(&sink, id).is_empty());
+        assert!(!worker_registry::stop_requested(id));
+        if attested {
+            assert!(
+                worker_registry::load(id).unwrap().is_none(),
+                "a live unowned route lets the reconciler immediately readopt the parked runner"
+            );
+            assert_eq!(sup.worker_state(id).await, AcpWorkerState::Absent);
+            assert!(control.signals().contains(&(pid, "TERM")));
+            assert!(
+                sup.reserve_spawn(
+                    id,
+                    super::super::ResumeKind::Spawn,
+                    worker_registry::ResumeAuthority::Explicit,
+                )
+                .await
+                .is_ok(),
+                "an explicit retry can reserve a new worker"
+            );
+        } else {
+            assert!(sup.is_owned(id).await, "unproven retirement keeps custody");
+            assert!(worker_registry::load(id).unwrap().is_some());
+            assert!(
+                control.signals().is_empty(),
+                "a legacy PID alone authorizes no signal"
+            );
+            assert_budget_spawn_refused(&sup, id, &record).await;
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn burned_restart_budget_retires_the_live_runner_before_releasing_custody() {
+        assert_budget_burned_runner_park(true).await;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn burned_restart_budget_retains_custody_when_runner_birth_is_unproven() {
+        assert_budget_burned_runner_park(false).await;
     }
 
     #[tokio::test]

@@ -59,6 +59,50 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("AssistantMessage images", () => {
+  const at = "2026-10-06T00:00:00Z";
+  // The file-level URL stub has no constructor, which link-scheme checks need.
+  beforeEach(() => vi.unstubAllGlobals());
+  const image = (id: string, fields: { data?: string; uri?: string }): ActivityRow => ({
+    id,
+    kind: "message",
+    text: "",
+    at,
+    output: [{ kind: "image", mime_type: "image/png", ...fields }],
+  });
+
+  it("draws an image between the texts around it, and a placeholder for one with no bytes or safe link", () => {
+    const rows: ActivityRow[] = [
+      { id: "m1", kind: "message", text: "Before", at },
+      image("m2", { data: "aGk=" }),
+      { id: "m3", kind: "message", text: "After", at },
+      image("m4", { uri: "file:///tmp/a.png" }),
+    ];
+    const { container } = render(<Harness messages={activityToThreadMessages(rows, false)} />);
+
+    const images = container.querySelectorAll("img");
+    expect(Array.from(images, (img) => img.getAttribute("src"))).toEqual(["data:image/png;base64,aGk="]);
+    expect(container.textContent).toMatch(/Before.*After.*image \(image\/png\)/s);
+    expect(screen.queryByRole("link", { name: "image (image/png)" })).toBeNull();
+    const before = images[0]!.compareDocumentPosition(screen.getByText("Before"));
+    const after = images[0]!.compareDocumentPosition(screen.getByText("After"));
+    expect(before & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+    expect(after & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("links an image the browser could not load, and copies a message that is only that image", () => {
+    const uri = "https://example.com/a.png";
+    const { container, getByRole } = render(
+      <Harness messages={activityToThreadMessages([image("m1", { uri })], false)} />,
+    );
+    fireEvent.error(getByRole("img", { name: "image (image/png)" }));
+    expect(container.querySelector("img")).toBeNull();
+    expect(getByRole("link", { name: "image (image/png)" }).getAttribute("href")).toBe(uri);
+    fireEvent.click(getByRole("button", { name: "Copy message as markdown" }));
+    expect(writeClipboard).toHaveBeenLastCalledWith(`![](${uri})`);
+  });
+});
+
 describe("AssistantMessage nonterminal native tool output", () => {
   it("renders streamed output after a correlated local failure without inventing a terminal", async () => {
     const at = "2026-05-12T00:00:00Z";

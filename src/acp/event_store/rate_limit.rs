@@ -813,6 +813,31 @@ mod tests {
     }
 
     #[test]
+    fn only_a_current_image_counts_as_interrupted_agent_work() {
+        let (_tmp, store) = open_store(0);
+        let image = crate::acp::state::test_support::image(None);
+        record_projection(&store, "s", 1, [Event::SessionCleared]);
+        record_from(&store, "s", 2, [image.clone()]);
+        assert_eq!(store.has_open_agent_turn("s").unwrap(), Known(false));
+        record_projection(
+            &store,
+            "s",
+            3,
+            [Event::ThinkingStarted, image, rate_limit_event(60)],
+        );
+        let assert_work = || {
+            assert_eq!(store.holds_live_work("s").unwrap(), Known(true));
+            assert_eq!(
+                store.rate_limit_interrupted_agent_turn("s").unwrap(),
+                Known(true)
+            );
+        };
+        assert_work();
+        store.control_cache.forget("s");
+        assert_work();
+    }
+
+    #[test]
     fn qualified_quota_can_identify_unprompted_work_before_the_stop() {
         let (_tmp, store) = open_store(0);
         record_projection(

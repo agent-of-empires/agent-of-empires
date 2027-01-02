@@ -222,6 +222,7 @@ export function StartupErrorBanner({
   acpWorkerState,
   canRecover,
   recoveryLineOwnsRetry = false,
+  loginDisabled = false,
   retriedError = null,
   restartFailed = false,
   restartEpoch = 0,
@@ -240,6 +241,7 @@ export function StartupErrorBanner({
   canRecover: boolean;
   /** The recovery line, not this card, offers the current retry choices. */
   recoveryLineOwnsRetry?: boolean;
+  loginDisabled?: boolean;
   /** The error a Retry was for, when this error ended that Retry. */
   retriedError?: string | null;
   /** A restart's replacement failed to start, which stops the messages the restart carried. */
@@ -375,7 +377,7 @@ export function StartupErrorBanner({
     label: "Log in",
     onClick: () => setLoginOpen(true),
     testId: "startup-error-banner-login",
-    disabled: busy,
+    disabled: busy || loginDisabled,
   };
   const switchAction: RecoveryAction[] =
     retryHere && onSwitchToTerminal
@@ -485,7 +487,7 @@ export function StartupErrorBanner({
           Any message you sent was stopped. Send it again once {name} is ready.
         </div>
       )}
-      {loginOpen && (
+      {loginOpen && !loginDisabled && (
         <SandboxLoginDialog
           tool={tool ?? undefined}
           command={login?.command}

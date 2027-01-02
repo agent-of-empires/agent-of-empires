@@ -19,6 +19,24 @@ pub enum RuntimeEvidence {
         exit_code: Option<i32>,
     },
     AcpTransportClosed,
+    /// Only a current qualified ACP channel observation, not native OS-process liveness.
+    AcpTransportReady,
+}
+
+impl RuntimeEvidence {
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Unknown => {
+                "Runtime observation unknown; no liveness or input permission established"
+            }
+            Self::PaneAlive => "Owned terminal pane observed alive",
+            Self::PaneExited { .. } => "Terminal pane observed exited",
+            Self::AcpTransportClosed => "ACP channel unavailable; native process liveness unknown",
+            Self::AcpTransportReady => {
+                "ACP channel observed ready; not proof of native OS-process liveness"
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -711,6 +729,74 @@ where
     }
 
     deserializer.deserialize_any(Visitor)
+}
+
+/// Explicit user intent. The selection token is not Native authority.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRecoveryAction {
+    Same,
+    Fresh,
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRecoveryRequest {
+    pub action: SessionRecoveryAction,
+    pub expected: String,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRecoveryReason {
+    OperationFailed,
+    ChannelUnavailable,
+    ProbeFailed,
+    IdentityUnattested,
+    RuntimeExited,
+    ObservationUnknown,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+pub struct RecoveryActions {
+    pub attach: bool,
+    pub retry_operation: bool,
+    pub restart_same: bool,
+    pub stop: bool,
+    pub fresh: bool,
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+pub struct SessionRecovery {
+    pub reason: SessionRecoveryReason,
+    pub diagnostic: String,
+    pub evidence: Option<OperationErrorEvidence>,
+    pub runtime: RuntimeEvidence,
+    pub work_in_progress: bool,
+    pub uncertainty: Option<String>,
+    pub guidance: std::borrow::Cow<'static, str>,
+    pub actions: RecoveryActions,
+    pub expected: String,
+    // Selection tied to the observed physical pane or a ready native runner.
+    pub observe_expected: Option<String>,
 }
 
 #[cfg(test)]

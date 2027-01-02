@@ -5,6 +5,9 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 
+use crate::session::config::SessionConfig;
+use crate::session::{load_profile_config, merge_configs, Config};
+
 #[derive(Subcommand)]
 pub enum AgentsCommand {
     /// Evaluate a detection manifest over a saved pane capture
@@ -32,9 +35,9 @@ pub struct DetectArgs {
 }
 
 #[tracing::instrument(target = "cli.agents", skip_all)]
-pub fn run() -> Result<()> {
-    let config = crate::session::Config::load_or_warn();
-    let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
+pub fn run(profile: &str) -> Result<()> {
+    let config = session_config(profile)?;
+    let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config);
     let available_list = available.available_list();
     let colorize = crate::cli::color_enabled();
     let installed_mark = if colorize {
@@ -69,7 +72,6 @@ pub fn run() -> Result<()> {
         &registry,
         crate::agents::builtin_tool_names(),
         config
-            .session
             .custom_agents
             .iter()
             .filter(|(_, command)| !command.trim().is_empty())
@@ -92,6 +94,21 @@ pub fn run() -> Result<()> {
         }
     }
 
+    let mut custom_agents: Vec<_> = config
+        .custom_agents
+        .iter()
+        .filter(|(name, command)| {
+            !name.trim().is_empty()
+                && !command.trim().is_empty()
+                && !crate::agents::listed_agents().any(|agent| agent.name == name.as_str())
+        })
+        .map(|(name, _)| name.as_str())
+        .collect();
+    custom_agents.sort_unstable();
+    for name in &custom_agents {
+        println!("  {installed_mark} {name:<12} installed (custom)");
+    }
+
     let plugin_installed = plugin_agents
         .iter()
         .filter(|agent| {
@@ -101,10 +118,12 @@ pub fn run() -> Result<()> {
         })
         .count();
     let installed_count = plugin_installed
+        + custom_agents.len()
         + crate::agents::listed_agents()
             .filter(|a| available_list.iter().any(|s| s == a.name))
             .count();
-    let total_count = crate::agents::listed_agents().count() + plugin_agents.len();
+    let total_count =
+        crate::agents::listed_agents().count() + plugin_agents.len() + custom_agents.len();
 
     println!("\n{}/{} agents installed.", installed_count, total_count);
 
@@ -116,6 +135,41 @@ pub fn run() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The `[session]` settings of `profile`, or the global ones when it is empty.
+fn session_config(profile: &str) -> Result<SessionConfig> {
+    // `resolve_config` would read the default profile for an empty name.
+    if !profile.is_empty() {
+        crate::session::resolve_existing_profile(profile)?;
+    }
+    let global = match Config::load() {
+        Ok(config) => config.session,
+        Err(error) => {
+            tracing::warn!(target: "session.store", %error, "Failed to load global config, using defaults");
+            return Ok(SessionConfig::default());
+        }
+    };
+    if profile.is_empty() {
+        return Ok(global);
+    }
+    let overrides = match load_profile_config(profile) {
+        Ok(overrides) => overrides,
+        Err(error) => {
+            tracing::warn!(target: "session.profile", profile, %error, "Ignoring the profile config");
+            eprintln!(
+                "warning: The config of profile '{profile}' failed to load; its overrides are ignored. Check the profile config and try again.\n  reason: {error}"
+            );
+            return Ok(global);
+        }
+    };
+    // Only `session` is carried into the merge: a non-finite float elsewhere in the global
+    // config would panic its JSON round trip.
+    let base = Config {
+        session: global,
+        ..Default::default()
+    };
+    Ok(merge_configs(base, &overrides).session)
 }
 
 /// Exits 0 when a rule matched, 1 when none did, 2 when an input could not be used.
