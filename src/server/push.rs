@@ -5295,11 +5295,12 @@ mod tests {
         sub.silent = Some(false);
         push.store.upsert(sub.clone()).await.unwrap();
         assert!(!subscription_is_current(&push, &login, &queued).await);
-        let row = push.store.get(endpoint).await.unwrap();
+        let queued = push.store.get(endpoint).await.unwrap();
         assert_eq!(
-            row.registration, TEST_REGISTRATION,
+            queued.registration, TEST_REGISTRATION,
             "its buttons still work"
         );
+        assert!(subscription_is_current(&push, &login, &queued).await);
 
         sub.auth = "new-auth".into();
         push.store.upsert(sub).await.unwrap();
