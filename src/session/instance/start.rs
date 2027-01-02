@@ -803,12 +803,36 @@ impl Instance {
             // for either would then be watching the pane this launch is replacing.
             self.capture_poller.clear();
             if !self.is_sandboxed() {
-                let launch = prepared
-                    .execution
-                    .as_ref()
-                    .map(|execution| &execution.binding);
+                let launch = prepared.execution.as_ref();
+                let required_root =
+                    launch.and_then(|execution| execution.required_recorded_store.as_ref());
+                if let Some((root, sid)) = required_root {
+                    super::hooks::require_available_recorded_store(root, sid)?;
+                }
                 self.recheck_hook_path_before_install();
-                self.with_hook_agent(|this, agent| this.install_agent_hooks(agent, launch));
+                self.with_hook_agent(|this, agent| {
+                    this.install_agent_hooks_for_prepared(agent, launch);
+                    // A fresh decision may now use a different configured trust path.
+                    // Pre-launch trust could only use existing directories while the
+                    // old recorded target was still in scope.
+                    if this.resume_intent == ResumeIntent::Cleared
+                        && agent.is_some_and(|agent| {
+                            agent
+                                .native_store
+                                .and_then(crate::session::capture::store::pinned_transcript_layout)
+                                .is_some()
+                        })
+                    {
+                        this.ensure_host_folder_trust(agent);
+                        if required_root.is_none() {
+                            this.propagate_managed_skills();
+                        }
+                    }
+                });
+                // The root may have disappeared while the hook writer was running.
+                if let Some((root, sid)) = required_root {
+                    super::hooks::require_available_recorded_store(root, sid)?;
+                }
                 // A plugin-declared tool's extension ships with the plugin, so core
                 // installs no hook file that would mark it launched.
                 if self.resolved_capture_backend()
@@ -1596,6 +1620,7 @@ mod tests {
             opencode_preassign: false,
             opencode_schema: None,
             store_override: None,
+            required_recorded_store: None,
         }
     }
 
@@ -2687,6 +2712,13 @@ preassign = true
         std::fs::remove_dir_all(&shared).unwrap();
         for error in fork_refusals(&mut stopped) {
             let refusal = error.downcast_ref::<ManagedResumeRefused>().unwrap();
+            assert_eq!(refusal.0, ManagedResumeCause::ExecutionContextUnattested);
+            assert!(format!("{error:#}").contains(FORK_CHILD), "{error:#}");
+        }
+
+        std::fs::remove_file(&projects).unwrap();
+        for error in fork_refusals(&mut stopped) {
+            let refusal = error.downcast_ref::<ManagedResumeRefused>().unwrap();
             assert_eq!(refusal.0, ManagedResumeCause::ForkParentMissing);
             assert!(format!("{error:#}").contains(FORK_PARENT), "{error:#}");
         }
@@ -2887,10 +2919,33 @@ preassign = true
             .as_mut()
             .unwrap()
             .capture_plugin = None;
+        // The takeover fixture does not write a native transcript or create the store.
+        // Without capture authority that is unknown, not proof the parent is missing.
+        let root = not_captured
+            .agent_session_binding
+            .as_ref()
+            .unwrap()
+            .execution
+            .as_ref()
+            .unwrap()
+            .stores[0]
+            .clone();
+        assert!(!root.exists());
+        for error in fork_refusals(&mut not_captured) {
+            let refusal = error.downcast_ref::<ManagedResumeRefused>().unwrap();
+            assert_eq!(refusal.0, ManagedResumeCause::ExecutionContextUnattested);
+        }
+        // A readable empty store really does prove the missing parent.
+        std::fs::create_dir_all(&root).unwrap();
         for error in fork_refusals(&mut not_captured) {
             let refusal = error.downcast_ref::<ManagedResumeRefused>().unwrap();
             assert_eq!(refusal.0, ManagedResumeCause::ForkParentMissing);
         }
+        assert_eq!(
+            not_captured.resume_binding.as_ref().unwrap().session_id,
+            FORK_PARENT
+        );
+        std::fs::remove_dir(&root).unwrap();
         let launch_id = stopped.minted_launch.clone().unwrap().launch_id;
         stopped.unwritten_pin = Some(super::super::UnwrittenPin {
             session_id: FORK_CHILD.into(),
@@ -3157,6 +3212,307 @@ preassign = true
 
     #[test]
     #[serial_test::serial]
+    fn a_missing_recorded_claude_store_is_not_recreated_by_host_hooks() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut row, _env) = claude_row_in(directory.path());
+        let Some(_tmux) = hook_launch_env(directory.path()) else {
+            return;
+        };
+        let old = directory.path().join(".claude");
+        std::fs::create_dir(&old).unwrap();
+        let old = old.canonicalize().unwrap();
+        let other = directory.path().join("configured");
+        std::fs::create_dir(&other).unwrap();
+        launch_in(&mut row, Some(&old));
+        let sid = row.agent_session_id.clone().unwrap();
+        super::super::test_helpers::write_reserved_claude_transcript(&row, &sid);
+        // The configured root is the recorded root too, so both the trust and hook writers
+        // must not materialize the missing directory. The old transcript is on the offline store.
+        let _store =
+            crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", old.clone())]);
+        crate::session::config::update_config(|config| {
+            config.session.pre_trust_agent_folders = true;
+            config.skills.auto_propagate = true;
+        })
+        .unwrap();
+        let app = crate::session::get_app_dir().unwrap();
+        crate::session::skills_model::create_skill(&app, "review", Some("d")).unwrap();
+        super::super::test_helpers::seed_disk_for_sidecar_test(&row.source_profile, &row);
+        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+        let claude = crate::agents::get_agent("claude").unwrap();
+        let prepared = row
+            .prepare_launch_command(row.conversation_state())
+            .unwrap();
+        let launch = prepared
+            .execution
+            .as_ref()
+            .map(|execution| &execution.binding);
+        row.recheck_hook_path_before_install();
+        let offline = old.with_file_name("offline");
+        std::fs::rename(&old, &offline).unwrap();
+        for _ in 0..2 {
+            // Hooks cannot recreate the root while a launch decision is pending.
+            row.run_agent_launch_hooks(true, &storage, None, None)
+                .unwrap();
+            // The effective resume is refused before preparing or birthing its pane.
+            let error = row.preflight_resume_launch().unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<ManagedResumeRefused>().unwrap().0,
+                ManagedResumeCause::ExecutionContextUnattested
+            );
+            // Exercise the actual installer too, as if the root disappeared after admission.
+            row.install_agent_hooks(Some(claude), launch);
+            assert!(!old.exists(), "a missing recorded root was recreated");
+            assert!(!row.identity_publisher_launched);
+            assert_eq!(row.agent_session_binding.as_ref().unwrap().session_id, sid);
+        }
+        // A dangling path is uncertain during fresh routing. The already-prepared
+        // command remains pinned, so actual pane birth must also refuse.
+        let unavailable = directory.path().join("unavailable");
+        std::os::unix::fs::symlink(&unavailable, &old).unwrap();
+        let before = row.conversation_state();
+        let error = row.preflight_resume_launch().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ManagedResumeRefused>().unwrap().0,
+            ManagedResumeCause::ExecutionContextUnattested
+        );
+        assert!(before.matches(&row));
+        let session = row.tmux_session().unwrap();
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(session.name());
+        let mut prepared = prepared;
+        prepared.command = Some("exec sleep 60".into());
+        let Err(failure) = row.spawn_prepared_launch(None, &storage, prepared) else {
+            panic!("missing recorded root must refuse pane birth");
+        };
+        assert_eq!(
+            failure
+                .error
+                .downcast_ref::<ManagedResumeRefused>()
+                .unwrap()
+                .0,
+            ManagedResumeCause::ExecutionContextUnattested
+        );
+        assert!(failure.born.is_none());
+        assert!(!session.exists_live());
+        assert!(before.matches(&row));
+        assert!(!unavailable.exists());
+        std::fs::remove_file(&old).unwrap();
+        std::fs::rename(&offline, &old).unwrap();
+        let hooked = hooked_by_launch(&mut row, [&old, &other], |_| {}, || {});
+        assert_eq!(hooked, [true, false]);
+        assert!(old.join("skills/review/SKILL.md").is_file());
+        assert_eq!(row.agent_session_id.as_deref(), Some(sid.as_str()));
+        assert_eq!(
+            row.agent_session_binding
+                .as_ref()
+                .unwrap()
+                .execution
+                .as_ref()
+                .unwrap()
+                .stores[0],
+            old
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn fresh_launch_policy_does_not_require_the_previous_claude_store() {
+        for mode in [
+            "restart-auto-off",
+            "restart-failed-resume",
+            "start-fresh",
+            "restart-auto-off-same",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let (mut row, _env) = claude_row_in(directory.path());
+            let Some(_tmux) = hook_launch_env(directory.path()) else {
+                return;
+            };
+            let _agent = crate::session::test_support::install_login_shell_path_command(
+                directory.path(),
+                "claude",
+                "#!/bin/sh\nexec sleep 60\n",
+            );
+            let old = directory.path().join(if mode == "restart-auto-off-same" {
+                ".claude"
+            } else {
+                "recorded"
+            });
+            std::fs::create_dir(&old).unwrap();
+            let old = old.canonicalize().unwrap();
+            if mode == "restart-auto-off-same" {
+                crate::session::config::update_config(|config| config.skills.auto_propagate = true)
+                    .unwrap();
+                crate::session::skills_model::create_skill(
+                    &crate::session::get_app_dir().unwrap(),
+                    "review",
+                    Some("d"),
+                )
+                .unwrap();
+            }
+            launch_in(&mut row, Some(&old));
+            let sid = row.agent_session_id.clone().unwrap();
+            super::super::test_helpers::write_reserved_claude_transcript(&row, &sid);
+            let fresh = if mode == "restart-auto-off-same" {
+                old.clone()
+            } else {
+                directory.path().join("fresh")
+            };
+            let _store = crate::session::test_support::EnvGuard::set(&[(
+                "CLAUDE_CONFIG_DIR",
+                fresh.clone(),
+            )]);
+            let config = crate::session::config::profile_config::get_profile_config_path(
+                &row.source_profile,
+            )
+            .unwrap();
+            std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+            std::fs::write(
+                &config,
+                format!(
+                    "[session]\nauto_resume_on_restart = {}\npre_trust_agent_folders = true\n",
+                    !mode.starts_with("restart-auto-off"),
+                ),
+            )
+            .unwrap();
+            if mode == "restart-failed-resume" {
+                row.resume_probe_failed_sid = Some(sid.clone());
+            }
+            super::super::test_helpers::seed_disk_for_sidecar_test(&row.source_profile, &row);
+            let offline = old.with_file_name("offline");
+            std::fs::rename(&old, &offline).unwrap();
+            let session = row.tmux_session().unwrap();
+            let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(session.name());
+            if mode == "restart-failed-resume" {
+                // A failed probe is not permission to abandon the conversation.
+                let before = row.conversation_state();
+                let error = row.restart_with_size_opts(None, true).unwrap_err();
+                assert_eq!(
+                    error.downcast_ref::<ManagedResumeRefused>().unwrap().0,
+                    ManagedResumeCause::PreviousProbeFailed
+                );
+                assert!(!session.exists_live(), "{mode}: unexpected pane");
+                assert!(before.matches(&row), "{mode}: conversation changed");
+                let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+                let stored = storage.load().unwrap().remove(0);
+                assert_eq!(stored.conversation_state(), before);
+                assert_eq!(
+                    stored.resume_probe_failed_sid.as_deref(),
+                    Some(sid.as_str())
+                );
+                assert!(!old.exists(), "{mode}: previous store recreated");
+                assert!(!fresh.exists(), "{mode}: new store created");
+                assert!(offline.join("projects").is_dir());
+                continue;
+            }
+            if mode == "start-fresh" {
+                row.force_fresh_next_launch = true;
+                _ = row.start_with_size_opts(None, true).unwrap();
+            } else {
+                row.restart_with_size_opts(None, true).unwrap();
+            }
+            assert!(session.exists_live(), "{mode}");
+            if fresh != old {
+                assert!(!old.exists(), "{mode}: previous store recreated");
+            }
+            assert!(
+                offline.join("projects").is_dir(),
+                "{mode}: previous transcript store preserved"
+            );
+            assert!(fresh.join("settings.json").exists(), "{mode}");
+            if fresh == old {
+                assert!(
+                    fresh.join("skills/review/SKILL.md").is_file(),
+                    "{mode}: fresh propagation missing"
+                );
+            }
+            assert!(
+                fresh.join(".claude.json").exists(),
+                "{mode}: pre-trust missing"
+            );
+            assert_ne!(
+                row.agent_session_id.as_deref(),
+                Some(sid.as_str()),
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn symlinked_trust_file_does_not_recreate_a_recorded_claude_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut row, _env) = claude_row_in(directory.path());
+        let Some(_tmux) = hook_launch_env(directory.path()) else {
+            return;
+        };
+        let old = directory.path().join("recorded");
+        std::fs::create_dir(&old).unwrap();
+        let old = old.canonicalize().unwrap();
+        launch_in(&mut row, Some(&old));
+        let sid = row.agent_session_id.clone().unwrap();
+        super::super::test_helpers::write_reserved_claude_transcript(&row, &sid);
+        let configured = directory.path().join("configured");
+        std::fs::create_dir(&configured).unwrap();
+        let trust = configured.join(".claude.json");
+        std::os::unix::fs::symlink(old.join("trust.json"), &trust).unwrap();
+        let _store = crate::session::test_support::EnvGuard::set(&[(
+            "CLAUDE_CONFIG_DIR",
+            configured.clone(),
+        )]);
+        crate::session::config::update_config(|config| {
+            config.session.pre_trust_agent_folders = true
+        })
+        .unwrap();
+        super::super::test_helpers::seed_disk_for_sidecar_test(&row.source_profile, &row);
+        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+        // Pre-trust reaches the recorded root through a leaf symlink outside it.
+        row.recheck_hook_path_before_install();
+        let offline = old.with_file_name("offline");
+        std::fs::rename(&old, &offline).unwrap();
+        row.with_hook_agent(|this, agent| this.ensure_host_folder_trust(agent));
+        assert!(!old.exists());
+        assert!(std::fs::symlink_metadata(&trust)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        row.run_agent_launch_hooks(true, &storage, None, None)
+            .unwrap();
+        assert!(!old.exists());
+        let error = row.preflight_resume_launch().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ManagedResumeRefused>().unwrap().0,
+            ManagedResumeCause::ExecutionContextUnattested
+        );
+        assert_eq!(row.agent_session_binding.as_ref().unwrap().session_id, sid);
+        // Remount restores the same trust destination and permits a normal write.
+        std::fs::rename(&offline, &old).unwrap();
+        row.with_hook_agent(|this, agent| this.ensure_host_folder_trust(agent));
+        assert!(old.join("trust.json").exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn host_hooks_can_create_a_genuinely_new_configured_claude_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut row, _env) = claude_row_in(directory.path());
+        let Some(_tmux) = hook_launch_env(directory.path()) else {
+            return;
+        };
+        let fresh = directory.path().join("fresh");
+        let other = directory.path().join("other");
+        let _store =
+            crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", fresh.clone())]);
+        assert!(!fresh.exists());
+        super::super::test_helpers::seed_disk_for_sidecar_test(&row.source_profile, &row);
+        assert_eq!(
+            hooked_by_launch(&mut row, [&fresh, &other], |_| {}, || {}),
+            [true, false]
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn an_unwritten_fork_restart_hooks_the_store_its_parent_runs_in() {
         let directory = tempfile::tempdir().unwrap();
         let (mut row, _env) = claude_row_in(directory.path());
@@ -3362,6 +3718,20 @@ preassign = true
         if refused {
             assert_eq!(row.agent_session_binding, recorded_binding, "{state}");
         }
+        if state == "link loop" {
+            let source = recorded.as_ref().unwrap();
+            let target = directory.path().join("other-account");
+            assert_eq!(std::fs::read_link(source).unwrap(), *source);
+            assert!(
+                !target.exists(),
+                "account switch invented the destination store"
+            );
+            let reservation = row.agent_session_binding.as_ref().unwrap();
+            assert_eq!(reservation.session_id, sid);
+            assert_eq!(reservation.provenance, ConversationProvenance::Preallocated);
+            assert!(reservation.execution.is_none());
+            row.preflight_resume_launch().unwrap();
+        }
         let launch = row
             .prepare_launch_command(row.conversation_state())
             .unwrap();
@@ -3399,15 +3769,18 @@ preassign = true
         let _store =
             crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", new.clone())]);
         let projects = old.join("projects");
+        let offline = old.with_file_name("offline");
         let claude = crate::agents::get_agent("claude").unwrap();
         let (mut seen, mut expected) = (Vec::new(), Vec::new());
         #[rustfmt::skip]
         let cases = [
             // row state => resumes, stays in the recorded store
             ("unwritten", false, false),
-            // A store path that no longer resolves would refuse every start.
-            ("link loop", false, false),
+            // An unresolvable recorded root refuses resume but not an explicit fresh launch.
+            ("link loop", false, true),
+            ("dangling root", false, true),
             ("written", true, true),
+            ("missing store root", true, true),
             ("removed plugin", true, true),
             ("captured, found", true, true),
             ("after /cd", true, true),
@@ -3424,6 +3797,9 @@ preassign = true
                 "written" => {
                     write_reserved_claude_transcript(&row, row.agent_session_id.as_deref().unwrap())
                 }
+                "missing store root" => {
+                    std::fs::rename(&old, &offline).unwrap();
+                }
                 "captured, found" => {
                     crate::plugin::host_api::tests::install_capture_plugin_at(
                         "aoe.capture",
@@ -3439,11 +3815,44 @@ preassign = true
                     std::fs::remove_dir_all(&projects).unwrap();
                     std::fs::write(&projects, "").unwrap();
                 }
-                "link loop" => {
+                "link loop" | "dangling root" => {
                     std::fs::remove_dir_all(&old).unwrap();
-                    std::os::unix::fs::symlink(&old, &old).unwrap();
+                    let unavailable = if case == "link loop" {
+                        old.clone()
+                    } else {
+                        offline.clone()
+                    };
+                    std::os::unix::fs::symlink(unavailable, &old).unwrap();
                 }
                 _ => {}
+            }
+            if matches!(case, "link loop" | "dangling root") {
+                let before = row.conversation_state();
+                let error = row.preflight_resume_launch().unwrap_err();
+                assert_eq!(
+                    error.downcast_ref::<ManagedResumeRefused>().unwrap().0,
+                    ManagedResumeCause::ExecutionContextUnattested,
+                    "{case}: {error:#}"
+                );
+                let mut resume = row.clone();
+                assert!(resume.prepare_launch_command(before.clone()).is_err());
+                assert!(before.matches(&resume));
+                assert_eq!(row.routed_hook_root(claude), Some(old.clone()));
+
+                let mut fresh = row.clone();
+                fresh.resume_intent = ResumeIntent::Cleared;
+                let prepared = fresh
+                    .prepare_launch_command(fresh.conversation_state())
+                    .unwrap();
+                assert!(!prepared.is_existing);
+                let execution = prepared.execution.unwrap();
+                assert_eq!(execution.binding.stores, vec![new.clone()]);
+                assert!(execution.required_recorded_store.is_none());
+                assert!(before.matches(&row));
+                assert!(!offline.exists());
+                std::fs::remove_file(&old).unwrap();
+                std::fs::create_dir(&old).unwrap();
+                continue;
             }
             let prepared = row
                 .clone()
@@ -3456,9 +3865,8 @@ preassign = true
                 store,
                 row.routed_hook_root(claude),
             ));
-            if case == "link loop" {
-                std::fs::remove_file(&old).unwrap();
-                std::fs::create_dir(&old).unwrap();
+            if case == "missing store root" {
+                std::fs::rename(&offline, &old).unwrap();
             }
             let store = if kept { &old } else { &new };
             expected.push((case, resumes, store.clone(), kept.then(|| old.clone())));
@@ -3493,7 +3901,9 @@ preassign = true
             (away, other, "unreadable", Some(true), false, "other-account"),
             // Copying nothing is a failed copy too.
             (away, other, "required unreadable", None, true, "elsewhere refused"),
-            (away, other, "link loop", Some(false), false, "other-account"),
+            // The explicit best-effort account switch repoints even when no transcript can
+            // be copied from the inaccessible root; unlike an ordinary resume, the user chose it.
+            (away, other, "link loop", Some(true), false, "other-account"),
             (away, other, "capped", Some(true), true, "other-account"),
             (away, other, "capped required", None, true, "elsewhere refused"),
             (away, None, "late", Some(true), true, ".claude"),

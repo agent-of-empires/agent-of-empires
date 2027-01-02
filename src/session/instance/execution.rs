@@ -386,6 +386,22 @@ impl ReservedClaudeConfirmation {
     }
 }
 
+fn preallocated_recorded_store_decides(
+    store: &aoe_plugin_api::agent_integration::AgentStoreDeclaration,
+    root: &std::path::Path,
+    cwd: &str,
+    sid: &str,
+    plugin_capture: bool,
+) -> bool {
+    let Some(layout) = crate::session::capture::store::pinned_transcript_layout(store) else {
+        return false;
+    };
+    let found = crate::session::capture::store::transcript_lookup_across_projects(
+        layout, root, cwd, sid, false,
+    );
+    found == Some(true) || (found.is_none() && !plugin_capture)
+}
+
 fn single_store(stores: &[PathBuf]) -> Option<&std::path::Path> {
     match stores {
         [store] => Some(store.as_path()),
@@ -563,6 +579,9 @@ pub(super) struct NativeExecution {
     /// A recorded store outranks the store a new session would use here, as
     /// `(launch, new_session, source)`. The launch reports it once.
     pub(super) store_override: Option<(PathBuf, PathBuf, &'static str)>,
+    /// A pinned preallocated recorded store selected during preparation.
+    /// Keep the exact selection even if lookup no longer resolves at pane birth.
+    pub(super) required_recorded_store: Option<(PathBuf, String)>,
 }
 
 /// The native program in its resolved environment, with `routing` applied.
@@ -2111,29 +2130,42 @@ impl Instance {
                 .is_some_and(|execution| !execution.stores.is_empty())
     }
 
-    /// Whether `binding`'s recorded store, not the configured one, holds the conversation. A
-    /// reserved Claude id counts unless certainly unwritten or its store no longer resolves, or,
-    /// under a plugin's capture, only once its transcript is found.
+    /// Whether the recorded store, rather than the configured one, decides a
+    /// launch. A reserved id needs a pinned store with a declared layout.
     pub(crate) fn recorded_store_decides(&self, binding: &ConversationBinding) -> bool {
         if binding.is_known() {
             return true;
         }
         binding.provenance == ConversationProvenance::Preallocated
             && binding.execution.as_ref().is_some_and(|execution| {
-                execution.agent == "claude"
-                    && execution.filesystem == "host"
-                    && single_store(&execution.stores).is_some_and(|store| {
-                        let found = crate::session::capture::claude_transcript_lookup_in_store(
-                            store,
-                            &execution.cwd.to_string_lossy(),
-                            &binding.session_id,
-                        );
-                        found == Some(true)
-                            || (found.is_none()
-                                && canonical_host_path(store).is_ok()
-                                && !self.plugin_captures_last_launch())
-                    })
+                execution.filesystem == "host"
+                    && crate::session::capture::store::declared_store(&execution.agent).is_some_and(
+                        |store| {
+                            single_store(&execution.stores).is_some_and(|root| {
+                                preallocated_recorded_store_decides(
+                                    store,
+                                    root,
+                                    &execution.cwd.to_string_lossy(),
+                                    &binding.session_id,
+                                    self.plugin_captures_last_launch(),
+                                )
+                            })
+                        },
+                    )
             })
+    }
+
+    pub(super) fn recorded_store_decides_for(
+        &self,
+        binding: &ConversationBinding,
+        agent: &str,
+    ) -> bool {
+        (binding.is_known()
+            || binding
+                .execution
+                .as_ref()
+                .is_some_and(|execution| execution.agent == agent))
+            && self.recorded_store_decides(binding)
     }
 
     pub(super) fn managed_user_argv(&self, agent: &AgentDef<'_>) -> Result<Option<String>> {
@@ -2376,6 +2408,7 @@ impl Instance {
         let mut pi_transcript_path = None;
         let mut namespace_arguments = Vec::new();
         let mut store_override = None;
+        let mut required_recorded_store = None;
         let capture_backend = agent
             .session_support
             .and_then(|support| support.capture)
@@ -2391,18 +2424,41 @@ impl Instance {
         let mut roots = if omp_backend || storeless_sidecar {
             Vec::new()
         } else if let Some(store) = agent.native_store {
-            let recorded_execution = (inputs.container.is_none())
+            let recorded_binding = (inputs.container.is_none())
                 .then(|| {
                     target
                         .and_then(|(_, binding, _)| binding)
-                        .filter(|binding| self.recorded_store_decides(binding))
-                        .and_then(|binding| binding.execution.as_ref())
-                        .filter(|execution| !execution.stores.is_empty())
+                        .filter(|binding| self.recorded_store_decides_for(binding, agent.name))
                 })
                 .flatten();
+            let recorded_execution = recorded_binding
+                .and_then(|binding| binding.execution.as_ref())
+                .filter(|execution| !execution.stores.is_empty());
+            let required_binding = recorded_binding.filter(|binding| {
+                crate::session::capture::store::pinned_transcript_layout(store).is_some()
+                    && binding.provenance == ConversationProvenance::Preallocated
+                    && recorded_execution.is_some_and(|execution| {
+                        execution.agent == agent.name && execution.filesystem == "host"
+                    })
+            });
             let recorded = recorded_execution
-                .map(|execution| inputs.canonical_path(&absolute(execution.stores[0].clone())))
+                .map(|execution| {
+                    let root = &execution.stores[0];
+                    inputs.canonical_path(&absolute(root.clone())).map_err(|error| {
+                        if let Some(binding) = required_binding {
+                            error.context(format!(
+                                "recorded conversation store {} is unavailable; restore access before launching conversation {}",
+                                root.display(), binding.session_id,
+                            )).context(super::ManagedResumeRefused(ManagedResumeCause::ExecutionContextUnattested))
+                        } else {
+                            error
+                        }
+                    })
+                })
                 .transpose()?;
+            if let (Some(binding), Some(root)) = (required_binding, recorded.as_ref()) {
+                required_recorded_store = Some((root.clone(), binding.session_id.clone()));
+            }
             // The routed root is the one recorded on the binding below, so
             // both name one canonical path. A recorded store that differs from
             // a new session's is reported, never what decides.
@@ -2995,6 +3051,7 @@ impl Instance {
             opencode_preassign,
             opencode_schema: None,
             store_override,
+            required_recorded_store,
         };
         if agent.name == "opencode" {
             if let Some((sid, _, _)) = target {
@@ -3962,6 +4019,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preallocated_store_decision_uses_declared_layout_and_pin() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("recorded");
+        let mut store = aoe_plugin_api::agent_integration::AgentStoreDeclaration {
+            config_dir_env: "EXAMPLE_HOME".into(),
+            default_dir: ".example".into(),
+            export_default: false,
+            pin_per_conversation: true,
+            transcript: Some("history/events/{cwd}/{id}.log".into()),
+        };
+        let decide = |store: &aoe_plugin_api::agent_integration::AgentStoreDeclaration,
+                      plugin_capture| {
+            preallocated_recorded_store_decides(
+                store,
+                &root,
+                "/launch",
+                "example-id",
+                plugin_capture,
+            )
+        };
+        assert!(decide(&store, false));
+        assert!(!decide(&store, true));
+        std::fs::create_dir(&root).unwrap();
+        assert!(!decide(&store, false));
+        let moved = root.join("history/events").join("another-project");
+        std::fs::create_dir_all(&moved).unwrap();
+        std::fs::write(moved.join("example-id.log"), "").unwrap();
+        assert!(decide(&store, false));
+        assert!(decide(&store, true));
+        store.pin_per_conversation = false;
+        assert!(!decide(&store, false));
+        store.pin_per_conversation = true;
+        store.transcript = None;
+        assert!(!decide(&store, false));
+    }
+
+    #[test]
+    fn preallocated_store_selection_requires_the_launch_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("recorded");
+        let project = root.join("projects").join("old-project");
+        std::fs::create_dir_all(&project).unwrap();
+        let sid = "11111111-2222-4333-8444-555555555555";
+        std::fs::write(project.join(format!("{sid}.jsonl")), "{}").unwrap();
+        let instance = Instance::new("recorded", "/launch");
+        let mut binding = ConversationBinding {
+            session_id: sid.into(),
+            execution: Some(ExecutionBinding {
+                agent: "claude".into(),
+                stores: vec![root.clone()],
+                configuration: Vec::new(),
+                cwd: "/launch".into(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+                exported_default_store: None,
+            }),
+            provenance: ConversationProvenance::Preallocated,
+            transcript_path: None,
+        };
+        let selected = |binding: &ConversationBinding, agent| {
+            Some(binding)
+                .filter(|binding| instance.recorded_store_decides_for(binding, agent))
+                .and_then(|binding| binding.execution.as_ref())
+                .and_then(|execution| execution.stores.first().cloned())
+        };
+        assert_eq!(selected(&binding, "claude"), Some(root.clone()));
+        assert_eq!(selected(&binding, "different-agent"), None);
+        binding.provenance = ConversationProvenance::Observed;
+        assert_eq!(selected(&binding, "different-agent"), Some(root));
+    }
+
+    #[test]
     fn a_reloaded_conversation_state_restores_the_mint_record() {
         let mut launched = Instance::new("session", "/tmp/project");
         launched.agent_session_id = Some("sid".into());
@@ -4293,6 +4422,7 @@ mod tests {
             opencode_preassign: false,
             opencode_schema: Some(OpenCodeSessionSchema::Session),
             store_override: None,
+            required_recorded_store: None,
         };
         execution
             .validate_opencode_session_target("native")
@@ -4642,6 +4772,7 @@ preassign = true
             opencode_preassign: false,
             opencode_schema: None,
             store_override: None,
+            required_recorded_store: None,
         }
     }
 
