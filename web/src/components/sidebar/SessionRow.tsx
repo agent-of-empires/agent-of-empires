@@ -33,6 +33,7 @@ import type { SubagentGroup } from "./rowModel";
 import type { ClickModifiers, RowActivate, RowBulkApi, RowContextScope } from "./types";
 import { useLongPress } from "./useLongPress";
 import { isImeComposing } from "../../lib/ime";
+import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 
 // A sibling row always navigates and never consults the group's selection.
 const NAVIGATE_ONLY: ClickModifiers = { metaKey: false, ctrlKey: false, shiftKey: false };
@@ -62,6 +63,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
   const { rowKey, workspace, isActive, isSelected, onActivate, readOnly, indented, bulkApi } = props;
   const idleDecayWindowMs = useIdleDecayWindowMs();
   const compact = useSidebarCompact();
+  const wideViewport = useIsWideViewport();
   const { model, setNotify } = useSessionRowModel(workspace, props.optimistic, isActive, props);
   const { label, sessionId, isDeleting, navigationSession } = model;
   const [expanded, setExpanded] = useState(false);
@@ -203,6 +205,19 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
   const unreadMeaning = meaningText(MARK_MEANING.unread);
   // Only a recorded error's first line is a detail; the glyph's aria-label doesn't carry it.
   const errorLine = tooltip.detail;
+  // The attention hint lost its `title`; the tooltip is where a mouse user reads it. Waiting
+  // and Error already say it in the glyph's meaning, so only other attention adds a line.
+  const glyphDetail =
+    [
+      errorLine,
+      model.isUnread ? unreadMeaning : null,
+      model.needsAttention && model.status !== "Waiting" && model.status !== "Error"
+        ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1)
+        : null,
+      glyphTip === "focus" ? "Press Enter to open" : null,
+    ]
+      .filter(Boolean)
+      .join(" \u00b7 ") || undefined;
   const statusWord = STATUS_WORD[model.status] ?? model.status;
   // Waiting and Error already say why they need you; other attention gets a word of its own on a phone.
   const phoneAttention =
@@ -290,22 +305,9 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
                 <span className="max-md:hidden flex shrink-0 items-center text-[17px] md:text-body before:content-['\200b']">
                   <Tooltip
                     text={tooltip.text}
-                    detail={
-                      // The attention hint lost its `title`; the tooltip is where a mouse user reads it. Waiting
-                      // and Error already say it in the glyph's meaning, so only other attention adds a line.
-                      [
-                        errorLine,
-                        model.isUnread ? unreadMeaning : null,
-                        model.needsAttention && model.status !== "Waiting" && model.status !== "Error"
-                          ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1)
-                          : null,
-                        glyphTip === "focus" ? "Press Enter to open" : null,
-                      ]
-                        .filter(Boolean)
-                        .join(" \u00b7 ") || undefined
-                    }
+                    detail={glyphDetail}
                     id={glyphTipId}
-                    open={glyphTip !== null}
+                    open={glyphTip !== null && wideViewport}
                     // A recorded error's first line can be a long path or token.
                     multiline={errorLine !== null}
                     bubbleClassName={errorLine !== null ? "break-words" : ""}
@@ -368,18 +370,30 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
                   data-testid="sidebar-row-status-line"
                   className="md:hidden mt-0.5 flex items-baseline gap-1 min-w-0 text-[15px] text-text-secondary"
                 >
-                  <span
-                    aria-hidden="true"
-                    data-testid="sidebar-status-glyph-phone"
-                    className={`text-sm leading-none font-mono shrink-0 ${model.textClass}`}
+                  <Tooltip
+                    text={tooltip.text}
+                    detail={glyphDetail}
+                    id={glyphTipId}
+                    open={glyphTip !== null && !wideViewport}
+                    multiline={errorLine !== null}
+                    bubbleClassName={errorLine !== null ? "break-words" : ""}
                   >
-                    <StatusGlyph
-                      status={model.status}
-                      createdAt={model.createdAt}
-                      idleEnteredAt={model.idleEnteredAt}
-                      dormant={model.dormant}
-                    />
-                  </span>
+                    <span
+                      aria-hidden="true"
+                      data-testid="sidebar-status-glyph-phone"
+                      className={`text-sm leading-none font-mono shrink-0 ${model.textClass}`}
+                      // Only a mouse hover opens it; a tap fires emulated mouse events and must not.
+                      onPointerEnter={(e) => e.pointerType === "mouse" && setGlyphTip((tip) => tip ?? "hover")}
+                      onPointerLeave={() => setGlyphTip((tip) => (tip === "hover" ? null : tip))}
+                    >
+                      <StatusGlyph
+                        status={model.status}
+                        createdAt={model.createdAt}
+                        idleEnteredAt={model.idleEnteredAt}
+                        dormant={model.dormant}
+                      />
+                    </span>
+                  </Tooltip>
                   <span className={`shrink-0 ${statusWordClass(model.status)}`}>{statusWord}</span>
                   {phoneAttention && <span className="shrink-0 text-text-secondary">{phoneAttention}</span>}
                   {statusRest && <span className="truncate text-text-secondary">{` · ${statusRest}`}</span>}

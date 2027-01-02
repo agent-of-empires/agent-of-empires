@@ -89,6 +89,60 @@ test.describe("on a phone", () => {
   });
 });
 
+test("narrow keyboard focus anchors the status tooltip to the visible phone glyph", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installSidebarMocks(page, {
+    sessions: [
+      {
+        id: "waiting",
+        title: "Waiting task",
+        project_path: "/repo/shop",
+        branch: "main",
+        fields: { status: "Waiting" },
+      },
+    ],
+  });
+  await page.goto("/");
+  await page.getByTestId("topbar-menu").click();
+  const row = page.getByTestId("sidebar-session-row").filter({ hasText: "Waiting task" });
+  for (let i = 0; i < 40 && !(await row.evaluate((el) => el === document.activeElement)); i++) {
+    await page.keyboard.press("Tab");
+  }
+  await expect(row).toBeFocused();
+  const tooltip = page.getByRole("tooltip");
+  await expect(tooltip).toBeVisible();
+  await expect(tooltip).toContainText("the Agent needs your input");
+  const glyph = row.getByTestId("sidebar-status-glyph-phone");
+  const glyphBox = (await glyph.boundingBox())!;
+  const tooltipBox = (await tooltip.boundingBox())!;
+  expect(tooltipBox.y).toBeGreaterThanOrEqual(glyphBox.y + glyphBox.height);
+});
+
+test("hovering the narrow glyph shows the recorded Error detail", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installSidebarMocks(page, {
+    sessions: [
+      {
+        id: "broken",
+        title: "Broken task",
+        project_path: "/repo/shop",
+        branch: "main",
+        fields: { status: "Error", last_error: "Permission denied: /repo/secret\nmore detail" },
+      },
+    ],
+  });
+  await page.goto("/");
+  await page.getByTestId("topbar-menu").click();
+  const row = page.getByTestId("sidebar-session-row").filter({ hasText: "Broken task" });
+  const glyph = row.getByTestId("sidebar-status-glyph-phone");
+  await expect(glyph).toBeVisible();
+  await glyph.hover();
+  const tooltip = page.getByRole("tooltip");
+  await expect(tooltip).toBeVisible();
+  await expect(tooltip).toContainText("Permission denied: /repo/secret");
+  await expect(tooltip).not.toContainText("more detail");
+});
+
 test("desktop keeps the name on one truncated line and draws the activity under it", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   const title = "A very long desktop session name that truncates on one line";
