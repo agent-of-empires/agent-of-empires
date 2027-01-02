@@ -980,11 +980,15 @@ mod tests {
                 ).await.into_response();
                 assert_eq!(resp.status(), StatusCode::ACCEPTED, "{config_id}");
             }
-            let row = find_instance(&state, &id).await.unwrap();
-            assert_eq!(row.acp_model_config.into_iter().collect::<Vec<_>>(),
-                vec![("fast".to_string(), "on".to_string())]);
-            assert_eq!(row.agent_model.as_deref(), Some("new "));
-            assert_eq!(row.acp_effort.as_deref(), Some(" high"));
+            for row in [
+                find_instance(&state, &id).await.unwrap(),
+                support::load_instances_from_disk_for_test("test").into_iter().find(|row| row.id == id).unwrap(),
+            ] {
+                assert_eq!(row.acp_model_config.into_iter().collect::<Vec<_>>(),
+                    vec![("fast".to_string(), "on".to_string())]);
+                assert_eq!(row.agent_model.as_deref(), Some("new "));
+                assert_eq!(row.acp_effort.as_deref(), Some(" high"));
+            }
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 let confirmed = |options: &[ConfigOptionDescriptor]| picks.iter().all(|(id, value)|
                     options.iter().any(|opt| opt.id == *id && opt.current_value == *value));

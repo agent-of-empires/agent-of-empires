@@ -124,7 +124,7 @@ describe("applyReducedState (Tier 1.2)", () => {
 
   it("takes the daemon's refused options, and keeps a dismissed one dismissed", () => {
     const refused = (config_id: string, value: string) => ({ config_id, value, reason: "not offered" });
-    const failed = { ...refused("effort", "high"), seq: 2, earlier: [{ ...refused("model", "new"), seq: 1 }] };
+    const failed = { ...refused("effort", "high"), seq: 3, earlier: [{ ...refused("model", "new"), seq: 2 }] };
     const both = reducedState({ config_option_switch_failed: failed });
     const shown = (state: AcpState) =>
       openFailures(state.configOptionSwitchFailed)
@@ -135,27 +135,27 @@ describe("applyReducedState (Tier 1.2)", () => {
     expect(shown(state)).toEqual(["effort", "model"]);
     state = reducer(state, { kind: "dismiss_config_option_switch_failed" });
     // The state is rebuilt once the daemon has dropped the events after its cursor, then older events arrive.
-    state = applyReducedState(reducer(state, { kind: "reset" }), both, [], 3);
-    state = ev(state, 3, { ConfigOptionSwitchFailed: refused("model", "new") });
+    state = applyReducedState(reducer(state, { kind: "reset" }), both, [], 4);
+    state = ev(state, 4, { ConfigOptionSwitchFailed: refused("model", "new") });
     expect(shown(state)).toEqual([]);
     // Also when the events come again before the daemon's state.
     let replayed = reducer(state, { kind: "reset" });
     // An old list can name the value that was refused after it.
     const options = [{ id: "model", name: "Model", category: "model", current_value: "new", options: [] }];
-    replayed = ev(replayed, 0, { ConfigOptionsUpdated: { options } });
-    replayed = ev(replayed, 1, { ConfigOptionSwitchFailed: refused("model", "new") });
-    replayed = ev(replayed, 2, { ConfigOptionSwitchFailed: refused("effort", "high") });
+    replayed = ev(replayed, 1, { ConfigOptionsUpdated: { options } });
+    replayed = ev(replayed, 2, { ConfigOptionSwitchFailed: refused("model", "new") });
+    replayed = ev(replayed, 3, { ConfigOptionSwitchFailed: refused("effort", "high") });
     expect(shown(replayed)).toEqual([]);
-    expect(shown(applyReducedState(replayed, both, [], 3))).toEqual([]);
+    expect(shown(applyReducedState(replayed, both, [], 4))).toEqual([]);
     // The same refusal after another try is a new one.
-    const again = reducedState({ config_option_switch_failed: { ...failed, seq: 4 } });
-    expect(shown(applyReducedState(state, again, [], 4))).toEqual(["effort"]);
-    for (const seq of [4, 5]) state = ev(state, seq, { ConfigOptionSwitchFailed: refused("model", "new") });
+    const again = reducedState({ config_option_switch_failed: { ...failed, seq: 5 } });
+    expect(shown(applyReducedState(state, again, [], 5))).toEqual(["effort"]);
+    for (const seq of [5, 6]) state = ev(state, seq, { ConfigOptionSwitchFailed: refused("model", "new") });
     expect(shown(state)).toEqual(["model"]);
     expect(state.configOptionSwitchFailed?.earlier?.[0]).not.toHaveProperty("earlier");
     // A snapshot from before that refusal doesn't take it back; a later one without it does.
-    expect(shown(applyReducedState(state, reducedState(), [], 4))).toEqual(["model"]);
-    expect(applyReducedState(state, reducedState(), [], 5).configOptionSwitchFailed).toBeNull();
+    expect(shown(applyReducedState(state, reducedState(), [], 5))).toEqual(["model"]);
+    expect(applyReducedState(state, reducedState(), [], 6).configOptionSwitchFailed).toBeNull();
   });
 
   it("keeps a locally-resolved card hidden until the server drops it", () => {
