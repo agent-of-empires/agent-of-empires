@@ -16,7 +16,7 @@ function failureDetail(body: string): { message: string; code?: string } {
   return { message: body };
 }
 
-const unconfirmedRestart = "Could not confirm the agent restarted. Check the session before trying again.";
+export const unconfirmedRestart = "Could not confirm the agent restarted. Check the session before trying again.";
 
 function recoveryFailure(message: string, code?: string, conflictCode?: string): string {
   // Header codes also work when the Daemon's human-readable detail changes.
@@ -48,6 +48,30 @@ function recoveryFailure(message: string, code?: string, conflictCode?: string):
     }
   }
   return unconfirmedRestart;
+}
+
+function postAcp(sessionId: string, action: "restart" | "spawn", body = "{}"): Promise<Response> {
+  return fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/${action}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body,
+  });
+}
+
+export async function restartAgentWorker(id: string): Promise<{ ok: boolean; message?: string }> {
+  try {
+    const res = await postAcp(id, "restart");
+    if (res.ok) return { ok: true };
+    const conflict = res.status === 409 ? (res.headers.get("AoE-Error-Code") ?? undefined) : undefined;
+    if (conflict === "restart_in_progress") return { ok: true };
+    const body = await res.text().catch(() => "");
+    const { message } = failureDetail(body);
+    const isSentence = /^[A-Z][^]*\.$/.test(body);
+    const readable = conflict !== "spawn_cancelled" && (message !== body || isSentence);
+    return { ok: false, message: readable ? message : recoveryFailure(body, undefined, conflict) };
+  } catch {
+    return { ok: false, message: unconfirmedRestart };
+  }
 }
 
 interface RespawnSnapshot {
@@ -99,11 +123,11 @@ export function useRespawnSession(
       );
     settle("retrying", null);
     try {
-      const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/${restart ? "restart" : "spawn"}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: recovery ? JSON.stringify({ recovery }) : "{}",
-      });
+      const res = await postAcp(
+        sessionId,
+        restart ? "restart" : "spawn",
+        recovery ? JSON.stringify({ recovery }) : undefined,
+      );
       if (res.ok) {
         settle("ok", null);
         return true;

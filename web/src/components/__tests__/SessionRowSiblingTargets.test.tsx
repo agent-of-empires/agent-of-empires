@@ -46,9 +46,56 @@ describe("resolveActionTargets", () => {
     expect(ids(t.summarize)).toEqual(["acp", "fork"]);
     expect(ids(t.switchView)).toEqual(["acp", "fork", "capable"]);
   });
+
+  it("gives a session Start, Restart or neither by its state", () => {
+    const at = "2026-01-01T00:00:00Z";
+    const live = ["Running", "Waiting", "Idle", "Starting", "Error", "Unknown"] as const;
+    const t = resolveActionTargets(
+      [
+        ...live.map((status) => sibling(status, { status })),
+        sibling("Stopped", { status: "Stopped" }),
+        sibling("dormant", { dormant: true }),
+        sibling("dormant-error", { status: "Error", dormant: true }),
+        sibling("Creating", { status: "Creating" }),
+        sibling("Deleting", { status: "Deleting" }),
+        sibling("archived", { archived_at: at }),
+        sibling("dormant-archived", { dormant: true, archived_at: at }),
+        sibling("trashed", { trashed_at: at }),
+        sibling("dormant-trashed", { dormant: true, trashed_at: at }),
+      ],
+      EMPTY_OPTIMISTIC,
+    );
+    expect({ start: ids(t.start), restart: t.restart && ids(t.restart) }).toEqual({
+      start: ["Stopped", "dormant", "dormant-error"],
+      restart: [...live],
+    });
+  });
 });
 
 describe("shared-worktree row session actions (#3387)", () => {
+  it("offers Restart to the live sibling and Start to the dormant one, given a handler and write access", () => {
+    const onStart = vi.fn();
+    const onRestart = vi.fn();
+    const ws = makeWorkspace("w", [sibling("asleep", { dormant: true }), sibling("live", { status: "Running" })]);
+    const reopen = (options: Parameters<typeof openRowMenu>[1]) => {
+      cleanup();
+      openRowMenu(ws, options);
+    };
+    const restart = () => screen.queryByTestId("sidebar-context-menu-restart");
+    openRowMenu(ws, { onStart, onRestart });
+    expect(restart()).not.toBeNull();
+    fireEvent.click(restart()!);
+    expect(onRestart).toHaveBeenCalledWith("live");
+    reopen({ onStart, onRestart });
+    click("sidebar-context-menu-start");
+    expect(onStart).toHaveBeenCalledWith("asleep");
+    reopen({ onStart });
+    expect(restart()).toBeNull();
+    reopen({ onStart, onRestart, readOnly: true });
+    expect(restart()).toBeNull();
+    expect(screen.queryByTestId("sidebar-context-menu-start")).toBeNull();
+  });
+
   it("Stop and Start act on the sibling that qualifies, not sessions[0]", () => {
     const onStop = vi.fn();
     const onStart = vi.fn();

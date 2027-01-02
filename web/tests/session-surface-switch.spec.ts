@@ -1,4 +1,4 @@
-// Session surface switching: the phone header menu on CityHall, and a surfaces read that fails or
+// The phone header menu (CityHall, and Restart), and surface switching: a surfaces read that fails or
 // disagrees with a stale row never falls through to the runtime-conversion dialog.
 
 import type { Page } from "@playwright/test";
@@ -58,6 +58,96 @@ test.describe("CityHall header menu", () => {
     await expect(menu.getByRole("menuitem", { name: "Move to Trash" })).toBeVisible();
     await expect(menu.getByRole("menuitem", { name: /switch to terminal/i })).toHaveCount(0);
     await expect(menu.getByRole("menuitem", { name: /terminal/i })).toHaveCount(0);
+    await expect(menu.getByRole("menuitem", { name: "Restart" })).toHaveCount(0);
+  });
+});
+
+test.describe("phone header menu", () => {
+  test.use(iPhone13);
+
+  test("Restart mid-turn asks first, then restarts the agent", async ({ page }) => {
+    const mock = await mockAcpSession(page, { title: "mid-turn", sessionFields: { status: "Running" } });
+    const restarts: string[] = [];
+    await page.route(`**/api/sessions/${mock.sessionId}/acp/restart`, (r) => {
+      restarts.push(r.request().method());
+      return r.fulfill({ json: {} });
+    });
+    await openStructuredSession(page, mock);
+    await expect(page.getByTestId("session-title-status")).toContainText("Working");
+
+    const title = page.getByTestId("session-title-pill");
+    const more = page.locator("header").getByRole("button", { name: "More options" });
+    const restart = page.getByRole("menu").getByRole("menuitem", { name: "Restart" });
+    const dialog = page.getByTestId("restart-session-dialog");
+    for (const [launcher, item] of [
+      [title, page.getByTestId("sidebar-context-menu-restart")],
+      [more, restart],
+    ] as const) {
+      await launcher.click();
+      await item.focus();
+      await page.keyboard.down("Enter");
+      await expect(dialog.getByRole("button", { name: "Restart" })).toBeFocused();
+      await page.keyboard.down("Enter");
+      await page.keyboard.up("Enter");
+      await dialog.getByRole("button", { name: "Cancel" }).focus();
+      await page.keyboard.down("Enter");
+      await expect(launcher).toBeFocused();
+      await page.keyboard.down("Enter");
+      await page.keyboard.up("Enter");
+      await expect(launcher).toBeFocused();
+      await expect(page.getByRole("menu")).toHaveCount(0);
+    }
+
+    await more.click();
+    await restart.click();
+    await expect(dialog).toBeVisible();
+    expect(restarts).toEqual([]);
+    await dialog.getByRole("button", { name: "Restart" }).click();
+    await expect.poll(() => restarts).toEqual(["POST"]);
+  });
+
+  test("a held Enter on an idle Restart sends it once and reopens no menu", async ({ page }) => {
+    const mock = await mockAcpSession(page, { title: "idle", sessionFields: { status: "Idle" } });
+    const restarts: string[] = [];
+    await page.route(`**/api/sessions/${mock.sessionId}/acp/restart`, (r) => {
+      restarts.push(r.request().method());
+      return r.fulfill({ json: {} });
+    });
+    await openStructuredSession(page, mock);
+    const more = page.locator("header").getByRole("button", { name: "More options" });
+    await more.click();
+    await page.getByRole("menuitem", { name: "Restart" }).focus();
+    await page.keyboard.down("Enter");
+    await expect(more).toBeFocused();
+    await page.keyboard.down("Enter");
+    await page.keyboard.up("Enter");
+    await expect(page.getByRole("menu")).toHaveCount(0);
+    await expect.poll(() => restarts).toEqual(["POST"]);
+  });
+
+  test("a dormant Session gets Start, in the title menu too", async ({ page }) => {
+    const mock = await mockAcpSession(page, { title: "asleep", sessionFields: { status: "Idle", dormant: true } });
+    const starts: string[] = [];
+    await page.route(`**/api/sessions/${mock.sessionId}/start`, (r) => {
+      starts.push(r.request().method());
+      return r.fulfill({ status: 409, json: { error: "lifecycle_busy", message: "The session is busy." } });
+    });
+    await openStructuredSession(page, mock);
+    const status = page.getByTestId("session-title-status");
+    const before = (await status.textContent())!;
+
+    await page.getByTestId("session-title-pill").click();
+    await expect(page.getByTestId("sidebar-context-menu-start")).toBeVisible();
+    await page.keyboard.press("Escape");
+
+    await page.locator("header").getByRole("button", { name: "More options" }).click();
+    const menu = page.getByRole("menu");
+    await expect(menu.getByRole("menuitem", { name: "Restart" })).toHaveCount(0);
+    await menu.getByRole("menuitem", { name: "Start" }).click();
+    await expect.poll(() => starts).toEqual(["POST"]);
+    await expect(page.getByTestId("error-line")).toContainText("The session is busy.");
+    // Read once: the next poll of the session list would repair a wrong status.
+    expect(await status.textContent()).toBe(before);
   });
 });
 

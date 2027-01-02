@@ -4,6 +4,7 @@ import { useCallback, useState } from "react";
 import { startSession, stopSessionWithReceipt, type SessionMutation } from "../../lib/api";
 import { toastBus } from "../../lib/toastBus";
 import type { SessionResponse, SessionStatus } from "../../lib/types";
+import { useLatestReader } from "../useLatestRef";
 import type { StopRequest } from "../useSessions";
 
 interface Deps {
@@ -51,20 +52,22 @@ export function useSessionActions({
     refreshSessions();
   }, [stoppingSession, setSessionStatus, beginStopAttempt, completeStopAttempt, refuseStopAttempt, refreshSessions]);
 
+  const readSessions = useLatestReader(sessions);
   const start = useCallback(
     async (sessionId: string) => {
+      const dormant = readSessions().find((s) => s.id === sessionId)?.dormant;
       // Optimistic Starting; the status poller reconciles to the real state.
-      setSessionStatus(sessionId, "Starting");
+      if (!dormant) setSessionStatus(sessionId, "Starting");
       const result = await startSession(sessionId);
       if (!result.ok) {
         // A refused start (archived or trashed) left the session as it was.
-        setSessionStatus(sessionId, result.refused ? "Stopped" : "Error");
+        if (!dormant) setSessionStatus(sessionId, result.refused ? "Stopped" : "Error");
         toastBus.handler?.error(result.message ?? "Failed to start session");
         return;
       }
       toastBus.handler?.info(result.session.message ?? "Session started");
     },
-    [setSessionStatus],
+    [setSessionStatus, readSessions],
   );
 
   return {

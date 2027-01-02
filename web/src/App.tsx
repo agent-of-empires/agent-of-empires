@@ -20,7 +20,9 @@ import {
   FolderTree,
   Pin,
   PinOff,
+  Play,
   Puzzle,
+  RotateCw,
   Sparkles,
   SlidersHorizontal,
   Square,
@@ -54,6 +56,8 @@ import { useConnectionRetry } from "./hooks/useConnectionRetry";
 import { useLiveUpdatesStatus } from "./hooks/useLiveUpdatesStatus";
 import { useDashboardPresence } from "./hooks/useDashboardPresence";
 import { useLatestReader, useLatestRef } from "./hooks/useLatestRef";
+import { keepHeldKey } from "./lib/heldKey";
+import { useRestartSession } from "./hooks/useRestartSession";
 import { useWizardReopen } from "./hooks/app/useWizardReopen";
 import { useAuthGate } from "./hooks/app/useAuthGate";
 import { useProjectActions } from "./hooks/app/useProjectActions";
@@ -213,7 +217,7 @@ import { ServerSwitcher } from "./components/ServerSwitcher";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { SnoozeModal } from "./components/sidebar/SnoozeModal";
 import { DeleteSessionDialog } from "./components/DeleteSessionDialog";
-import { StopSessionDialog } from "./components/StopSessionDialog";
+import { RestartSessionDialog, StopSessionDialog } from "./components/StopSessionDialog";
 import { SwitchViewDialog } from "./components/SwitchViewDialog";
 import { AppShellSkeleton, MainPaneSkeleton } from "./components/AppShellSkeleton";
 import { openOnceListed, useCreatingSession } from "./lib/creatingSessions";
@@ -1872,6 +1876,26 @@ function AppContent({
   const canSwitchToTerminal = !caps.readOnly && caps.canUseTerminal;
   // The server refuses a restart on a read-only or CityHall server.
   const canRestartAgent = !caps.readOnly && !caps.cityhall;
+  const {
+    request: requestRestart,
+    pending: pendingRestart,
+    confirm: confirmRestart,
+    cancel: cancelRestart,
+  } = useRestartSession(sessions);
+  const restartAlone = useCallback(
+    (id: string) => {
+      keepHeldKey("Enter");
+      // The palette opens over other dialogs, and two questions open at once would share Escape and Enter.
+      if (!closeModals('[role="menu"], [data-owns-escape="open"]')) {
+        toastBus.handler?.info("The open dialog is still working. Restart once it finishes.");
+        return;
+      }
+      supersedeSwitchView();
+      requestRestart(id);
+    },
+    [supersedeSwitchView, requestRestart],
+  );
+  const handleRestartSession = canRestartAgent ? restartAlone : undefined;
 
   const handleConfirmSwitchView = useCallback(async () => {
     if (!switchViewTarget) return;
@@ -2604,6 +2628,7 @@ function AppContent({
         onDelete: handleDeleteSession,
         onStop: handleStopSession,
         onStart: handleStartSession,
+        onRestart: handleRestartSession,
         onSwitchView: handleSwitchView,
         onCreateSession: handleCreateSession,
         canToggleMcp: !caps.cityhall,
@@ -2676,6 +2701,12 @@ function AppContent({
         ? { label: "Unarchive", icon: ArchiveRestore, onClick: () => void handleSessionStateAction(s.id, "unarchive") }
         : { label: "Archive", icon: Archive, onClick: () => void handleSessionStateAction(s.id, "archive") },
     );
+    if (handleRestartSession && sessionActionEligible("restart", s)) {
+      items.push({ label: "Restart", icon: RotateCw, onClick: () => handleRestartSession(s.id), opensDialog: true });
+    }
+    if (sessionActionEligible("start", s)) {
+      items.push({ label: "Start", icon: Play, onClick: () => void handleStartSession(s.id) });
+    }
     if (sessionActionEligible("stop", s)) {
       items.push({ label: "Stop", icon: Square, onClick: () => handleStopSession(s.id) });
     }
@@ -2694,6 +2725,8 @@ function AppContent({
     cycleTap,
     handleSessionStateAction,
     handleStopSession,
+    handleStartSession,
+    handleRestartSession,
     deviceSurface.canChoose,
     deviceSurface.document,
     deviceSurface.read,
@@ -2713,6 +2746,8 @@ function AppContent({
     onNewScratch: handleNewScratch,
     onSelectSession: handleSelectSession,
     onSessionStateAction: handleSessionStateAction,
+    onStartSession: handleStartSession,
+    onRestartSession: handleRestartSession,
     onToggleDiff: toggleDiff,
     onOpenSettings: handleOpenSettings,
     onOpenHelp: handleOpenHelp,
@@ -3386,6 +3421,7 @@ function AppContent({
     !scratchSettingsOpen &&
     deletingSessions.length === 0 &&
     !stoppingSessionId &&
+    !pendingRestart &&
     !snoozeTargetId;
   const openPageSettings = openPluginPage && openPluginPage.plugin_id;
   const openPhoneTerminal = useCallback(() => {
@@ -3524,7 +3560,7 @@ function AppContent({
       sessionItems={headerMenuItems}
       onOpenSessionMenu={
         singlePane && activeSession
-          ? (x, y) =>
+          ? (x, y, trigger) =>
               setTitleMenu({
                 key: Date.now(),
                 sessionId: activeSession.id,
@@ -3532,6 +3568,7 @@ function AppContent({
                 y,
                 items: [],
                 source: "",
+                returnFocusTo: { current: trigger },
                 onClose: () => {},
               })
           : undefined
@@ -3687,6 +3724,7 @@ function AppContent({
                     onRetryTrash={handleRetryTrash}
                     onStopSession={handleStopSession}
                     onStartSession={handleStartSession}
+                    onRestartSession={handleRestartSession}
                     onSwitchView={handleSwitchView}
                     readOnly={caps.readOnly}
                     canArrangeView={!caps.cityhall}
@@ -3907,6 +3945,15 @@ function AppContent({
                   sessionTitle={stoppingSession.title}
                   onConfirm={handleConfirmStop}
                   onCancel={cancelStop}
+                />
+              )}
+
+              {pendingRestart && (
+                <RestartSessionDialog
+                  sessionTitle={pendingRestart.title}
+                  waiting={pendingRestart.status === "Waiting"}
+                  onConfirm={confirmRestart}
+                  onCancel={cancelRestart}
                 />
               )}
 

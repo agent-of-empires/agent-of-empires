@@ -26,4 +26,31 @@ describe("StopSessionDialog", () => {
     expect(onCancel).toHaveBeenCalledTimes(1);
     resolve();
   });
+
+  it("keeps Tab and Shift+Tab inside the dialog", () => {
+    const { stop } = setup();
+    fireEvent.keyDown(stop, { key: "Tab" });
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    expect(document.activeElement).toBe(cancel);
+    fireEvent.keyDown(cancel, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(stop);
+  });
+
+  it("keeps the Enter that closed it from what is behind until it is released", () => {
+    const { unmount } = setup();
+    const behind = vi.fn();
+    document.addEventListener("keydown", behind);
+    fireEvent.keyUp(window, { key: "Enter" });
+    const added = vi.spyOn(window, "addEventListener");
+    unmount();
+    setup().unmount();
+    expect(added.mock.calls.filter(([type]) => type === "keydown" || type === "keyup")).toHaveLength(2);
+    added.mockRestore();
+    expect(fireEvent.keyDown(document.body, { key: "Enter", repeat: true })).toBe(false);
+    expect(behind).not.toHaveBeenCalled();
+    fireEvent.keyUp(document.body, { key: "Enter" });
+    fireEvent.keyDown(document.body, { key: "Enter", repeat: true });
+    expect(behind).toHaveBeenCalledTimes(1);
+    document.removeEventListener("keydown", behind);
+  });
 });

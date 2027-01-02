@@ -24,9 +24,9 @@ afterEach(() => {
   toastBus.handler = null;
 });
 
-function setup() {
+function setup(session = row) {
   const deps = {
-    sessions: [row],
+    sessions: [session],
     setSessionStatus: vi.fn(),
     beginStopAttempt: vi.fn(() => attempt),
     completeStopAttempt: vi.fn(),
@@ -72,5 +72,13 @@ describe("useSessionActions", () => {
     await act(() => hook.result.current.start("a"));
     expect(deps.setSessionStatus).toHaveBeenLastCalledWith("a", status);
     expect(toast).toHaveBeenCalledWith(message);
+  });
+
+  it("leaves a dormant Session's status alone when its start is refused", async () => {
+    vi.mocked(startSession).mockResolvedValue({ ok: false, refused: true, message: "The session is busy." });
+    const { deps, hook } = setup({ ...row, dormant: true });
+    await act(() => hook.result.current.start("a"));
+    expect(deps.setSessionStatus).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledWith("The session is busy.");
   });
 });

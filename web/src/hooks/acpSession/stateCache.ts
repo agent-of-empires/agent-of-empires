@@ -40,6 +40,7 @@ export const NATIVE_INPUT_UNCONFIRMED = "The agent is not ready. Try again when 
 export interface LiveAcpActions {
   cancelPrompt: () => Promise<string | null>;
   cancelSubagent: (childId: string) => Promise<string | null>;
+  isTurnActive: () => boolean;
 }
 
 const liveActions = new Map<string, { owner: symbol; actions: LiveAcpActions }>();

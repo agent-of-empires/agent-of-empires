@@ -2,7 +2,7 @@
 
 import type { Page } from "@playwright/test";
 
-import { test, expect } from "./helpers/mockedTest";
+import { test, expect, pressShortcut } from "./helpers/mockedTest";
 import { mockAcpSession, openStructuredSession, waitForComposerConnected } from "./helpers/acpMock";
 
 const MESSAGE =
@@ -67,6 +67,44 @@ test("Use Terminal view confirms through the switch-view dialog, in keyboard ord
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await expect(dialog).toBeHidden();
   expect(disables).toEqual([]);
+});
+
+test("Restart from the palette waits for a running switch, whose refusal still shows", async ({ page }) => {
+  const { banner } = await openFailedSession(page);
+  const refusal = Promise.withResolvers<void>();
+  await page.route("**/api/sessions/*/acp/disable", async (r) => {
+    await refusal.promise;
+    return r.fulfill({
+      status: 409,
+      headers: { "AoE-Error-Code": "managed_resume_refused", "AoE-Managed-Resume-Cause": "previous_probe_failed" },
+      body: "The terminal could not resume it.",
+    });
+  });
+  const restarts: string[] = [];
+  await page.route("**/api/sessions/*/acp/restart", (r) => {
+    restarts.push(r.request().url());
+    return r.fulfill({ json: {} });
+  });
+  await banner.getByRole("button", { name: "Use Terminal view" }).click();
+  const dialog = page.getByTestId("switch-view-dialog");
+  await dialog.getByTestId("switch-view-confirm").click();
+  await expect(dialog.getByRole("button", { name: "Switching..." })).toBeVisible();
+
+  const pickRestart = async () => {
+    await pressShortcut(page, "ControlOrMeta+k");
+    await page.getByPlaceholder("Search actions, sessions, settings…").fill("restart");
+    await page.getByRole("option", { name: /Restart/ }).click();
+  };
+  await pickRestart();
+  await expect(page.getByText("The open dialog is still working.")).toBeVisible();
+  refusal.resolve();
+  await expect(dialog.getByRole("button", { name: "Fresh" })).toBeVisible();
+  await expect(dialog).toContainText("The terminal could not resume it.");
+  expect(restarts).toEqual([]);
+
+  await pickRestart();
+  await expect(page.getByTestId("restart-session-dialog")).toBeVisible();
+  await expect(dialog).toHaveCount(0);
 });
 
 test.describe("Retry", () => {
