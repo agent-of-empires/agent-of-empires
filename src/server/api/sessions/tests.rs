@@ -11768,6 +11768,89 @@ async fn a_create_on_the_failover_pool_starts_on_its_first_free_account() {
     }
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn a_created_structured_session_reports_one_startup_error_with_its_cause() {
+    use crate::acp::acp_client::AcpError;
+    use crate::acp::state::StartupCause;
+    use crate::server::test_support as support;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })
+    .unwrap();
+    let app_dir = crate::session::get_app_dir().unwrap();
+    crate::session::purge_owners::initialize(&app_dir).unwrap();
+    crate::tmux::tool_retirement::initialize(&app_dir).unwrap();
+    for typed in [false, true] {
+        support::seed_instances_on_disk_for_test("test", Vec::new());
+        let (launcher, launches) = if typed {
+            let launches = Arc::new(AtomicUsize::new(0));
+            let counted = launches.clone();
+            let launcher: crate::acp::supervisor::Launcher = Arc::new(move |_config, _id| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Err(AcpError::AdapterSetup {
+                        adapter: "claude-agent-acp".into(),
+                        repair: "aoe doctor --fix acp-adapter:claude-agent-acp".into(),
+                        message: "test launcher: adapter setup failed".into(),
+                    })
+                })
+            });
+            (launcher, launches)
+        } else {
+            support::counting_failing_launcher()
+        };
+        let state = support::build_test_app_state_with_launcher(Vec::new(), launcher);
+        support::refresh_canonical_metadata_for_test(&state).await;
+
+        let (status, response) = post_create(
+            &state,
+            serde_json::json!({
+                "title": "failed-auto-spawn", "path": "", "scratch": true, "tool": "claude",
+                "view": "structured", "profile": "test",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "typed={typed}: {response}");
+        let id = response["id"].as_str().expect("created session id");
+        support::drain_runtime_work_for_test(&state).await;
+
+        assert_eq!(launches.load(Ordering::SeqCst), 1, "typed={typed}");
+        let rows = state.instances.read().await;
+        let row = rows.iter().find(|row| row.id == id).unwrap();
+        assert!(row.launch_is_finalized(), "typed={typed}");
+        assert_eq!(row.runtime, crate::session::View::Structured);
+        drop(rows);
+        state.acp_supervisor.flush_events();
+        let failures: Vec<_> = state
+            .acp_event_store
+            .replay_from(id, 0)
+            .expect("read retained events")
+            .iter()
+            .filter_map(|stored| match stored.event.as_ref() {
+                crate::acp::Event::AgentStartupError { message, cause, .. } => {
+                    Some((message.clone(), cause.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failures.len(), 1, "typed={typed}: {failures:?}");
+        assert!(failures[0].0.contains("test launcher"), "{failures:?}");
+        assert_eq!(
+            failures[0].1,
+            typed.then(|| StartupCause::AdapterSetupFailed {
+                adapter: "claude-agent-acp".into(),
+                repair: Some("aoe doctor --fix acp-adapter:claude-agent-acp".into()),
+            }),
+            "typed={typed}",
+        );
+    }
+}
+
 async fn post_create(
     state: &std::sync::Arc<AppState>,
     body: serde_json::Value,

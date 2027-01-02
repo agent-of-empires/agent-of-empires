@@ -1523,6 +1523,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum ConstructorOutcome {
         Resume,
+        Refused,
         SupervisorStop,
         HttpStop,
         CliStop,
@@ -1536,7 +1537,10 @@ mod tests {
         use crate::acp::supervisor::test_support::{
             pause_owned_installation, runner_record, ScriptedAcpAgent,
         };
-        let stop_deferred = !matches!(outcome, ConstructorOutcome::Resume);
+        let stop_deferred = !matches!(
+            outcome,
+            ConstructorOutcome::Resume | ConstructorOutcome::Refused
+        );
         let _home = crate::session::test_support::isolate_app_dir();
         crate::session::config::update_app_state(|state| state.has_acknowledged_agent_hooks = true)
             .expect("acknowledge fixture hooks");
@@ -1730,6 +1734,18 @@ mod tests {
             .unwrap();
         let after_uncharged_tick = tick.respawn_history.get(id).cloned();
         drop(registry);
+        if matches!(outcome, ConstructorOutcome::Refused) {
+            agent.refuse_initialize();
+            tokio::time::timeout(Duration::from_secs(20), tick.run(&state))
+                .await
+                .unwrap();
+            state.acp_supervisor.flush_events();
+            let reported = startup_errors(&state, id);
+            agent.wait_for_call("initialize", 1).await;
+            agent.settle(&state.acp_supervisor, id).await;
+            assert_eq!(reported, 1, "the creation already reported this launch");
+            return;
+        }
         if stop_deferred {
             let before_stop_generation = state.instances.read().await[0].lifecycle_generation;
             let mut cli_stop = None;
@@ -1773,7 +1789,9 @@ mod tests {
                         );
                         Ok(())
                     }
-                    ConstructorOutcome::Resume => unreachable!("stop branch"),
+                    ConstructorOutcome::Resume | ConstructorOutcome::Refused => {
+                        unreachable!("stop branch")
+                    }
                 }
             })
             .await;
@@ -2273,6 +2291,12 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn a_kept_launch_that_later_fails_reports_one_startup_error() {
+        owned_constructor_registry_deferral_recovers(false, ConstructorOutcome::Refused).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn owned_installation_contention_reconciles_original_client_and_mode_once() {
         owned_constructor_registry_deferral_recovers(true, ConstructorOutcome::Resume).await;
     }
@@ -2442,7 +2466,7 @@ mod tests {
         );
     }
 
-    /// The launch's caller publishes the newest error, so it has to repeat the typed cause.
+    /// The supervisor's startup diagnostic keeps the typed cause on automatic resume.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_refused_resume_keeps_the_typed_cause() {
@@ -2465,8 +2489,8 @@ mod tests {
                 Event::AgentStartupError { message, cause, .. } => Some((message, cause)),
                 _ => None,
             });
-        let (message, cause) = latest.expect("resume caller reports the refusal");
-        assert!(message.starts_with("Failed to start structured view agent"));
+        let (message, cause) = latest.expect("the supervisor reports the refusal");
+        assert!(message.contains("Authentication required"), "{message}");
         assert_eq!(*cause, Some(StartupCause::AuthRequired));
     }
 
@@ -3786,6 +3810,36 @@ mod tests {
         }
     }
 
+    fn missing_codex(message: &str) -> crate::acp::acp_client::AcpError {
+        crate::acp::acp_client::AcpError::AgentCliMissing {
+            agent: "codex".into(),
+            message: message.into(),
+        }
+    }
+
+    async fn failing_resume_state(
+        id: &str,
+        project: &std::path::Path,
+        launch_error: impl Fn(usize) -> crate::acp::acp_client::AcpError + Send + Sync + 'static,
+    ) -> (Arc<AppState>, Arc<std::sync::atomic::AtomicUsize>) {
+        use crate::server::test_support as support;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut row = test_fixtures::structured_instance(id, project.to_str().unwrap());
+        row.tool = "codex".into();
+        row.agent_name = Some("codex".into());
+        support::select_retained_for_test(&mut row);
+        let launches = Arc::new(AtomicUsize::new(0));
+        let counted = launches.clone();
+        let launcher: crate::acp::supervisor::Launcher = Arc::new(move |_, _| {
+            let error = launch_error(counted.fetch_add(1, Ordering::SeqCst));
+            Box::pin(async move { Err(error) })
+        });
+        let state = support::build_test_app_state_with_launcher(vec![row], launcher);
+        support::seed_native_rows_for_test(&state).await;
+        (state, launches)
+    }
+
     /// A respawn request made while the worker is still mid-teardown is kept
     /// until it settles; spent early, the tick would pin the session as attempted
     /// and nothing would bring the worker back.
@@ -3793,23 +3847,232 @@ mod tests {
     #[serial_test::serial]
     async fn a_respawn_request_waits_out_a_teardown_in_flight() {
         let id = "s-req";
-        let (_home, state, _project) = test_state(id);
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let message = "Install codex before starting this Session.";
+        let (state, launches) =
+            failing_resume_state(id, project.path(), move |_| missing_codex(message)).await;
         let mut tick = Tick::default();
-        tick.run(&state).await;
-        let attempts = startup_errors(&state, id);
+        let cause = Some(StartupCause::AgentCliMissing {
+            agent: "codex".into(),
+        });
+        let launches = || launches.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(tick.run(&state)).await;
+        state.acp_supervisor.flush_events();
+        assert_eq!(launches(), 1);
+        assert_eq!(startup_errors(&state, id), 1);
+        assert_eq!(test_fixtures::newest_startup_cause(&state, id), cause);
         assert!(tick.attempted.contains(id), "precondition");
 
         let lease = state.acp_supervisor.test_hold_stopping(id).unwrap();
         state.acp_supervisor.request_respawn(id);
-        tick.run(&state).await;
-        assert_eq!(startup_errors(&state, id), attempts, "nothing spawns yet");
+        Box::pin(tick.run(&state)).await;
+        state.acp_supervisor.flush_events();
+        assert_eq!(launches(), 1, "no new launch during teardown");
+        assert_eq!(startup_errors(&state, id), 1, "nothing spawns yet");
 
         state.acp_supervisor.test_settle_stopping(&lease);
-        tick.run(&state).await;
+        Box::pin(tick.run(&state)).await;
+        state.acp_supervisor.flush_events();
+        assert_eq!(launches(), 2);
         assert_eq!(
             startup_errors(&state, id),
-            attempts + 1,
+            2,
             "the kept request respawns the session once the teardown ends"
+        );
+        assert_eq!(test_fixtures::newest_startup_cause(&state, id), cause);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn failed_auto_resume_startup_append_keeps_history_contiguous_for_retry() {
+        use crate::server::{peer::ConnectionPeer, test_support as support};
+        use axum::{body::Body, extract::ConnectInfo, http::Request};
+        use std::sync::atomic::Ordering;
+        use tokio::sync::broadcast::error::TryRecvError;
+        use tower::ServiceExt as _;
+
+        let id = "auto-resume-startup-append-failure";
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let automatic = "test launcher: codex missing during automatic resume";
+        let retry = "test launcher: codex still missing on explicit Retry";
+        let (state, launches) = failing_resume_state(id, project.path(), move |attempt| {
+            missing_codex(if attempt == 0 { automatic } else { retry })
+        })
+        .await;
+        let supervisor = &state.acp_supervisor;
+        let store = &state.acp_event_store;
+
+        // An empty journal can look known-clear even after a failed allocation.
+        assert!(supervisor.publish_notice(
+            &supervisor.notice_fence(id),
+            id,
+            "info",
+            "Retained history",
+            "A durable event before automatic resume",
+        ));
+        let before = store.highest_seq(id).unwrap();
+        assert_eq!(before, 1);
+        assert_eq!(supervisor.latest_seq(id), before);
+        assert!(matches!(store.rate_limit_park(id).unwrap(), Known(None)));
+
+        let mut live = state.acp_events_tx.subscribe();
+        let assert_diagnostic = |event: &Event, diagnostic: &str| {
+            assert!(
+                matches!(
+                    event,
+                    Event::AgentStartupError {
+                        message,
+                        cause: Some(StartupCause::AgentCliMissing { agent }),
+                        scheduled_wake: false,
+                        ..
+                    } if agent == "codex" && message.ends_with(diagnostic)
+                ),
+                "expected {diagnostic:?}, got {event:?}"
+            );
+        };
+        let mut assert_history = |diagnostics: &[&str]| {
+            supervisor.flush_events();
+            let through = before + diagnostics.len() as u64;
+            assert_eq!(supervisor.latest_seq(id), through, "allocated frontier");
+            assert_eq!(store.highest_seq(id).unwrap(), through, "durable frontier");
+            let rows = store.replay_from(id, 0).unwrap();
+            assert!(rows.iter().map(|row| row.seq).eq(1..=through), "{rows:?}");
+            assert!(matches!(
+                rows[0].event.as_ref(),
+                Event::SessionNotice { title, .. } if title == "Retained history"
+            ));
+            for (row, diagnostic) in rows[1..].iter().zip(diagnostics) {
+                assert_diagnostic(row.event.as_ref(), diagnostic);
+            }
+            // Each phase emits only its new primary, never a notice at the failed slot.
+            let frame = live.try_recv().expect("live startup diagnostic");
+            assert_eq!(frame.session_id, id);
+            assert_eq!(frame.seq, through);
+            assert_diagnostic(frame.event.as_ref(), diagnostics.last().unwrap());
+            let extra = live.try_recv();
+            assert!(matches!(extra, Err(TryRecvError::Empty)), "{extra:?}");
+            assert!(
+                matches!(store.rate_limit_park(id).unwrap(), Known(None)),
+                "warm quota"
+            );
+            store.control_cache().invalidate_fold(id);
+            assert!(
+                matches!(store.rate_limit_park(id).unwrap(), Known(None)),
+                "cold quota"
+            );
+        };
+
+        // The transactional append probe also covers unclaimed startup diagnostics.
+        let attempts = store.test_claimed_startup_append_attempts();
+        store.test_fail_next_startup_append();
+        let mut tick = Tick::default();
+        tokio::time::timeout(Duration::from_secs(10), Box::pin(tick.run(&state)))
+            .await
+            .expect("automatic resume settles");
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        assert_history(&[automatic]);
+        assert_eq!(store.test_claimed_startup_append_attempts(), attempts + 2);
+        assert_eq!(
+            state.acp_control_cache.start_error(id),
+            Some(crate::acp::control_cache::StartError {
+                kind: "agent_cli_missing".into(),
+                message: format!(
+                    "Failed to start structured view agent \"codex\": acp client error: {automatic}"
+                ),
+                hint: Some("Install codex, then Retry".into()),
+            }),
+            "the Plugin cache retains the unclaimed automatic resume diagnostic"
+        );
+        assert!(!supervisor.has_unstopped_worker(id));
+        assert!(supervisor.current_lease(id).is_none());
+
+        let mut request = Request::post(format!("/api/sessions/{id}/acp/spawn"))
+            .header("host", "127.0.0.1")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"agent":"codex"}"#))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(ConnectionPeer::Tcp(
+                ([127, 0, 0, 1], 12345).into(),
+            )));
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            support::build_router_for_test(state.clone()).oneshot(request),
+        )
+        .await
+        .expect("ordinary Retry settles")
+        .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert_eq!(
+            status,
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "{body}"
+        );
+        assert_eq!(body, format!("spawn failed: acp client error: {retry}"));
+        support::drain_runtime_work_for_test(&state).await;
+        assert_eq!(launches.load(Ordering::SeqCst), 2);
+        assert_history(&[automatic, retry]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn failed_auto_resume_startup_append_preserves_incompatibility_in_plugin_cache() {
+        use crate::acp::acp_client::{AcpError, IncompatibleAgentError};
+        use crate::acp::control_cache::StartError;
+        use crate::acp::state::StartupErrorDetail;
+
+        let id = "auto-resume-incompatible-adapter";
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let install = "npm install -g @test/codex-acp@2.0.0";
+        let detail = StartupErrorDetail::IncompatibleAgentVersion {
+            package_name: "@test/codex-acp".into(),
+            installed: "1.0.0".into(),
+            required: "2.0.0".into(),
+            install_command: install.into(),
+            auto_install: false,
+        };
+        let launcher_detail = detail.clone();
+        let (state, launches) = failing_resume_state(id, project.path(), move |_| {
+            AcpError::IncompatibleAgent(Box::new(IncompatibleAgentError {
+                detail: launcher_detail.clone(),
+                message: launcher_detail.user_message(),
+            }))
+        })
+        .await;
+        let store = &state.acp_event_store;
+        let attempts = store.test_claimed_startup_append_attempts();
+        store.test_fail_next_startup_append();
+        let mut tick = Tick::default();
+        tokio::time::timeout(Duration::from_secs(10), Box::pin(tick.run(&state)))
+            .await
+            .expect("automatic resume settles");
+        state.acp_supervisor.flush_events();
+        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(store.test_claimed_startup_append_attempts(), attempts + 2);
+        let rows = store.replay_from(id, 0).unwrap();
+        assert!(
+            matches!(rows.as_slice(), [detail_row, primary]
+                if matches!(detail_row.event.as_ref(), Event::IncompatibleAgent { detail: stored } if stored == &detail)
+                && matches!(primary.event.as_ref(), Event::AgentStartupError { cause: None, .. })
+            ),
+            "{rows:?}"
+        );
+        assert_eq!(
+            state.acp_control_cache.start_error(id),
+            Some(StartError {
+                kind: "incompatible_agent_version".into(),
+                message: detail.user_message(),
+                hint: Some(install.into()),
+            }),
+            "the retried bare diagnostic must not replace the Plugin's incompatibility detail"
         );
     }
 

@@ -1364,6 +1364,75 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_scheduled_launch_is_reported_and_charged_once() {
+        use super::super::test_fixtures::{startup_errors, structured_instance, Tick};
+        use crate::acp::{acp_client::AcpError, state::StartupCause};
+        use crate::server::test_support as support;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let id = "scheduled-launch-failure";
+        let mut row = structured_instance(id, project.path().to_str().unwrap());
+        row.tool = "codex".into();
+        row.agent_name = Some("codex".into());
+        row.status = crate::session::Status::Idle;
+        support::select_retained_for_test(&mut row);
+        let now = Timestamp::now();
+        row.scheduled_prompts.push(crate::session::ScheduledPrompt {
+            id: "follow-up".into(),
+            text: "Start the next task".into(),
+            due_at: Some(now),
+            delivery_started: false,
+            delivery_attempt: None,
+        });
+        let launches = Arc::new(AtomicUsize::new(0));
+        let counted = launches.clone();
+        let launcher: crate::acp::supervisor::Launcher = Arc::new(move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Err(AcpError::AgentCliMissing {
+                    agent: "codex".into(),
+                    message: "Install codex before starting this Session.".into(),
+                })
+            })
+        });
+        let state = support::build_test_app_state_with_launcher(vec![row], launcher);
+        support::seed_native_rows_for_test(&state).await;
+        let reset = now - crate::time::Duration::hours(1);
+        park_at(
+            &state,
+            id,
+            reset.as_millis(),
+            RateLimitInfo {
+                status: "limited".into(),
+                resets_at: Some(reset),
+                kind: "usage".into(),
+            },
+            None,
+        );
+        let initial_park = known_park(&state, id);
+        assert_eq!(initial_park.scheduled_wake_failures, 0);
+        enable_auto_resume(false);
+        let mut tick = Tick::default();
+        tick.attempted.insert(id.into());
+        Box::pin(tick.run_with_rate_limit_pass_due(&state)).await;
+        state.acp_supervisor.flush_events();
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        assert_eq!(startup_errors(&state, id), 1);
+        assert_eq!(
+            newest_startup_cause(&state, id),
+            Some(StartupCause::AgentCliMissing {
+                agent: "codex".into()
+            })
+        );
+        let park = known_park(&state, id);
+        assert_eq!(park.seq, initial_park.seq);
+        assert_eq!(park.scheduled_wake_failures, 1);
+    }
+
     fn record_migrated_quota_park(state: &AppState, id: &str) -> u64 {
         use crate::acp::event_sender::{EventMetadata, EventScope};
 

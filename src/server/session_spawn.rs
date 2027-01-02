@@ -1228,10 +1228,10 @@ pub(crate) async fn spawn_structured_session(
                         refused => refused,
                     };
                     let source_profile_for_spawn = Some(source_profile);
-                    let mut launch_cause = None;
                     let spawned = match validation {
                         Err(error) => {
                             drop(reservation);
+                            report_failed_auto_spawn(&service_for_check, &id, &error, None);
                             Err(error)
                         }
                         Ok(()) => supervisor
@@ -1272,15 +1272,21 @@ pub(crate) async fn spawn_structured_session(
                             )
                             .await
                             .map_err(|error| {
-                                launch_cause = error.startup_cause();
-                                anyhow::anyhow!(crate::server::api::structured_spawn_error_message(
-                                    &error, &agent
-                                ))
+                                let message = crate::server::api::structured_spawn_error_message(
+                                    &error, &agent,
+                                );
+                                let failed = anyhow::anyhow!(message);
+                                if !error.is_settled_by_supervisor() {
+                                    report_failed_auto_spawn(
+                                        &service_for_check,
+                                        &id,
+                                        &failed,
+                                        error.startup_cause(),
+                                    );
+                                }
+                                failed
                             }),
                     };
-                    if let Err(error) = &spawned {
-                        report_failed_auto_spawn(&service_for_check, &id, error, launch_cause);
-                    }
                     let settled =
                         finish_structured_launch(&spawn_state, native, &id, generation, spawned)
                             .await;

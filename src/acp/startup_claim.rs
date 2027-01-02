@@ -4,6 +4,22 @@
 #[cfg(any(test, debug_assertions))]
 pub mod retry_test_gate;
 
+/// Host-only journal events that cannot change Retry status or its startup diagnostic.
+pub fn neutral_after_retry_failure(
+    event: &crate::acp::state::Event,
+    metadata: &crate::acp::event_sender::EventMetadata,
+) -> bool {
+    use crate::acp::event_sender::EventMetadata;
+    use crate::acp::state::Event;
+
+    matches!(
+        event,
+        Event::ConversationSummary { .. }
+            | Event::PromptHandoffFailed { .. }
+            | Event::SessionNotice { key: None, .. }
+    ) && *metadata == EventMetadata::host(event)
+}
+
 /// The Retry attempt that owns a row's `Starting`, by session id; a frame that settles the row
 /// removes its entry. Never held across an await. Order: `instances`, then the supervisor's
 /// `workers`, then this map; a session's seq counter may be held when this map is taken
@@ -11,9 +27,10 @@ pub mod retry_test_gate;
 /// read before this map is locked.
 pub type RetryStarting = std::sync::Mutex<std::collections::HashMap<String, RetryAttempt>>;
 
-/// A failed attempt's right to publish its startup error, re-checked when its seq is allocated.
+/// A failed attempt's right to publish its startup error, checked at allocation and delivery.
 /// Watermarks are read under the owner lock, so the error is either allocated below a later
 /// attempt's watermark or not at all.
+#[derive(Clone)]
 pub struct StartupErrorClaim {
     pub owners: std::sync::Arc<RetryStarting>,
     pub id: String,
@@ -44,6 +61,48 @@ impl StartupErrorClaim {
         }
         Some(owners)
     }
+}
+
+/// Carries a Retry claim into the supervisor and its publication result back out.
+pub struct RetryStartupReport {
+    pub(crate) claim: StartupErrorClaim,
+    pub(crate) origin: RetryOrigin,
+    pub publication: RetryStartupPublication,
+}
+
+impl RetryStartupReport {
+    pub fn new(claim: StartupErrorClaim, origin: RetryOrigin) -> Self {
+        Self {
+            claim,
+            origin,
+            publication: RetryStartupPublication::NotReported,
+        }
+    }
+}
+
+/// The startup journal result, independent of the original launch error.
+#[derive(Default)]
+pub enum RetryStartupPublication {
+    /// No claimed startup publication was needed or reached.
+    #[default]
+    NotReported,
+    /// The report lock failed without revoking the current attempt.
+    Unavailable,
+    /// The row, claim or counter refused publication.
+    Rejected,
+    /// No acknowledged primary. The frontier fences any acknowledged detail.
+    Unacknowledged {
+        seq: u64,
+        life: u64,
+        detail: Option<Box<crate::acp::state::Event>>,
+    },
+    /// A receipt for projection of both the row's status and the start-error cache.
+    Stored {
+        seq: u64,
+        life: u64,
+        event: Box<crate::acp::state::Event>,
+        detail: Option<Box<crate::acp::state::Event>>,
+    },
 }
 
 /// Identity of the resumed row. A durable Stop or a different Session cannot
@@ -121,8 +180,11 @@ impl RetryAttempt {
 
 impl RetryAttempt {
     pub fn matches_resumed_row(&self, row: &crate::session::Instance) -> bool {
-        self.origin == RetryOrigin::ResumedStop
-            && !row.is_idle_dormant()
+        self.origin == RetryOrigin::ResumedStop && self.matches_retry_row(row)
+    }
+
+    pub fn matches_retry_row(&self, row: &crate::session::Instance) -> bool {
+        !row.is_idle_dormant()
             && self
                 .resumed_row
                 .as_ref()

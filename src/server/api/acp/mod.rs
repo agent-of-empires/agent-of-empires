@@ -248,6 +248,8 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
         | SupervisorError::PurgeInProgress(_)
         | SupervisorError::EventStoreUnavailable(_)
         | SupervisorError::NativeStoreUnavailable
+        | SupervisorError::NativeStoreUnavailableAfterHandshake
+        | SupervisorError::StartupReportLockUnavailable(_)
         | SupervisorError::RegistryBusy
         | SupervisorError::Acp(AcpError::RegistryBusy) => {
             (StatusCode::SERVICE_UNAVAILABLE, err.to_string())
@@ -1030,6 +1032,866 @@ mod tests {
                 "{endpoint}: {errors:?}"
             );
             assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+    }
+
+    fn failing_startup_launcher(
+        agent: &'static str,
+        typed: bool,
+    ) -> (
+        crate::acp::supervisor::Launcher,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        if !typed {
+            return crate::server::test_support::counting_failing_launcher();
+        }
+        let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = launches.clone();
+        let launcher: crate::acp::supervisor::Launcher = Arc::new(move |_, _| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                Err(AcpError::AgentCliMissing {
+                    agent: agent.into(),
+                    message: "test launcher: agent CLI missing".into(),
+                })
+            })
+        });
+        (launcher, launches)
+    }
+
+    fn startup_failures(
+        state: &AppState,
+        id: &str,
+    ) -> Vec<(String, Option<crate::acp::state::StartupCause>)> {
+        state.acp_supervisor.flush_events();
+        state
+            .acp_event_store
+            .replay_from(id, 0)
+            .expect("read retained events")
+            .iter()
+            .filter_map(|stored| match stored.event.as_ref() {
+                crate::acp::Event::AgentStartupError { message, cause, .. } => {
+                    Some((message.clone(), cause.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn retry_losing_native_store_after_handshake_persists_one_startup_error() {
+        use crate::acp::acp_client::AcpClient;
+        use crate::acp::supervisor::{test_support::Gate, Launcher};
+        use crate::server::test_support as support;
+        use crate::session::{Status, Storage};
+        use std::time::Duration;
+
+        let limit = Duration::from_secs(10);
+        let project = tempfile::tempdir().unwrap();
+        let diagnostic = "native session authority unavailable";
+        for endpoint in ["spawn", "restart"] {
+            let _app_dir = crate::session::test_support::isolate_app_dir();
+            let id = format!("store-{endpoint}");
+            let mut inst = retry_instance(project.path(), &id, Status::Stopped);
+            inst.tool = "codex".into();
+            inst.agent_name = Some("codex".into());
+            support::select_retained_for_test(&mut inst);
+            let gate = Gate::default();
+            let entered = Arc::clone(&gate.entered);
+            let open = Arc::clone(&gate.open);
+            let launcher: Launcher = Arc::new(move |_, sid| {
+                let entered = Arc::clone(&entered);
+                let open = Arc::clone(&open);
+                Box::pin(async move {
+                    entered.notify_one();
+                    open.notified().await;
+                    let (client, producer) = AcpClient::fake_for_test(sid);
+                    client.test_observe_native_ready();
+                    Ok(client.with_test_owned_event_producer(producer))
+                })
+            });
+            let state = stored_retry_state(inst, launcher).await;
+            let storage = Storage::new_unwatched("default").unwrap();
+            let mut launch = Box::pin(async {
+                if endpoint == "spawn" {
+                    spawn_acp(State(state.clone()), Path(id.clone()), retry_request())
+                        .await
+                        .into_response()
+                } else {
+                    restart_acp(State(state.clone()), Path(id.clone()), retry_request())
+                        .await
+                        .into_response()
+                }
+            });
+            tokio::select! {
+                response = &mut launch => panic!("{endpoint}: Retry ended before the launcher parked: {}", response.status()),
+                entered = tokio::time::timeout(limit, gate.entered.notified()) => {
+                    entered.expect("Retry reaches the launcher");
+                }
+            }
+            assert_eq!(
+                state.instances.read().await[0].status,
+                Status::Starting,
+                "{endpoint}"
+            );
+
+            // Keep the bound file and lifecycle lock intact so NativeSessionStore::load
+            // reaches its strict read and wraps the parse error as NativeStoreUnavailable.
+            std::fs::write(storage.sessions_path(), b"{").unwrap();
+            gate.open.notify_one();
+
+            let response = tokio::time::timeout(limit, launch)
+                .await
+                .expect("Retry finishes after the launcher returns");
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body = std::str::from_utf8(&body).unwrap();
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{endpoint}: {body}"
+            );
+            assert_eq!(body, diagnostic, "{endpoint}");
+
+            support::drain_runtime_work_for_test(&state).await;
+            let failures = startup_failures(&state, &id);
+            assert_eq!(failures.len(), 1, "{endpoint}: {failures:?}");
+            assert!(
+                failures[0].0.ends_with(diagnostic),
+                "{endpoint}: {failures:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn retry_losing_lifecycle_lock_preserves_launch_error_without_startup_event() {
+        use crate::acp::supervisor::{test_support::Gate, Launcher};
+        use crate::server::test_support as support;
+        use crate::session::{Status, Storage};
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+
+        let limit = Duration::from_secs(10);
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let id = "retry-lifecycle-lock-unavailable";
+        let diagnostic = "test launcher: agent CLI missing";
+        let mut inst = retry_instance(project.path(), id, Status::Stopped);
+        inst.tool = "codex".into();
+        inst.agent_name = Some("codex".into());
+        support::select_retained_for_test(&mut inst);
+
+        let gate = Gate::default();
+        let entered = Arc::clone(&gate.entered);
+        let open = Arc::clone(&gate.open);
+        let launches = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&launches);
+        let launcher: Launcher = Arc::new(move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let entered = Arc::clone(&entered);
+            let open = Arc::clone(&open);
+            Box::pin(async move {
+                entered.notify_one();
+                open.notified().await;
+                Err(AcpError::AgentCliMissing {
+                    agent: "codex".into(),
+                    message: diagnostic.into(),
+                })
+            })
+        });
+        let state = stored_retry_state(inst, launcher).await;
+        let storage = Storage::new_unwatched("default").unwrap();
+        let mut launch = Box::pin(spawn_acp(
+            State(state.clone()),
+            Path(id.into()),
+            retry_request(),
+        ));
+        tokio::select! {
+            response = &mut launch => panic!("Retry ended before the launcher parked: {}", response.into_response().status()),
+            entered = tokio::time::timeout(limit, gate.entered.notified()) => {
+                entered.expect("Retry reaches the launcher");
+            }
+        }
+        assert_eq!(state.instances.read().await[0].status, Status::Starting);
+
+        // Break the lock that Storage::acquire_instance_lifecycle_lock opens, not the
+        // row read. Without that lock the failure report cannot establish ownership.
+        let lock_path = storage
+            .sessions_path()
+            .with_file_name(format!(".instance-lifecycle-{id}.lock"));
+        let saved_lock = lock_path.with_extension("bak");
+        std::fs::rename(&lock_path, &saved_lock).unwrap();
+        std::fs::create_dir(&lock_path).unwrap();
+        let lock_unavailable = storage.try_acquire_instance_lifecycle_lock(id).is_err();
+        gate.open.notify_one();
+
+        let response = tokio::time::timeout(limit, launch).await;
+        std::fs::remove_dir(&lock_path).unwrap();
+        std::fs::rename(&saved_lock, &lock_path).unwrap();
+        assert!(
+            lock_unavailable,
+            "the directory must prevent opening the lock"
+        );
+        let response = response
+            .expect("Retry finishes after the launcher returns")
+            .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(
+            body,
+            format!("spawn failed: acp client error: {diagnostic}")
+        );
+
+        support::drain_runtime_work_for_test(&state).await;
+        let failures = startup_failures(&state, id);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        assert_eq!(state.instances.read().await[0].status, Status::Error);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn retry_retries_a_failed_startup_append_without_relaunching() {
+        use crate::acp::{
+            event_store::ControlKnowledge::Known, startup_claim::retry_test_gate::BlockingGate,
+            state::StartupCause, Event,
+        };
+        use crate::server::{
+            acp_events::RetryOrigin, peer::ConnectionPeer, test_support as support,
+        };
+        use crate::session::Status;
+        use axum::{body::Body, extract::ConnectInfo, http::Request};
+        use rusqlite::{Connection, Error, ErrorCode, OpenFlags, TransactionBehavior};
+        use std::{sync::atomic::Ordering, time::Duration};
+        use tokio::sync::broadcast::error::TryRecvError;
+        use tower::ServiceExt;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Fault {
+            InsertOnce,
+            InsertAbort,
+            InsertRollback,
+            GroupingUpdate,
+            BeginBusy,
+            BeginReadOnly,
+            CommitError,
+        }
+
+        async fn assert_original_failure(response: Response, case: &str) {
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body = std::str::from_utf8(&body).unwrap();
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{case}: {body}");
+            assert_eq!(
+                body, "spawn failed: acp client error: test launcher: agent CLI missing",
+                "{case}"
+            );
+        }
+
+        let limit = Duration::from_secs(10);
+        let project = tempfile::tempdir().unwrap();
+        let origins = [
+            (Status::Stopped, RetryOrigin::ResumedStop),
+            (Status::Error, RetryOrigin::Error),
+        ];
+        let faults = [
+            (Fault::InsertOnce, false),
+            (Fault::InsertAbort, true),
+            (Fault::InsertRollback, false),
+            (Fault::InsertRollback, true),
+            (Fault::GroupingUpdate, false),
+            (Fault::GroupingUpdate, true),
+            (Fault::BeginBusy, false),
+            (Fault::BeginBusy, true),
+            (Fault::BeginReadOnly, false),
+            (Fault::BeginReadOnly, true),
+            (Fault::CommitError, true),
+        ];
+        for ((status, origin), (fault, persistent)) in origins
+            .into_iter()
+            .flat_map(|origin| faults.into_iter().map(move |fault| (origin, fault)))
+        {
+            let case = format!("{origin:?}/{fault:?}/persistent={persistent}");
+            let _app_dir = crate::session::test_support::isolate_app_dir();
+            let id = "retry-append-failure";
+            let mut inst = retry_instance(project.path(), id, status);
+            inst.tool = "codex".into();
+            inst.agent_name = Some("codex".into());
+            support::select_retained_for_test(&mut inst);
+            let (launcher, launches) = failing_startup_launcher("codex", true);
+            let tests_grouping = matches!(fault, Fault::GroupingUpdate);
+            let state = if tests_grouping {
+                // The default capped test store skips transcript grouping on append.
+                let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+                support::seed_instances_on_disk_for_test(&inst.source_profile, vec![inst.clone()]);
+                let state = support::build_test_app_state_impl_with_event_store(
+                    vec![inst],
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    Some(Arc::new(store)),
+                    |_| {},
+                    |supervisor| supervisor.with_launcher(launcher),
+                );
+                support::refresh_canonical_metadata_for_test(&state).await;
+                state
+            } else {
+                stored_retry_state(inst, launcher).await
+            };
+            let store = &state.acp_event_store;
+            let supervisor = &state.acp_supervisor;
+            let app = support::build_router_for_test(state.clone());
+            let send_retry = || {
+                let mut request = Request::post(format!("/api/sessions/{id}/acp/spawn"))
+                    .header("host", "127.0.0.1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"agent":"codex"}"#))
+                    .unwrap();
+                request
+                    .extensions_mut()
+                    .insert(ConnectInfo(ConnectionPeer::Tcp(
+                        ([127, 0, 0, 1], 12345).into(),
+                    )));
+                app.clone().oneshot(request)
+            };
+            let assert_frontiers = |seq| {
+                assert_eq!(supervisor.latest_seq(id), seq, "{case}: allocated frontier");
+                assert_eq!(
+                    store.highest_seq(id).unwrap(),
+                    seq,
+                    "{case}: durable frontier"
+                );
+            };
+            let assert_clear_quota = || {
+                assert!(
+                    matches!(store.rate_limit_park(id).unwrap(), Known(None)),
+                    "{case}: warm quota"
+                );
+                store.control_cache().invalidate_fold(id);
+                assert!(
+                    matches!(store.rate_limit_park(id).unwrap(), Known(None)),
+                    "{case}: cold quota"
+                );
+            };
+            let assert_settled = || async {
+                assert_eq!(
+                    state.instances.read().await[0].status,
+                    Status::Error,
+                    "{case}"
+                );
+                assert_eq!(rolled_back(&state, id), None, "{case}: Retry owner removed");
+                assert!(supervisor.current_lease(id).is_none(), "{case}");
+                assert!(!supervisor.has_unstopped_worker(id), "{case}");
+            };
+
+            let assert_grouping = |seq| {
+                let grouped: bool = store
+                    .hold_writer()
+                    .query_row(
+                        "SELECT transcript_grouping IS NOT NULL FROM acp_events
+                         WHERE session_id = ?1 AND seq = ?2",
+                        rusqlite::params![id, i64::try_from(seq).unwrap()],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(grouped, "{case}: transcript grouping at seq {seq}");
+            };
+            // An empty journal can look known-clear even after a failed allocation.
+            // Go through the real allocator to retain a nonempty prefix first.
+            if tests_grouping {
+                // A summary seeds grouping without marking the turn as having output;
+                // the startup error changes that flag and writes a new grouping.
+                assert!(supervisor.publish_if_seq(
+                    id,
+                    &Event::ConversationSummary {
+                        text: "Retained history".into(),
+                        summarized_until_seq: 0,
+                    },
+                    0,
+                ));
+            } else {
+                assert!(supervisor.publish_notice(
+                    &supervisor.notice_fence(id),
+                    id,
+                    "info",
+                    "Retained history",
+                    "A durable event before Retry",
+                ));
+            }
+            let before = store.highest_seq(id).unwrap();
+            assert!(before > 0);
+            if tests_grouping {
+                assert_grouping(before);
+            }
+            let assert_contiguous = |rows: &[crate::acp::event_store::StoredEvent], through| {
+                assert!(
+                    rows.iter().map(|row| row.seq).eq(1..=through),
+                    "{case}: expected contiguous replay through {through}: {rows:?}"
+                );
+            };
+            assert_contiguous(&store.replay_from(id, 0).unwrap(), before);
+            assert_frontiers(before);
+            assert_clear_quota();
+
+            let mut events = state.acp_events_tx.subscribe();
+            let mut contender = match fault {
+                Fault::InsertOnce => {
+                    store.test_fail_next_startup_append();
+                    None
+                }
+                Fault::InsertAbort | Fault::InsertRollback => {
+                    let action = if matches!(fault, Fault::InsertAbort) {
+                        "ABORT"
+                    } else {
+                        "ROLLBACK"
+                    };
+                    store
+                        .hold_writer()
+                        .execute_batch(&format!(
+                            "CREATE TEMP TRIGGER reject_startup BEFORE INSERT ON acp_events \
+                             WHEN NEW.session_id = 'retry-append-failure' \
+                                  AND NEW.discriminant = 'AgentStartupError' \
+                             BEGIN SELECT RAISE({action}, 'injected'); END"
+                        ))
+                        .unwrap();
+                    None
+                }
+                Fault::GroupingUpdate => {
+                    // Reject both the normal grouping UPDATE and the fallback that
+                    // would mark the already-inserted primary's grouping unknown.
+                    store
+                        .hold_writer()
+                        .execute_batch(
+                            "CREATE TEMP TRIGGER reject_startup_grouping
+                             BEFORE UPDATE OF transcript_grouping ON acp_events
+                             WHEN OLD.session_id = 'retry-append-failure'
+                                  AND OLD.discriminant = 'AgentStartupError'
+                             BEGIN SELECT RAISE(ABORT, 'injected grouping failure'); END;",
+                        )
+                        .unwrap();
+                    None
+                }
+                Fault::CommitError => {
+                    // The startup INSERT succeeds; only COMMIT detects the missing parent.
+                    store
+                        .hold_writer()
+                        .execute_batch(
+                            "PRAGMA foreign_keys = ON;
+                             CREATE TEMP TABLE startup_parent(id INTEGER PRIMARY KEY);
+                             CREATE TEMP TABLE startup_child(
+                                 id INTEGER REFERENCES startup_parent(id) DEFERRABLE INITIALLY DEFERRED
+                             );
+                             CREATE TEMP TRIGGER fail_startup_commit AFTER INSERT ON acp_events
+                             WHEN NEW.session_id = 'retry-append-failure'
+                                  AND NEW.discriminant = 'AgentStartupError'
+                             BEGIN INSERT INTO startup_child VALUES (1); END;",
+                        )
+                        .unwrap();
+                    None
+                }
+                Fault::BeginReadOnly => None,
+                Fault::BeginBusy => {
+                    // The fixture's EventStore is already file-backed. Open the same
+                    // database without CREATE so the contender cannot lock a new file.
+                    let writer = store.hold_writer();
+                    writer.busy_timeout(Duration::ZERO).unwrap();
+                    let path = writer.path().expect("file-backed event store");
+                    Some(
+                        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                            .unwrap(),
+                    )
+                }
+            };
+
+            let clear_writer_fault = || match fault {
+                Fault::InsertAbort | Fault::InsertRollback => store
+                    .hold_writer()
+                    .execute_batch("DROP TRIGGER reject_startup")
+                    .unwrap(),
+                Fault::GroupingUpdate => store
+                    .hold_writer()
+                    .execute_batch("DROP TRIGGER reject_startup_grouping")
+                    .unwrap(),
+                Fault::CommitError => store
+                    .hold_writer()
+                    .execute_batch("DROP TRIGGER fail_startup_commit")
+                    .unwrap(),
+                Fault::BeginReadOnly => store
+                    .hold_writer()
+                    .pragma_update(None, "query_only", false)
+                    .unwrap(),
+                Fault::BeginBusy | Fault::InsertOnce => {}
+            };
+
+            // Wait until Retry has claimed Starting and the startup primary is at
+            // the writer before blocking BEGIN; do not obstruct Retry admission.
+            let accepted_key = format!("{id}#accepted");
+            let queue_key = format!("{id}#queue");
+            let (accepted, first_write) = BlockingGate::arm(&accepted_key);
+            let mut first_retry = tokio::spawn(send_retry());
+            tokio::time::timeout(limit, first_write)
+                .await
+                .unwrap_or_else(|_| panic!("{case}: first primary reaches the writer"))
+                .unwrap();
+            assert_eq!(
+                state.instances.read().await[0].status,
+                Status::Starting,
+                "{case}"
+            );
+            assert_eq!(
+                state.retry_starting.lock().unwrap()[id].origin,
+                origin,
+                "{case}"
+            );
+            let mut lock = contender.as_mut().map(|conn| {
+                let lock = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .unwrap();
+                let begin = store.hold_writer().execute_batch("BEGIN IMMEDIATE");
+                assert!(
+                    matches!(&begin, Err(Error::SqliteFailure(error, _)) if error.code == ErrorCode::DatabaseBusy),
+                    "{case}: writer's BEGIN IMMEDIATE must hit SQLITE_BUSY: {begin:?}"
+                );
+                lock
+            });
+            if matches!(fault, Fault::BeginReadOnly) {
+                let writer = store.hold_writer();
+                writer.pragma_update(None, "query_only", true).unwrap();
+                let begin = writer.execute_batch("BEGIN IMMEDIATE");
+                assert!(
+                    matches!(&begin, Err(Error::SqliteFailure(error, _)) if error.code == ErrorCode::ReadOnly),
+                    "{case}: writer's BEGIN IMMEDIATE must hit SQLITE_READONLY: {begin:?}"
+                );
+            }
+
+            // The counter is inside the insert closure, not at transaction entry.
+            let inserts = match fault {
+                Fault::InsertOnce
+                | Fault::InsertAbort
+                | Fault::InsertRollback
+                | Fault::GroupingUpdate => (1, 2),
+                Fault::BeginBusy | Fault::BeginReadOnly => (0, usize::from(!persistent)),
+                Fault::CommitError => (1, 1),
+            };
+            let response = {
+                let (queued, next_write) = BlockingGate::arm(&queue_key);
+                accepted.release();
+                let (_no_more_writes, extra_queue) = if matches!(fault, Fault::CommitError) {
+                    // A COMMIT error has no confirmed failure receipt. Catch even
+                    // a second submission that would never reach the insert closure.
+                    (queued, next_write)
+                } else {
+                    tokio::time::timeout(limit, next_write)
+                        .await
+                        .unwrap_or_else(|_| panic!("{case}: confirmed failure queues one retry"))
+                        .unwrap();
+                    assert_eq!(
+                        store.test_claimed_startup_append_attempts(),
+                        inserts.0,
+                        "{case}"
+                    );
+                    assert_frontiers(before);
+                    if !persistent {
+                        if let Some(lock) = lock.take() {
+                            lock.rollback().unwrap();
+                        }
+                        clear_writer_fault();
+                    }
+                    let (accepted, second_accepted) = BlockingGate::arm(&accepted_key);
+                    queued.release();
+                    tokio::time::timeout(limit, second_accepted)
+                        .await
+                        .unwrap_or_else(|_| panic!("{case}: second primary reaches the writer"))
+                        .unwrap();
+
+                    // Persistent BEGIN failures never enter the insert closure.
+                    let no_more_writes = BlockingGate::arm(&queue_key);
+                    accepted.release();
+                    no_more_writes
+                };
+                tokio::select! {
+                    result = tokio::time::timeout(limit, &mut first_retry) => result
+                        .unwrap_or_else(|_| panic!("{case}: first HTTP Retry settles"))
+                        .unwrap()
+                        .unwrap(),
+                    entered = extra_queue => panic!("{case}: unexpected additional submission: {entered:?}"),
+                }
+            };
+            assert_original_failure(response, &case).await;
+            support::drain_runtime_work_for_test(&state).await;
+            supervisor.flush_events();
+            assert_eq!(
+                store.test_claimed_startup_append_attempts(),
+                inserts.1,
+                "{case}"
+            );
+            let through = before + u64::from(!persistent);
+            assert_frontiers(through);
+            let rows = store.replay_from(id, 0).unwrap();
+            assert_contiguous(&rows, through);
+            let primary = |event: &Event| matches!(event, Event::AgentStartupError { .. });
+            assert_eq!(
+                rows.iter()
+                    .filter(|row| primary(row.event.as_ref()))
+                    .count(),
+                usize::from(!persistent),
+                "{case}: durable startup diagnostics: {rows:?}"
+            );
+            let assert_primary = |event: &Event| {
+                assert!(
+                    matches!(
+                        event,
+                        Event::AgentStartupError {
+                            message,
+                            cause: Some(StartupCause::AgentCliMissing { agent }),
+                            ..
+                        } if agent == "codex" && message.ends_with("test launcher: agent CLI missing")
+                    ),
+                    "{case}: expected typed startup error: {event:?}"
+                );
+            };
+            if !persistent {
+                let row = rows.last().unwrap();
+                assert_eq!(row.seq, before + 1, "{case}: durable primary sequence");
+                assert_primary(row.event.as_ref());
+                if tests_grouping {
+                    assert_grouping(row.seq);
+                }
+            } else {
+                assert!(
+                    state.acp_control_cache.start_error(id).is_none(),
+                    "{case}: unacknowledged startup error must not be cached"
+                );
+            }
+            assert_clear_quota();
+
+            let mut live_primaries = 0;
+            loop {
+                match events.try_recv() {
+                    Ok(frame) if frame.session_id == id => match frame.event.as_ref() {
+                        Event::SessionNotice { title, .. } if title == "Event storage failed" => {
+                            panic!(
+                                "{case}: failed primary broadcast a synthetic notice: {frame:?}"
+                            );
+                        }
+                        event if primary(event) => {
+                            assert_eq!(frame.seq, before + 1, "{case}: live primary sequence");
+                            assert_primary(event);
+                            live_primaries += 1;
+                        }
+                        _ => {}
+                    },
+                    Ok(_) => {}
+                    Err(TryRecvError::Empty) => break,
+                    Err(error) => panic!("{case}: cannot inspect Retry broadcasts: {error}"),
+                }
+            }
+            assert_eq!(live_primaries, usize::from(!persistent), "{case}");
+            assert_eq!(launches.load(Ordering::SeqCst), 1, "{case}");
+            assert_settled().await;
+
+            // Only remove persistent faults after observing Error and the retired
+            // owner, then prove a fresh HTTP Retry can reach its own launcher.
+            if let Some(lock) = lock {
+                lock.rollback().unwrap();
+            }
+            if persistent {
+                clear_writer_fault();
+            }
+            let response = tokio::time::timeout(limit, send_retry())
+                .await
+                .unwrap_or_else(|_| panic!("{case}: second ordinary HTTP Retry settles"))
+                .unwrap();
+            assert_original_failure(response, &case).await;
+            support::drain_runtime_work_for_test(&state).await;
+            supervisor.flush_events();
+            assert_eq!(launches.load(Ordering::SeqCst), 2, "{case}");
+            assert_eq!(
+                store.test_claimed_startup_append_attempts(),
+                inserts.1 + 1,
+                "{case}"
+            );
+            assert_frontiers(through + 1);
+            let rows = store.replay_from(id, 0).unwrap();
+            assert_contiguous(&rows, through + 1);
+            assert_primary(rows.last().unwrap().event.as_ref());
+            if tests_grouping && persistent {
+                assert_grouping(through + 1);
+            }
+            assert_settled().await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn retry_renamed_during_starting_persists_one_startup_error() {
+        use crate::acp::state::StartupCause;
+        use crate::acp::supervisor::{test_support::Gate, Launcher};
+        use crate::daemon::RenameSessionBody;
+        use crate::server::{api::sessions::rename_session, test_support as support};
+        use crate::session::{Status, Storage};
+        use std::time::Duration;
+
+        let limit = Duration::from_secs(10);
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let id = "renamed-retry".to_owned();
+        let title = "renamed during Retry";
+        let diagnostic = "test launcher: agent CLI missing";
+        let mut inst = retry_instance(project.path(), &id, Status::Stopped);
+        inst.tool = "codex".into();
+        inst.agent_name = Some("codex".into());
+        support::select_retained_for_test(&mut inst);
+
+        let gate = Gate::default();
+        let entered = Arc::clone(&gate.entered);
+        let open = Arc::clone(&gate.open);
+        let launcher: Launcher = Arc::new(move |_, _| {
+            let entered = Arc::clone(&entered);
+            let open = Arc::clone(&open);
+            Box::pin(async move {
+                entered.notify_one();
+                open.notified().await;
+                Err(AcpError::AgentCliMissing {
+                    agent: "codex".into(),
+                    message: diagnostic.into(),
+                })
+            })
+        });
+        let state = stored_retry_state(inst, launcher).await;
+        let storage = Storage::new_unwatched("default").unwrap();
+        let mut launch = Box::pin(spawn_acp(
+            State(state.clone()),
+            Path(id.clone()),
+            retry_request(),
+        ));
+        tokio::select! {
+            response = &mut launch => panic!("Retry ended before the launcher parked: {}", response.into_response().status()),
+            entered = tokio::time::timeout(limit, gate.entered.notified()) => {
+                entered.expect("Retry reaches the launcher");
+            }
+        }
+        assert_eq!(state.instances.read().await[0].status, Status::Starting);
+        let before = storage.load_instances_complete().unwrap();
+        assert!(before[0].lifecycle_reservation.is_none());
+        let generation = before[0].lifecycle_generation;
+        let lease = state
+            .acp_supervisor
+            .current_lease(&id)
+            .expect("Starting lease");
+
+        let rename = tokio::time::timeout(
+            limit,
+            rename_session(
+                State(state.clone()),
+                Path(id.clone()),
+                Default::default(),
+                Ok(Json(RenameSessionBody {
+                    title: Some(title.into()),
+                    group: None,
+                    profile: None,
+                    rename_branch: false,
+                    cli: None,
+                })),
+            ),
+        )
+        .await
+        .expect("title-only rename finishes while the launcher is parked")
+        .into_response();
+        assert_eq!(rename.status(), StatusCode::OK);
+        let renamed = storage.load_instances_complete().unwrap();
+        assert_eq!(renamed[0].title, title);
+        assert_eq!(renamed[0].lifecycle_generation, generation);
+        assert_eq!(
+            state.acp_supervisor.current_lease(&id).as_ref(),
+            Some(&lease)
+        );
+        assert!(!lease.cancellation().is_cancelled());
+        gate.open.notify_one();
+
+        let response = tokio::time::timeout(limit, launch)
+            .await
+            .expect("Retry finishes after the launcher returns")
+            .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(
+            body,
+            format!("spawn failed: acp client error: {diagnostic}")
+        );
+
+        support::drain_runtime_work_for_test(&state).await;
+        let failures = startup_failures(&state, &id);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].0.ends_with(diagnostic), "{failures:?}");
+        assert_eq!(
+            failures[0].1,
+            Some(StartupCause::AgentCliMissing {
+                agent: "codex".into(),
+            })
+        );
+        assert_eq!(storage.load_instances_complete().unwrap()[0].title, title);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_deferred_enable_reports_one_startup_error_with_its_cause() {
+        use crate::acp::state::StartupCause;
+        use crate::server::test_support as support;
+        use std::sync::atomic::Ordering;
+
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+        let project = tempfile::tempdir().unwrap();
+        let project = project.path().canonicalize().unwrap();
+        for typed in [false, true] {
+            let mut row = crate::session::Instance::new("failed-enable", project.to_str().unwrap());
+            row.source_profile = "default".into();
+            row.tool = "claude".into();
+            row.agent_name = Some("claude".into());
+            row.runtime = crate::session::View::Terminal;
+            let id = row.id.clone();
+            let (launcher, launches) = failing_startup_launcher("claude", typed);
+            let state = support::build_test_app_state_with_launcher(vec![row], launcher);
+            support::seed_native_rows_for_test(&state).await;
+
+            let response = acp_enable(State(state.clone()), Path(id.clone()))
+                .await
+                .into_response();
+            assert_eq!(response.status(), StatusCode::OK, "typed={typed}");
+            support::drain_runtime_work_for_test(&state).await;
+
+            assert_eq!(launches.load(Ordering::SeqCst), 1, "typed={typed}");
+            assert_eq!(
+                state.instances.read().await[0].runtime,
+                crate::session::View::Structured
+            );
+            let failures = startup_failures(&state, &id);
+            assert_eq!(failures.len(), 1, "typed={typed}: {failures:?}");
+            assert!(failures[0].0.contains("test launcher"), "{failures:?}");
+            assert_eq!(
+                failures[0].1,
+                typed.then(|| StartupCause::AgentCliMissing {
+                    agent: "claude".into()
+                }),
+                "typed={typed}",
+            );
         }
     }
 
@@ -1935,86 +2797,139 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn a_failed_retry_from_stopped_shows_starting_then_errors_through_the_handlers() {
+        use crate::acp::state::StartupCause;
+        use crate::server::test_support as support;
         use crate::session::Status::{Error, Idle, Starting, Stopped};
+        use std::sync::atomic::Ordering;
+
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let project = tempfile::tempdir().unwrap();
-        let mut got = Vec::new();
-        for (endpoint, dormant) in [("spawn", false), ("restart", false), ("spawn", true)] {
-            let id = format!("sess-5977-{endpoint}-{dormant}");
+
+        for (restart, dormant, typed) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, false, true),
+        ] {
+            let id = format!("sess-5977-{restart}-{dormant}-{typed}");
             let mut inst =
                 retry_instance(project.path(), &id, if dormant { Idle } else { Stopped });
+            inst.tool = "codex".into();
+            inst.agent_name = Some("codex".into());
+            support::select_retained_for_test(&mut inst);
             if dormant {
-                inst.idle_dormant_since = Some(crate::time::Timestamp::now());
+                inst.mark_idle_dormant();
             }
-            let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
+            let (launcher, launches) = failing_startup_launcher("codex", typed);
             let state = stored_retry_state(inst, launcher).await;
             let listener =
                 tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while state.acp_events_tx.receiver_count() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("listener subscribes before the launch");
             let mut changes = state.status_tx.subscribe();
-            _ = if endpoint == "spawn" {
-                spawn_acp(State(state.clone()), Path(id.clone()), retry_request())
-                    .await
-                    .into_response()
+            let response = if restart {
+                Box::pin(restart_acp(
+                    State(state.clone()),
+                    Path(id.clone()),
+                    retry_request(),
+                ))
+                .await
+                .into_response()
             } else {
-                restart_acp(State(state.clone()), Path(id.clone()), retry_request())
-                    .await
-                    .into_response()
+                Box::pin(spawn_acp(
+                    State(state.clone()),
+                    Path(id.clone()),
+                    retry_request(),
+                ))
+                .await
+                .into_response()
             };
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{id}: {body:?}");
+            assert!(
+                String::from_utf8_lossy(&body).contains("test launcher"),
+                "{id}: {body:?}"
+            );
+
             let mut sent = Vec::new();
-            if !dormant {
-                loop {
-                    let change =
-                        tokio::time::timeout(std::time::Duration::from_secs(10), changes.recv())
-                            .await
-                            .expect("a status change")
-                            .expect("status channel open");
-                    let error = change.new == Error;
-                    sent.push(change);
-                    if error {
-                        break;
-                    }
+            loop {
+                let change =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), changes.recv())
+                        .await
+                        .expect("a status change")
+                        .expect("status channel open");
+                let error = change.new == Error;
+                sent.push(change);
+                if error {
+                    break;
                 }
             }
-            tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                state.runtime.work.drain(),
-            )
-            .await
-            .expect("the rollback finishes");
+            support::drain_runtime_work_for_test(&state).await;
             while let Ok(change) = changes.try_recv() {
                 sent.push(change);
             }
             listener.abort();
-            let failures: Vec<_> = state
-                .acp_event_store
-                .replay_from(&id, 0)
-                .unwrap()
-                .into_iter()
-                .filter_map(|stored| match stored.event.as_ref() {
-                    crate::acp::Event::AgentStartupError { message, .. } => Some(message.clone()),
-                    _ => None,
-                })
-                .collect();
-            got.push((
-                endpoint,
-                dormant,
+            assert!(listener.await.unwrap_err().is_cancelled());
+
+            let failures = startup_failures(&state, &id);
+            let cause = typed.then(|| StartupCause::AgentCliMissing {
+                agent: "codex".into(),
+            });
+            assert_eq!(failures.len(), 1, "{id}: {failures:?}");
+            assert!(
+                failures[0].0.contains("test launcher"),
+                "{id}: {failures:?}"
+            );
+            assert_eq!(failures[0].1, cause, "{id}");
+            assert_eq!(launches.load(Ordering::SeqCst), 1, "{id}");
+            let expected = if dormant {
+                vec![(Idle, Error)]
+            } else {
+                vec![(Stopped, Idle), (Idle, Starting), (Starting, Error)]
+            };
+            assert_eq!(
                 sent.iter().map(|c| (c.old, c.new)).collect::<Vec<_>>(),
-                state.instances.read().await[0].status,
+                expected,
+                "{id}",
+            );
+            assert_eq!(state.instances.read().await[0].status, Error, "{id}");
+            assert_eq!(
                 crate::server::acp_events::folded_sidebar_status(&state.session_service, &id).await,
-                failures
-                    .iter()
-                    .map(|m| m.starts_with("Failed to start structured view agent \"codex\""))
-                    .collect::<Vec<_>>(),
-                crate::server::push::pushes_for_test(sent),
-            ));
+                None,
+                "{id}: a host startup error is not Native boot evidence",
+            );
+            assert_eq!(crate::server::push::pushes_for_test(sent), 1, "{id}");
+
+            if typed && !restart {
+                let response = Box::pin(spawn_acp(
+                    State(state.clone()),
+                    Path(id.clone()),
+                    retry_request(),
+                ))
+                .await
+                .into_response();
+                assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR, "{id}");
+                support::drain_runtime_work_for_test(&state).await;
+                let failures = startup_failures(&state, &id);
+                assert_eq!(launches.load(Ordering::SeqCst), 2, "{id}");
+                assert_eq!(failures.len(), 2, "{id}: {failures:?}");
+                assert!(
+                    failures.iter().all(|(message, actual)| {
+                        message.contains("test launcher") && actual == &cause
+                    }),
+                    "{id}: {failures:?}"
+                );
+            }
         }
-        let failed = vec![(Stopped, Idle), (Idle, Starting), (Starting, Error)];
-        let want = [
-            ("spawn", false, failed.clone(), Error, None, vec![true], 1),
-            ("restart", false, failed, Error, None, vec![true], 1),
-            ("spawn", true, vec![], Idle, None, vec![], 0),
-        ];
-        assert_eq!(got, want);
     }
 
     /// #6640: the quiet rollback of a resumed Stop is not a new durable Stop. Both

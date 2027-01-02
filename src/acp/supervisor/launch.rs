@@ -1,6 +1,7 @@
 //! Bringing a worker up: admission, spawn, attach, and the launch environment.
 
 use crate::acp::mcp_stamp::{Fingerprint, McpStamp};
+use std::borrow::Cow;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,7 +13,9 @@ use super::agents::{
     launch_keys, log_wrapper_substitution, prepare_agent_command, resolve_agent_spec,
     wrapper_substitution_for,
 };
-use super::publish::collect_resumable_background_agent_launches;
+use super::publish::{
+    collect_resumable_background_agent_launches, publish_startup_receipt, RetryStartupLaunch,
+};
 use super::{
     lock_recover, BroadcastSink, PendingContextReset, RestartRequestGuard, ResumeKind,
     ResumeReservation, SpawnRequest, Supervisor, SupervisorError, WorkerHandle, WorkerKind,
@@ -25,6 +28,7 @@ use crate::acp::resolved_agent::{AcpAgentSource, ResolvedAcpAgent};
 use crate::acp::runner_lifecycle::{
     AdmitError, InstallError, Lease, LifecycleTable, ProcessControl, RunnerIdentity,
 };
+use crate::acp::startup_claim::{RetryStartupPublication, RetryStartupReport};
 use crate::acp::state::{AcpSessionId, Event, StartupErrorDetail, PROXY_DEGRADED_NOTICE_KEY};
 use crate::process::worker_registry;
 use crate::session::config::repo_config::resolve_config_with_repo_or_warn;
@@ -1076,6 +1080,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                         lease,
                         expected_lifecycle_generation: None,
                         manual_rate_limit_resume: None,
+                        scheduled_wake: false,
                         establishment: None,
                         attach_record,
                         preserve_owner: false,
@@ -1144,14 +1149,81 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// Spawn body, run under the reservation from `begin_resume`.
     pub fn spawn_inner(
         &self,
-        mut req: SpawnRequest,
+        req: SpawnRequest,
         reservation: ResumeReservation,
     ) -> futures_util::future::BoxFuture<'_, Result<(), SupervisorError>> {
+        self.spawn_inner_report(req, reservation, None)
+    }
+
+    /// Report a failed launch against the current Retry claim.
+    pub fn spawn_inner_with_retry<'a>(
+        &'a self,
+        req: SpawnRequest,
+        reservation: ResumeReservation,
+        report: &'a mut RetryStartupReport,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), SupervisorError>> {
+        self.spawn_inner_report(req, reservation, Some(report))
+    }
+
+    fn spawn_inner_report<'a>(
+        &'a self,
+        mut req: SpawnRequest,
+        reservation: ResumeReservation,
+        retry_report: Option<&'a mut RetryStartupReport>,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), SupervisorError>> {
         Box::pin(async move {
             let lease = reservation.lease().clone();
             let producer = lease.producer_id();
             let mut constructing = false;
-            let result = Box::pin(self.poll_spawn(&mut req, reservation, &mut constructing)).await;
+            let mut reservation = Some(reservation);
+            let mut incompatible_command = None;
+            let mut retire_after_report = None;
+            let result = Box::pin(self.poll_spawn(
+                &mut req,
+                &mut reservation,
+                &mut constructing,
+                &mut incompatible_command,
+                &mut retire_after_report,
+            ))
+            .await;
+            let mut report = Ok(false);
+            if let (Err(error), Some(reservation)) = (&result, reservation) {
+                // A refused preparation leaves no admission on the lease, only on the request.
+                let admission = lease.admission().or_else(|| req.launch_admission.clone());
+                if req.source_profile.is_none() || admission.is_some() {
+                    report = self
+                        .report_failed_spawn(
+                            &lease,
+                            admission,
+                            &req.agent,
+                            reservation.scheduled_wake,
+                            error,
+                            incompatible_command,
+                            retry_report,
+                        )
+                        .await;
+                }
+                let retire_constructed = if let Some((client, identity)) = retire_after_report {
+                    super::teardown::retire_client(&self.lifecycle, &lease, &client, identity)
+                        .await;
+                    true
+                } else {
+                    false
+                };
+                if retire_constructed
+                    || (constructing
+                        && (error.is_final_startup_failure()
+                            || matches!(error, SupervisorError::Acp(AcpError::RateLimited(_)))))
+                {
+                    self.reap_failed_launch(&lease).await;
+                }
+                if matches!(report, Ok(true))
+                    && matches!(error, SupervisorError::Acp(AcpError::RateLimited(_)))
+                    && !lease.defers_rate_limit_rejection()
+                {
+                    self.rate_limit_wake.notify_one();
+                }
+            }
             if let (Err(error), Some(admission)) = (&result, req.launch_admission) {
                 let unissued = !constructing
                     || (lease.original_constructor_completed()
@@ -1184,16 +1256,229 @@ impl<S: BroadcastSink> Supervisor<S> {
                     admission.release_unissued_selection(producer).await;
                 }
             }
-            result
+            report.and(result)
         })
+    }
+
+    /// Keep host diagnostics on the admitted row, without conferring native readiness.
+    /// A true receipt means the report is durable; an append failure leaves the launch error intact.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "reporting uses the original launch authority and diagnostic"
+    )]
+    async fn report_failed_spawn(
+        &self,
+        lease: &Lease,
+        admission: Option<super::LaunchAdmission>,
+        agent: &str,
+        scheduled_wake: bool,
+        error: &SupervisorError,
+        incompatible_command: Option<String>,
+        retry_report: Option<&mut RetryStartupReport>,
+    ) -> Result<bool, SupervisorError> {
+        let final_failure = if retry_report.as_ref().is_some_and(|report| {
+            report.origin == crate::acp::startup_claim::RetryOrigin::ResumedStop
+        }) {
+            error.is_final_resumed_retry_failure()
+        } else {
+            error.is_final_startup_failure()
+        };
+        let (detail, outcome) = match error {
+            SupervisorError::Acp(AcpError::RateLimited(info)) => {
+                if lease.defers_rate_limit_rejection() {
+                    return Ok(false);
+                }
+                (
+                    Some(Event::RateLimit {
+                        info: (**info).clone(),
+                    }),
+                    Event::Stopped {
+                        reason: "rate_limited".into(),
+                        initiator: None,
+                    },
+                )
+            }
+            error if final_failure => {
+                let (detail, message) = match error {
+                    SupervisorError::Acp(AcpError::IncompatibleAgent(error)) => (
+                        Some(Event::IncompatibleAgent {
+                            detail: error.detail.clone(),
+                        }),
+                        error.message.clone(),
+                    ),
+                    // The dashboard reads the agent's name from this prefix.
+                    _ => (
+                        None,
+                        format!("Failed to start structured view agent {agent:?}: {error}"),
+                    ),
+                };
+                (
+                    detail,
+                    Event::AgentStartupError {
+                        message,
+                        cause: error.startup_cause(),
+                        scheduled_wake,
+                        native_subject: None,
+                    },
+                )
+            }
+            _ => return Ok(false),
+        };
+        let id = lease.session_id();
+        let lease = lease.clone();
+        let lifecycle = Arc::clone(&self.lifecycle);
+        let sink = Arc::clone(&self.sink);
+        let next_seqs = Arc::clone(&self.next_seqs);
+        let incompatible_binaries = Arc::clone(&self.incompatible_binaries);
+        let cancellation = lease.cancellation().clone();
+        let lease_for_report = lease.clone();
+        let retry_report =
+            retry_report.filter(|_| matches!(outcome, Event::AgentStartupError { .. }));
+        let claim = retry_report.as_ref().map(|report| report.claim.clone());
+        let claimed = claim.is_some();
+        let unpublished = move || {
+            if claimed {
+                RetryStartupPublication::Rejected
+            } else {
+                RetryStartupPublication::NotReported
+            }
+        };
+        let reported = with_durable_row(
+            admission,
+            id.to_owned(),
+            DurableRowAdmission::Report {
+                cancellation: &cancellation,
+                release_before_publish: claimed,
+            },
+            move || {
+                let id = lease.session_id();
+                let owns_report = |table: &LifecycleTable| {
+                    table.construction_is_pending(&lease)
+                        && table.cancel_requested(&lease).is_none()
+                        && !lease.cancellation().is_cancelled()
+                };
+                {
+                    let table = lock_recover(&lifecycle);
+                    if !owns_report(&table) {
+                        return Ok((None, unpublished()));
+                    }
+                    if let Some(command) = incompatible_command {
+                        lock_recover(&incompatible_binaries).insert(id.to_owned(), command);
+                    }
+                }
+                if matches!(outcome, Event::AgentStartupError { .. }) {
+                    let has_detail = detail.is_some();
+                    let pending = || owns_report(&lock_recover(&lifecycle));
+                    let receipt = publish_startup_receipt(
+                        sink.as_ref(),
+                        &next_seqs,
+                        id,
+                        claim.as_ref(),
+                        Cow::Borrowed(&outcome),
+                        detail,
+                        Some(RetryStartupLaunch {
+                            cancellation: lease.cancellation(),
+                            pending: &pending,
+                        }),
+                    );
+                    if !claimed {
+                        let stored = receipt
+                            .is_some_and(|r| r.stored && (!has_detail || r.detail.is_some()));
+                        return Ok((
+                            (stored || pending()).then_some(stored),
+                            RetryStartupPublication::NotReported,
+                        ));
+                    }
+                    return Ok(match receipt {
+                        Some(receipt) if receipt.stored => (
+                            Some(true),
+                            RetryStartupPublication::Stored {
+                                seq: receipt.seq,
+                                life: receipt.life,
+                                event: Box::new(outcome),
+                                detail: receipt.detail,
+                            },
+                        ),
+                        Some(receipt) => (
+                            Some(false),
+                            RetryStartupPublication::Unacknowledged {
+                                seq: receipt.seq,
+                                life: receipt.life,
+                                detail: receipt.detail,
+                            },
+                        ),
+                        // A history refusal is not a new launch error. An actual cancellation
+                        // still takes precedence, just as it does before the first append.
+                        None => (
+                            pending().then_some(false),
+                            RetryStartupPublication::Rejected,
+                        ),
+                    });
+                }
+                let append = |event| {
+                    sink.queue_persisted(
+                        id,
+                        Arc::clone(&next_seqs),
+                        crate::acp::event_sender::AcpEventData::from_host(event),
+                        None,
+                    )
+                    .wait()
+                };
+                let detail_stored =
+                    detail.is_none_or(|event| matches!(append(event), Some((_, true))));
+                let receipt = append(outcome);
+                Ok((
+                    Some(detail_stored && matches!(receipt, Some((_, true)))),
+                    RetryStartupPublication::NotReported,
+                ))
+            },
+        )
+        .await;
+        let (persisted, publication) = match reported {
+            Ok(receipt) => receipt,
+            Err(refusal) => {
+                warn!(target: "acp.supervisor", session = %id, %refusal, %error,
+                    "startup failure not reported");
+                let pending = matches!(refusal, SupervisorError::StartupReportLockUnavailable(_))
+                    && {
+                        let table = lock_recover(&self.lifecycle);
+                        table.construction_is_pending(&lease_for_report)
+                            && table.cancel_requested(&lease_for_report).is_none()
+                            && !cancellation.is_cancelled()
+                    }
+                    && retry_report
+                        .as_ref()
+                        .is_some_and(|report| report.claim.owned().is_some());
+                if pending {
+                    (Some(false), RetryStartupPublication::Unavailable)
+                } else {
+                    (None, unpublished())
+                }
+            }
+        };
+        if let Some(report) = retry_report {
+            report.publication = publication;
+        }
+        let Some(persisted) = persisted else {
+            return Err(SupervisorError::spawn_cancelled(id));
+        };
+        if !persisted {
+            warn!(target: "acp.supervisor", session = %id, %error, "startup failure report was not persisted");
+        }
+        Ok(persisted)
     }
 
     async fn poll_spawn(
         &self,
         req: &mut SpawnRequest,
-        mut reservation: ResumeReservation,
+        reservation_slot: &mut Option<ResumeReservation>,
         constructing: &mut bool,
+        incompatible_command: &mut Option<String>,
+        retire_after_report: &mut Option<(Arc<AcpClient>, Option<RunnerIdentity>)>,
     ) -> Result<(), SupervisorError> {
+        let reservation = reservation_slot
+            .as_mut()
+            .expect("spawn owns its reservation");
         #[cfg(test)]
         let _original_constructor = reservation.constructor.as_ref().map(|work| work.fork());
         if self.native_admission_required
@@ -1227,7 +1512,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 admission.establishment = reservation.establishment.clone();
             }
             let row = self
-                .prepare_launch_admission(admission, &mut reservation, None)
+                .prepare_launch_admission(admission, reservation, None)
                 .await?;
             if let Some(attempt) = &admission.establishment {
                 use crate::acp::establishment::EstablishmentTarget;
@@ -1264,7 +1549,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             Ok(Err(error)) => return Err(error),
             Err(()) => return Err(self.cancelled_spawn(&lease).await),
         }
-        self.consume_resume_stop(&mut reservation).await?;
+        self.consume_resume_stop(reservation).await?;
         let session_id = req.session_id.as_str();
         let warmup_guard =
             match await_resume(reservation.cancellation(), self.warmup_guard(&req.agent)).await {
@@ -1315,12 +1600,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         };
         match setup {
             AdapterSetup::Ready => {}
-            AdapterSetup::Failed(error) => {
-                publish_rejection(&error, |event| {
-                    self.publish_next(session_id, event);
-                });
-                return Err(SupervisorError::Acp(error));
-            }
+            AdapterSetup::Failed(error) => return Err(SupervisorError::Acp(error)),
             AdapterSetup::Cancelled => {
                 drop(warmup_guard);
                 return Err(self.cancelled_spawn(&lease).await);
@@ -1506,18 +1786,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     });
                 }
                 if blames_adapter_binary(&err) {
-                    self.mark_incompatible_binary(session_id, &config.spec.command);
-                }
-                let deferred =
-                    matches!(err, AcpError::RateLimited(_)) && lease.defers_rate_limit_rejection();
-                if !deferred {
-                    publish_rejection(&err, |event| {
-                        self.publish_next(session_id, event);
-                    });
-                }
-                self.reap_failed_launch(&lease).await;
-                if matches!(err, AcpError::RateLimited(_)) && !deferred {
-                    self.rate_limit_wake.notify_one();
+                    *incompatible_command = Some(config.spec.command.clone());
                 }
                 return Err(SupervisorError::Acp(err));
             }
@@ -1546,16 +1815,22 @@ impl<S: BroadcastSink> Supervisor<S> {
                 })
                 .unwrap_or_else(|| RunnerIdentity::unattested(pid, lease.epoch()))
         });
-        // A peer that archived or trashed the row during the handshake wins: retire the runner.
-        match admit_durable_launch(req.launch_admission.as_ref(), &req.session_id).await {
-            Ok(()) => {}
-            Err(refused) => {
-                super::teardown::retire_client(&self.lifecycle, &lease, &client, identity).await;
-                drop(client);
-                drop(warmup_guard);
-                self.reap_failed_launch(&lease).await;
-                return Err(refused);
-            }
+        if let Err(refused) = with_durable_row(
+            req.launch_admission.clone(),
+            session_id.to_owned(),
+            DurableRowAdmission::AfterHandshake(lease.cancellation()),
+            || Ok(()),
+        )
+        .await
+        {
+            // Reaping revokes the construction lease that a real failure needs to report.
+            *retire_after_report = Some((client, identity));
+            return Err(match refused {
+                SupervisorError::NativeStoreUnavailable => {
+                    SupervisorError::NativeStoreUnavailableAfterHandshake
+                }
+                other => other,
+            });
         }
 
         if warmup_guard.is_some() {
@@ -1577,6 +1852,9 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
         let finish = super::ConstructionFinish::new(kind, context_reset, mode, false)
             .with_manual_rate_limit_resume(reservation.manual_rate_limit_resume);
+        let reservation = reservation_slot
+            .take()
+            .expect("install takes the reservation");
         self.install_worker(session_id, reservation, client, inbound, identity, finish)
             .await?;
         if let Some(name) = &degraded {
@@ -1599,8 +1877,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
     }
 
-    /// The failed-launch tail for a re-admission that refuses: a stop that landed
-    /// owns the outcome, otherwise the refusal is published before the reap.
+    /// A stop that landed during re-admission owns its outcome.
     #[track_caller]
     fn refused_readmission<'a>(
         &'a self,
@@ -1617,12 +1894,6 @@ impl<S: BroadcastSink> Supervisor<S> {
                 self.reap_failed_launch(lease).await;
                 return SupervisorError::spawn_cancelled_at(session_id, site);
             }
-            if let SupervisorError::Acp(err) = &error {
-                publish_rejection(err, |event| {
-                    self.publish_next(session_id, event);
-                });
-            }
-            self.reap_failed_launch(lease).await;
             error
         }
     }
@@ -2123,7 +2394,14 @@ impl<S: BroadcastSink> Supervisor<S> {
                     drop(
                         worker_registry::registry_lock_until(session_id, deadline)
                             .await
-                            .map_err(registry_error)?,
+                            .map_err(|error| match registry_error(error) {
+                                SupervisorError::RegistryBusy => SupervisorError::RegistryBusy,
+                                // The installation stays owned, so this is not a launch failure.
+                                _ => AcpError::RetainedRuntimeUnavailable(Box::new(
+                                    worker_registry::ControlAdmissionRefusal::unconfirmed(identity),
+                                ))
+                                .into(),
+                            })?,
                     );
                 }
             }
@@ -2377,6 +2655,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let mut reservation = ResumeReservation {
             expected_lifecycle_generation: lease.admission().map(|admission| admission.generation),
             manual_rate_limit_resume: None,
+            scheduled_wake: false,
             establishment: lease
                 .admission()
                 .and_then(|admission| admission.establishment),
@@ -4001,55 +4280,120 @@ pub async fn with_durable_launch<T: Send + 'static>(
     .await
 }
 
-enum DurableRowAdmission {
+enum DurableRowAdmission<'a> {
     Attach,
     Launch,
     DeferredLaunch,
+    AfterHandshake(&'a CancellationToken),
+    /// The failed handshake may already have blocked or released the establishment.
+    Report {
+        cancellation: &'a CancellationToken,
+        release_before_publish: bool,
+    },
 }
 
 async fn with_durable_row<T: Send + 'static>(
     admission: Option<super::LaunchAdmission>,
     session_id: String,
-    mode: DurableRowAdmission,
+    mode: DurableRowAdmission<'_>,
     operation: impl FnOnce() -> Result<T, AcpError> + Send + 'static,
 ) -> Result<T, SupervisorError> {
+    let release_before_publish = matches!(
+        mode,
+        DurableRowAdmission::Report {
+            release_before_publish: true,
+            ..
+        }
+    );
     let Some(mut admission) = admission else {
+        // In-memory launches have no row guard, but a claimed writer wait still blocks.
+        if release_before_publish {
+            return tokio::task::spawn_blocking(operation)
+                .await
+                .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))?
+                .map_err(SupervisorError::Acp);
+        }
         return operation().map_err(SupervisorError::Acp);
     };
     let nonblocking = matches!(mode, DurableRowAdmission::DeferredLaunch);
-    let namespace = match admission.namespace.take() {
-        Some(namespace) if nonblocking => Some(
+    let reporting = matches!(mode, DurableRowAdmission::Report { .. });
+    let attaching = matches!(mode, DurableRowAdmission::Attach);
+    let namespace = match (admission.namespace.take(), mode) {
+        (None, _) => None,
+        (Some(namespace), DurableRowAdmission::DeferredLaunch) => Some(
             namespace
                 .try_read_owned()
                 .map_err(|_| SupervisorError::RegistryBusy)?,
         ),
-        Some(namespace) => Some(namespace.read_owned().await),
-        None => None,
+        (
+            Some(namespace),
+            DurableRowAdmission::Report {
+                cancellation: cancel,
+                ..
+            }
+            | DurableRowAdmission::AfterHandshake(cancel),
+        ) => {
+            // A purge can hold a read guard while waiting for this constructor. A queued
+            // namespace writer would otherwise prevent a second read from making progress.
+            Some(tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(SupervisorError::spawn_cancelled(session_id)),
+                guard = namespace.read_owned() => guard,
+            })
+        }
+        (Some(namespace), DurableRowAdmission::Attach | DurableRowAdmission::Launch) => {
+            Some(namespace.read_owned().await)
+        }
     };
     tokio::task::spawn_blocking(move || {
-        let _namespace = namespace;
         let storage = admission.store.storage();
-        let _lock = if nonblocking {
-            storage
+        let (lock, rows) = if nonblocking {
+            let lock = storage
                 .try_acquire_instance_lifecycle_lock(&session_id)
                 .map_err(|error| admission_error(error, &session_id))?
-                .ok_or(SupervisorError::RegistryBusy)?
-        } else {
-            storage
-                .acquire_instance_lifecycle_lock(&session_id)
-                .map_err(|error| admission_error(error, &session_id))?
-        };
-        let rows = if nonblocking {
-            admission
+                .ok_or(SupervisorError::RegistryBusy)?;
+            let rows = admission
                 .store
                 .try_load()
                 .map_err(|error| admission_error(error, &session_id))?
-                .ok_or(SupervisorError::RegistryBusy)?
+                .ok_or(SupervisorError::RegistryBusy)?;
+            (lock, rows)
         } else {
-            admission
-                .store
-                .load()
-                .map_err(|error| admission_error(error, &session_id))?
+            let locked = match storage.acquire_instance_lifecycle_lock(&session_id) {
+                Err(error) if release_before_publish => {
+                    return Err(SupervisorError::StartupReportLockUnavailable(error));
+                }
+                lock => lock.and_then(|lock| {
+                    let rows = if reporting {
+                        admission.store.load_for_startup_report()?
+                    } else {
+                        admission.store.load()?
+                    };
+                    Ok((lock, rows))
+                }),
+            };
+            match locked {
+                Ok(locked) => locked,
+                Err(error) => {
+                    let refusal = admission_error(error, &session_id);
+                    // An unreadable store decides nothing, but a typed row refusal (such as
+                    // superseded, gone or blocked) is authoritative. Never re-open elsewhere.
+                    if reporting
+                        && matches!(
+                            refusal,
+                            SupervisorError::NativeStoreUnavailable | SupervisorError::Acp(_)
+                        )
+                    {
+                        warn!(target: "acp.supervisor", session = %session_id, %refusal,
+                            "reporting a launch failure without its stored row");
+                        if release_before_publish {
+                            drop(namespace);
+                        }
+                        return operation().map_err(SupervisorError::Acp);
+                    }
+                    return Err(refusal);
+                }
+            }
         };
         match rows.into_iter().find(|row| row.id == session_id) {
             None => Err(SupervisorError::SessionGone(session_id)),
@@ -4057,6 +4401,7 @@ async fn with_durable_row<T: Send + 'static>(
                 row.ensure_startable().map_err(SupervisorError::Blocked)?;
                 use crate::acp::establishment::{AcpEstablishment, EstablishmentRefusal};
                 match (&row.acp_establishment, &admission.establishment) {
+                    _ if reporting => {}
                     (Some(AcpEstablishment::Pending { attempt, .. }), Some(expected))
                         if attempt.as_ref() == expected.as_ref() => {}
                     (Some(AcpEstablishment::Applied { attempt_id }), Some(expected))
@@ -4084,7 +4429,7 @@ async fn with_durable_row<T: Send + 'static>(
                         return Err(SupervisorError::spawn_cancelled(session_id));
                     }
                 }
-                if !matches!(mode, DurableRowAdmission::Attach) {
+                if !attaching && !reporting {
                     crate::session::config::enforce_sandbox(row.is_sandboxed())
                         .map_err(|error| admission_error(error, &session_id))?;
                 }
@@ -4106,6 +4451,12 @@ async fn with_durable_row<T: Send + 'static>(
                     return Err(SupervisorError::Acp(AcpError::Spawn(
                         "structured session launch is not finalized".into(),
                     )));
+                }
+                if release_before_publish {
+                    // The claim fences delivery now. A profile move must be able to advance
+                    // that claim even while this diagnostic is parked in the writer queue.
+                    drop(lock);
+                    drop(namespace);
                 }
                 operation().map_err(SupervisorError::Acp)
             }
@@ -6544,95 +6895,201 @@ time.sleep(60)
         assert_eq!(launches.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
-    /// #4116: the handshake holds no lifecycle lock, so an archive (which a TUI takes on its
-    /// input thread) commits without waiting; the post-handshake recheck retires the runner.
     #[tokio::test]
     #[serial_test::serial]
-    async fn spawn_retires_a_runner_whose_row_was_archived_during_the_handshake() {
+    async fn purge_cancels_a_startup_report_waiting_for_the_namespace() {
         let _home = isolate_home();
-        let control = Arc::new(FakeProcessControl::default());
-        control.alive(4545);
-        let gate = Gate::default();
-        let sup = Arc::new(
-            Supervisor::new(VecSink::new())
-                .with_process_control(control.clone())
-                .with_launcher(gated_launcher(&gate, 4545)),
-        );
-        let mut inst = crate::session::Instance::new("s-archived", "/tmp");
-        inst.id = "s-archived".into();
-        inst.runtime = crate::session::View::Structured;
-        inst.acp_session_id = Some("native-archived-handshake".into());
-        inst.resume_intent = crate::session::ResumeIntent::Use("native-archived-handshake".into());
-        let storage = crate::session::Storage::new_unwatched(&inst.source_profile).unwrap();
+        let id = "purging-startup";
+        let mut row = crate::session::Instance::new(id, "/tmp");
+        row.id = id.into();
+        row.runtime = crate::session::View::Structured;
+        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
         storage
             .update(|rows, _| {
-                *rows = vec![inst.clone()];
+                rows.push(row.clone());
                 Ok(())
             })
             .unwrap();
-        let mut req = spawn_request("s-archived");
-        req.source_profile = Some(inst.source_profile.clone());
-        let spawner = {
-            let sup = Arc::clone(&sup);
-            tokio::spawn(async move {
-                sup.spawn(
-                    req,
-                    crate::process::worker_registry::ResumeAuthority::Explicit,
-                )
-                .await
-            })
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+        let (admission, _) = capture_durable_launch(Some(&row.source_profile), id, None, false)
             .await
-            .expect("structured launcher must reach its handshake");
-        let original = sup
-            .capture_retirement("s-archived")
+            .unwrap();
+        let mut admission = admission.unwrap();
+        let namespace = Arc::new(tokio::sync::RwLock::new(()));
+        admission.namespace = Some(namespace.clone());
+
+        let sink = VecSink::new();
+        let sup = Supervisor::new(sink.clone());
+        let reservation = sup
+            .reserve_spawn(
+                id,
+                ResumeKind::SpawnFirst,
+                worker_registry::ResumeAuthority::Explicit,
+            )
+            .await
+            .unwrap();
+        let purge_reader = namespace.read().await;
+        let writer = namespace.write();
+        tokio::pin!(writer);
+        assert!(futures_util::poll!(writer.as_mut()).is_pending());
+        let failure = SupervisorError::Acp(AcpError::Spawn("test launch failure".into()));
+        let report = sup.report_failed_spawn(
+            reservation.lease(),
+            Some(admission),
+            "codex",
+            false,
+            &failure,
+            None,
+            None,
+        );
+        tokio::pin!(report);
+        assert!(futures_util::poll!(report.as_mut()).is_pending());
+
+        let refusal = sup.purge_session(id, true).unwrap_err();
+        assert!(
+            matches!(
+                refusal.downcast_ref::<SupervisorError>(),
+                Some(SupervisorError::TeardownPending(_))
+            ),
+            "{refusal}"
+        );
+        assert!(reservation.cancellation().is_cancelled());
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), report).await;
+        drop(purge_reader);
+        assert!(
+            matches!(result, Ok(Err(SupervisorError::SpawnCancelled(_)))),
+            "{result:?}"
+        );
+        assert!(sink
+            .frames
+            .lock()
             .unwrap()
-            .identity
-            .expect("the producer records proof before the handshake gate");
-        assert_eq!(original, attested_test_identity(4545, original.generation));
-        assert!(
-            worker_registry::load_strict("s-archived")
-                .unwrap()
-                .is_none(),
-            "producer proof must not come from a later registry record"
-        );
-
-        assert!(
-            !storage.instance_lifecycle_lock_is_held_for_test("s-archived"),
-            "the handshake must not hold the lifecycle lock"
-        );
-        {
-            let _lock = storage
-                .acquire_instance_lifecycle_lock("s-archived")
-                .unwrap();
-            storage
-                .update(|rows, _| {
-                    rows[0].archive();
-                    Ok(())
-                })
-                .unwrap();
-        }
-        gate.open.notify_one();
-
-        assert!(matches!(
-            spawner.await.unwrap(),
-            Err(SupervisorError::Blocked(
-                crate::session::StartBlocked::Archived
-            ))
-        ));
-        assert_eq!(sup.worker_state("s-archived").await, AcpWorkerState::Absent);
-        assert!(
-            control.signals().iter().any(|(pid, _)| *pid == 4545),
-            "the runner launched for the archived row must be torn down"
-        );
+            .iter()
+            .all(|(_, _, event)| !matches!(event, Event::AgentStartupError { .. })));
     }
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn spawn_rejects_unknown_agents_and_running_sessions() {
+    async fn post_handshake_readmission_reports_io_failure_but_not_archive_or_trash() {
+        use crate::session::StartBlocked;
+
+        for blocked in [
+            None,
+            Some(StartBlocked::Archived),
+            Some(StartBlocked::Trashed),
+        ] {
+            let _home = isolate_home();
+            let control = Arc::new(FakeProcessControl::default());
+            control.alive(4545);
+            let gate = Gate::default();
+            let sink = VecSink::new();
+            let sup = Arc::new(
+                Supervisor::new(sink.clone())
+                    .with_process_control(control.clone())
+                    .with_launcher(gated_launcher(&gate, 4545)),
+            );
+            let mut inst = crate::session::Instance::new("s-archived", "/tmp");
+            inst.id = "s-archived".into();
+            inst.runtime = crate::session::View::Structured;
+            inst.acp_session_id = Some("native-archived-handshake".into());
+            inst.resume_intent =
+                crate::session::ResumeIntent::Use("native-archived-handshake".into());
+            let storage = crate::session::Storage::new_unwatched(&inst.source_profile).unwrap();
+            storage
+                .update(|rows, _| {
+                    *rows = vec![inst.clone()];
+                    Ok(())
+                })
+                .unwrap();
+            let mut req = spawn_request("s-archived");
+            req.source_profile = Some(inst.source_profile.clone());
+            let spawner = {
+                let sup = Arc::clone(&sup);
+                tokio::spawn(async move {
+                    sup.spawn(
+                        req,
+                        crate::process::worker_registry::ResumeAuthority::Explicit,
+                    )
+                    .await
+                })
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+                .await
+                .expect("structured launcher must reach its handshake");
+            let original = sup
+                .capture_retirement("s-archived")
+                .unwrap()
+                .identity
+                .expect("the producer records proof before the handshake gate");
+            assert_eq!(original, attested_test_identity(4545, original.generation));
+            assert!(
+                worker_registry::load_strict("s-archived")
+                    .unwrap()
+                    .is_none(),
+                "producer proof must not come from a later registry record"
+            );
+
+            assert!(
+                !storage.instance_lifecycle_lock_is_held_for_test("s-archived"),
+                "the handshake must not hold the lifecycle lock"
+            );
+            {
+                let _lock = storage
+                    .acquire_instance_lifecycle_lock("s-archived")
+                    .unwrap();
+                if let Some(blocked) = blocked {
+                    storage
+                        .update(|rows, _| {
+                            match blocked {
+                                StartBlocked::Archived => rows[0].archive(),
+                                StartBlocked::Trashed => rows[0].trash(),
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                } else {
+                    let path = storage.sessions_path();
+                    std::fs::remove_file(path).unwrap();
+                    std::fs::create_dir(path).unwrap();
+                }
+            }
+            gate.open.notify_one();
+
+            let result = spawner.await.unwrap();
+            assert_eq!(sup.worker_state("s-archived").await, AcpWorkerState::Absent);
+            assert!(
+                control.signals().iter().any(|(pid, _)| *pid == 4545),
+                "the refused runner must be torn down"
+            );
+            let frames = sink.frames.lock().unwrap();
+            let errors: Vec<_> = frames
+                .iter()
+                .filter_map(|(_, _, event)| match event {
+                    Event::AgentStartupError { message, .. } => Some(message.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if let Some(expected) = blocked {
+                assert!(
+                    matches!(result, Err(SupervisorError::Blocked(actual)) if actual == expected)
+                );
+                assert!(errors.is_empty(), "{errors:?}");
+            } else {
+                let Err(SupervisorError::Acp(AcpError::Spawn(message))) = result else {
+                    panic!("expected the admission I/O error, got {result:?}");
+                };
+                assert!(message.starts_with("launch admission:"), "{message}");
+                assert_eq!(errors.len(), 1);
+                assert!(errors[0].ends_with(&message), "{errors:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn spawn_reports_unknown_agents_and_invalid_commands_but_refuses_running_sessions() {
         let _home = isolate_home();
-        let sup = Supervisor::new(VecSink::new());
+        let sink = VecSink::new();
+        let sup = Supervisor::new(sink.clone());
         let mut req = spawn_request("s-1");
         req.agent = "no-such-agent".into();
         assert!(matches!(
@@ -6642,6 +7099,17 @@ time.sleep(60)
             )
             .await,
             Err(SupervisorError::UnknownAgent(_))
+        ));
+        let mut req = spawn_request("s-command");
+        (req.agent, req.tool) = ("opencode".into(), "opencode".into());
+        req.agent_command_override = Some(super::super::AgentCommandOverride {
+            logical_tool: "opencode".into(),
+            command: "'".into(),
+        });
+        assert!(matches!(
+            sup.spawn(req, worker_registry::ResumeAuthority::Explicit)
+                .await,
+            Err(SupervisorError::InvalidAgentCommand(_))
         ));
 
         sup.test_insert_worker("s-1").await;
@@ -6653,6 +7121,373 @@ time.sleep(60)
             .await,
             Err(SupervisorError::AlreadyRunning(_))
         ));
+        assert_eq!(
+            sink.frames
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, _, event)| matches!(event, Event::AgentStartupError { .. }))
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn failed_admitted_launches_report_once_per_attempt_with_the_original_cause() {
+        let _home = isolate_home();
+        let failures = std::collections::VecDeque::from([
+            AcpError::Spawn("generic failure".into()),
+            AcpError::Spawn("generic failure".into()),
+            AcpError::AuthRequired("authentication required".into()),
+        ]);
+        let expected: Vec<_> = failures.iter().map(|error| error.startup_cause()).collect();
+        let failures = std::sync::Mutex::new(failures);
+        let sink = VecSink::new();
+        let sup = Supervisor::new(sink.clone()).with_launcher(Arc::new(move |_, _| {
+            let error = failures.lock().unwrap().pop_front().unwrap();
+            Box::pin(async move { Err(error) })
+        }));
+        for (index, cause) in expected.iter().enumerate() {
+            let mut reservation = sup
+                .reserve_spawn(
+                    "s-failed",
+                    ResumeKind::SpawnFirst,
+                    worker_registry::ResumeAuthority::Explicit,
+                )
+                .await
+                .unwrap();
+            reservation.scheduled_wake = index % 2 == 0;
+            let result = sup
+                .spawn_inner(spawn_request("s-failed"), reservation)
+                .await;
+            assert!(result.unwrap_err().is_final_startup_failure());
+            let frames = sink.frames.lock().unwrap();
+            let errors: Vec<_> = frames
+                .iter()
+                .filter_map(|(_, _, event)| match event {
+                    Event::AgentStartupError {
+                        message,
+                        cause,
+                        scheduled_wake,
+                        ..
+                    } => {
+                        assert!(
+                            message.starts_with("Failed to start structured view agent \""),
+                            "{message}"
+                        );
+                        Some((cause, *scheduled_wake))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(errors.len(), index + 1);
+            assert_eq!(errors[index], (cause, index % 2 == 0));
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn failed_launch_reports_only_while_it_still_owns_the_row() {
+        for (case, expected) in [
+            ("cancelled", 0),
+            ("stale", 0),
+            ("blocked", 1),
+            ("unreadable", 1),
+        ] {
+            let _home = isolate_home();
+            let mut row = crate::session::Instance::new("s-fenced", "/tmp");
+            row.id = "s-fenced".into();
+            row.runtime = crate::session::View::Structured;
+            row.resume_intent = crate::session::ResumeIntent::Use("retained-fenced".into());
+            let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+            storage
+                .update(|rows, _| {
+                    rows.push(row.clone());
+                    Ok(())
+                })
+                .unwrap();
+            let gate = Gate::default();
+            let (entered, open) = (gate.entered.clone(), gate.open.clone());
+            let sink = VecSink::new();
+            let sup = Arc::new(Supervisor::new(sink.clone()).with_launcher(Arc::new(
+                move |_, _| {
+                    let (entered, open) = (entered.clone(), open.clone());
+                    Box::pin(async move {
+                        entered.notify_one();
+                        open.notified().await;
+                        Err(AcpError::AuthRequired("authentication required".into()))
+                    })
+                },
+            )));
+            let reservation = sup
+                .reserve_spawn(
+                    "s-fenced",
+                    ResumeKind::SpawnFirst,
+                    worker_registry::ResumeAuthority::Explicit,
+                )
+                .await
+                .unwrap();
+            let cancellation = reservation.cancellation().clone();
+            let mut request = spawn_request("s-fenced");
+            request.source_profile = Some(row.source_profile.clone());
+            let launching = {
+                let sup = sup.clone();
+                tokio::spawn(async move { sup.spawn_inner(request, reservation).await })
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+                .await
+                .unwrap();
+            if case == "cancelled" {
+                cancellation.cancel();
+            } else if case == "unreadable" {
+                std::fs::write(storage.sessions_path(), "{").unwrap();
+            } else {
+                let _lock = storage.acquire_instance_lifecycle_lock("s-fenced").unwrap();
+                storage
+                    .update(|rows, _| {
+                        if case == "stale" {
+                            rows[0].lifecycle_generation += 1;
+                            return rows[0].rebase_acp_generation(&storage);
+                        }
+                        // What a failed handshake records before the launch returns.
+                        let attempt = rows[0]
+                            .acp_establishment
+                            .as_ref()
+                            .and_then(|establishment| establishment.attempt())
+                            .cloned()
+                            .expect("an armed launch");
+                        rows[0].block_acp_establishment(
+                            &storage,
+                            &attempt,
+                            crate::acp::establishment::EstablishmentBlockReason::NotIssued,
+                        )
+                    })
+                    .unwrap();
+            }
+            gate.open.notify_one();
+            let result = launching.await.unwrap();
+            assert_eq!(
+                matches!(result, Err(SupervisorError::SpawnCancelled(_))),
+                expected == 0,
+                "{case}: {result:?}"
+            );
+            let errors = sink
+                .frames
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, _, event)| matches!(event, Event::AgentStartupError { .. }))
+                .count();
+            assert_eq!(errors, expected, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rate_limited_launch_parks_or_defers_without_a_startup_error() {
+        for deferred in [false, true] {
+            let _home = isolate_home();
+            let sink = VecSink::new();
+            let sup = Supervisor::new(sink.clone()).with_launcher(Arc::new(|_, _| {
+                Box::pin(async {
+                    Err(AcpError::RateLimited(Box::new(
+                        crate::acp::state::RateLimitInfo::undated(),
+                    )))
+                })
+            }));
+            let reservation = sup
+                .reserve_spawn(
+                    "s-limited",
+                    ResumeKind::SpawnFirst,
+                    worker_registry::ResumeAuthority::Explicit,
+                )
+                .await
+                .unwrap();
+            if deferred {
+                reservation.lease().defer_rate_limit_rejection();
+            }
+            let result = sup
+                .spawn_inner(spawn_request("s-limited"), reservation)
+                .await;
+            assert!(matches!(
+                result,
+                Err(SupervisorError::Acp(AcpError::RateLimited(_)))
+            ));
+            let frames = sink.frames.lock().unwrap();
+            assert!(!frames
+                .iter()
+                .any(|(_, _, event)| matches!(event, Event::AgentStartupError { .. })));
+            assert_eq!(
+                frames
+                    .iter()
+                    .filter(|(_, _, event)| matches!(event, Event::RateLimit { .. }))
+                    .count(),
+                usize::from(!deferred)
+            );
+            assert_eq!(frames.iter().filter(|(_, _, event)| matches!(event, Event::Stopped { reason, .. } if reason == "rate_limited")).count(), usize::from(!deferred));
+        }
+    }
+
+    async fn assert_retry_launch_mcp_notice_rejection(reseed: bool) {
+        use crate::acp::event_store::{ControlKnowledge, EventStore};
+        use crate::acp::startup_claim::{RetryAttempt, RetryOrigin, StartupErrorClaim};
+        use crate::acp::state::StartupCause;
+
+        const ID: &str = "retry-mcp";
+        const NOTICE: &str = "MCP toggles could not be read";
+        const DIAGNOSTIC: &str = "test launcher could not find the agent CLI";
+        const ATTEMPT: u64 = 1;
+
+        // The accepted case proves that this exact launch produces the unkeyed notice.
+        for reject in [false, true] {
+            let (_home, temp) = isolate_home();
+            let store = Arc::new(EventStore::temporary_for_test(1000).unwrap());
+            let (tx, mut live) = tokio::sync::broadcast::channel(16);
+            let sink = Arc::new(super::super::ChannelSink::new(tx, Arc::clone(&store)));
+            let supervisor = Supervisor::new(sink).with_launcher(Arc::new(|_, _| {
+                Box::pin(async {
+                    Err(AcpError::AgentCliMissing {
+                        agent: "claude-code".into(),
+                        message: DIAGNOSTIC.into(),
+                    })
+                })
+            }));
+            supervisor.publish_conversation_summary(ID, "prior journal".into(), 0);
+            let prior = live.try_recv().expect("seed was published");
+            assert_eq!(prior.seq, 1);
+            assert_eq!(store.highest_seq(ID).unwrap(), prior.seq);
+            let assert_quota_clear = |phase| {
+                assert!(
+                    matches!(
+                        store.rate_limit_park(ID).unwrap(),
+                        ControlKnowledge::Known(None)
+                    ),
+                    "reseed={reseed}, reject={reject}: {phase} quota must be known clear"
+                );
+            };
+            assert_quota_clear("before Retry");
+
+            if reject {
+                store
+                    .hold_writer()
+                    .execute_batch(&format!(
+                        "CREATE TRIGGER reject_launch_mcp_notice BEFORE INSERT ON acp_events
+                         WHEN NEW.session_id = '{ID}' AND NEW.discriminant = 'SessionNotice'
+                              AND json_extract(NEW.event_json, '$.SessionNotice.title') = '{NOTICE}'
+                         BEGIN SELECT RAISE(ABORT, 'injected MCP notice rejection'); END;"
+                    ))
+                    .unwrap();
+            }
+            // No stored row: launch preparation really resolves unreadable per-session MCP
+            // toggles, publishes their notice, then calls the failing launcher. In the reseed
+            // case it clears the old journal first, while this same Retry window is active.
+            let mut request = spawn_request(ID);
+            request.cwd = temp.path().to_path_buf();
+            request.config_path = request.cwd.clone();
+            request.seed_history_replay = reseed;
+            let reservation = supervisor
+                .reserve_spawn(
+                    ID,
+                    request.resume_kind(),
+                    worker_registry::ResumeAuthority::Explicit,
+                )
+                .await
+                .unwrap();
+            let _window = supervisor.begin_retry_window(ID, ATTEMPT);
+            let origin = RetryOrigin::Error;
+            let claim = StartupErrorClaim {
+                owners: Arc::new(std::sync::Mutex::new(std::collections::HashMap::from([(
+                    ID.into(),
+                    RetryAttempt {
+                        attempt: ATTEMPT,
+                        watermark: prior.seq,
+                        epoch: Some(reservation.lease().epoch()),
+                        origin,
+                        rolled_back: false,
+                        resumed_row: None,
+                        restored_idle: false,
+                    },
+                )]))),
+                id: ID.into(),
+                attempt: ATTEMPT,
+            };
+            let mut report = RetryStartupReport::new(claim, origin);
+            let result = supervisor
+                .spawn_inner_with_retry(request, reservation, &mut report)
+                .await;
+            assert!(
+                matches!(&result, Err(SupervisorError::Acp(AcpError::AgentCliMissing { agent, message }))
+                    if agent == "claude-code" && message == DIAGNOSTIC),
+                "expected the original typed launcher failure, got {result:?}"
+            );
+
+            let prefix = if reseed { 0 } else { prior.seq };
+            let primary = prefix + u64::from(!reject) + 1;
+            let replay = store.replay_from(ID, 0).unwrap();
+            assert!(
+                replay.iter().map(|frame| frame.seq).eq(1..=primary),
+                "reseed={reseed}, reject={reject}: expected contiguous replay through {primary}, got {:?}",
+                replay.iter().map(|frame| frame.seq).collect::<Vec<_>>()
+            );
+            assert_eq!(store.highest_seq(ID).unwrap(), primary);
+            assert_eq!(supervisor.latest_seq(ID), primary);
+            assert!(matches!(
+                report.publication,
+                RetryStartupPublication::Stored { seq, .. } if seq == primary
+            ));
+            if !reseed {
+                assert!(matches!(
+                    replay[0].event.as_ref(),
+                    Event::ConversationSummary { text, .. } if text == "prior journal"
+                ));
+            }
+            if !reject {
+                let assert_notice = |event: &Event| {
+                    assert!(matches!(
+                        event,
+                        Event::SessionNotice { key: None, title, .. } if title == NOTICE
+                    ));
+                };
+                assert_notice(replay[prefix as usize].event.as_ref());
+                let live_notice = live.try_recv().expect("live MCP notice");
+                assert_eq!(live_notice.seq, prefix + 1);
+                assert_notice(live_notice.event.as_ref());
+            }
+            let assert_primary = |event: &Event| {
+                assert!(matches!(
+                    event,
+                    Event::AgentStartupError {
+                        cause: Some(StartupCause::AgentCliMissing { agent }),
+                        message,
+                        ..
+                    } if agent == "claude-code" && message.contains(DIAGNOSTIC)
+                ));
+            };
+            assert_primary(replay.last().unwrap().event.as_ref());
+            let live_primary = live.try_recv().expect("live typed startup error");
+            assert_eq!(live_primary.seq, primary);
+            assert_primary(live_primary.event.as_ref());
+            assert!(matches!(
+                live.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+            assert_quota_clear("warm");
+            store.control_cache().invalidate_fold(ID);
+            assert_quota_clear("cold");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rejected_launch_mcp_notice_does_not_gap_retry_replay() {
+        assert_retry_launch_mcp_notice_rejection(false).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rejected_launch_mcp_notice_does_not_gap_reseeded_retry_replay() {
+        assert_retry_launch_mcp_notice_rejection(true).await;
     }
 
     #[tokio::test]
@@ -8999,6 +9834,53 @@ time.sleep(60)
         }
         assert_eq!(configs.len(), 1);
         assert!(degraded_notices(&events).is_empty());
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::AgentStartupError { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::IncompatibleAgent { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn neutral_boot_reports_only_the_final_failed_launch() {
+        let (result, configs, events) = spawn_with_proxy(
+            "s-neutral-final",
+            ProxyFailurePolicy::NeutralBoot,
+            vec![
+                Err(bad_hello()),
+                Err(AcpError::AuthRequired("authentication required".into())),
+            ],
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(SupervisorError::Acp(AcpError::AuthRequired(_)))
+        ));
+        assert_eq!(configs.len(), 2);
+        let errors: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::AgentStartupError { cause, .. } => Some(cause),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            errors,
+            [&Some(crate::acp::state::StartupCause::AuthRequired)]
+        );
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, Event::IncompatibleAgent { .. })));
     }
 
     #[tokio::test]
@@ -9044,6 +9926,9 @@ time.sleep(60)
         let installs = harness.installs.as_ref().unwrap().lock().unwrap().clone();
         assert_eq!(installs, [("pi-acp".to_string(), 1)]);
         assert_eq!(degraded_notices(&events), ["Fake features unavailable"]);
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, Event::AgentStartupError { .. })));
         let at_launch = harness.signals_at_launch.lock().unwrap();
         assert!(at_launch[0].is_empty());
         assert!(
@@ -9337,7 +10222,8 @@ time.sleep(60)
         let observed_setups = setups.clone();
         let launches = Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed_launches = launches.clone();
-        let supervisor = Supervisor::new(VecSink::new())
+        let (sink, store, mut frames, _tmp) = crate::acp::supervisor::test_support::channel_sink();
+        let supervisor = Supervisor::new(sink)
             .with_launcher(Arc::new(move |config, _| {
                 observed_launches
                     .lock()
@@ -9365,12 +10251,34 @@ time.sleep(60)
             ..spawn_request(&row.id)
         };
         let explicit = worker_registry::ResumeAuthority::Explicit;
+        store
+            .test_conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_progress BEFORE INSERT ON acp_events
+             WHEN NEW.discriminant = 'SessionNotice'
+             BEGIN SELECT RAISE(ABORT, 'progress rejected'); END;",
+            )
+            .unwrap();
+        let window = supervisor.begin_retry_window(&row.id, 1);
         let first = supervisor.spawn(new_request(), explicit).await;
+        drop(window);
         assert!(
             matches!(&first, Err(SupervisorError::Acp(AcpError::Spawn(message))) if message == "fixture refused adapter setup"),
             "{first:?}"
         );
         assert!(launches.lock().unwrap().is_empty());
+        let diagnostic = frames.try_recv().unwrap();
+        assert_eq!(diagnostic.seq, 1);
+        assert!(matches!(
+            diagnostic.event.as_ref(),
+            Event::AgentStartupError { .. }
+        ));
+        assert!(frames.try_recv().is_err());
+        assert_eq!(store.highest_seq(&row.id).unwrap(), 1);
+        store
+            .test_conn()
+            .execute_batch("DROP TRIGGER reject_progress")
+            .unwrap();
         let second = supervisor.spawn(new_request(), explicit).await;
         assert!(
             matches!(&second, Err(SupervisorError::Acp(AcpError::Spawn(message))) if message == "observed retry launch"),

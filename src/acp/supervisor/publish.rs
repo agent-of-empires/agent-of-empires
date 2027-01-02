@@ -1,6 +1,8 @@
 //! Supervisor-authored events, each allocated the session's next seq.
 
+use std::borrow::Cow;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use super::drain::PublicationWait;
@@ -14,6 +16,7 @@ use crate::acp::elicitations::ElicitationOutcome;
 use crate::acp::event_sender::{AcpEventData, EventScope};
 use crate::acp::event_store::{AttachmentBlob, UnresolvedBackgroundAgentLaunch};
 use crate::acp::runner_lifecycle::Lease;
+use crate::acp::startup_claim::StartupErrorClaim;
 use crate::acp::state::{
     BackgroundAgentStatus, Event, PromptHandoffFailure, StartupCause, SubagentState,
 };
@@ -54,7 +57,151 @@ fn neutral_history_order<'a>(
     super::lock_recover(&counter.retry_history)
 }
 
+/// Keep neutral writes contiguous through receipt settlement, including takeover.
+#[must_use]
+pub struct RetryWindow(Arc<super::SeqCounter>, u64);
+
+impl Drop for RetryWindow {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        _ = self
+            .0
+            .active_retry
+            .compare_exchange(self.1, 0, AcqRel, Acquire);
+    }
+}
+
+/// The producer-side lease fence. The writer receives only the token, never the lifecycle lock.
+pub(super) struct RetryStartupLaunch<'a> {
+    pub cancellation: &'a CancellationToken,
+    pub pending: &'a dyn Fn() -> bool,
+}
+
+pub(super) struct ClaimedStartupReceipt {
+    pub seq: u64,
+    pub stored: bool,
+    pub detail: Option<Box<Event>>,
+    pub life: u64,
+}
+
+/// Submit and wait on one exact history. Only a launch may retry a confirmed failed
+/// startup append, once. Preparation keeps its single attempt with no launch lease.
+pub(super) fn publish_startup_receipt(
+    sink: &impl BroadcastSink,
+    next_seqs: &SeqMap,
+    session_id: &str,
+    claim: Option<&StartupErrorClaim>,
+    event: Cow<'_, Event>,
+    detail: Option<Event>,
+    launch: Option<RetryStartupLaunch<'_>>,
+) -> Option<ClaimedStartupReceipt> {
+    #[cfg(any(test, debug_assertions))]
+    use crate::acp::startup_claim::retry_test_gate::BlockingGate;
+    use std::sync::atomic::Ordering::Acquire;
+
+    super::sink::blocking_io(|| {
+        #[cfg(any(test, debug_assertions))]
+        BlockingGate::wait(&format!("{session_id}#fetch"));
+        let pending = || launch.as_ref().is_none_or(|launch| (launch.pending)());
+        if !pending() {
+            return None;
+        }
+        let counter = super::sequence_slot(next_seqs, session_id);
+        #[cfg(any(test, debug_assertions))]
+        BlockingGate::wait(&format!("{session_id}#counter"));
+        let _order = super::lock_recover(&counter.retry_history);
+        enum Append {
+            Stored(u64),
+            RolledBack(u64),
+            Uncertain(u64),
+        }
+        let submit = |event: &Event, mut expected: Option<u64>| loop {
+            if !pending() {
+                return None;
+            }
+            let seq = {
+                let mut last = super::lock_recover(&counter.next);
+                // A failed receipt permits one retry, not overtaking an intervening publisher.
+                if counter.retired.load(Acquire) || expected.is_some_and(|seq| seq != *last) {
+                    return None;
+                }
+                let _owned = match claim {
+                    Some(claim) => Some(claim.owned()?),
+                    None => None,
+                };
+                #[cfg(any(test, debug_assertions))]
+                BlockingGate::wait(&format!("{session_id}#allocate"));
+                if launch.is_some() {
+                    *last // The writer spends the proposed successor only on commit.
+                } else {
+                    counter.allocate(&mut last)
+                }
+            };
+            #[cfg(any(test, debug_assertions))]
+            BlockingGate::wait(&format!("{session_id}#queue"));
+            if !pending() {
+                return None;
+            }
+            match sink
+                .queue_startup_receipt(
+                    session_id,
+                    seq,
+                    event.clone(),
+                    Arc::clone(&counter),
+                    claim.cloned(),
+                    launch.as_ref().map(|launch| launch.cancellation.clone()),
+                )
+                .startup_result()
+            {
+                Ok(receipt) => {
+                    return receipt.map(|(seq, stored)| {
+                        if stored {
+                            Append::Stored(seq)
+                        } else {
+                            Append::RolledBack(seq)
+                        }
+                    })
+                }
+                Err(super::sink::StartupFailure::Busy) => {
+                    #[cfg(any(test, debug_assertions))]
+                    BlockingGate::wait(&format!("{session_id}#allocator_busy"));
+                    expected = Some(seq);
+                }
+                Err(super::sink::StartupFailure::Uncertain) => return Some(Append::Uncertain(seq)),
+            }
+        };
+        // Detail is optional. The primary checks its own claim, lease and counter.
+        let acknowledged = detail.and_then(|detail| match submit(&detail, None) {
+            Some(Append::Stored(seq)) => Some((seq, Box::new(detail))),
+            _ => None,
+        });
+        let expected = acknowledged.as_ref().map(|(seq, _)| *seq);
+        let receipt = match submit(&event, expected)? {
+            Append::RolledBack(seq) if launch.is_some() => submit(&event, Some(seq))?,
+            receipt => receipt,
+        };
+        let (seq, stored) = match receipt {
+            Append::Stored(seq) => (seq, true),
+            Append::RolledBack(seq) | Append::Uncertain(seq) => (seq, false),
+        };
+        Some(ClaimedStartupReceipt {
+            seq,
+            stored,
+            detail: acknowledged.map(|(_, detail)| detail),
+            life: counter.life,
+        })
+    })
+}
+
 impl<S: BroadcastSink> Supervisor<S> {
+    pub fn begin_retry_window(&self, id: &str, attempt: u64) -> RetryWindow {
+        let counter = super::sequence_slot(&self.next_seqs, id);
+        counter
+            .active_retry
+            .store(attempt, std::sync::atomic::Ordering::Release);
+        RetryWindow(counter, attempt)
+    }
+
     pub(super) fn publish_next(&self, session_id: &str, event: Event) -> u64 {
         publish_next_persisted(
             self.sink.as_ref(),
@@ -85,6 +232,22 @@ impl<S: BroadcastSink> Supervisor<S> {
         });
     }
 
+    /// Writer-confirmed neutral append failures in this history, in sequence order.
+    pub fn retry_history_failed_neutral_writes(
+        &self,
+        session_id: &str,
+        after: u64,
+        through: u64,
+    ) -> Vec<u64> {
+        let counter = super::sequence_slot(&self.next_seqs, session_id);
+        let failures = super::lock_recover(&counter.failed_neutral_writes);
+        failures
+            .iter()
+            .copied()
+            .filter(|&seq| after < seq && seq <= through)
+            .collect()
+    }
+
     /// False when the notice could not be stored.
     pub fn publish_notice(
         &self,
@@ -103,6 +266,16 @@ impl<S: BroadcastSink> Supervisor<S> {
         let counter = &fence.0;
         super::sink::blocking_io(|| {
             let _order = neutral_history_order(counter, session_id);
+            if counter
+                .active_retry
+                .load(std::sync::atomic::Ordering::Acquire)
+                != 0
+            {
+                return self
+                    .sink
+                    .queue_summary_in_life(session_id, Arc::clone(counter), event)
+                    .wait();
+            }
             let mut last = super::lock_recover(&counter.next);
             if counter.retired.load(std::sync::atomic::Ordering::Acquire) {
                 return None;
@@ -382,56 +555,29 @@ impl<S: BroadcastSink> Supervisor<S> {
         );
     }
 
-    /// The claim protects sequence allocation and is rechecked by the writer
-    /// after the queue wait. Never hold the owner lock while submitting.
-    /// Keep a later notice from superseding this allocation before the
-    /// writer accepts it. Other producers can still invalidate the attempt.
+    /// Report a failure in Retry preparation, before a launch lease exists.
     pub fn publish_startup_error_for(
         &self,
         session_id: &str,
         message: String,
         cause: Option<StartupCause>,
-        claim: crate::acp::startup_claim::StartupErrorClaim,
+        claim: StartupErrorClaim,
     ) -> Option<(u64, bool)> {
-        let event = Event::AgentStartupError {
-            message,
-            cause,
-            scheduled_wake: false,
-            native_subject: None,
-        };
-        #[cfg(any(test, debug_assertions))]
-        super::sink::blocking_io(|| {
-            crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
-                "{session_id}#fetch"
-            ))
-        });
-        let counter = super::sequence_slot(&self.next_seqs, session_id);
-        super::sink::blocking_io(|| {
-            #[cfg(any(test, debug_assertions))]
-            crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
-                "{session_id}#counter"
-            ));
-            let _order = super::lock_recover(&counter.retry_history);
-            let mut last = super::lock_recover(&counter.next);
-            if counter.retired.load(std::sync::atomic::Ordering::Acquire) {
-                return None;
-            }
-            let owned = claim.owned()?;
-            #[cfg(any(test, debug_assertions))]
-            crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
-                "{session_id}#allocate"
-            ));
-            let seq = counter.allocate(&mut last);
-            drop(owned);
-            drop(last);
-            #[cfg(any(test, debug_assertions))]
-            crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
-                "{session_id}#queue"
-            ));
-            self.sink
-                .queue_retry_startup(session_id, seq, event, Arc::clone(&counter), claim)
-                .wait()
-        })
+        publish_startup_receipt(
+            self.sink.as_ref(),
+            &self.next_seqs,
+            session_id,
+            Some(&claim),
+            Cow::Owned(Event::AgentStartupError {
+                message,
+                cause,
+                scheduled_wake: false,
+                native_subject: None,
+            }),
+            None,
+            None,
+        )
+        .map(|receipt| (receipt.seq, receipt.stored))
     }
 
     /// The startup error of a launch held for the sandbox login: the instruction, and the
@@ -455,14 +601,18 @@ impl<S: BroadcastSink> Supervisor<S> {
         row_id: String,
         failure: PromptHandoffFailure,
     ) -> bool {
-        let event = Event::PromptHandoffFailed { row_id, failure };
-        publish_next_persisted(
-            self.sink.as_ref(),
-            &self.next_seqs,
-            session_id,
-            AcpEventData::from_host(event),
-        )
-        .1
+        let counter = super::sequence_slot(&self.next_seqs, session_id);
+        super::sink::blocking_io(|| {
+            let _order = neutral_history_order(&counter, session_id);
+            self.sink
+                .queue_summary_in_life(
+                    session_id,
+                    Arc::clone(&counter),
+                    Event::PromptHandoffFailed { row_id, failure },
+                )
+                .wait()
+                .is_some_and(|(_, stored)| stored)
+        })
     }
 
     /// Publish `Stopped { reason }` only if `expected_seq` is still the

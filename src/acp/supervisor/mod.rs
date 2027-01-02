@@ -5,7 +5,7 @@ mod agents;
 pub mod drain;
 pub mod launch;
 mod publish;
-pub use publish::{NoticeFence, UserPrompt};
+pub use publish::{NoticeFence, RetryWindow, UserPrompt};
 mod requests;
 mod sink;
 pub mod teardown;
@@ -99,9 +99,11 @@ pub type SeqMap = std::sync::Mutex<HashMap<String, Arc<SeqCounter>>>;
 #[derive(Debug)]
 pub struct SeqCounter {
     retired: std::sync::atomic::AtomicBool,
-    // Serialize Retry failures with the two kinds of neutral history. Never
-    // acquired by the writer or while holding the sequence or owner lock.
+    // Serializes Retry failures with notice, summary and handoff producers.
+    // The writer never takes this lock.
     retry_history: std::sync::Mutex<()>,
+    active_retry: Arc<std::sync::atomic::AtomicU64>,
+    failed_neutral_writes: std::sync::Mutex<std::collections::VecDeque<u64>>,
     next: std::sync::Mutex<u64>,
     last: std::sync::atomic::AtomicU64,
     life: u64,
@@ -119,6 +121,8 @@ impl SeqCounter {
     fn starting_at(seq: u64) -> Self {
         Self {
             retry_history: Default::default(),
+            active_retry: Default::default(),
+            failed_neutral_writes: Default::default(),
             next: std::sync::Mutex::new(seq),
             retired: Default::default(),
             last: std::sync::atomic::AtomicU64::new(seq),
@@ -305,6 +309,12 @@ pub enum SupervisorError {
     SessionGone(String),
     #[error("native session authority unavailable")]
     NativeStoreUnavailable,
+    /// Internal report refusal: ownership could not be verified, but it was not superseded.
+    #[error("could not lock the session to report its launch failure: {0}")]
+    StartupReportLockUnavailable(#[source] anyhow::Error),
+    /// The launch reached a client, but the Daemon could not recheck its stored admission.
+    #[error("native session authority unavailable")]
+    NativeStoreUnavailableAfterHandshake,
     /// The event log could not say whether a turn is open; the caller retries.
     #[error("session {0:?} event log is unavailable")]
     EventStoreUnavailable(String),
@@ -329,6 +339,45 @@ impl SupervisorError {
             Self::Acp(error) => error.startup_cause(),
             _ => None,
         }
+    }
+
+    /// The supervisor owns startup error publication, rate-limit parking and cancellation.
+    /// Callers must not publish these outcomes, even if the event store rejected an append.
+    pub fn is_settled_by_supervisor(&self) -> bool {
+        self.is_final_startup_failure()
+            || matches!(
+                self,
+                Self::SpawnCancelled(_) | Self::Acp(AcpError::RateLimited(_))
+            )
+    }
+
+    /// An agent selection refusal leaves the resumed Stop available for another Retry.
+    pub fn is_final_resumed_retry_failure(&self) -> bool {
+        !matches!(
+            self,
+            Self::UnknownAgent(_) | Self::AgentRetired(_) | Self::AgentNotAllowed(_)
+        ) && self.is_final_startup_failure()
+    }
+
+    /// A final launch failure, rather than a refusal, cancellation or provider limit.
+    pub fn is_final_startup_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::UnknownAgent(_)
+                | Self::AgentRetired(_)
+                | Self::AgentNotAllowed(_)
+                | Self::InvalidAgentCommand(_)
+                | Self::NativeStoreUnavailableAfterHandshake
+                | Self::Acp(_)
+        ) && !matches!(
+            self,
+            Self::Acp(
+                AcpError::RateLimited(_)
+                    | AcpError::RegistryBusy
+                    | AcpError::RetainedRuntimeUnavailable(_)
+                    | AcpError::Establishment(_)
+            )
+        )
     }
 }
 
@@ -606,6 +655,8 @@ impl DeferredConstruction {
 pub struct ResumeReservation {
     lease: Lease,
     pub expected_lifecycle_generation: Option<u64>,
+    /// The launch exists only to deliver a due scheduled prompt.
+    pub scheduled_wake: bool,
     /// Set only after the explicit restart has secured the next turn on disk.
     pub manual_rate_limit_resume: Option<crate::time::Timestamp>,
     pub establishment: Option<Arc<crate::acp::establishment::EstablishmentAttempt>>,
@@ -1127,11 +1178,6 @@ impl<S: BroadcastSink> Supervisor<S> {
             .and_then(|(_, identity)| identity)
     }
 
-    fn mark_incompatible_binary(&self, session_id: &str, binary: &str) {
-        lock_recover(&self.incompatible_binaries)
-            .insert(session_id.to_string(), binary.to_string());
-    }
-
     pub fn request_respawn(&self, session_id: &str) {
         lock_recover(&self.force_respawn).insert(session_id.to_string());
     }
@@ -1442,6 +1488,22 @@ impl<S: BroadcastSink> Supervisor<S> {
         let counter = sequence_slot(&self.next_seqs, session_id);
         let last = lock_recover(&counter.next);
         f(*last)
+    }
+
+    /// Settle a claimed launch receipt only on the counter life that issued it.
+    pub fn with_sequence_lock_for_receipt<T>(
+        &self,
+        session_id: &str,
+        life: Option<u64>,
+        f: impl FnOnce(u64) -> T,
+    ) -> Option<T> {
+        let counter = sequence_slot(&self.next_seqs, session_id);
+        let last = lock_recover(&counter.next);
+        if life.is_some_and(|life| life != counter.life || counter.retired.load(Ordering::Acquire))
+        {
+            return None;
+        }
+        Some(f(*last))
     }
 
     /// Whether a publish holds the session's seq counter.

@@ -641,6 +641,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
         Err(PrepFailure::Raced) => return ResumeOutcome::Retry,
     };
     let agent = req.agent.clone();
+    reservation.scheduled_wake = target.scheduled_wake;
     match state.acp_supervisor.spawn_inner(req, reservation).await {
         Err(error) if error.is_registry_busy() => return ResumeOutcome::RegistryBusy,
         Err(SupervisorError::Acp(
@@ -665,25 +666,26 @@ pub(crate) async fn seed_in_flight_status(state: &AppState, id: &str) {
     crate::server::acp_events::seed_owned_acp_status(state, id).await;
 }
 
-/// Publishes a startup error for a real spawn failure of a still-present session.
+/// Publishes a startup error for a refusal the supervisor left to its caller.
 async fn report_spawn_failure(
     service: &SessionService,
     target: &ResumeTarget,
     agent: &str,
     error: &SupervisorError,
 ) {
-    if matches!(
-        error,
-        SupervisorError::AlreadyRunning(_)
-            | SupervisorError::SpawnCancelled(_)
-            | SupervisorError::RegistryBusy
-            | SupervisorError::Acp(crate::acp::acp_client::AcpError::RegistryBusy)
-    ) {
-        return;
-    }
     let message = format!("Failed to start structured view agent {agent:?}: {error}");
     tracing::warn!(target: "acp.supervisor", session = %target.id, agent = %agent,
         "structured view spawn failed: {message}");
+    if error.is_settled_by_supervisor()
+        || matches!(
+            error,
+            SupervisorError::AlreadyRunning(_)
+                | SupervisorError::RegistryBusy
+                | SupervisorError::Acp(crate::acp::acp_client::AcpError::RegistryBusy)
+        )
+    {
+        return;
+    }
     let Ok(state) = service.native_state() else {
         return;
     };
@@ -1214,6 +1216,8 @@ pub(crate) async fn trigger_resume_observing(
                 }
             };
             let agent = req.agent.clone();
+            let mut reservation = reservation;
+            reservation.scheduled_wake = target.scheduled_wake;
             match service.acp_supervisor.spawn_inner(req, reservation).await {
                 // The supervisor already parked the session; a startup error would bury it,
                 // and a prompt into a live limit lands here by design now that one can wake a
