@@ -1945,10 +1945,12 @@ pub async fn acp_disable(
         Err(response) => return response,
     };
     let work = state.runtime.work.clone();
+    // Keep the request's row snapshots and preflight future off the task admission stack.
     match work
-        .run("server.acp_disable", async move {
-            terminal_handoff_request(state, id, request).await
-        })
+        .run(
+            "server.acp_disable",
+            Box::pin(terminal_handoff_request(state, id, request)),
+        )
         .await
     {
         Ok(response) => response,

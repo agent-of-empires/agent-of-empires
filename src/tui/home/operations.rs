@@ -1322,8 +1322,30 @@ mod tests {
             ("AOE_TEST_RUNTIME_CALLS", calls.as_path()),
             ("AOE_TEST_RUNNING", running_path.as_path()),
         ]);
+        let _docker_host = crate::session::test_support::EnvGuard::unset(&["DOCKER_HOST"]);
         let script = bin.join("docker");
-        std::fs::write(&script, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$AOE_TEST_RUNTIME_CALLS\"\ncase \"$1 $2\" in\n 'container inspect') cat \"$AOE_TEST_RUNNING\";;\n *) exit 0;;\nesac\n").unwrap();
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$AOE_TEST_RUNTIME_CALLS"
+endpoint=unix:///fixture/docker.sock
+id=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+case "$*" in
+ 'context inspect --format {{json .}}')
+   printf '{"Name":"fixture","Endpoints":{"docker":{"Host":"%s"}}}\n' "$endpoint"
+   exit 0 ;;
+esac
+[ "$DOCKER_HOST" = "$endpoint" ] || exit 1
+case "$*" in
+ 'container inspect -f {{.Id}} '*) printf '%s\n' "$id" ;;
+ "container inspect -f {{.State.Running}} $id") cat "$AOE_TEST_RUNNING" ;;
+ 'container inspect '*) [ "$#" -eq 3 ] && printf '[{"Id":"%s"}]\n' "$id" ;;
+ "rm -v $id") ;;
+ *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _path = crate::session::test_support::path_prepended(&bin);
         let (repo_dir, _repo) = crate::git::test_support::init_repo();
