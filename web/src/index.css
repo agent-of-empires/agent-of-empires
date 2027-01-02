@@ -180,7 +180,7 @@
   --color-status-waiting-text: var(--color-status-waiting);
   --color-status-running-text: #22c55e;
   --color-status-starting-text: #e2ac20;
-  --color-status-stopped-text: #959595;
+  --color-status-stopped-text: #9a9a9a;
   /* A group header's counts: a tint and text that reads on it, or the hue opaque where none does (resolved.rs). */
   --color-status-error-count: color-mix(in oklab, var(--color-status-error) 10%, transparent);
   --color-status-error-count-text: var(--color-status-error-text);

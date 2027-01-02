@@ -318,21 +318,23 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
     css.insert("--color-status-starting".into(), hex(starting));
     css.insert("--color-status-stopped".into(), hex(stopped));
     let backdrops = group_header_backdrops(deeper, elevated_2);
+    let [row_wait_hover, row_open] = session_row_surfaces(waiting, deeper, theme.border);
     for (role, hue, row_fills, count_tint) in [
-        ("error", theme.error, 0, Some(10)),
-        ("warning", theme.waiting, 0, None),
-        ("unread", theme.unread, 1, Some(10)),
-        ("waiting", waiting, 2, Some(15)),
-        ("running", theme.running, 0, None),
-        ("starting", starting, 0, None),
-        ("stopped", stopped, 0, None),
+        ("error", theme.error, &[][..], Some(10)),
+        ("warning", theme.waiting, &[][..], None),
+        ("unread", theme.unread, &[row_wait_hover][..], Some(10)),
+        (
+            "waiting",
+            waiting,
+            &[row_wait_hover, row_open][..],
+            Some(15),
+        ),
+        ("running", theme.running, &[row_open][..], None),
+        ("starting", starting, &[row_open][..], None),
+        ("stopped", stopped, &[row_open][..], None),
     ] {
         let mut surfaces = status_text_surfaces(hue, bg, elevated_1, deeper).to_vec();
-        surfaces.extend(
-            session_row_surfaces(waiting, deeper, theme.border)
-                .into_iter()
-                .take(row_fills),
-        );
+        surfaces.extend_from_slice(row_fills);
         if role == "error" {
             surfaces.extend(top_bar_surfaces(bg, deeper, theme.border, elevated_2));
         }
@@ -557,9 +559,9 @@ fn top_bar_surfaces(bg: Color, deeper: Color, border: Color, elevated_2: Color) 
     ]
 }
 
-/// The fills under a sidebar row's title (`web/src/lib/sessionRowChrome.ts`): the hovered waiting tint, under an
-/// unread or waiting title while any Session in its workspace waits, then the open row's fill, under a waiting title
-/// only, since an open row shows no unread mark.
+/// The fills under a sidebar row's text (`web/src/lib/sessionRowChrome.ts`): the hovered waiting tint, under an
+/// unread or waiting title while any Session in its workspace waits, and the open row's fill, under a waiting title
+/// and under the Running, Starting and Stopped words the open row shows on a phone.
 fn session_row_surfaces(waiting: Color, deeper: Color, border: Color) -> [Color; 2] {
     [
         composite(waiting, deeper, 0.2),
@@ -910,9 +912,16 @@ mod tests {
                     ]
                     .into_iter()
                     .take(match role {
-                        "unread" => 1,
-                        "waiting" => 2,
+                        "unread" | "waiting" => 1,
                         _ => 0,
+                    }),
+                )
+                .chain(
+                    (matches!(role, "waiting" | "running" | "starting" | "stopped")).then(|| {
+                        (
+                            composite(var("--color-surface-700"), sidebar, 0.7),
+                            "surface-700/70 over surface-950",
+                        )
                     }),
                 ) {
                     let ratio = contrast_ratio(text, surface);
