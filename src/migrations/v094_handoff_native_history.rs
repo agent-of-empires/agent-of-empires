@@ -46,6 +46,9 @@ fn migrate_sessions(path: &Path, pinned: &PinnedSessions, mode: Mode) -> Result<
     };
     let mut raw = Vec::new();
     snapshot.read_to_end(&mut raw)?;
+    if mode == Mode::RequireRecorded {
+        return check_recorded_rows(&raw, path);
+    }
     let Some(mut rows) = read_sessions(&raw, path, "v094")? else {
         return Ok(());
     };
@@ -72,6 +75,62 @@ fn migrate_sessions(path: &Path, pinned: &PinnedSessions, mode: Mode) -> Result<
         file.sync_parent()?;
     }
     Ok(())
+}
+
+// This pass never rewrites the list. A duplicate in a different row cannot change a decision.
+pub(super) fn check_recorded_rows(bytes: &[u8], path: &Path) -> Result<()> {
+    let Ok(rows) = serde_json::from_slice::<Vec<&serde_json::value::RawValue>>(bytes) else {
+        return check_ambiguous_rows(bytes, path);
+    };
+    for (index, raw) in rows.into_iter().enumerate() {
+        let handoffs = raw_fields(raw, "terminal_handoff")?;
+        if handoffs.is_empty() || matches!(handoffs.as_slice(), [one] if one.get() == "null") {
+            continue;
+        }
+        let mut value = session_projection(raw.get()).with_context(|| {
+            format!(
+                "ambiguous terminal handoff in {} row {index}",
+                path.display()
+            )
+        })?;
+        record_preservation(&mut value, Mode::RequireRecorded).with_context(|| {
+            format!("invalid terminal handoff in {} row {index}", path.display())
+        })?;
+    }
+    Ok(())
+}
+
+// Validation only. Storage can recover repeated display fields, but a rewrite through Value
+// would silently settle conflicting keys. Keep nested data and every other field strict.
+pub(super) fn session_projection(raw: &str) -> serde_json::Result<Value> {
+    struct SessionFields;
+    impl<'de> de::Visitor<'de> for SessionFields {
+        type Value = Value;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a session object")
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+            let mut fields = Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                let UniqueJson(value) = map.next_value()?;
+                if let Some(previous) = fields.get(&key) {
+                    if matches!(key.as_str(), "title" | "last_auto_title" | "group_path")
+                        && previous == &value
+                    {
+                        continue;
+                    }
+                    return Err(de::Error::custom(format_args!(
+                        "duplicate object key {key:?}"
+                    )));
+                }
+                fields.insert(key, value);
+            }
+            Ok(Value::Object(fields))
+        }
+    }
+    serde_json::Deserializer::from_str(raw).deserialize_map(SessionFields)
 }
 
 fn migrate_purge_snapshots(app: &Path, mode: Mode) -> Result<()> {
@@ -403,6 +462,43 @@ mod tests {
                     assert!(crate::session::migration_backups(file)?.is_empty());
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn mixed_rows_refuse_ambiguous_history_before_cleanup() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let store = crate::session::Storage::new_unwatched("default")?;
+        let mut row = old_row()?;
+        let missing = row.to_string();
+        row["terminal_handoff"]["preserve_native_history"] = json!(false);
+        let good = row.to_string();
+        let decision = r#""preserve_native_history":false"#;
+        let neighbor = serde_json::to_string(&Instance::new("plain", "/tmp/repo"))?.replacen(
+            '{',
+            r#"{"title":"plain","omp_capture_generation":"stale","#,
+            1,
+        );
+        for bad in [
+            missing,
+            good.replace(decision, r#""preserve_native_history":null"#),
+            good.replace(
+                decision,
+                r#""preserve_native_history":true,"preserve_native_hist\u006fry":false"#,
+            ),
+            good.replacen('{', r#"{"terminal_hand\u006fff":null,"#, 1),
+            good.replacen('{', r#"{"id":"other","#, 1),
+        ] {
+            let original = format!("[{neighbor},{bad}]");
+            fs::write(store.sessions_path(), &original)?;
+            super::super::set_version(94)?;
+            assert!(crate::migrations::run_migrations().is_err());
+            assert_eq!(super::super::get_current_version(), 94);
+            assert_eq!(fs::read_to_string(store.sessions_path())?, original);
+            assert!(crate::session::migration_backups(store.sessions_path())?.is_empty());
         }
         Ok(())
     }

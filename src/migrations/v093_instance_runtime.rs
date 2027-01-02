@@ -29,7 +29,12 @@ fn rename_instance_view_to_runtime(path: &Path, pinned: &PinnedSessions) -> Resu
         return Ok(());
     };
     if rows.iter().any(|row| matches!(row, Row::Ambiguous(_))) {
-        super::v094_handoff_native_history::check_ambiguous_rows(&bytes, path)?;
+        // Startup retries this rename after v095 has already validated each handoff.
+        if super::get_current_version() >= 95 {
+            super::v094_handoff_native_history::check_recorded_rows(&bytes, path)?;
+        } else {
+            super::v094_handoff_native_history::check_ambiguous_rows(&bytes, path)?;
+        }
     }
     let mut changed = 0;
     for row in &mut rows {

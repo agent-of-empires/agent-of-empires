@@ -137,8 +137,7 @@ fn migrate_pinned(path: &Path, pinned: &PinnedSessions) -> Result<()> {
     file.sync_parent()
 }
 
-// Replace only capture values at unique paths. Typed decoding still refuses duplicate session
-// fields, while ignored fields keep their original spelling and multiplicity.
+// Only the capture tokens change. The validation projection is never written back.
 fn clean_readable_row(
     raw: &serde_json::value::RawValue,
 ) -> Option<Box<serde_json::value::RawValue>> {
@@ -181,7 +180,10 @@ fn clean_readable_row(
     for range in ranges.into_iter().rev() {
         cleaned.replace_range(range, "null");
     }
-    serde_json::from_str::<crate::session::Instance>(&cleaned).ok()?;
+    if serde_json::from_str::<crate::session::Instance>(&cleaned).is_err() {
+        let projected = super::v094_handoff_native_history::session_projection(&cleaned).ok()?;
+        serde_json::from_value::<crate::session::Instance>(projected).ok()?;
+    }
     RawValue::from_string(cleaned).ok()
 }
 
@@ -804,6 +806,27 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn a_repeated_ignored_key_keeps_its_omp_session_through_save() -> Result<()> {
+        check_recovered_session(r#"{"ignored":1, "ign\u006fred":2,"#, None, false)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn identical_titles_keep_the_omp_session_through_save() -> Result<()> {
+        check_recovered_session(r#"{"tit\u006ce":"readable","#, None, false)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_recorded_handoff_and_repeated_fields_survive_in_either_order() -> Result<()> {
+        for preserve in [false, true] {
+            for first in [false, true] {
+                check_recovered_session(r#"{"title":"readable","#, Some(preserve), first)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_recovered_session(prefix: &str, preserve: Option<bool>, first: bool) -> Result<()> {
         let home = tempfile::tempdir()?;
         let _home = crate::session::test_support::isolate_app_dir_at(home.path());
         let store = crate::session::Storage::new_unwatched("default")?;
@@ -811,26 +834,62 @@ mod tests {
         let mut row = serde_json::to_value(&instance)?;
         let capture = json!({"Omp": metadata()});
         row["active_execution"] = execution(capture.clone());
-        let old = row
-            .to_string()
-            .replacen('{', r#"{"ignored":1, "ign\u006fred":2,"#, 1);
-        let original = format!("[{old}]");
+        let old = row.to_string().replacen('{', prefix, 1);
+        let mut pending = Instance::new("pending", "/tmp/repo");
+        let original = if let Some(decision) = preserve {
+            let mut intent = crate::session::test_support::launch_owed_handoff(&pending);
+            intent.preserve_native_history = decision;
+            pending.terminal_handoff = Some(Box::new(intent));
+            let handoff = serde_json::to_string(&pending)?;
+            if first {
+                format!("[{handoff},{old}]")
+            } else {
+                format!("[{old},{handoff}]")
+            }
+        } else {
+            format!("[{old}]")
+        };
+        let index = usize::from(first);
         fs::write(store.sessions_path(), &original)?;
         super::super::set_version(94)?;
         crate::migrations::run_migrations()?;
         let bytes = fs::read(store.sessions_path())?;
         let rows: Vec<&serde_json::value::RawValue> = serde_json::from_slice(&bytes)?;
-        assert_eq!(rows[0].get(), old.replace(&capture.to_string(), "null"));
+        assert_eq!(super::super::get_current_version(), 95);
+        assert_eq!(rows[index].get(), old.replace(&capture.to_string(), "null"));
         let backups = crate::session::migration_backups(store.sessions_path())?;
         assert_eq!(fs::read_to_string(&backups[0].1)?, original);
+        run()?;
+        assert_eq!(fs::read(store.sessions_path())?, bytes);
         store.update(|rows, _| {
-            rows[0].title = "saved".into();
+            assert_eq!(rows[index].id, instance.id);
+            rows[index].title = "saved".into();
             Ok(())
         })?;
         let loaded = store.load()?;
-        assert_eq!(loaded[0].id, instance.id);
-        assert_eq!(loaded[0].title, "saved");
-        assert_eq!(loaded[0].active_execution.as_ref().unwrap().launch_id, "l");
+        assert_eq!(loaded[index].id, instance.id);
+        assert_eq!(loaded[index].title, "saved");
+        assert_eq!(
+            loaded[index].active_execution.as_ref().unwrap().launch_id,
+            "l"
+        );
+        if let Some(decision) = preserve {
+            let other = &loaded[1 - index];
+            assert_eq!(other.id, pending.id);
+            assert_eq!(
+                other
+                    .terminal_handoff
+                    .as_ref()
+                    .unwrap()
+                    .preserve_native_history,
+                decision
+            );
+            let saved: Value = serde_json::from_slice(&fs::read(store.sessions_path())?)?;
+            assert_eq!(
+                saved[1 - index]["terminal_handoff"]["preserve_native_history"],
+                decision
+            );
+        }
         Ok(())
     }
 
