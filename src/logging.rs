@@ -739,7 +739,7 @@ impl SizeRotatingWriter {
             lock_stuck: false,
             unsynced_archive: None,
         };
-        _ = writer.check_rotation();
+        writer.lock_stuck = matches!(writer.check_rotation(), Ok(Rotation::Busy));
         Ok(writer)
     }
 
@@ -762,39 +762,54 @@ impl SizeRotatingWriter {
     }
 
     fn emit_line(&mut self, line: &[u8]) -> std::io::Result<()> {
-        if line.is_empty() && !self.lock_stuck {
+        if line.is_empty() && self.held.is_empty() && self.dropped_lines == 0 {
             return Ok(());
         }
-        let mut held = std::mem::take(&mut self.held);
-        let mut replayed = 0;
-        for old in held.split_inclusive(|&b| b == b'\n') {
-            if matches!(self.append(old)?, Rotation::Busy) {
-                break;
-            }
-            replayed += old.len();
-        }
-        let mut settled = replayed == held.len();
-        held.drain(..replayed);
-        self.held = held;
-        if settled && self.dropped_lines > 0 {
-            let notice = format!(
-                "{} log lines dropped while the log was locked\n",
-                self.dropped_lines
-            );
-            settled = matches!(self.append(notice.as_bytes())?, Rotation::Settled);
-            if settled {
-                self.dropped_lines = 0;
-            }
-        }
-        if line.is_empty() || (settled && matches!(self.append(line)?, Rotation::Settled)) {
+        let replayed = self.replay_held();
+        if matches!(replayed, Ok(Rotation::Settled))
+            && (line.is_empty() || matches!(self.append(line)?, Rotation::Settled))
+        {
             return Ok(());
+        }
+        self.hold(line);
+        replayed.map(|_| ())
+    }
+
+    fn hold(&mut self, line: &[u8]) {
+        if line.is_empty() {
+            return;
         }
         if self.dropped_lines == 0 && self.held.len() + line.len() <= MAX_HELD_BYTES {
             self.held.extend_from_slice(line);
         } else {
             self.dropped_lines += 1;
         }
-        Ok(())
+    }
+
+    fn replay_held(&mut self) -> std::io::Result<Rotation> {
+        let mut held = std::mem::take(&mut self.held);
+        let mut replayed = 0;
+        for line in held.split_inclusive(|&b| b == b'\n') {
+            let outcome = self.append(line);
+            if !matches!(outcome, Ok(Rotation::Settled)) {
+                held.drain(..replayed);
+                self.held = held;
+                return outcome;
+            }
+            replayed += line.len();
+        }
+        if self.dropped_lines == 0 {
+            return Ok(Rotation::Settled);
+        }
+        let notice = format!(
+            "{} log lines dropped while the log was locked\n",
+            self.dropped_lines
+        );
+        let outcome = self.append(notice.as_bytes());
+        if matches!(outcome, Ok(Rotation::Settled)) {
+            self.dropped_lines = 0;
+        }
+        outcome
     }
 
     fn append(&mut self, line: &[u8]) -> std::io::Result<Rotation> {
@@ -1294,28 +1309,37 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn rotation_writer_reopens_when_another_writer_rotated_before_it_got_the_lock() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("worker.log");
-        let policy = RotationPolicy {
-            kind: RotationKind::Size,
-            max_size_bytes: 64,
-            keep_count: 2,
-        };
-        let mut late = SizeRotatingWriter::new(path.clone(), policy).unwrap();
-        late.file.write_all(&[b'x'; 64]).unwrap();
-        let _winner = SizeRotatingWriter::new(path.clone(), policy).unwrap();
-        assert!(path_with_suffix(&path, ".1").exists());
-        late.try_rotate().unwrap();
-        late.file.write_all(b"after\n").unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
-        assert!(!path_with_suffix(&path, ".2").exists(), "rotated twice");
+        for replacement_is_full in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("worker.log");
+            let policy = RotationPolicy {
+                kind: RotationKind::Size,
+                max_size_bytes: 64,
+                keep_count: 2,
+            };
+            let mut late = SizeRotatingWriter::new(path.clone(), policy).unwrap();
+            late.file.write_all(&[b'x'; 64]).unwrap();
+            let mut winner = SizeRotatingWriter::new(path.clone(), policy).unwrap();
+            assert!(path_with_suffix(&path, ".1").exists());
+            if replacement_is_full {
+                winner.file.write_all(&[b'y'; 64]).unwrap();
+            }
+            late.try_rotate().unwrap();
+            late.file.write_all(b"after\n").unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
+            assert_eq!(
+                path_with_suffix(&path, ".2").exists(),
+                replacement_is_full,
+                "rotates again only when the replacement is full"
+            );
+        }
     }
 
     #[cfg(unix)]
-    #[test]
-    fn rotation_writer_holds_lines_while_a_stuck_writer_keeps_the_rotation_lock() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("worker.log");
+    fn writer_with_a_full_log_and_a_stuck_lock(
+        dir: &Path,
+    ) -> (PathBuf, SizeRotatingWriter, std::fs::File) {
+        let path = dir.join("worker.log");
         let policy = RotationPolicy {
             kind: RotationKind::Size,
             max_size_bytes: 1024,
@@ -1325,6 +1349,14 @@ mod tests {
         writer.file.write_all(&[b'x'; 1024]).unwrap();
         let lock = std::fs::File::create(path_with_suffix(&path, ".lock")).unwrap();
         lock.lock_exclusive().unwrap();
+        (path, writer, lock)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_writer_holds_lines_while_a_stuck_writer_keeps_the_rotation_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, mut writer, lock) = writer_with_a_full_log_and_a_stuck_lock(tmp.path());
 
         let started = std::time::Instant::now();
         let lines = "line\n".repeat(400);
@@ -1336,13 +1368,72 @@ mod tests {
         let archive = path_with_suffix(&path, ".1");
         std::fs::rename(&path, &archive).unwrap();
         std::fs::write(&path, [b'y'; 1024]).unwrap();
-        drop(lock);
+        lock.unlock().unwrap();
         writer.flush().unwrap();
         let replacement = std::fs::read(path_with_suffix(&path, ".2")).unwrap_or_default();
         assert!(replacement == [b'y'; 1024], "the full replacement grew");
         let replayed = std::fs::read_to_string(&archive).unwrap();
         assert!(replayed.len() < 1024 + "line\n".len());
         assert_eq!(replayed + &std::fs::read_to_string(&path).unwrap(), lines);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_writer_keeps_line_order_when_the_lock_gets_stuck_again_during_a_replay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, mut writer, lock) = writer_with_a_full_log_and_a_stuck_lock(tmp.path());
+        let lines: String = (0..50).map(|n| format!("line {n}\n")).collect();
+        writer.write_all(lines.as_bytes()).unwrap();
+        writer.write_all(&[b'z'; MAX_HELD_BYTES]).unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "y".repeat(1000)).unwrap();
+        writer.flush().unwrap();
+        let partial = std::fs::metadata(&path).unwrap().len();
+        assert!((1024..1040).contains(&partial), "{partial} bytes");
+
+        lock.unlock().unwrap();
+        writer.flush().unwrap();
+        let archived = std::fs::read_to_string(path_with_suffix(&path, ".1")).unwrap();
+        let written = archived + &std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            written.trim_start_matches('y'),
+            lines + "1 log lines dropped while the log was locked\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_writer_counts_dropped_lines_without_waiting_for_each() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, mut writer, lock) = writer_with_a_full_log_and_a_stuck_lock(tmp.path());
+        let started = std::time::Instant::now();
+        writer.write_all(&[b'z'; MAX_HELD_BYTES + 1]).unwrap();
+        writer.write_all("line\n".repeat(400).as_bytes()).unwrap();
+        assert!(started.elapsed() < ROTATION_WAIT * 20, "every line waited");
+        lock.unlock().unwrap();
+        writer.flush().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "401 log lines dropped while the log was locked\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_writer_keeps_held_lines_when_a_replay_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, mut writer, _lock) = writer_with_a_full_log_and_a_stuck_lock(tmp.path());
+        writer.write_all(b"first\nsecond\n").unwrap();
+        std::fs::write(&path, b"").unwrap();
+        let writable = std::mem::replace(&mut writer.file, std::fs::File::open(&path).unwrap());
+        assert!(writer.write_all(b"third\n").is_err());
+        writer.file = writable;
+        writer.flush().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "first\nsecond\nthird\n"
+        );
     }
 
     #[cfg(unix)]
