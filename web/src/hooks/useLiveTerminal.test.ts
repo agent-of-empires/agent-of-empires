@@ -258,7 +258,10 @@ describe("reconnect", () => {
     try {
       const { result } = mount(false);
       exhaustRetries();
+      act(() => vi.advanceTimersByTime(60_000));
       const exhausted = FakeWS.sockets.length;
+      expect(exhausted).toBe(MAX_RETRIES + 1);
+      expect(result.current.state).toMatchObject({ reconnecting: false, retryCount: MAX_RETRIES });
 
       act(wake);
       expect(FakeWS.sockets).toHaveLength(exhausted + 1);
@@ -637,6 +640,52 @@ describe("read-only policy", () => {
     next.open();
     next.deliver({ type: "size_owner", is_owner: true });
     expect(next.json().filter(({ type }) => type === "paste")).toEqual([]);
+  });
+
+  it("requires a correlated recovery result; socket loss leaves delivery unconfirmed without replay", async () => {
+    const { result, rerender } = renderHook(
+      ({ recoveryOnly }) =>
+        useLiveTerminal("s1", recoveryOnly, "live-ws", undefined, undefined, undefined, {
+          errorHeld: recoveryOnly,
+          starting: false,
+          recoveryOnly,
+        }),
+      { initialProps: { recoveryOnly: false } },
+    );
+    const ws = FakeWS.sockets[0]!;
+    ws.open();
+    ws.deliver({ type: "size_owner", is_owner: true });
+    rerender({ recoveryOnly: true });
+    ws.sent.length = 0;
+
+    const first = result.current.submitRecoveryPaste("first", "observed");
+    const request = ws.json()[0]!;
+    expect(request).toMatchObject({
+      type: "paste",
+      submit: true,
+      text: "first",
+      recovery_expected: "observed",
+      recovery_request_id: expect.any(Number),
+    });
+    ws.deliver({ type: "input_unconfirmed" });
+    ws.deliver({ type: "recovery_paste_result", request_id: -1, outcome: "confirmed" });
+    expect(result.current.submitRecoveryPaste("duplicate", "observed")).toBe(false);
+    ws.deliver({ type: "recovery_paste_result", request_id: request.recovery_request_id, outcome: "refused" });
+    await expect(first).resolves.toBe("refused");
+
+    const second = result.current.submitRecoveryPaste("second", "observed");
+    ws.deliver({ type: "recovery_paste_result", request_id: request.recovery_request_id, outcome: "confirmed" });
+    act(() => {
+      ws.close();
+      ws.onclose?.(new CloseEvent("close", { code: 1006 }));
+    });
+    await expect(second).resolves.toBe("unconfirmed");
+    act(() => window.dispatchEvent(new Event("online")));
+    expect(FakeWS.sockets).toHaveLength(1);
+    expect(ws.json().map(({ type, text }) => [type, text])).toEqual([
+      ["paste", "first"],
+      ["paste", "second"],
+    ]);
   });
 
   it("sends never-queued keys only to a confirmed owner, and replays none tapped while the socket was down", () => {

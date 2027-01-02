@@ -3674,6 +3674,44 @@ pub async fn restart_session(
     )]) {
         return api_error(StatusCode::BAD_REQUEST, "validation_failed", message);
     }
+    if let Some(recovery) = body.recovery.clone() {
+        if body.profile.is_some()
+            || body.tool.is_some()
+            || body.command_override.is_some()
+            || body.extra_args.is_some()
+            || body.discard_sandbox_container
+            || body.require_account_carry
+            || body.expected_terminal_profile.is_some()
+        {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "validation_failed",
+                "Recovery cannot also change the selected execution",
+            );
+        }
+        let structured = state
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|row| row.id == id)
+            .is_some_and(Instance::is_structured);
+        if structured {
+            if body.size.is_some() || body.unsnooze || body.skip_on_launch || body.bound_hooks {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "validation_failed",
+                    "Structured recovery does not accept additional launch settings",
+                );
+            }
+            if let Some(response) = crate::server::api::read_only_block(&state) {
+                return response;
+            }
+            return crate::server::api::acp::restart_session_recovery(state, id, recovery).await;
+        }
+        // Recovery attests the selected execution, not a preferred pool account.
+        return explicit_restart(state, id, body, None).await;
+    }
     if body.expected_terminal_profile.is_some() {
         if !headers.contains_key(crate::daemon::RUNTIME_EPOCH_HEADER) {
             return crate::server::api::api_error_with_code_header(
@@ -4183,6 +4221,46 @@ fn restore_undelivered_arguments(
     }
 }
 
+fn admit_terminal_recovery(
+    row: &Instance,
+    observed: &Instance,
+    storage: &Storage,
+    body: &crate::daemon::RestartSessionBody,
+) -> anyhow::Result<()> {
+    let Some(request) = &body.recovery else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        !row.is_structured()
+            && request.expected == crate::session::projection::recovery_selection(row, storage)?,
+        crate::session::LifecycleReservationError::Superseded
+    );
+    let mut current = row.clone();
+    current.agent_pane.clone_from(&observed.agent_pane);
+    current
+        .agent_pane_physical
+        .clone_from(&observed.agent_pane_physical);
+    current.last_error.clone_from(&observed.last_error);
+    current.last_error_evidence = observed.last_error_evidence;
+    if matches!(observed.status, Status::Running | Status::Waiting) {
+        current.status = observed.status;
+    }
+    let recovery = crate::session::projection::current_recovery(
+        &current,
+        storage,
+        None,
+        Default::default(),
+        true,
+    )?
+    .ok_or(LifecycleTargetError::Busy)?;
+    let admitted = match request.action {
+        crate::session::SessionRecoveryAction::Same => recovery.actions.restart_same,
+        crate::session::SessionRecoveryAction::Fresh => recovery.actions.fresh,
+    };
+    anyhow::ensure!(admitted, LifecycleTargetError::Busy);
+    Ok(())
+}
+
 fn admit_restart(
     row: &mut Instance,
     body: &crate::daemon::RestartSessionBody,
@@ -4216,6 +4294,12 @@ fn admit_restart(
     }
     if let Some(extra_args) = &body.extra_args {
         row.extra_args.clone_from(extra_args);
+    }
+    if let Some(recovery) = &body.recovery {
+        match recovery.action {
+            crate::session::SessionRecoveryAction::Same => row.qualify_recovery_same()?,
+            crate::session::SessionRecoveryAction::Fresh => row.select_recovery_fresh(),
+        }
     }
     if !row.is_structured() {
         row.check_resume_attempt(resume_policy)?;
@@ -4521,6 +4605,7 @@ async fn admit_restart_sandbox_login(
     let (tool, command) = (body.tool.clone(), body.command_override.clone());
     let (recreate, require_carry) = (body.discard_sandbox_container, body.require_account_carry);
     let expected_profile = body.expected_terminal_profile.clone();
+    let recovery = body.recovery.clone();
     let native_state = state.clone();
     let checked = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         use crate::session::SessionStore;
@@ -4566,6 +4651,18 @@ async fn admit_restart_sandbox_login(
             command.as_deref(),
         );
         if !row.is_structured() {
+            if let Some(recovery) = recovery {
+                if recovery.expected
+                    != crate::session::projection::recovery_selection(&row, source.storage())?
+                {
+                    // Durable recovery admission reports the stale selection.
+                    return Ok(());
+                }
+                match recovery.action {
+                    crate::session::SessionRecoveryAction::Same => row.qualify_recovery_same()?,
+                    crate::session::SessionRecoveryAction::Fresh => row.select_recovery_fresh(),
+                }
+            }
             row.check_resume_attempt(resume_policy)?;
         }
         let launch_store = match &target {
@@ -6036,6 +6133,15 @@ async fn prepare_agent_session_inner(
         };
         instance.clone()
     };
+    if instance.is_structured() && restart.as_ref().is_some_and(|body| body.recovery.is_some()) {
+        // Structured recovery enters its captured worker control path at the public route.
+        // A view change while this terminal request waited must not become an unfenced restart.
+        return api_error(
+            StatusCode::CONFLICT,
+            "recovery_superseded",
+            "The recovery selection changed; read the current session before acting",
+        );
+    }
     if preparation == AgentPreparation::Ensure && instance.is_structured() {
         return crate::server::api::api_error_with_code_header(
             ApiErrorCode::SurfaceUnavailable,
@@ -6518,6 +6624,7 @@ async fn prepare_agent_session_inner(
                     .into());
                 }
             }
+            admit_terminal_recovery(&probe, &instance, native.storage(), body)?;
             admit_restart(
                 &mut probe,
                 body,
@@ -6585,7 +6692,7 @@ async fn prepare_agent_session_inner(
                 }
             }
             // Capture using the outgoing tool/profile, before the atomic edit parks its SID.
-            if !outgoing.is_structured() {
+            if !outgoing.is_structured() && body.recovery.is_none() {
                 outgoing.capture_before_restart_in(&native)?;
             }
         }
@@ -6772,6 +6879,7 @@ async fn prepare_agent_session_inner(
                     row.settle_interrupted_retry(crate::time::Timestamp::now());
                     restart_before = Some(Box::new(row.clone()));
                     row.source_profile.clone_from(&profile);
+                    admit_terminal_recovery(row, &instance, native.storage(), body)?;
                     admit_restart(
                         row,
                         body,
@@ -6869,6 +6977,17 @@ async fn prepare_agent_session_inner(
         }
         started.source_profile = native.storage().profile().to_owned();
         started.file_watch = Some(worker_state.file_watch.clone());
+        if worker_restart
+            .as_ref()
+            .and_then(|body| body.recovery.as_ref())
+            .is_some_and(|request| request.action == crate::session::SessionRecoveryAction::Fresh)
+        {
+            for prompt in &outgoing.queued_prompts {
+                worker_state
+                    .acp_event_store
+                    .delete_pending_attachments_for_ref(&outgoing.id, &prompt.id);
+            }
+        }
         // Only a launch that creates its pane settles that it delivered the replacement: one
         // that fails before that puts the superseded fields back.
         crate::server::reload::merge_runtime_fields(outgoing, &mut started);
@@ -9902,5 +10021,53 @@ mod restart_quota_tests {
             })
         })
         .await;
+    }
+}
+
+#[cfg(test)]
+mod shared_recovery_admission_tests {
+    use super::*;
+    use crate::session::{PanePresence, SessionRecoveryAction, SessionRecoveryRequest};
+
+    #[test]
+    #[serial_test::serial]
+    fn changed_selection_refuses_before_fresh_can_edit_input_or_intent() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("recovery-fence").unwrap();
+        let mut row = Instance::new("recovery fence", "/tmp/project");
+        row.source_profile = "recovery-fence".into();
+        row.status = Status::Stopped;
+        row.agent_pane.state = PanePresence::Dead;
+        row.agent_session_id = Some("old-conversation".into());
+        let body = crate::daemon::RestartSessionBody {
+            recovery: Some(SessionRecoveryRequest {
+                action: SessionRecoveryAction::Fresh,
+                expected: crate::session::projection::recovery_selection(&row, &storage).unwrap(),
+            }),
+            ..Default::default()
+        };
+        admit_terminal_recovery(&row, &row, &storage, &body).unwrap();
+        let mut changed = row.clone();
+        changed.resume_intent = crate::session::ResumeIntent::Use("old-conversation".into());
+        changed.pending_initial_turn = Some(crate::session::PendingInitialTurn {
+            text: "retained blocked input".into(),
+            attachments: Vec::new(),
+            synthesized: false,
+            error: None,
+            error_code: None,
+            id: crate::session::PendingInitialTurn::fresh_id(),
+            origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
+        });
+        let before = serde_json::to_value(&changed).unwrap();
+        let error = admit_terminal_recovery(&changed, &row, &storage, &body).unwrap_err();
+        assert!(error.is::<crate::session::LifecycleReservationError>());
+        assert_eq!(serde_json::to_value(&changed).unwrap(), before);
+        assert_eq!(
+            changed.pending_initial_turn.as_ref().unwrap().text,
+            "retained blocked input"
+        );
+        assert_eq!(changed.agent_session_id, row.agent_session_id);
+        assert_eq!(changed.lifecycle_generation, row.lifecycle_generation);
     }
 }

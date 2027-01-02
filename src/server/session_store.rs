@@ -137,7 +137,7 @@ impl NativeSessionStore {
             let banner_may_show = || {
                 let shown = notice_id(Some(SANDBOX_STORE_NOTICE_KEY), 0);
                 tokio::runtime::Handle::current()
-                    .block_on(self.state.session_service.fold_control_state_raw(id))
+                    .block_on(self.state.session_service.fold_control_history(id))
                     .map_or(true, |state| {
                         state.session_notices.iter().any(|n| n.id == shown)
                     })
@@ -301,8 +301,12 @@ impl NativeSessionStore {
         &self,
         instance: &Instance,
         observation: crate::session::PaneObservation,
+        physical: Option<&crate::session::LegacyToolObservation>,
     ) -> Result<()> {
-        self.update_runtime_fields(instance, |row| row.agent_pane = observation)
+        self.update_runtime_fields(instance, |row| {
+            row.agent_pane = observation;
+            row.agent_pane_physical = physical.cloned().map(Arc::new);
+        })
     }
 
     pub(crate) fn refresh_pane_observations(&self, instance: &Instance) -> Result<()> {

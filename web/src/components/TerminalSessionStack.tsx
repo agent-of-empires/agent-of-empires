@@ -8,6 +8,7 @@ import { TrashedWorkerStoppedBanner } from "./acp/SessionBanners";
 
 interface Props {
   readOnly: boolean;
+  recoveryCurrentIds?: readonly string[];
   active?: boolean;
   activeSessionId: string;
   /** A create this tab opened before its list row arrived. */
@@ -22,6 +23,7 @@ interface Props {
 
 export function TerminalSessionStack({
   readOnly,
+  recoveryCurrentIds,
   active = true,
   activeSessionId,
   missingCreating = false,
@@ -82,7 +84,12 @@ export function TerminalSessionStack({
                 />
               </div>
             ) : (
-              <TerminalView session={session} readOnly={readOnly} active={active && selected} />
+              <TerminalView
+                session={session}
+                readOnly={readOnly}
+                active={active && selected}
+                recoveryCurrent={recoveryCurrentIds?.includes(session.id) === true}
+              />
             )}
           </div>
         );

@@ -7,7 +7,13 @@ import { closeModals } from "../../hooks/useFocusTrap";
 import { usePhoneAppLinks } from "../../lib/phoneApp";
 import { startRecorder, type Recorder } from "../../lib/speechRecorder";
 import type { SpeechText } from "../../lib/api";
-import { composeDraftKey, getComposeDraft, setComposeDraft } from "../../lib/terminalComposeDrafts";
+import type { RecoveryPasteOutcome } from "../../lib/generated/liveWire";
+import {
+  composeDraftKey,
+  getComposeDraft,
+  markComposeDraftOpened,
+  setComposeDraft,
+} from "../../lib/terminalComposeDrafts";
 
 vi.mock("../../lib/speechRecorder");
 // jsdom draws nothing and complains about it.
@@ -23,8 +29,13 @@ afterEach(() => {
 const MINIMIZE = "Minimize. Your draft is kept";
 
 /** A second sheet with `labelled` false stands for another tab, so `screen` queries find the first. */
-function renderSheet(draftKey: string, delivered = true, labelled = true) {
-  const onSubmit = vi.fn<(text: string) => boolean>(() => delivered);
+function renderSheet(
+  draftKey: string,
+  delivered: boolean | Promise<RecoveryPasteOutcome> = true,
+  labelled = true,
+  freshDraft = false,
+) {
+  const onSubmit = vi.fn<(text: string) => boolean | Promise<RecoveryPasteOutcome>>(() => delivered);
   const onClose = vi.fn<(refocusTerminal: boolean) => void>();
   const sheet = (secretPrompt: boolean, active = true) => (
     <TerminalComposeSheet
@@ -32,6 +43,7 @@ function renderSheet(draftKey: string, delivered = true, labelled = true) {
       readOnly={false}
       secretPrompt={secretPrompt}
       draftKey={draftKey}
+      freshDraft={freshDraft}
       title="api"
       bottomInset={0}
       onSubmit={onSubmit}
@@ -40,6 +52,7 @@ function renderSheet(draftKey: string, delivered = true, labelled = true) {
       onClose={onClose}
     />
   );
+  act(() => markComposeDraftOpened(draftKey));
   const utils = render(sheet(false));
   const text = labelled
     ? screen.getByLabelText<HTMLTextAreaElement>("Message")
@@ -65,6 +78,40 @@ describe("TerminalComposeSheet", () => {
 
     expect(renderSheet("deliver").text.value).toBe("");
   });
+
+  it.each(["confirmed", "refused", "unconfirmed"] as const)(
+    "keeps retry text until the daemon reports %s",
+    async (outcome) => {
+      const delivery = Promise.withResolvers<RecoveryPasteOutcome>();
+      const sheet = renderSheet("retry", delivery.promise, true, true);
+      sheet.type("retry the\noperation");
+      const send = screen.getByRole("button", { name: "Send" });
+      fireEvent.click(send);
+      fireEvent.keyDown(sheet.text, { key: "Enter", metaKey: true });
+      fireEvent.keyDown(sheet.text, { key: "Escape" });
+      expect(sheet.onSubmit.mock.calls).toEqual([["retry the\noperation"]]);
+      expect(sheet.onClose).not.toHaveBeenCalled();
+      expect(sheet.text.value).toBe("retry the\noperation");
+
+      await act(async () => delivery.resolve(outcome));
+
+      if (outcome === "confirmed") {
+        expect(sheet.onClose).toHaveBeenCalledWith(false);
+      } else {
+        expect(sheet.onClose).not.toHaveBeenCalled();
+        expect(sheet.text.value).toBe("retry the\noperation");
+        if (outcome === "refused") {
+          expect(screen.getByRole("alert").textContent).toMatch(/Not sent/);
+          expect(sheet.text.readOnly).toBe(false);
+        } else {
+          expect(screen.getByRole("alert").textContent).toMatch(/Delivery not confirmed/);
+          expect(sheet.text.readOnly).toBe(true);
+          fireEvent.keyDown(sheet.text, { key: "Enter", metaKey: true });
+          expect(sheet.onSubmit).toHaveBeenCalledOnce();
+        }
+      }
+    },
+  );
 
   it("a held Cmd+Enter sends the draft once, also when that send was refused", () => {
     const { onSubmit, text, type } = renderSheet("held", false);

@@ -199,6 +199,7 @@ impl Instance {
             retroactive_capture_excludes: HashSet::new(),
             pane_dead_observed: false,
             agent_pane: PaneObservation::default(),
+            agent_pane_physical: None,
             auxiliary: Vec::new(),
             file_watch: None,
         }

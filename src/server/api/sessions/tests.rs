@@ -2375,6 +2375,7 @@ async fn failed_probe_refuses_terminal_revival_without_replacing_history() -> an
         Ok(Json(send::SendMessageRequest {
             message: "do not replay".into(),
             revive: true,
+            recovery_expected: None,
         })),
     )
     .await
@@ -6668,7 +6669,10 @@ async fn list_sessions_judges_custom_agent_capability_by_the_agent_name() {
         let _takeover = taken_over.then(claude_takeover);
         let response = list_sessions(
             axum::extract::State(state.clone()),
-            axum::extract::Query(ListSessionsQuery { state: None }),
+            axum::extract::Query(ListSessionsQuery {
+                state: None,
+                profile: None,
+            }),
             axum::http::HeaderMap::new(),
         )
         .await
@@ -9079,6 +9083,7 @@ async fn queued_send_refuses_a_durable_command_edit_before_ensure() -> anyhow::R
             Ok(Json(SendMessageRequest {
                 message: "do not deliver".into(),
                 revive: true,
+                recovery_expected: None,
             })),
         ))
         .await
@@ -9120,6 +9125,7 @@ async fn send_message_refreshes_instance_after_instance_lock() {
         Ok(Json(SendMessageRequest {
             message: "hello".into(),
             revive: false,
+            recovery_expected: None,
         })),
     );
     tokio::pin!(handler);
@@ -9248,6 +9254,7 @@ async fn start_paths_refuse_archived_and_trashed_sessions() {
                     Ok(Json(SendMessageRequest {
                         message: "hello".into(),
                         revive: true,
+                        recovery_expected: None,
                     })),
                 )
                 .await
@@ -9344,6 +9351,7 @@ async fn sandbox_login_gate_tmux_start_ensure_and_send_are_409() {
                 Ok(Json(SendMessageRequest {
                     message: "hello".into(),
                     revive: true,
+                    recovery_expected: None,
                 })),
             )
             .await
@@ -9622,6 +9630,7 @@ async fn assert_send_delivers_captured_snippet(peer_committed: bool) {
         Ok(Json(SendMessageRequest {
             message: "Captured snippet: prefix\x1b[200~code 雪\x1b[201~following text".to_string(),
             revive: peer_committed,
+            recovery_expected: None,
         })),
     )
     .await
@@ -9722,6 +9731,7 @@ async fn check_input_refusal(tool: &str, prompt: &str, unreadable: bool) -> anyh
             Ok(Json(SendMessageRequest {
                 message: "automation".into(),
                 revive: false,
+                recovery_expected: None,
             })),
         )
     };
@@ -9833,6 +9843,7 @@ async fn send_refuses_a_live_pane_a_peer_shelved() {
             Ok(Json(SendMessageRequest {
                 message: "hello".into(),
                 revive: false,
+                recovery_expected: None,
             })),
         )
         .await
@@ -12062,7 +12073,10 @@ async fn list_sessions_applies_project_smart_rename_override_to_worktree_session
     ]);
     let resp = list_sessions(
         axum::extract::State(state),
-        axum::extract::Query(ListSessionsQuery { state: None }),
+        axum::extract::Query(ListSessionsQuery {
+            state: None,
+            profile: None,
+        }),
         axum::http::HeaderMap::new(),
     )
     .await
@@ -13525,7 +13539,7 @@ async fn scratch_create_resolves_profile_before_publication_and_purge() {
     }
 }
 
-async fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+pub(crate) async fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !ready() {
         assert!(
@@ -19984,11 +19998,6 @@ async fn stop_session_if_highest_seq_and_initiator() {
         crate::server::reload::load_all_profiles(&state.file_watch)
             .expect("load profiles")
             .metadata;
-    state
-        .runtime
-        .publish(&state)
-        .await
-        .expect("publish runtime");
     use crate::acp::event_sender::EventMetadata;
     let prompt = crate::acp::state::test_support::prompt("hello");
     state
@@ -20010,6 +20019,12 @@ async fn stop_session_if_highest_seq_and_initiator() {
     state
         .acp_supervisor
         .hydrate_seqs(state.acp_event_store.all_session_seqs().unwrap());
+    // Direct store writes model preexisting history. Seed it before publication warms the fold.
+    state
+        .runtime
+        .publish(&state)
+        .await
+        .expect("publish runtime");
 
     // 1. Both if_turn_seq and if_highest_seq -> 400 invalid_body.
     let resp = stop_session(
