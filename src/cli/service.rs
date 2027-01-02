@@ -728,7 +728,7 @@ pub(crate) fn service_installed() -> Result<bool> {
 pub(crate) fn bind_running_supervision() {
     if let Err(error) = bind_running_supervision_with(crate::process::own_service_name().as_deref())
     {
-        tracing::warn!(target: "service", %error, "could not record service supervision");
+        tracing::warn!(target: "cli.service", %error, "could not record service supervision");
     }
 }
 
