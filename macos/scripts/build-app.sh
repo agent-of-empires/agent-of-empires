@@ -10,13 +10,13 @@ bin_dir="$(swift build --package-path "$here" -c "$configuration" --show-bin-pat
 
 app="$here/build/Agent of Empires.app"
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/bin"
+mkdir -p "$app/Contents/MacOS"
 cp "$here/Supporting/Info.plist" "$app/Contents/Info.plist"
 cp "$bin_dir/AoEMac" "$app/Contents/MacOS/AoEMac"
 
 if [[ -n "${AOE_BINARY:-}" ]]; then
-  cp "$AOE_BINARY" "$app/Contents/Resources/bin/aoe"
-  chmod +x "$app/Contents/Resources/bin/aoe"
+  cp "$AOE_BINARY" "$app/Contents/MacOS/aoe"
+  chmod +x "$app/Contents/MacOS/aoe"
 fi
 
 identity="${CODESIGN_IDENTITY:--}"
@@ -24,12 +24,12 @@ sign_nested() {
   if [[ "$identity" == "-" ]]; then
     codesign --force --sign - "$1"
   else
-    codesign --force --options runtime --sign "$identity" "$1"
+    codesign --force --options runtime --timestamp --sign "$identity" "$1"
   fi
 }
 
-if [[ -f "$app/Contents/Resources/bin/aoe" ]]; then
-  sign_nested "$app/Contents/Resources/bin/aoe"
+if [[ -f "$app/Contents/MacOS/aoe" ]]; then
+  sign_nested "$app/Contents/MacOS/aoe"
 fi
 sign_nested "$app"
 
