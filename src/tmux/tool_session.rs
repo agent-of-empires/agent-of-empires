@@ -988,7 +988,7 @@ impl ToolSession {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_helpers::TmuxTestSession;
+    use super::super::test_helpers::{TmuxTestSession, SLEEPING_PANE};
     use super::*;
 
     /// A session id long enough that `truncate_id(.., 8)` truncates.
@@ -1152,7 +1152,7 @@ mod tests {
             "a refused owner change",
             crate::tmux::test_helpers::server_state,
         );
-        tool.create_with_size("/tmp", "sleep 600", None, "default", ID, "probe")
+        tool.create_with_size("/tmp", SLEEPING_PANE, None, "default", ID, "probe")
             .unwrap();
         let panes = crate::tmux::batch_pane_metadata().unwrap();
         let identity =
@@ -1228,7 +1228,7 @@ mod tests {
             "a refused server or token",
             crate::tmux::test_helpers::server_state,
         );
-        tool.create_with_size("/tmp", "sleep 600", None, "default", ID, "probe")
+        tool.create_with_size("/tmp", SLEEPING_PANE, None, "default", ID, "probe")
             .unwrap();
         let panes = crate::tmux::batch_pane_metadata().unwrap();
         let identity =
@@ -1299,7 +1299,7 @@ mod tests {
             "a refused old receipt",
             crate::tmux::test_helpers::server_state,
         );
-        tool.create_with_size("/tmp", "sleep 600", None, "default", ID, "probe")
+        tool.create_with_size("/tmp", SLEEPING_PANE, None, "default", ID, "probe")
             .unwrap();
         let panes = crate::tmux::batch_pane_metadata().unwrap();
         let identity =

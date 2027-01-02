@@ -1112,6 +1112,7 @@ async fn probe_tmux_readiness(tmux_name: &str) -> PaneReadiness {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tmux::test_helpers::SLEEPING_PANE;
 
     #[tokio::test]
     #[serial_test::serial]
@@ -1302,7 +1303,7 @@ mod tests {
             crate::tmux::test_helpers::server_state,
         );
         let tool = crate::tmux::ToolSession::new(&row.id, &row.title, "probe");
-        tool.create_with_size("/tmp", "sleep 600", None, "default", &row.id, "probe")?;
+        tool.create_with_size("/tmp", SLEEPING_PANE, None, "default", &row.id, "probe")?;
         let panes = crate::tmux::batch_pane_metadata()?;
         let identity = crate::tmux::ToolSession::legacy_identity(panes.get(&name).unwrap())?;
         let proof = crate::tmux::test_helpers::capture_sleeping_pane(&identity.pane_id);
@@ -1602,7 +1603,13 @@ mod tests {
             }
             assert!(!live_session_ids(&sentinel_id)?.contains(&original_id));
             assert!(crate::tmux::tmux_command()
-                .args(["new-session", "-d", "-s", tool.session_name(), "sleep 600"])
+                .args([
+                    "new-session",
+                    "-d",
+                    "-s",
+                    tool.session_name(),
+                    SLEEPING_PANE
+                ])
                 .status()?
                 .success());
             let replacement_id = pane_field(tool.session_name(), "#{session_id}");
@@ -1674,11 +1681,24 @@ mod tests {
             let replacement_proof = if replacement {
                 if legacy_replacement {
                     assert!(crate::tmux::tmux_command()
-                        .args(["new-session", "-d", "-s", tool.session_name(), "sleep 600",])
+                        .args([
+                            "new-session",
+                            "-d",
+                            "-s",
+                            tool.session_name(),
+                            SLEEPING_PANE
+                        ])
                         .status()?
                         .success());
                 } else {
-                    tool.create_with_size("/tmp", "sleep 600", None, "default", &row.id, "probe")?;
+                    tool.create_with_size(
+                        "/tmp",
+                        SLEEPING_PANE,
+                        None,
+                        "default",
+                        &row.id,
+                        "probe",
+                    )?;
                 }
                 Some(crate::tmux::test_helpers::capture_sleeping_pane(
                     tool.session_name(),

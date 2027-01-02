@@ -250,9 +250,14 @@ pub fn wait_for_pane_command(pane_id: &str, expected: &str) {
     }
 }
 
-/// The processes of a pane started with `sleep`. On macOS an exec changes the audit token a proof
-/// holds, so one taken before it reads as exited afterwards. The process's own argv shows the exec;
-/// `pane_current_command` falls back to the launch command while tmux can't look the process up.
+/// The command of a pane for [`capture_sleeping_pane`]. Without `exec`, dash and fish stay the
+/// pane's process and run `sleep` as a child.
+pub const SLEEPING_PANE: &str = "exec sleep 600";
+
+/// The processes of a pane started with [`SLEEPING_PANE`]. On macOS an exec changes the audit token
+/// a proof holds, so one taken before it reads as exited afterwards. The process's own argv shows
+/// the exec; `pane_current_command` falls back to the launch command while tmux can't look the
+/// process up.
 pub fn capture_sleeping_pane(pane_id: &str) -> crate::process::CapturedProcessTree {
     let pid: u32 = pane_field(pane_id, "#{pane_pid}")
         .parse()
@@ -265,12 +270,17 @@ pub fn capture_sleeping_pane(pane_id: &str) -> crate::process::CapturedProcessTr
                 .ok()
                 .and_then(|line| line.split(|byte| *byte == 0).next().map(<[u8]>::to_vec)),
         };
-        if argv0.as_deref() == Some(b"sleep".as_slice()) {
+        // Nushell passes the full path.
+        if argv0
+            .as_deref()
+            .and_then(|argv0| argv0.rsplit(|byte| *byte == b'/').next())
+            == Some(b"sleep".as_slice())
+        {
             break;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "pane {pane_id} (pid {pid}) never became sleep, last argv[0] {:?}",
+            "pane {pane_id} (pid {pid}) never became sleep, last argv[0] {:?}; was it started with SLEEPING_PANE?",
             argv0.as_deref().map(String::from_utf8_lossy)
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
