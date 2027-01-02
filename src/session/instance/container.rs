@@ -726,12 +726,12 @@ impl Instance {
                     Path::new(&self.container_workdir()),
                 ),
             );
-            let config = self.build_container_config_with(&launch_config, fold)?;
-            self.reconcile_container_workdir(&container);
             let mounted = self
                 .needs_declared_trust_inspection(&command, &profile_config.session)?
                 .then(|| Self::inspect_reused(&container))
                 .transpose()?;
+            let config = self.build_container_config_with(&launch_config, fold, true)?;
+            self.reconcile_container_workdir(&container);
             self.prepare_reused_trust(&command, &profile_config.session, mounted.as_ref())?;
             self.finish_container_reuse(&container, &config)?;
             return Ok((container, false));
@@ -767,31 +767,34 @@ impl Instance {
                         Path::new(&self.container_workdir()),
                     ),
                 );
-                let config = self.build_container_config(&launch_config)?;
-                let plans_trust = self
+                let mounted = self
                     .needs_declared_trust_inspection(&command, &profile_config.session)?
-                    || !container_config::declared_trust_mounts_present(
-                        &self.id,
-                        &config.volumes,
-                        &[],
-                    )?;
-                let mounted = plans_trust
                     .then(|| Self::inspect_reused(&container))
                     .transpose()?;
+                let config = self.build_container_config_with(
+                    &launch_config,
+                    container_config::CredentialFold::Freshest,
+                    true,
+                )?;
                 // Built before its agent shared a credential file, so it
                 // mounts only the store, whose copy the come-up no longer
                 // refreshes.
                 recreate = container.shared_credential_mounts_match(&config)? == Some(false);
                 if let Some(mounted) = &mounted {
-                    recreate |= !container_config::declared_trust_mounts_present(
+                    recreate |= container_config::reused_container_needs_trust_mount(
                         &self.id,
-                        &config.volumes,
-                        &mounted.bind_mounts,
+                        container_config::ContainerAgentSelection::new(&self.tool, Some(&command)),
+                        &profile_config.session,
+                        self.is_yolo_mode(),
+                        &config,
+                        mounted,
                     )?;
                 }
                 if recreate {
+                    // Validate the replacement before giving up the stopped container.
+                    let replacement = self.build_container_config(&launch_config)?;
                     if acp_workspace_guard {
-                        self.ensure_config_mounts_project(&config)?;
+                        self.ensure_config_mounts_project(&replacement)?;
                     }
                     checkpoint()?;
                     container.remove(false)?;
@@ -1677,7 +1680,7 @@ impl Instance {
         &self,
         config: &crate::session::LaunchConfig,
     ) -> Result<crate::containers::ContainerConfig> {
-        self.build_container_config_with(config, container_config::CredentialFold::Freshest)
+        self.build_container_config_with(config, container_config::CredentialFold::Freshest, false)
     }
 
     #[cfg(any(test, debug_assertions))]
@@ -1697,6 +1700,7 @@ impl Instance {
         &self,
         config: &crate::session::LaunchConfig,
         fold: container_config::CredentialFold,
+        reusing_container: bool,
     ) -> Result<crate::containers::ContainerConfig> {
         self.ensure_container_hook_mount_source();
 
@@ -1715,15 +1719,18 @@ impl Instance {
             None
         };
 
+        let command = self.get_tool_command();
+        let agent = container_config::ContainerAgentSelection::new(&self.tool, Some(&command))
+            .with_selected_agent(selected_agent.as_deref())
+            .with_credential_fold(fold);
         container_config::build_container_config(
             &self.project_path,
             sandbox,
-            container_config::ContainerAgentSelection::new(
-                &self.tool,
-                Some(&self.get_tool_command()),
-            )
-            .with_selected_agent(selected_agent.as_deref())
-            .with_credential_fold(fold),
+            if reusing_container {
+                agent.for_existing_container()
+            } else {
+                agent
+            },
             container_config::SandboxYolo {
                 enabled: self.is_yolo_mode(),
             },
@@ -2149,12 +2156,53 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn inspected_trust_runtime(root: &Path) -> crate::session::test_support::EnvGuard {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(root.join("running"), "false\n").unwrap();
+        std::fs::write(root.join("shared-credentials"), "").unwrap();
+        let root = crate::session::environment::shell_escape_script_word(&root.to_string_lossy());
+        let script = format!(
+            r#"#!/bin/sh
+root={root}
+set -e
+printf '%s\n' "$*" >> "$root/calls"
+case "$*" in
+    --version|info|'system status') exit 0;;
+    *sandbox-store-generation*) echo 2;;
+    *shared-credential-mounts*) /bin/cat "$root/shared-credentials";;
+    *State.Running*) /bin/cat "$root/running";;
+    'container inspect -f {{{{.Id}}}} '*) echo c1;;
+    'container inspect -f {{{{json .Config.Labels}}}} '*) echo '{{}}';;
+    'container inspect -f '*) exit 0;;
+    'container inspect '*) /bin/cat "$root/inspected";;
+    'volume inspect trust-config') /bin/cat "$root/volume";;
+    'start '*) echo 'synthetic start refusal' >&2; exit 1;;
+    *) exit 1;;
+esac
+"#
+        );
+        for name in ["docker", "podman", "container"] {
+            std::fs::write(bin.join(name), &script).unwrap();
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        // A missing or unexecutable stub must never fall back to an inherited engine.
+        let path = std::env::join_paths([bin]).expect("one private runtime PATH entry");
+        crate::session::test_support::EnvGuard::set(&[("PATH", path)])
+            .and_set("DOCKER_HOST", "unix:///nonexistent-trust-fixture.sock")
+            .and_unset(&["DOCKER_CONTEXT"])
+    }
+
+    #[cfg(unix)]
     #[test]
     #[serial_test::serial]
     fn a_stopped_container_uses_its_inspected_trust_bind() {
-        use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
         let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _path = inspected_trust_runtime(home.path());
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         crate::session::test_support::install_agent_plugin(
             "acme.trust",
@@ -2163,24 +2211,8 @@ mod tests {
              [agent_integrations.trust]\nfile = \".example.json\"\nlocation = \"config_dir_or_home\"\n\
              pointer = \"/projects/{path}/trusted\"\nvalue = true\nsandbox = \"always\"\n",
         );
-        let bin = home.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
         let calls = home.path().join("calls");
         let inspected = home.path().join("inspected");
-        let script = format!(
-            "#!/bin/sh\ncase \"$*\" in --version|info|'system status') exit 0;;\n\
-             *sandbox-store-generation*) echo 2; exit 0;; *State.Running*) echo false; exit 0;;\n\
-             'container inspect -f '*) exit 0;; 'container inspect '*) cat '{}'; exit 0;; esac\n\
-             printf '%s\\n' \"$*\" >> '{}'\nexit 1\n",
-            inspected.display(),
-            calls.display()
-        );
-        for name in ["docker", "podman", "container"] {
-            std::fs::write(bin.join(name), &script).unwrap();
-            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755))
-                .unwrap();
-        }
-        let _path = crate::session::test_support::path_prepended(&bin);
         let mut inst = sandboxed_instance("example-helper");
         inst.project_path = home.path().to_string_lossy().into_owned();
         let stage = crate::hooks::declared_sandbox_dir(&inst.id).unwrap();
@@ -2246,6 +2278,149 @@ mod tests {
             }
             if stale_is_mounted {
                 assert_eq!(std::fs::read_to_string(&stale).unwrap(), "{}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn retained_claude_trust_mount_allows_reuse_when_a_fresh_plan_overlaps() {
+        use crate::session::config::profile_config::{save_profile_config, ProfileConfig};
+        use serde_json::json;
+
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _path = inspected_trust_runtime(home.path());
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            r#"
+ id = "aoe.claude"
+ name = "Claude"
+ version = "2.0.0"
+ api_version = 28
+ [[agent_integrations]]
+ tool = "claude"
+ command = "claude-next"
+ [agent_integrations.launch.container_env]
+ CLAUDE_CONFIG_DIR = "/root/.claude"
+ [agent_integrations.trust]
+ file = ".claude.json"
+ location = "config_dir_or_home"
+ config_dir_env_var = "CLAUDE_CONFIG_DIR"
+ pointer = "/projects/{path}/hasTrustDialogAccepted"
+ value = true
+ sandbox = "always"
+"#,
+        );
+        let explicit = home.path().join("explicit-config");
+        std::fs::create_dir(&explicit).unwrap();
+        let explicit_trust = explicit.join(".claude.json");
+        let trust_bytes = r#"{"user":true}"#;
+        std::fs::write(&explicit_trust, trust_bytes).unwrap();
+        let mut inst = sandboxed_instance("claude");
+        inst.project_path = project.path().to_str().unwrap().to_owned();
+        inst.source_profile = "retained-claude-trust".into();
+        let profile = serde_json::from_value(json!({
+            "sandbox": { "extra_volumes": [format!("{}:/root/.claude:ro", explicit.display())] }
+        }))
+        .unwrap();
+        save_profile_config(&inst.source_profile, &profile).unwrap();
+        crate::session::test_support::admit_sandbox_store(&inst);
+        let original = inst.build_container_config_for_test().unwrap();
+        assert_eq!(
+            original.host_path_for_container_path(Path::new("/root/.claude/.claude.json"), false),
+            Some(explicit_trust.clone())
+        );
+        std::fs::write(
+            home.path().join("shared-credentials"),
+            original.shared_credential_label(),
+        )
+        .unwrap();
+
+        save_profile_config(&inst.source_profile, &ProfileConfig::default()).unwrap();
+        let error = inst
+            .build_container_config_for_test()
+            .err()
+            .expect("a fresh plan must refuse the overlap with native Claude's config mount");
+        assert!(format!("{error:#}").contains("overlaps another sandbox mount"));
+
+        // The retained guest still has the old override. Docker can also expose such
+        // a host directory through a local named volume with bind driver options.
+        let bind = json!({
+            "Type": "bind", "Source": explicit, "Destination": "/root/.claude", "RW": false
+        });
+        let volume = json!({
+            "Type": "volume", "Name": "trust-config", "Destination": "/root/.claude", "RW": false
+        });
+        std::fs::write(
+            home.path().join("volume"),
+            json!([{"Driver": "local", "Options": {"type": "none", "o": "bind", "device": explicit}}])
+                .to_string(),
+        )
+        .unwrap();
+        let stage = crate::hooks::declared_sandbox_dir(&inst.id).unwrap();
+        let name = DockerContainer::generate_name(&inst.id);
+        let calls = home.path().join("calls");
+        for (mount, named) in [(bind, false), (volume, true)] {
+            for running in [true, false] {
+                let case = format!("named volume: {named}, running: {running}");
+                let mut inst = inst.clone();
+                std::fs::write(home.path().join("running"), running.to_string()).unwrap();
+                std::fs::write(
+                    home.path().join("inspected"),
+                    json!([{"Id": "c1", "State": {"Running": running}, "Mounts": [&mount]}])
+                        .to_string(),
+                )
+                .unwrap();
+                std::fs::write(&calls, "").unwrap();
+
+                let result = inst.get_container_for_instance();
+                let recorded = std::fs::read_to_string(&calls).unwrap();
+                let changes: Vec<_> = recorded
+                    .lines()
+                    .filter(|line| {
+                        let command = line
+                            .strip_prefix("container ")
+                            .or_else(|| line.strip_prefix("volume "))
+                            .unwrap_or(line);
+                        matches!(
+                            command.split_whitespace().next(),
+                            Some("create" | "run" | "rm" | "start")
+                        )
+                    })
+                    .collect();
+                let volume_inspected = recorded
+                    .lines()
+                    .any(|line| line == "volume inspect trust-config");
+                assert_eq!(volume_inspected, named, "{case}\n{recorded}");
+                if running {
+                    result.unwrap_or_else(|error| panic!("{case}: {error:#}\n{recorded}"));
+                    assert_eq!(
+                        inst.sandbox_info.as_ref().unwrap().container_id.as_deref(),
+                        Some("c1"),
+                        "{case}"
+                    );
+                    assert!(changes.is_empty(), "{case}: {changes:?}");
+                } else {
+                    let error = result.err().expect("the synthetic runtime refuses start");
+                    assert!(
+                        matches!(
+                            error.downcast_ref::<containers::error::DockerError>(),
+                            Some(containers::error::DockerError::StartFailed(detail))
+                                if detail == "synthetic start refusal"
+                        ),
+                        "{case}: {error:#}\n{recorded}"
+                    );
+                    assert_eq!(changes, [format!("start {name}").as_str()], "{case}");
+                }
+                assert!(!stage.join("home/.claude.json").exists(), "{case}");
+                assert_eq!(
+                    std::fs::read_to_string(&explicit_trust).unwrap(),
+                    trust_bytes
+                );
             }
         }
     }

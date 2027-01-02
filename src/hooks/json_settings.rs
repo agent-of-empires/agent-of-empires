@@ -163,30 +163,38 @@ fn install_hooks_with(
                     settings_path.display()
                 );
             }
-            if !root.get("hooks").is_some_and(Value::is_object) {
-                root.insert("hooks".to_string(), serde_json::json!({}));
-            }
-            let settings_hooks = root
-                .get_mut("hooks")
-                .and_then(Value::as_object_mut)
-                .ok_or_else(|| anyhow::anyhow!("hooks key is not a JSON object"))?;
-
-            for groups in settings_hooks.values_mut().filter_map(Value::as_array_mut) {
-                remove_aoe_entries(groups);
-            }
-            remove_empty_events(settings_hooks);
-            for (event_name, aoe_groups) in build_aoe_hooks(events.as_ref(), target, owner_checked)
+            if strict && events.as_ref().is_empty() && matches!(target, HookInstallTarget::Sandbox)
             {
-                match settings_hooks.get_mut(&event_name) {
-                    Some(Value::Array(existing)) => {
-                        existing.extend(aoe_groups.as_array().into_iter().flatten().cloned())
-                    }
-                    Some(_) => anyhow::bail!(
-                        "hooks.{event_name} in {} is not a JSON array",
-                        settings_path.display()
-                    ),
-                    None => {
-                        settings_hooks.insert(event_name, aoe_groups);
+                if let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) {
+                    remove_aoe_commands(hooks);
+                }
+            } else {
+                if !root.get("hooks").is_some_and(Value::is_object) {
+                    root.insert("hooks".to_string(), serde_json::json!({}));
+                }
+                let settings_hooks = root
+                    .get_mut("hooks")
+                    .and_then(Value::as_object_mut)
+                    .ok_or_else(|| anyhow::anyhow!("hooks key is not a JSON object"))?;
+
+                for groups in settings_hooks.values_mut().filter_map(Value::as_array_mut) {
+                    remove_aoe_entries(groups);
+                }
+                remove_empty_events(settings_hooks);
+                for (event_name, aoe_groups) in
+                    build_aoe_hooks(events.as_ref(), target, owner_checked)
+                {
+                    match settings_hooks.get_mut(&event_name) {
+                        Some(Value::Array(existing)) => {
+                            existing.extend(aoe_groups.as_array().into_iter().flatten().cloned())
+                        }
+                        Some(_) => anyhow::bail!(
+                            "hooks.{event_name} in {} is not a JSON array",
+                            settings_path.display()
+                        ),
+                        None => {
+                            settings_hooks.insert(event_name, aoe_groups);
+                        }
                     }
                 }
             }
@@ -280,7 +288,7 @@ fn named_group_entry_has_aoe(entry: &Value) -> bool {
 
 /// Drops AoE's commands, also from inside a user's matcher entry, then the entries and event
 /// lists that leaves empty; returns whether any were removed.
-fn remove_named_group_aoe_entries(group: &mut Map<String, Value>) -> bool {
+fn remove_aoe_commands(group: &mut Map<String, Value>) -> bool {
     let mut removed = false;
     group.retain(|_, entries| {
         let Some(entries) = entries.as_array_mut() else {
@@ -361,7 +369,7 @@ pub fn install_named_group_hooks(
                     path.display()
                 )
             })?;
-        remove_named_group_aoe_entries(group);
+        remove_aoe_commands(group);
         for event in events {
             let entries = named_group_entries(event, target);
             if entries.is_empty() {
@@ -408,7 +416,7 @@ pub fn uninstall_named_group_hooks(path: &Path) -> Result<bool> {
         let Some(group) = root.get_mut(AOE_HOOK_GROUP).and_then(Value::as_object_mut) else {
             return Ok(false);
         };
-        if !remove_named_group_aoe_entries(group) {
+        if !remove_aoe_commands(group) {
             return Ok(false);
         }
         if named_group_is_spent(group) {
