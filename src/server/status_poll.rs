@@ -81,6 +81,70 @@ pub(super) struct PassiveTransitionWrites {
     unread_ids: Vec<String>,
 }
 
+#[cfg(test)]
+impl PassiveTransitionWrites {
+    pub(super) fn for_test_unread(unread_ids: Vec<String>) -> Self {
+        Self {
+            patches: std::collections::HashMap::new(),
+            unread_ids,
+        }
+    }
+}
+
+/// Extract sorted lifecycle-relevant identity fields excluding passive `status`
+/// and `unread`, which are the only fields `flush_passive_transition_writes` updates.
+fn passive_lifecycle_fingerprint(
+    instances: &[Instance],
+    profile: &str,
+) -> Vec<(
+    String,
+    String,
+    bool,
+    bool,
+    Vec<String>,
+    u64,
+    String,
+    String,
+    String,
+)> {
+    let mut rows: Vec<_> = instances
+        .iter()
+        .filter(|inst| inst.source_profile == profile)
+        .map(|inst| {
+            let mut checkouts: Vec<String> = std::iter::once(inst.project_path.clone())
+                .chain(inst.worktree_info.iter().map(|w| w.main_repo_path.clone()))
+                .chain(inst.all_repos().iter().map(|r| r.source_path.clone()))
+                .collect();
+            checkouts.sort_unstable();
+            (
+                inst.id.clone(),
+                inst.title.clone(),
+                inst.is_archived(),
+                inst.is_trashed(),
+                checkouts,
+                inst.lifecycle_generation,
+                inst.group_path.clone(),
+                inst.command.clone(),
+                inst.tool.clone(),
+            )
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// State consulted before recording a self-write echo digest for a passive flush.
+#[derive(Clone, Copy)]
+pub(super) struct PassiveEchoSuppression<'a> {
+    /// Canonical in-memory rows before the reload adopts `fresh`.
+    pub(super) baseline: &'a [Instance],
+    /// Lifecycle tracker whose settled rows must also match before suppressing wakes.
+    pub(super) lifecycle: &'a super::lifecycle_feed::LifecycleFeed,
+    /// Per-profile digest map checked by `disk_watcher_consumer`.
+    pub(super) self_writes:
+        &'a Arc<std::sync::Mutex<std::collections::HashMap<String, super::state::SelfWriteDigest>>>,
+}
+
 /// Apply passive writes and retain their exact rows/groups before publication.
 pub(super) async fn flush_passive_transition_writes(
     file_watch: std::sync::Arc<crate::file_watch::FileWatchService>,
@@ -89,7 +153,10 @@ pub(super) async fn flush_passive_transition_writes(
     bundles: std::collections::HashMap<String, PassiveTransitionWrites>,
     transition: &Arc<crate::session::StorageTransition>,
     _publication: &tokio::sync::RwLockWriteGuard<'_, ()>,
+    echo_suppression: Option<PassiveEchoSuppression<'_>>,
 ) -> Result<(), super::reload::ReloadFailure> {
+    let self_writes = echo_suppression.map(|suppression| suppression.self_writes);
+    let mut staged_digests: Vec<(String, Option<super::state::SelfWriteDigest>)> = Vec::new();
     for (
         profile,
         PassiveTransitionWrites {
@@ -100,35 +167,42 @@ pub(super) async fn flush_passive_transition_writes(
     {
         let patch_count = patches.len();
         let unread_count = unread_ids.len();
+        let before_lifecycle = echo_suppression
+            .map(|suppression| passive_lifecycle_fingerprint(suppression.baseline, &profile));
         let file_watch = file_watch.clone();
         let storage_profile = profile.clone();
         let transition = transition.clone();
         let persisted = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let storage = crate::session::Storage::open(&storage_profile, file_watch)?;
-            transition.update_with_snapshot(&storage, |insts, _| {
-                for inst in insts.iter_mut() {
-                    if inst.is_structured() {
-                        continue;
+            let (patches, rows, groups) =
+                transition.update_with_snapshot(&storage, |insts, _| {
+                    for inst in insts.iter_mut() {
+                        if inst.is_structured() {
+                            continue;
+                        }
+                        if let Some((id, patch)) = patches.get_key_value(&inst.id) {
+                            inst.merge_passive_status_patch(id, patch);
+                        }
                     }
-                    if let Some((id, patch)) = patches.get_key_value(&inst.id) {
-                        inst.merge_passive_status_patch(id, patch);
+                    for id in unread_ids {
+                        let Some(inst) = insts.iter_mut().find(|inst| inst.id == id) else {
+                            continue;
+                        };
+                        if inst.is_structured()
+                            || patches.get(&id).is_some_and(|patch| {
+                                patch.lifecycle_generation < inst.lifecycle_generation
+                            })
+                        {
+                            continue;
+                        }
+                        inst.mark_unread();
                     }
-                }
-                for id in unread_ids {
-                    let Some(inst) = insts.iter_mut().find(|inst| inst.id == id) else {
-                        continue;
-                    };
-                    if inst.is_structured()
-                        || patches.get(&id).is_some_and(|patch| {
-                            patch.lifecycle_generation < inst.lifecycle_generation
-                        })
-                    {
-                        continue;
-                    }
-                    inst.mark_unread();
-                }
-                Ok(patches)
-            })
+                    Ok(patches)
+                })?;
+            let digest = storage
+                .take_last_sessions_digest()
+                .map(|(len, sha256)| super::state::SelfWriteDigest { len, sha256 });
+            Ok((patches, rows, groups, digest))
         })
         .await
         .map_err(anyhow::Error::from)
@@ -141,13 +215,40 @@ pub(super) async fn flush_passive_transition_writes(
             ok = persisted.is_ok(),
             "persisted passive-status batch"
         );
-        let (patches, rows, groups) = persisted.map_err(|error| super::reload::ReloadFailure {
-            health: crate::daemon::RuntimeHealth::Degraded {
-                code: crate::daemon::ReloadFailureCode::ProfileData,
-                profiles: vec![profile.clone()],
-            },
-            source: error,
-        })?;
+        let (patches, rows, groups, digest) = match persisted {
+            Ok(val) => val,
+            Err(error) => {
+                if let Some(self_writes) = self_writes {
+                    let mut map = self_writes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    map.remove(&profile);
+                    for (staged_profile, _) in staged_digests {
+                        map.remove(&staged_profile);
+                    }
+                }
+                return Err(super::reload::ReloadFailure {
+                    health: crate::daemon::RuntimeHealth::Degraded {
+                        code: crate::daemon::ReloadFailureCode::ProfileData,
+                        profiles: vec![profile.clone()],
+                    },
+                    source: error,
+                });
+            }
+        };
+        if let (Some(before_lifecycle), Some(suppression)) = (before_lifecycle, echo_suppression) {
+            let after_lifecycle = passive_lifecycle_fingerprint(&rows, &profile);
+            let entry = if before_lifecycle == after_lifecycle
+                && suppression
+                    .lifecycle
+                    .matches_profile_instances(&profile, &rows)
+            {
+                digest
+            } else {
+                None
+            };
+            staged_digests.push((profile.clone(), entry));
+        }
         super::reload::replace_committed_profiles(
             instances,
             metadata,
@@ -158,6 +259,19 @@ pub(super) async fn flush_passive_transition_writes(
                     .then_some(super::reload::StatusCommit::Passive)
             },
         )?;
+    }
+    if let Some(self_writes) = self_writes {
+        // Entries carry no TTL; any non-matching, non-regular, or non-skipped disk read clears them.
+        let mut map = self_writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (profile, digest) in staged_digests {
+            if let Some(digest) = digest {
+                map.insert(profile, digest);
+            } else {
+                map.remove(&profile);
+            }
+        }
     }
     Ok(())
 }
@@ -749,6 +863,7 @@ mod tests {
             bundles,
             &transition,
             &guard,
+            None,
         )
         .await
         .unwrap();
@@ -886,6 +1001,7 @@ mod tests {
             bundles,
             &transition,
             &guard,
+            None,
         )
         .await;
         assert!(
@@ -1015,5 +1131,124 @@ mod tests {
             Some(new_ts),
             "profile B's patch must merge its last_accessed_at onto profile B's storage"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn flush_passive_records_digest_only_when_lifecycle_unchanged() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut a = Instance::new("eq-gate", "/tmp/eq-gate");
+        a.source_profile = "eq-prof".to_string();
+        let id = a.id.clone();
+        let seed = a.clone();
+        crate::session::Storage::new_unwatched("eq-prof")
+            .expect("storage")
+            .update(move |rows, _| {
+                *rows = vec![seed];
+                Ok(())
+            })
+            .expect("seed");
+        let self_writes = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let lifecycle = crate::server::lifecycle_feed::LifecycleFeed::new();
+        let file_watch = crate::file_watch::FileWatchService::noop();
+        let loaded = load_all_profiles(&file_watch).unwrap();
+        let mut metadata = loaded.metadata;
+        lifecycle.observe_disk(lifecycle.commit_generation(), &loaded.instances.into());
+        let publication = tokio::sync::RwLock::new(());
+        let transition = Arc::new(crate::session::StorageTransition::acquire().unwrap());
+        let guard = publication.write().await;
+
+        let mut instances = vec![a.clone()];
+        let baseline = instances.clone();
+        let mut bundles = std::collections::HashMap::new();
+        bundles.insert(
+            "eq-prof".to_string(),
+            PassiveTransitionWrites {
+                patches: std::collections::HashMap::new(),
+                unread_ids: vec![id.clone()],
+            },
+        );
+        flush_passive_transition_writes(
+            file_watch.clone(),
+            &mut instances,
+            &mut metadata,
+            bundles,
+            &transition,
+            &guard,
+            Some(PassiveEchoSuppression {
+                baseline: &baseline,
+                lifecycle: &lifecycle,
+                self_writes: &self_writes,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(self_writes.lock().unwrap().contains_key("eq-prof"));
+
+        // External delete absorbed by flush (baseline and lifecycle have [a, b], loaded/disk has [a])
+        // must fail open and must not register a self-write digest.
+        let mut b = Instance::new("deleted-ext", "/tmp/deleted-ext");
+        b.source_profile = "eq-prof".to_string();
+        let baseline_with_b = vec![a.clone(), b.clone()];
+        let lifecycle_with_b = crate::server::lifecycle_feed::LifecycleFeed::new();
+        lifecycle_with_b.observe_disk(
+            lifecycle_with_b.commit_generation(),
+            &baseline_with_b.clone().into(),
+        );
+        let mut loaded_without_b = vec![a.clone()];
+        let mut bundles = std::collections::HashMap::new();
+        bundles.insert(
+            "eq-prof".to_string(),
+            PassiveTransitionWrites {
+                patches: std::collections::HashMap::new(),
+                unread_ids: vec![id.clone()],
+            },
+        );
+        flush_passive_transition_writes(
+            file_watch.clone(),
+            &mut loaded_without_b,
+            &mut metadata,
+            bundles,
+            &transition,
+            &guard,
+            Some(PassiveEchoSuppression {
+                baseline: &baseline_with_b,
+                lifecycle: &lifecycle_with_b,
+                self_writes: &self_writes,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!self_writes.lock().unwrap().contains_key("eq-prof"));
+        assert!(loaded_without_b[0].unread);
+
+        // Even when the in-memory baseline already omits b, a lagging lifecycle tracker
+        // that still tracks b must block echo suppression.
+        let baseline_without_b = vec![a.clone()];
+        let mut loaded_still_without_b = vec![a];
+        let mut bundles = std::collections::HashMap::new();
+        bundles.insert(
+            "eq-prof".to_string(),
+            PassiveTransitionWrites {
+                patches: std::collections::HashMap::new(),
+                unread_ids: vec![id],
+            },
+        );
+        flush_passive_transition_writes(
+            file_watch,
+            &mut loaded_still_without_b,
+            &mut metadata,
+            bundles,
+            &transition,
+            &guard,
+            Some(PassiveEchoSuppression {
+                baseline: &baseline_without_b,
+                lifecycle: &lifecycle_with_b,
+                self_writes: &self_writes,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!self_writes.lock().unwrap().contains_key("eq-prof"));
     }
 }

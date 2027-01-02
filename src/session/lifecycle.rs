@@ -260,6 +260,33 @@ impl LifecycleTracker {
         out
     }
 
+    /// Return `true` only when this tracker has a settled baseline for `profile`
+    /// with no pending deletion suspects and its tracked rows match `expected`
+    /// across the lifecycle fields tracked by [`Self::apply_row`].
+    pub fn matches_profile(&self, profile: &str, expected: &[LifecycleRow]) -> bool {
+        if !self.baselined || self.unseeded.contains(profile) {
+            return false;
+        }
+        if self.suspects.iter().any(|(p, _)| p == profile) {
+            return false;
+        }
+        let tracked_count = self.rows.keys().filter(|(p, _)| p == profile).count();
+        if tracked_count != expected.len() {
+            return false;
+        }
+        let mut seen = HashSet::with_capacity(expected.len());
+        expected.iter().all(|row| {
+            row.profile == profile
+                && seen.insert(row.id.as_str())
+                && self.rows.get(&key(row)).is_some_and(|tracked| {
+                    tracked.title == row.title
+                        && tracked.archived == row.archived
+                        && tracked.trashed == row.trashed
+                        && tracked.checkouts == row.checkouts
+                })
+        })
+    }
+
     fn apply_row(&mut self, row: &LifecycleRow, out: &mut Vec<LifecycleChange>) {
         let Some(tracked) = self.rows.get_mut(&key(row)) else {
             self.rows.insert(key(row), row.clone());
@@ -542,5 +569,33 @@ mod tests {
                 ("lifecycle-hook".to_string(), 1, 0)
             ]
         );
+    }
+
+    #[test]
+    fn matches_profile_requires_settled_matching_rows_without_suspects() {
+        let mut tracker = LifecycleTracker::default();
+        let a = row("a", "p", false, false);
+        let b = row("b", "p", false, false);
+        assert!(!tracker.matches_profile("p", &[a.clone()]));
+
+        assert!(tracker.observe(&[a.clone(), b.clone()], &[]).is_empty());
+        assert!(tracker.matches_profile("p", &[a.clone(), b.clone()]));
+        assert!(!tracker.matches_profile("p", std::slice::from_ref(&a)));
+        assert!(!tracker.matches_profile("p", &[a.clone(), a.clone()]));
+
+        let mut renamed = a.clone();
+        renamed.title = "renamed".to_string();
+        assert!(!tracker.matches_profile("p", &[renamed, b.clone()]));
+
+        // First missing observation marks `b` suspect; still must not match `[a]`.
+        assert!(tracker.observe(std::slice::from_ref(&a), &[]).is_empty());
+        assert!(!tracker.matches_profile("p", std::slice::from_ref(&a)));
+
+        // Second missing observation confirms deletion; now `[a]` is settled.
+        let deleted = tracker.observe(std::slice::from_ref(&a), &[]);
+        assert!(deleted
+            .iter()
+            .any(|c| c.kind == LifecycleKind::Deleted && c.session_id == "b"));
+        assert!(tracker.matches_profile("p", &[a]));
     }
 }

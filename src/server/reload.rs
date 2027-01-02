@@ -1618,6 +1618,11 @@ pub(super) async fn reload_state_instances_from_disk(
             passive,
             transition,
             &_publication,
+            Some(super::status_poll::PassiveEchoSuppression {
+                baseline: &current,
+                lifecycle: &state.lifecycle,
+                self_writes: &state.disk_watch_self_writes,
+            }),
         )
         .await
         {

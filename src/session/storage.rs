@@ -1461,6 +1461,9 @@ pub struct Storage {
     save_lock: Arc<Mutex<()>>,
     /// Dispatch successful in-process writes to file-watch subscribers.
     file_watch: Arc<FileWatchService>,
+    /// Length and SHA-256 of the last `sessions.json` bytes written by this handle.
+    /// Boxed to avoid enlarging `Storage` (which sits inside `StructuredStopTarget`).
+    last_sessions_digest: Box<Mutex<Option<(u64, [u8; 32])>>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -2268,6 +2271,7 @@ impl Storage {
             sessions_path,
             save_lock,
             file_watch,
+            last_sessions_digest: Box::new(Mutex::new(None)),
         })
     }
 
@@ -2284,6 +2288,7 @@ impl Storage {
             sessions_path,
             save_lock: save_lock_for(profile),
             file_watch: FileWatchService::noop(),
+            last_sessions_digest: Box::new(Mutex::new(None)),
         }
     }
 
@@ -2342,7 +2347,17 @@ impl Storage {
             sessions_path,
             save_lock,
             file_watch,
+            last_sessions_digest: Box::new(Mutex::new(None)),
         })
+    }
+
+    /// Returns and clears the `(len, sha256)` of the last `sessions.json` write
+    /// committed through this handle.
+    pub fn take_last_sessions_digest(&self) -> Option<(u64, [u8; 32])> {
+        self.last_sessions_digest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 
     /// [`Storage::open`] without file-watch subscriptions.
@@ -3382,6 +3397,15 @@ impl Storage {
                     })?;
                 }
                 return Err(error);
+            }
+            {
+                use sha2::{Digest, Sha256};
+                let digest: [u8; 32] = Sha256::digest(&instances_buf).into();
+                *self
+                    .last_sessions_digest
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    Some((instances_buf.len() as u64, digest));
             }
             self.file_watch.notify_local_change(&self.sessions_path);
         }
