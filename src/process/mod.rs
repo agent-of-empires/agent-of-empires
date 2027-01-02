@@ -699,7 +699,7 @@ pub fn exec_post_login_opencode_yolo() -> anyhow::Result<()> {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use platform::{unix_peer_pid, unix_peer_uid};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use unix::detach_daemon_stdin;
+pub(crate) use unix::{detach_daemon_stdin, move_stderr_file_to};
 
 /// Call first in `main`, before any thread starts.
 pub fn prepare_to_fork() {

@@ -704,12 +704,23 @@ pub struct SizeRotatingWriter {
     file: std::fs::File,
     policy: RotationPolicy,
     fd_inode: u64,
-    bytes_since_stat: u64,
     line_buf: Vec<u8>,
+    /// Accepted bytes that are not in the file yet: the rotation lock was held or a write failed.
+    held: Vec<u8>,
+    dropped_lines: usize,
+    lock_stuck: bool,
+    unsynced_archive: Option<std::fs::File>,
 }
 
-const STAT_TICK_BYTES: u64 = 16 * 1024;
 const MAX_BUFFERED_LINE: usize = 8 * 1024;
+const MAX_HELD_BYTES: usize = 1024 * 1024;
+const ROTATION_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+enum Rotation {
+    Settled,
+    /// Another writer still holds the lock, so the full file must not grow.
+    Busy,
+}
 
 impl SizeRotatingWriter {
     pub fn new(path: PathBuf, policy: RotationPolicy) -> std::io::Result<Self> {
@@ -722,10 +733,13 @@ impl SizeRotatingWriter {
             file,
             policy,
             fd_inode,
-            bytes_since_stat: 0,
             line_buf: Vec::with_capacity(1024),
+            held: Vec::new(),
+            dropped_lines: 0,
+            lock_stuck: false,
+            unsynced_archive: None,
         };
-        _ = writer.check_rotation();
+        writer.lock_stuck = matches!(writer.check_rotation(), Ok(Rotation::Busy));
         Ok(writer)
     }
 
@@ -748,46 +762,106 @@ impl SizeRotatingWriter {
     }
 
     fn emit_line(&mut self, line: &[u8]) -> std::io::Result<()> {
+        let (outcome, started) = match self.replay_held() {
+            Ok(Rotation::Settled) => self.append_keeping_rest(line),
+            unsettled => (unsettled, false),
+        };
+        if !started {
+            self.hold(line);
+        }
+        outcome.map(|_| ())
+    }
+
+    fn hold(&mut self, line: &[u8]) {
         if line.is_empty() {
-            return Ok(());
+            return;
         }
-        self.bytes_since_stat = self.bytes_since_stat.saturating_add(line.len() as u64);
-        // Also stat near a small threshold so it is not overshot before the tick.
-        let tick = STAT_TICK_BYTES.min(self.policy.max_size_bytes / 4).max(1);
-        if self.bytes_since_stat >= tick || line.len() as u64 >= tick {
-            _ = self.check_rotation();
-            self.bytes_since_stat = 0;
+        if self.dropped_lines == 0 && self.held.len() + line.len() <= MAX_HELD_BYTES {
+            self.held.extend_from_slice(line);
+        } else {
+            self.dropped_lines += 1;
         }
-        self.file.write_all(line)
     }
 
-    fn check_rotation(&mut self) -> std::io::Result<()> {
+    fn replay_held(&mut self) -> std::io::Result<Rotation> {
+        let mut held = std::mem::take(&mut self.held);
+        let mut replayed = 0;
+        for line in held.split_inclusive(|&b| b == b'\n') {
+            let mut unwritten = line;
+            let outcome = self.append(&mut unwritten);
+            replayed += line.len() - unwritten.len();
+            if !matches!(outcome, Ok(Rotation::Settled)) {
+                held.drain(..replayed);
+                self.held = held;
+                return outcome;
+            }
+        }
+        if self.dropped_lines == 0 {
+            return Ok(Rotation::Settled);
+        }
+        let notice = format!(
+            "{} log lines dropped while the log could not be written\n",
+            self.dropped_lines
+        );
+        let (outcome, started) = self.append_keeping_rest(notice.as_bytes());
+        if started {
+            self.dropped_lines = 0;
+        }
+        outcome
+    }
+
+    /// For use when nothing is held. Also says whether any of `line` reached the file; its
+    /// rest is then kept whatever its size, because the file needs the end of that line.
+    fn append_keeping_rest(&mut self, line: &[u8]) -> (std::io::Result<Rotation>, bool) {
+        let mut unwritten = line;
+        let outcome = self.append(&mut unwritten);
+        let started = unwritten.len() < line.len();
+        if started {
+            self.held = unwritten.to_vec();
+        }
+        (outcome, started)
+    }
+
+    /// Leaves in `line` the bytes that did not reach the file.
+    fn append(&mut self, line: &mut &[u8]) -> std::io::Result<Rotation> {
+        if line.is_empty() {
+            return Ok(Rotation::Settled);
+        }
+        let rotation = self.check_rotation().unwrap_or(Rotation::Settled);
+        self.lock_stuck = matches!(rotation, Rotation::Busy);
+        if self.lock_stuck {
+            return Ok(rotation);
+        }
+        let written = write_advancing(&mut self.file, line);
+        // Sync last: during a slow sync another process can rotate the file just opened.
+        if let Some(archive) = self.unsynced_archive.take() {
+            _ = archive.sync_all();
+        }
+        written.map(|()| rotation)
+    }
+
+    fn check_rotation(&mut self) -> std::io::Result<Rotation> {
         if matches!(self.policy.kind, RotationKind::Never) {
-            return Ok(());
+            return Ok(Rotation::Settled);
         }
-        match std::fs::metadata(&self.path) {
-            Ok(meta) => {
-                let path_inode = file_inode(&meta);
-                if path_inode != self.fd_inode {
-                    let (file, ino) = Self::open_and_stat(&self.path)?;
-                    self.file = file;
-                    self.fd_inode = ino;
-                    return Ok(());
-                }
-                if meta.len() >= self.policy.max_size_bytes {
-                    self.try_rotate()?;
-                }
-            }
-            Err(_) => {
-                let (file, ino) = Self::open_and_stat(&self.path)?;
-                self.file = file;
-                self.fd_inode = ino;
-            }
+        if self.reopen_if_replaced()? >= self.policy.max_size_bytes {
+            return self.try_rotate();
         }
-        Ok(())
+        Ok(Rotation::Settled)
     }
 
-    fn try_rotate(&mut self) -> std::io::Result<()> {
+    /// Returns the size of the file now at the path.
+    fn reopen_if_replaced(&mut self) -> std::io::Result<u64> {
+        match std::fs::metadata(&self.path) {
+            Ok(meta) if file_inode(&meta) == self.fd_inode => Ok(meta.len()),
+            _ => {
+                (self.file, self.fd_inode) = Self::open_and_stat(&self.path)?;
+                Ok(self.file.metadata()?.len())
+            }
+        }
+    }
+
+    fn try_rotate(&mut self) -> std::io::Result<Rotation> {
         let lock_path = path_with_suffix(&self.path, ".lock");
         let lock_file = std::fs::OpenOptions::new()
             .create(true)
@@ -795,19 +869,18 @@ impl SizeRotatingWriter {
             .write(true)
             .truncate(false)
             .open(&lock_path)?;
-        match lock_file.try_lock_exclusive() {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                // Another process is rotating; the next check sees the inode change and reopens.
-                return Ok(());
-            }
-            Err(e) => return Err(e),
+        // A suspended process can hold this lock for good, so only the first line waits for it.
+        let wait = if self.lock_stuck {
+            std::time::Duration::ZERO
+        } else {
+            ROTATION_WAIT
+        };
+        if !lock_within(&lock_file, wait)? {
+            return Ok(Rotation::Busy);
         }
 
-        // Re-stat under the lock so two racing processes do not both rotate.
-        let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
-        if size >= self.policy.max_size_bytes {
-            self.file.sync_all()?;
+        // Re-stat under the lock: another process may have rotated since the caller's check.
+        if self.reopen_if_replaced()? >= self.policy.max_size_bytes {
             let keep = self.policy.keep_count.max(1);
             // A blocked archive must not prevent rotation of the active log.
             for i in (1..keep).rev() {
@@ -831,14 +904,46 @@ impl SizeRotatingWriter {
                 i += 1;
             }
             let (file, ino) = Self::open_and_stat(&self.path)?;
-            self.file = file;
+            self.unsynced_archive = Some(std::mem::replace(&mut self.file, file));
             self.fd_inode = ino;
         }
         // Removing the lockfile would race another process about to lock it.
-        Ok(())
+        Ok(Rotation::Settled)
     }
 }
 
+fn lock_within(file: &std::fs::File, wait: std::time::Duration) -> std::io::Result<bool> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => return Ok(true),
+            Err(error) if error.kind() != std::io::ErrorKind::WouldBlock => return Err(error),
+            Err(_) if std::time::Instant::now() >= deadline => return Ok(false),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl std::os::fd::AsFd for SizeRotatingWriter {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.file.as_fd()
+    }
+}
+
+fn write_advancing(file: &mut std::fs::File, bytes: &mut &[u8]) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        match file.write(bytes) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(written) => *bytes = &bytes[written..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// A failed write keeps its bytes for the next one, so only `flush` reports the failure.
 impl Write for SizeRotatingWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let mut consumed = 0;
@@ -849,14 +954,14 @@ impl Write for SizeRotatingWriter {
                     self.line_buf.extend_from_slice(&rest[..=idx]);
                     consumed += idx + 1;
                     let line = std::mem::take(&mut self.line_buf);
-                    self.emit_line(&line)?;
+                    _ = self.emit_line(&line);
                 }
                 None => {
                     self.line_buf.extend_from_slice(rest);
                     consumed = buf.len();
                     if self.line_buf.len() >= MAX_BUFFERED_LINE {
                         let line = std::mem::take(&mut self.line_buf);
-                        self.emit_line(&line)?;
+                        _ = self.emit_line(&line);
                     }
                 }
             }
@@ -865,10 +970,8 @@ impl Write for SizeRotatingWriter {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        if !self.line_buf.is_empty() {
-            let line = std::mem::take(&mut self.line_buf);
-            self.emit_line(&line)?;
-        }
+        let line = std::mem::take(&mut self.line_buf);
+        self.emit_line(&line)?;
         self.file.flush()
     }
 }
@@ -1206,6 +1309,193 @@ mod tests {
 
         assert_eq!(std::fs::read(&archive).unwrap(), first);
         assert_eq!(std::fs::read(&path).unwrap(), b"next line\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_writer_follows_another_writers_rotation_on_the_next_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("worker.log");
+        let rotated = path_with_suffix(&path, ".1");
+        let policy = RotationPolicy {
+            kind: RotationKind::Size,
+            max_size_bytes: 1 << 30,
+            keep_count: 2,
+        };
+        let mut writer = SizeRotatingWriter::new(path.clone(), policy).unwrap();
+        writer.write_all(b"before\n").unwrap();
+        std::fs::rename(&path, &rotated).unwrap();
+        writer.write_all(b"after\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap_or_default(),
+            "after\n"
+        );
+        assert_eq!(std::fs::read_to_string(&rotated).unwrap(), "before\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_writer_reopens_when_another_writer_rotated_before_it_got_the_lock() {
+        for replacement_is_full in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("worker.log");
+            let policy = RotationPolicy {
+                kind: RotationKind::Size,
+                max_size_bytes: 64,
+                keep_count: 2,
+            };
+            let mut late = SizeRotatingWriter::new(path.clone(), policy).unwrap();
+            late.file.write_all(&[b'x'; 64]).unwrap();
+            let mut winner = SizeRotatingWriter::new(path.clone(), policy).unwrap();
+            assert!(path_with_suffix(&path, ".1").exists());
+            if replacement_is_full {
+                winner.file.write_all(&[b'y'; 64]).unwrap();
+            }
+            late.try_rotate().unwrap();
+            late.file.write_all(b"after\n").unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
+            assert_eq!(
+                path_with_suffix(&path, ".2").exists(),
+                replacement_is_full,
+                "rotates again only when the replacement is full"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn writer_with_a_full_log_and_a_stuck_lock(
+        dir: &Path,
+    ) -> (PathBuf, SizeRotatingWriter, std::fs::File) {
+        let path = dir.join("worker.log");
+        let policy = RotationPolicy {
+            kind: RotationKind::Size,
+            max_size_bytes: 1024,
+            keep_count: 2,
+        };
+        let mut writer = SizeRotatingWriter::new(path.clone(), policy).unwrap();
+        writer.file.write_all(&[b'x'; 1024]).unwrap();
+        let lock = std::fs::File::create(path_with_suffix(&path, ".lock")).unwrap();
+        lock.lock_exclusive().unwrap();
+        (path, writer, lock)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_writer_holds_lines_while_a_stuck_writer_keeps_the_rotation_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, mut writer, lock) = writer_with_a_full_log_and_a_stuck_lock(tmp.path());
+
+        let started = std::time::Instant::now();
+        let lines = "line\n".repeat(400);
+        writer.write_all(lines.as_bytes()).unwrap();
+        writer.flush().unwrap();
+        assert!(started.elapsed() < ROTATION_WAIT * 20, "every line waited");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 1024);
+
+        let archive = path_with_suffix(&path, ".1");
+        std::fs::rename(&path, &archive).unwrap();
+        std::fs::write(&path, [b'y'; 1024]).unwrap();
+        lock.unlock().unwrap();
+        writer.flush().unwrap();
+        let replacement = std::fs::read(path_with_suffix(&path, ".2")).unwrap_or_default();
+        assert!(replacement == [b'y'; 1024], "the full replacement grew");
+        let replayed = std::fs::read_to_string(&archive).unwrap();
+        assert!(replayed.len() < 1024 + "line\n".len());
+        assert_eq!(replayed + &std::fs::read_to_string(&path).unwrap(), lines);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_writer_keeps_line_order_when_the_lock_gets_stuck_again_during_a_replay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, mut writer, lock) = writer_with_a_full_log_and_a_stuck_lock(tmp.path());
+        let mut lines: String = (0..50).map(|n| format!("line {n}\n")).collect();
+        lines += &"z".repeat(MAX_HELD_BYTES - lines.len() - 1);
+        lines.push('\n');
+        writer.write_all(lines.as_bytes()).unwrap();
+        writer.write_all(b"dropped\n").unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "y".repeat(1000)).unwrap();
+        writer.flush().unwrap();
+        let partial = std::fs::metadata(&path).unwrap().len();
+        assert!((1024..1040).contains(&partial), "{partial} bytes");
+
+        lock.unlock().unwrap();
+        writer.flush().unwrap();
+        let written: String = [".2", ".1", ""]
+            .map(|suffix| std::fs::read_to_string(path_with_suffix(&path, suffix)).unwrap())
+            .concat();
+        let expected = lines + "1 log lines dropped while the log could not be written\n";
+        assert!(written.trim_start_matches('y') == expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_writer_counts_dropped_lines_without_waiting_for_each() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, mut writer, lock) = writer_with_a_full_log_and_a_stuck_lock(tmp.path());
+        let started = std::time::Instant::now();
+        writer.write_all(&[b'z'; MAX_HELD_BYTES + 1]).unwrap();
+        writer.write_all("line\n".repeat(400).as_bytes()).unwrap();
+        assert!(started.elapsed() < ROTATION_WAIT * 20, "every line waited");
+        lock.unlock().unwrap();
+        writer.flush().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "401 log lines dropped while the log could not be written\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_writer_keeps_held_lines_when_a_replay_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, mut writer, _lock) = writer_with_a_full_log_and_a_stuck_lock(tmp.path());
+        writer.write_all(b"first\nsecond\n").unwrap();
+        std::fs::write(&path, b"").unwrap();
+        let writable = std::mem::replace(&mut writer.file, std::fs::File::open(&path).unwrap());
+        writer.write_all(b"third\n").unwrap();
+        assert!(writer.flush().is_err());
+        writer.file = writable;
+        writer.flush().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "first\nsecond\nthird\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_writer_finishes_a_half_written_line_without_repeating_it() {
+        use std::io::Read;
+        for (held_first, length) in [(true, MAX_HELD_BYTES), (false, 2 * MAX_HELD_BYTES)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (path, mut writer, _lock) = writer_with_a_full_log_and_a_stuck_lock(tmp.path());
+            let mut line: String = (1..length / 8).map(|n| format!("{n:07} ")).collect();
+            line += "the end\n";
+            if held_first {
+                writer.write_all(line.as_bytes()).unwrap();
+            }
+            std::fs::write(&path, b"").unwrap();
+
+            let (full_disk, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
+            full_disk.set_nonblocking(true).unwrap();
+            let full_disk = std::fs::File::from(std::os::fd::OwnedFd::from(full_disk));
+            let writable = std::mem::replace(&mut writer.file, full_disk);
+            if !held_first {
+                writer.write_all(line.as_bytes()).unwrap();
+            }
+            assert!(writer.flush().is_err());
+            writer.file = writable;
+            writer.flush().unwrap();
+
+            let mut written = String::new();
+            reader.read_to_string(&mut written).unwrap();
+            assert!((1..line.len()).contains(&written.len()));
+            written += &std::fs::read_to_string(&path).unwrap();
+            assert!(written == line, "held first: {held_first}");
+        }
     }
 
     #[cfg(unix)]

@@ -13,17 +13,19 @@ pub mod test_support {
 use self::connection::{fanout_agent_stdout, handle_control_connection};
 use self::shared::RunnerShared;
 use crate::acp::control_protocol;
+use crate::logging::SizeRotatingWriter;
 use crate::process::worker::RunnerRecordState;
 use crate::process::worker_registry::{self, WorkerRecord};
 use crate::util::now_secs;
 use anyhow::{anyhow, Context, Result};
 use clap::Args;
-use std::path::{Path, PathBuf};
+use std::io::Write as _;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
@@ -65,6 +67,7 @@ const FAST_EXIT_THRESHOLD: Duration = Duration::from_secs(10);
 pub(crate) const ACP_AGENT_ENV: &str = "AOE_ACP_AGENT_ENV";
 
 const STDOUT_READ_BUF: usize = 64 * 1024;
+const STDERR_PIECE_BYTES: u64 = 64 * 1024;
 
 #[derive(Args, Debug, Clone)]
 pub struct AcpRunnerArgs {
@@ -192,7 +195,7 @@ fn native_registration_guard(
 pub async fn run(args: AcpRunnerArgs) -> Result<()> {
     // Paths are derived from the session id; reject traversal before touching the filesystem.
     worker_registry::validate_session_id(&args.session_id).context("invalid --session-id")?;
-    init_runner_logging(&args.session_id)?;
+    let worker_log = init_runner_logging(&args.session_id)?;
     // A runner started by an older Daemon has no flag; its argv names the version.
     let adapter_version_dir = args.adapter_version_dir.clone().or_else(|| {
         let app_dir = crate::session::get_app_dir().ok()?;
@@ -300,15 +303,8 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
     // Drain stderr so the child cannot block on a full pipe.
     if let Some(stderr) = agent_stderr {
         let label = args.session_id.clone();
-        let per_session_log = worker_registry::log_path_for(&args.session_id).ok();
         tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                debug!(target: "acp.runner.agent.stderr", session = %label, "{line}");
-                if let Some(path) = per_session_log.as_ref() {
-                    append_log_line(path, &format!("agent.stderr: {line}"));
-                }
-            }
+            drain_stderr(BufReader::new(stderr), &label, worker_log).await;
         });
     }
 
@@ -779,16 +775,26 @@ async fn wait_for_shutdown() {
 
 #[cfg(not(unix))]
 async fn wait_for_shutdown() {
-    let _ = tokio::signal::ctrl_c().await;
+    _ = tokio::signal::ctrl_c().await;
 }
 
-fn init_runner_logging(session_id: &str) -> Result<()> {
-    let per_session = worker_registry::log_path_for(session_id)?;
-    open_log_file(&per_session)?;
-    append_log_line(
-        &per_session,
-        &format!("runner.startup: structured view runner up session={session_id}"),
-    );
+fn init_runner_logging(session_id: &str) -> Result<SizeRotatingWriter> {
+    let startup = worker_log_line(&format!(
+        "runner.startup: structured view runner up session={session_id}"
+    ));
+    let mut worker_log = worker_registry::open_log(session_id)?;
+    _ = worker_log.write_all(startup.as_bytes());
+    // The Daemon opened our stderr on this log before the lines above could rotate it.
+    _ = crate::process::move_stderr_file_to(&worker_log);
+    let default_hook = std::panic::take_hook();
+    let session = session_id.to_owned();
+    std::panic::set_hook(Box::new(move |info| {
+        // A later rotation leaves stderr on an old file again.
+        if let Ok(log) = worker_registry::open_log(&session) {
+            _ = crate::process::move_stderr_file_to(&log);
+        }
+        default_hook(info);
+    }));
 
     let filter = crate::logging::LogConfig::from_env()
         .filter_string()
@@ -818,51 +824,36 @@ fn init_runner_logging(session_id: &str) -> Result<()> {
     if let Some(w) = resolution.warning {
         tracing::warn!(target: "log.runtime", "{}", w);
     }
-    Ok(())
+    Ok(worker_log)
 }
 
-fn append_log_line(path: &Path, line: &str) {
-    use std::io::Write;
-    let Ok(mut f) = runner_log_options().open(path) else {
-        return;
-    };
+fn worker_log_line(line: &str) -> String {
     let ts =
         crate::time::Timestamp::now().to_rfc3339_opts(crate::time::SecondsFormat::Millis, true);
-    _ = writeln!(f, "[{ts}] {line}");
+    format!("[{ts}] {line}\n")
 }
 
-fn open_log_file(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).ok();
+async fn drain_stderr(
+    mut reader: impl AsyncBufRead + Unpin,
+    session: &str,
+    mut log: impl std::io::Write,
+) {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let mut piece = (&mut reader).take(STDERR_PIECE_BYTES);
+        if matches!(piece.read_until(b'\n', &mut buf).await, Ok(0) | Err(_)) {
+            break;
+        }
+        let line = match buf.strip_suffix(b"\n") {
+            Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+            None => &buf,
+        };
+        let line = String::from_utf8_lossy(line);
+        debug!(target: "acp.runner.agent.stderr", session = %session, "{line}");
+        let entry = worker_log_line(&format!("agent.stderr: {line}"));
+        _ = log.write_all(entry.as_bytes());
     }
-    let file = runner_log_options()
-        .open(path)
-        .with_context(|| format!("opening runner log {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .with_context(|| {
-                format!(
-                    "setting owner-only permissions on runner log {}",
-                    path.display()
-                )
-            })?;
-    }
-    #[cfg(not(unix))]
-    drop(file);
-    Ok(())
-}
-
-fn runner_log_options() -> std::fs::OpenOptions {
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    options
 }
 
 #[cfg(test)]
@@ -875,6 +866,91 @@ mod tests {
         assert!(should_delete_record(&Ok(()), false));
         assert!(!should_delete_record(&failed, false));
         assert!(!should_delete_record(&Ok(()), true));
+    }
+
+    struct RecordingLog(Vec<String>);
+
+    impl std::io::Write for RecordingLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.push(String::from_utf8(buf.to_vec()).unwrap());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn stderr_drain_logs_bounded_whole_lines_and_always_reaches_eof() {
+        let piece = "x".repeat(64 * 1024);
+        let input = [piece.as_bytes(), b"tail\nbad \xff byte\r\ngood\nlast"].concat();
+        let mut reader = input.as_slice();
+        let mut log = RecordingLog(Vec::new());
+        drain_stderr(&mut reader, "session", &mut log).await;
+        let logged: Vec<_> = log
+            .0
+            .iter()
+            .map(|write| write.split_once("] agent.stderr: ").unwrap().1)
+            .collect();
+        let first = format!("{piece}\n");
+        assert_eq!(
+            logged,
+            [&first, "tail\n", "bad \u{FFFD} byte\n", "good\n", "last\n"]
+        );
+
+        let mut reader = input.as_slice();
+        drain_stderr(&mut reader, "session", &mut [0u8; 0][..]).await;
+        assert!(reader.is_empty(), "a failed write stopped the drain");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn stderr_alone_rotates_the_worker_log_and_keeps_two_old_files() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let path = worker_registry::log_path_for("noisy").unwrap();
+        let log = worker_registry::open_log("noisy").unwrap();
+        let line = "x".repeat(1023) + "\n";
+        let fill = line.repeat(worker_registry::LOG_MAX_BYTES as usize / line.len());
+        let stderr = format!("first\n{fill}second\n{fill}third\n{fill}fourth\n");
+        drain_stderr(stderr.as_bytes(), "noisy", log).await;
+        for (suffix, line) in [("", "fourth"), (".1", "third"), (".2", "second")] {
+            let file = crate::logging::path_with_suffix(&path, suffix);
+            let content = std::fs::read_to_string(file).unwrap();
+            assert!(
+                content.contains(line),
+                "{line} is not in the {suffix:?} file"
+            );
+            assert!(content.len() < worker_registry::LOG_MAX_BYTES as usize + 2048);
+        }
+        assert!(!crate::logging::path_with_suffix(&path, ".3").exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_panic_after_a_later_rotation_reaches_the_active_log() {
+        const CHILD: &str = "AOE_TEST_RUNNER_PANIC_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            init_runner_logging("panics").unwrap();
+            let log = worker_registry::log_path_for("panics").unwrap();
+            std::fs::rename(&log, crate::logging::path_with_suffix(&log, ".1")).unwrap();
+            panic!("boom");
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        worker_registry::open_log("panics").unwrap();
+        let log = worker_registry::log_path_for("panics").unwrap();
+        let stderr = std::fs::File::options().append(true).open(&log).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg(std::thread::current().name().unwrap())
+            .env(CHILD, "1")
+            .stdout(Stdio::null())
+            .stderr(stderr)
+            .status()
+            .unwrap();
+        assert!(!status.success());
+        let active = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(active.contains("boom"), "active log: {active}");
     }
 
     #[tokio::test]

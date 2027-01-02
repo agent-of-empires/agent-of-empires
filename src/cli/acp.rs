@@ -130,7 +130,8 @@ pub enum AcpCommands {
         /// Session id whose worker logs to tail.
         #[arg(long)]
         session: Option<String>,
-        /// Follow new lines as they arrive.
+        /// Follow new lines as they arrive, and go on with the new file when the log rotates.
+        /// Needs a `tail` that supports `-F`.
         #[arg(long)]
         follow: bool,
     },
@@ -1470,26 +1471,15 @@ fn logs(session: Option<String>, follow: bool) -> Result<()> {
         return Ok(());
     }
     if follow {
-        use std::io::{BufRead, BufReader, Seek, SeekFrom};
-        let mut file = std::fs::File::open(&log_path)?;
-        file.seek(SeekFrom::End(0))?;
-        let mut reader = BufReader::new(file);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => std::thread::sleep(std::time::Duration::from_millis(200)),
-                Ok(_) => print!("{line}"),
-                Err(e) => {
-                    eprintln!("read error: {e}");
-                    break;
-                }
-            }
-        }
-    } else {
-        let content = std::fs::read_to_string(&log_path)?;
-        print!("{content}");
+        use std::os::unix::process::CommandExt as _;
+        let error = std::process::Command::new("tail")
+            .args(["-n", "0", "-F"])
+            .arg(&log_path)
+            .exec();
+        return Err(error).context("could not run `tail` to follow the log");
     }
+    let content = std::fs::read_to_string(&log_path)?;
+    print!("{content}");
     Ok(())
 }
 

@@ -2337,7 +2337,7 @@ Tail the runner's log file for an agent session
 ###### **Options:**
 
 * `--session <SESSION>` — Session id whose worker logs to tail
-* `--follow` — Follow new lines as they arrive
+* `--follow` — Follow new lines as they arrive, and go on with the new file when the log rotates. Needs a `tail` that supports `-F`
 
 
 
