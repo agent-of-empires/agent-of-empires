@@ -3658,7 +3658,7 @@ async fn archived_session_cannot_be_started_or_ensured() -> anyhow::Result<()> {
 #[tokio::test]
 #[serial_test::serial]
 async fn structured_stop_start_receipts_include_the_committed_peer_bundle() -> anyhow::Result<()> {
-    let _guard = crate::session::test_support::isolate_app_dir();
+    let home = crate::session::test_support::isolate_app_dir();
     let project = tempfile::tempdir()?;
     let agent = crate::acp::supervisor::test_support::ScriptedAcpAgent::new();
     let mut row = Instance::new("lifecycle receipt", project.path().to_str().unwrap());
@@ -3671,8 +3671,11 @@ async fn structured_stop_start_receipts_include_the_committed_peer_bundle() -> a
     let id = row.id.clone();
     let launcher = {
         let runtime = tempfile::tempdir()?;
+        // Keep TMPDIR's spelling out of PATH and the stub's shell script.
+        let runtime_alias = home.path().join("runtime-fixture");
+        std::os::unix::fs::symlink(runtime.path(), &runtime_alias)?;
         let (_runtime, calls) =
-            crate::session::test_support::failing_container_runtime(runtime.path());
+            crate::session::test_support::failing_container_runtime(&runtime_alias);
         let status = std::process::Command::new(runtime.path().join("runtime-bin/docker"))
             .arg("info")
             .status()
