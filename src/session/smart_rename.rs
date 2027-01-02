@@ -1119,17 +1119,36 @@ fn prepare_terminal_rename(
     let tmux = crate::tmux::Session::new(session_id, &instance.title)?;
     let detect_tool =
         crate::tmux::status_rules::detection_tool(profile, &instance.tool, &instance.detect_as);
-    let pane_running = |content: String| {
-        crate::tmux::detect_status_from_content_for(&instance, profile, &content, &detect_tool)
-            == crate::session::Status::Running
+    // A read without a status, such as a `keep_status` match, does not say the turn is over.
+    let may_run = |status| matches!(status, None | Some(crate::session::Status::Running));
+    let pane_may_run = || {
+        let Ok(Some((pane, content))) = tmux.capture_pane_with_id(50) else {
+            return true;
+        };
+        let title = crate::tmux::utils::pane_title_at(&pane);
+        let hook = instance.hook_observation();
+        // Without a detector or a configured match, a live hook is the only evidence.
+        let clean = strip_ansi(&content);
+        if hook.is_some_and(|hook| may_run(Some(hook.status)) && !hook.running_expired())
+            && crate::tmux::status_rules::matched_rule(profile, &detect_tool, &clean).is_none()
+        {
+            return true;
+        }
+        may_run(crate::tmux::detect_status_from_content_for(
+            &instance,
+            profile,
+            &content,
+            &crate::tmux::Observation::with_title_read(title.as_deref(), hook),
+            &detect_tool,
+        ))
     };
     let running = match instance.detect_pane_now(profile, &tmux, None, None) {
-        Some((Some(crate::session::Status::Running), _)) => true,
-        Some((_, crate::session::Instance::HOOK_RULE)) => {
-            tmux.try_capture_pane(50).map_or(true, pane_running)
+        Some((status, _)) if may_run(status) => true,
+        None
+        | Some((_, crate::session::Instance::HOOK_RULE | crate::tmux::CONFIGURED_NO_MATCH)) => {
+            pane_may_run()
         }
-        None => tmux.capture_pane(50).is_ok_and(pane_running),
-        _ => false,
+        Some(_) => false,
     };
     if running {
         return Ok(None);
@@ -2051,8 +2070,8 @@ claude = "repo-wrapper"
 
     #[test]
     #[serial_test::serial]
-    fn terminal_rename_refuses_a_running_pane_despite_an_idle_hook() {
-        use crate::session::{Instance, Status, Storage};
+    fn terminal_rename_refuses_a_running_or_kept_pane_despite_an_idle_hook() {
+        use crate::session::{Instance, Storage};
         use crate::tmux::test_helpers::{only_pane_id, wait_for_pane_command, TmuxTestSession};
         crate::tmux::test_helpers::require_tmux!();
         let _home = crate::session::test_support::isolate_app_dir();
@@ -2078,22 +2097,31 @@ claude = "repo-wrapper"
             })
             .unwrap();
         let dir = crate::hooks::ensure_instance_dir_path(&id).unwrap();
-        std::fs::write(dir.join("status"), "idle").unwrap();
-        assert!(prepare_terminal_rename("default", &id, true)
-            .unwrap()
-            .is_some());
-        crate::tmux::detect::install_declared_pane_rules(vec![(
-            "hookprobe".into(),
-            "test.hookprobe".into(),
-            vec![crate::tmux::detect::DeclaredRule {
-                status: Status::Running,
-                contains: Some("work in progress".into()),
-                regex: None,
-            }],
-        )]);
-        let work = prepare_terminal_rename("default", &id, true).unwrap();
-        crate::hooks::cleanup_hook_status_dir(&id);
-        assert!(work.is_none());
+        for (hook, renames) in [("running", false), ("idle", true)] {
+            std::fs::write(dir.join("status"), hook).unwrap();
+            let work = prepare_terminal_rename("default", &id, true).unwrap();
+            assert_eq!(work.is_some(), renames, "no rules, {hook} hook");
+        }
+        for (verdict, idle_hook) in [
+            ("status = \"running\"", true),
+            ("keep_status = true", true),
+            ("keep_status = true\nhook = { status = \"idle\" }", true),
+            ("keep_status = true", false),
+        ] {
+            if !idle_hook {
+                crate::hooks::cleanup_hook_status_dir(&id);
+            }
+            let rules = format!(
+                "mode = \"native_or_pane\"\n[[pane]]\n{verdict}\ncontains = \"work in progress\""
+            );
+            crate::tmux::detect::install_declared_pane_rules(vec![(
+                "hookprobe".into(),
+                "test.hookprobe".into(),
+                toml::from_str(&rules).unwrap(),
+            )]);
+            let work = prepare_terminal_rename("default", &id, true).unwrap();
+            assert!(work.is_none(), "{verdict}, idle hook {idle_hook}");
+        }
     }
 
     #[test]

@@ -233,24 +233,24 @@ fn first_match(tool: &str, rules: &[CompiledRule], clean_content: &str) -> Optio
 /// when `tool` has no rules under `profile` or none match. Unlike [`detect`],
 /// a lack of a matching rule is not reported as `Idle`.
 pub fn matched_rule(profile: &str, tool: &str, clean_content: &str) -> Option<Status> {
+    read(profile, tool, clean_content).flatten()
+}
+
+/// `None` when `tool` has no rules under `profile`, `Some(None)` when none match.
+pub(super) fn read(profile: &str, tool: &str, clean_content: &str) -> Option<Option<Status>> {
     let profile = crate::session::config::effective_profile(profile);
     let reg = registry().read().unwrap_or_else(|p| p.into_inner());
     let rules = reg.get(&(profile, tool.to_string()))?;
-    first_match(tool, rules, clean_content)
+    Some(first_match(tool, rules, clean_content))
 }
 
 /// `None` when `tool` has no rules under `profile`, `Some(Idle)` when none match.
 pub fn detect(profile: &str, tool: &str, clean_content: &str) -> Option<Status> {
-    let profile = crate::session::config::effective_profile(profile);
-    let reg = registry().read().unwrap_or_else(|p| p.into_inner());
-    let rules = reg.get(&(profile, tool.to_string()))?;
-    match first_match(tool, rules, clean_content) {
-        Some(status) => Some(status),
-        None => {
-            tracing::trace!(target: "tmux.status", "status rules for '{tool}': no match -> Idle");
-            Some(Status::Idle)
-        }
-    }
+    let matched = read(profile, tool, clean_content)?;
+    Some(matched.unwrap_or_else(|| {
+        tracing::trace!(target: "tmux.status", "status rules for '{tool}': no match -> Idle");
+        Status::Idle
+    }))
 }
 
 /// The `agent_detect_as` alias for `tool`, or `""`. A non-empty persisted

@@ -305,7 +305,7 @@ default status. A markerless OMP session can still launch without the plugin,
 but when the Daemon cannot obtain a detector result, an initial Prompt is
 recorded as `agent_waiting` and is not retried: submit the retained Prompt
 directly in the Terminal view once OMP is ready. Working state that appears only
-in the terminal title is not represented by declared pane rules, so it is not
+in the terminal title is not read by the pinned plugin's pane rules, so it is not
 available while the plugin's report is missing or stale. Use the explicit status
 rules above when a custom OMP setup needs different matching.
 

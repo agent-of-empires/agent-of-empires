@@ -414,14 +414,36 @@ fn capture_target_command(
     command
 }
 
-/// Capture `pane_id` only while `session_name` still lists it. Membership comes from the
-/// session's own pane list, not the bare id, which resolves through whichever session sharing a
-/// linked window was active last. One tmux call frames its markers with a per-call nonce that
-/// pane output cannot contain, so screen text never reads as a membership result.
 fn capture_pane_in_session(
     pane_id: &str,
     session_name: &str,
     lines: usize,
+) -> std::io::Result<Option<String>> {
+    #[cfg(any(test, debug_assertions))]
+    if super::test_helpers::pane_capture_fails(pane_id) {
+        return Ok(None);
+    }
+    read_pane_in_session(
+        pane_id,
+        session_name,
+        &[
+            "capture-pane",
+            "-t",
+            pane_id,
+            "-p",
+            "-e",
+            "-S",
+            &format!("-{lines}"),
+        ],
+    )
+}
+
+/// Bind a pane read to the session's own pane list, not the bare id: a linked window can
+/// belong to several sessions. Frame the read so its output cannot be mistaken for membership.
+fn read_pane_in_session(
+    pane_id: &str,
+    session_name: &str,
+    read_args: &[&str],
 ) -> std::io::Result<Option<String>> {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let mut command = crate::tmux::tmux_command();
@@ -435,16 +457,10 @@ fn capture_pane_in_session(
         ";",
         "display-message",
         "-p",
-        &format!("{nonce}:capture"),
+        &format!("{nonce}:read"),
         ";",
-        "capture-pane",
-        "-t",
-        pane_id,
-        "-p",
-        "-e",
-        "-S",
-        &format!("-{lines}"),
     ]);
+    command.args(read_args);
     let output = match crate::tmux::TmuxCommandDeadline::new().run(&mut command) {
         Ok(output) => output,
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Ok(None),
@@ -455,13 +471,13 @@ fn capture_pane_in_session(
     };
     // One line per pane per window link. Matched here, not with `list-panes -f`, which needs
     // tmux 3.2.
-    let (listing, capture) = text
-        .split_once(&format!("{nonce}:capture\n"))
+    let (listing, read) = text
+        .split_once(&format!("{nonce}:read\n"))
         .unwrap_or_default();
     let owned = listing
         .lines()
         .any(|line| line.strip_prefix(&nonce).and_then(|l| l.strip_prefix(':')) == Some(pane_id));
-    Ok(owned.then(|| capture.to_owned()))
+    Ok(owned.then(|| read.to_owned()))
 }
 
 impl Session {
@@ -1336,6 +1352,10 @@ impl Session {
         lines: usize,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<Option<String>> {
+        #[cfg(any(test, debug_assertions))]
+        if super::test_helpers::pane_capture_fails(target) {
+            return Ok(None);
+        }
         let mut command = capture_target_command(crate::tmux::tmux_command(), target, lines);
         match deadline.run(&mut command) {
             Ok(output) => Ok(capture_output(output.status.success(), &output.stdout)),
@@ -1351,6 +1371,20 @@ impl Session {
         capture_pane_in_session(pane_id, &self.name, lines)
             .ok()
             .flatten()
+    }
+
+    /// A title read that cannot be attributed to a pane that left this session.
+    pub(crate) fn pane_title_in_session(&self, pane_id: &str) -> Option<String> {
+        let mut title = read_pane_in_session(
+            pane_id,
+            &self.name,
+            &["display-message", "-t", pane_id, "-p", "#{pane_title}"],
+        )
+        .ok()??;
+        if title.ends_with('\n') {
+            title.truncate(title.len() - 1);
+        }
+        Some(title)
     }
 
     /// Wait for any known marker, or for two stable captures when no marker exists.
@@ -2375,7 +2409,7 @@ impl Session {
     }
 
     pub fn detect_status(&self, profile: &str, tool: &str) -> Result<Status> {
-        let content = self.capture_pane(50)?;
+        let content = self.try_capture_pane(50)?;
         Ok(super::status_detection::detect_status_from_content_in(
             profile, &content, tool,
         ))
@@ -2421,6 +2455,7 @@ impl Session {
             InputPane::Agent(self, pane, receipt),
             text,
             enter_delay_ms,
+            || Ok(()),
             || {},
         )
     }
@@ -2443,22 +2478,49 @@ impl Session {
         enter_delay_ms: u64,
         on_text: impl FnMut(),
     ) -> Result<()> {
-        Self::send_keys_to(InputPane::Observed(receipt), text, enter_delay_ms, on_text)
+        Self::send_keys_to(
+            InputPane::Observed(receipt),
+            text,
+            enter_delay_ms,
+            || Ok(()),
+            on_text,
+        )
+    }
+
+    /// Check admission once, immediately before the first pane write (after loading a paste).
+    pub fn send_keys_to_observed_pane_when(
+        receipt: &crate::session::LegacyToolObservation,
+        text: &str,
+        enter_delay_ms: u64,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        Self::send_keys_to(
+            InputPane::Observed(receipt),
+            text,
+            enter_delay_ms,
+            authorize,
+            || {},
+        )
     }
 
     fn send_keys_to(
         input: InputPane<'_>,
         text: &str,
         enter_delay_ms: u64,
+        authorize: impl FnOnce() -> Result<()>,
         mut on_text: impl FnMut(),
     ) -> Result<()> {
         let target = input.id();
-        Self::send_input_body(input, text, &mut on_text)?;
+        let mut authorize = Some(authorize);
+        let mut before_first = || authorize.take().map_or(Ok(()), |check| check());
+        Self::send_input_body(input, text, &mut before_first, &mut on_text)?;
         if enter_delay_ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(enter_delay_ms));
         }
         #[cfg(any(test, debug_assertions))]
         crate::tmux::test_helpers::after_text_typed(target);
+        // An empty literal has no body write; Enter is then the first effect.
+        before_first()?;
         let result = input.send_keys(&["Enter"]);
         if matches!(input, InputPane::Agent(..)) {
             result
@@ -2474,7 +2536,7 @@ impl Session {
     ) -> Result<()> {
         let input = InputPane::Observed(receipt);
         if submit {
-            Self::send_input_body(input, text, || {})
+            Self::send_input_body(input, text, || Ok(()), || {})
         } else {
             input.paste(text)
         }
@@ -2528,7 +2590,12 @@ impl Session {
         Ok(())
     }
 
-    fn send_input_body(input: InputPane<'_>, text: &str, mut on_text: impl FnMut()) -> Result<()> {
+    fn send_input_body(
+        input: InputPane<'_>,
+        text: &str,
+        mut before_write: impl FnMut() -> Result<()>,
+        mut on_text: impl FnMut(),
+    ) -> Result<()> {
         let target = input.id();
         let delivery = submit_text(text);
         tracing::debug!(target: "tmux.command",
@@ -2540,16 +2607,17 @@ impl Session {
         );
 
         match delivery {
-            SubmitText::Paste(text) => input.paste(text)?,
+            SubmitText::Paste(text) => input.paste_while(text, before_write)?,
             SubmitText::Literal(payload) => {
                 if let InputPane::Observed(receipt) = input {
                     return Self::send_guarded_raw_bytes(
                         receipt,
                         payload.as_bytes(),
-                        || Ok(()),
+                        before_write,
                         on_text,
                     );
                 }
+                before_write()?;
                 input.send_literal(&payload)?;
             }
         }
@@ -3889,6 +3957,8 @@ impl<'a> InputPane<'a> {
             &crate::tmux::TmuxCommandDeadline::new(),
             command,
             |deadline| {
+                #[cfg(any(test, debug_assertions))]
+                crate::tmux::test_helpers::after_paste_buffer_loaded(self.id());
                 let args = ["-d", "-p", "-b", &buf_name];
                 if let Self::Observed(receipt) = self {
                     authorize()?;
@@ -6423,7 +6493,7 @@ mod tests {
             ),
             (
                 "pane title",
-                crate::tmux::utils::pane_title(&session_name),
+                crate::tmux::utils::pane_title_at(&format!("={session_name}:^")),
                 title,
             ),
             (

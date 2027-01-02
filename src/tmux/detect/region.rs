@@ -48,6 +48,10 @@ pub(super) struct Screen<'a> {
     /// Whether a blank row sat above each [`Self::recent`] line.
     blank_before: Vec<bool>,
     osc_title: &'a str,
+    /// See [`super::Observation::without_title`].
+    pub(super) title_unknown: bool,
+    /// See [`super::Observation::without_screen`].
+    pub(super) screen_unknown: bool,
     evidence: &'a [Evidence<'a>],
     joined: OnceLock<String>,
     collapsed: OnceLock<String>,
@@ -170,6 +174,14 @@ impl Region {
         matches!(self, Region::AboveInputBox | Region::PromptBoxBody)
     }
 
+    pub(super) fn is_title(self) -> bool {
+        self == Region::OscTitle
+    }
+
+    pub(super) fn is_screen(self) -> bool {
+        !self.is_title()
+    }
+
     /// Marker region names are leaked once at compile time (process lifetime).
     pub(super) fn parse(raw: &str, evidence_names: &[&str]) -> Option<Self> {
         if let Some(name) = raw
@@ -211,6 +223,7 @@ impl Region {
                 .map(Region::BottomLines);
         }
         Some(match raw {
+            "whole_capture" => Region::WholeCapture,
             "whole_recent" => Region::WholeRecent,
             "collapsed_recent" => Region::CollapsedRecent,
             "unstacked_recent" => Region::UnstackedRecent,
@@ -239,6 +252,8 @@ impl<'a> Screen<'a> {
             recent: rows.non_empty,
             blank_before: rows.blank_before,
             osc_title,
+            title_unknown: false,
+            screen_unknown: false,
             evidence,
             joined: OnceLock::new(),
             collapsed: OnceLock::new(),
