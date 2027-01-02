@@ -1610,6 +1610,10 @@ mod tests {
                 supervisor
             },
         );
+        assert!(
+            !crate::migrations::has_pending_migrations(),
+            "the runner would migrate inside the launch deadlines below"
+        );
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
         struct Listener(tokio::task::JoinHandle<()>);
         impl Drop for Listener {

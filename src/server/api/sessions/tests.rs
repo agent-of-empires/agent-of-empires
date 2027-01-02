@@ -3659,10 +3659,7 @@ async fn archived_session_cannot_be_started_or_ensured() -> anyhow::Result<()> {
 #[tokio::test]
 #[serial_test::serial]
 async fn structured_stop_start_receipts_include_the_committed_peer_bundle() -> anyhow::Result<()> {
-    let _guard = crate::session::test_support::isolate_app_dir();
-    // The real runner goes through CLI bootstrap. Migrate before seeding the row
-    // so legacy provenance backfill cannot change the pending load's checkpoint.
-    crate::migrations::run_migrations()?;
+    let home = crate::session::test_support::isolate_app_dir();
     let project = tempfile::tempdir()?;
     let agent = crate::acp::supervisor::test_support::ScriptedAcpAgent::new();
     let mut row = Instance::new("lifecycle receipt", project.path().to_str().unwrap());
@@ -3673,9 +3670,32 @@ async fn structured_stop_start_receipts_include_the_committed_peer_bundle() -> a
     row.acp_session_id = Some("retained-lifecycle-receipt".into());
     row.resume_intent = crate::session::ResumeIntent::Use("retained-lifecycle-receipt".into());
     let id = row.id.clone();
+    let launcher = {
+        let runtime = tempfile::tempdir()?;
+        // Keep TMPDIR's spelling out of PATH and the stub's shell script.
+        let runtime_alias = home.path().join("runtime-fixture");
+        std::os::unix::fs::symlink(runtime.path(), &runtime_alias)?;
+        let (_runtime, calls) =
+            crate::session::test_support::failing_container_runtime(&runtime_alias);
+        let status = std::process::Command::new(runtime.path().join("runtime-bin/docker"))
+            .arg("info")
+            .status()
+            .expect("execute synthetic Docker by absolute path");
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(std::fs::read_to_string(&calls)?, "info\n");
+        std::fs::remove_file(&calls)?;
+        let path = std::env::var_os("PATH");
+        let launcher = agent.launcher(true);
+        assert!(
+            !calls.exists(),
+            "fixture migrations called the inherited runtime"
+        );
+        assert_eq!(std::env::var_os("PATH"), path);
+        launcher
+    };
     let state = crate::server::test_support::build_test_app_state_with_launcher(
         vec![row.clone()],
-        agent.launcher(true),
+        launcher,
     );
 
     let storage = Storage::new("receipt", state.file_watch.clone())?;
