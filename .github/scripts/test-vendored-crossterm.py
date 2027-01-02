@@ -71,7 +71,7 @@ def main():
 
     suites = [
         ("forced_batch_", EXPECTED_TESTS),
-        ("event::read::tests::", 17),
+        ("event::read::tests::", 18),
         ("event::stream::tests::", 2),
         ("event::timeout::tests::", 6),
         ("terminal_query_poll_error_", 2 + int(sys.platform.startswith("linux"))),
@@ -94,6 +94,9 @@ def main():
                 "keyboard_enhancement_query_returns_without_da1_or_on_hangup",
                 1,
             )
+        )
+        backend_suites.append(
+            ("event-stream,use-dev-tty", "event::source::unix::tty::tests::", 3)
         )
     for features, test_filter, expected_count in backend_suites:
         command = [

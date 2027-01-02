@@ -127,7 +127,7 @@ commitments. Their scope remains under review in [PR #5493](https://github.com/a
 The Crossterm candidate in [draft PR #5593](https://github.com/agent-of-empires/agent-of-empires/pull/5593)
 tracks [Crossterm #1179 at `568cd248`](https://github.com/crossterm-rs/crossterm/pull/1179/commits/568cd24815c2e0b4060e213f693ad9ad66cb0f54)
 for its Unix Mio reader and wake socket. The deferred wake and Unix terminal
-hangup fixes track [Crossterm #1196 at `7698d8fc`](https://github.com/crossterm-rs/crossterm/pull/1196/commits/7698d8fc5368983517ab9caaaeec4cc0c8a0b998).
+hangup fixes track [Crossterm #1196 at `b884e867`](https://github.com/crossterm-rs/crossterm/pull/1196/commits/b884e867157ffc37787468645467e494afa1d5f3).
 The 0.29 import layout and the draft's test probes are local adaptations.
 The local delta also preserves filtered events and wakes the latest
 `EventStream` task. EOF ends the stream after one error; other I/O errors leave
