@@ -95,6 +95,8 @@ To discard an unused checkout left by a failed attachment, inspect the reported 
 
 Unless the session is already a workspace, its directory moves, so it is stopped for the move and restarted. A known conversation bound to the old directory blocks the move; other sessions may attempt to resume their stored ID, but continuity is not guaranteed. Attaching is refused mid-turn. AoE checks the planned placement before stopping the worker. If conversion later fails, AoE attempts to restore the worker only when the original checkout is still verified at its old path.
 
+For CLI attachment that restarts a Terminal session, AoE requires a fresh idle reading or a confirmed stopped terminal. Close any transcript viewer or model picker, or stop the Session, before attaching: a displayed Idle alone does not establish that it is safe.
+
 Scratch sessions cannot accept attached repositories; they have no repository of their own.
 
 A sandboxed session has its container recreated, since bind mounts are fixed at creation and the container mounts the common ancestor of the workspace and every repo. Build caches go with the container under the default [volume ignores strategy](sandbox.md#volume-ignores-strategy); under `"named"` they are keyed on their container path and survive an attach that leaves that path alone. Attaching a repo from outside the current common ancestor moves every mount, so those caches start cold and the volumes they leave behind need removing by hand.
