@@ -172,7 +172,6 @@ pub fn recovery_selection(row: &Instance, storage: &super::Storage) -> anyhow::R
             (
                 &row.active_execution,
                 &row.resume_probe_failed_sid,
-                &row.omp_capture_generation,
                 row.capture_started_at,
                 row.force_fresh_next_launch,
                 &row.sandbox_info,
@@ -703,7 +702,7 @@ mod recovery_tests {
 
     #[test]
     #[serial_test::serial]
-    fn selection_fences_same_id_binding_intent_capture_generation_and_physical_namespace() {
+    fn selection_fences_same_id_binding_intent_capture_start_and_physical_namespace() {
         let _home = crate::session::test_support::isolate_app_dir();
         let first = Storage::new_unwatched("first").unwrap();
         let second = Storage::new_unwatched("second").unwrap();
@@ -715,7 +714,7 @@ mod recovery_tests {
         changed.resume_intent = ResumeIntent::Use("same-id".into());
         assert_ne!(original, recovery_selection(&changed, &first).unwrap());
         changed = row.clone();
-        changed.omp_capture_generation = Some("different-capture".into());
+        changed.capture_started_at = Some(std::time::SystemTime::UNIX_EPOCH);
         assert_ne!(original, recovery_selection(&changed, &first).unwrap());
         changed = row.clone();
         changed.lifecycle_generation += 1;

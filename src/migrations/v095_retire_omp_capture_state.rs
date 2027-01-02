@@ -5,7 +5,7 @@
 use super::sessions_file::{parse_rows, raw_fields, warn_ambiguous, PinnedSessions, Row};
 use crate::session::AnchoredDir;
 use anyhow::{Context, Result};
-use serde_json::{Map, Value};
+use serde_json::{value::RawValue, Map, Value};
 use std::path::Path;
 
 type Object = Map<String, Value>;
@@ -137,38 +137,43 @@ fn migrate_pinned(path: &Path, pinned: &PinnedSessions) -> Result<()> {
     file.sync_parent()
 }
 
+const ROW_CAPTURES: &[&str] = &["active_execution/capture"];
+const ATTEMPT_CAPTURES: &[&str] = &[
+    "preimage/choice/active/capture",
+    "destination/choice/active/capture",
+    "switch_source/binding/choice/active/capture",
+];
+const HANDOFF_CAPTURES: &[&str] = &[
+    "source_conversation/active/capture",
+    "terminal/active/capture",
+];
+const LAUNCH_CAPTURES: &[&str] = &["prior/active/capture", "launched/active/capture"];
+
 // Only the capture tokens change. The validation projection is never written back.
-fn clean_readable_row(
-    raw: &serde_json::value::RawValue,
-) -> Option<Box<serde_json::value::RawValue>> {
-    use serde_json::value::RawValue;
+fn clean_readable_row(raw: &RawValue) -> Option<Box<RawValue>> {
     let mut ranges = Vec::new();
-    for path in [
-        "active_execution",
-        "native_birth_checkpoint/prior/active",
-        "native_birth_checkpoint/launched/active",
-        "acp_establishment/attempt/preimage/choice/active",
-        "acp_establishment/attempt/destination/choice/active",
-        "acp_establishment/attempt/switch_source/binding/choice/active",
+    for (prefix, paths) in [
+        ("", ROW_CAPTURES),
+        ("acp_establishment/attempt/", ATTEMPT_CAPTURES),
+        ("terminal_handoff/", HANDOFF_CAPTURES),
+        ("terminal_handoff/launch/", LAUNCH_CAPTURES),
+        ("native_birth_checkpoint/", LAUNCH_CAPTURES),
     ] {
-        let mut current = raw;
-        for key in path.split('/').chain(["capture"]) {
-            let fields = raw_fields(current, key).ok()?;
-            match fields.as_slice() {
-                [] => break,
-                [field] => current = field,
-                _ => return None,
-            }
-            if key == "capture" {
-                let value =
-                    crate::session::serde_helpers::parse_unique(current.get().as_bytes()).ok()?;
-                if value
-                    .as_object()
-                    .is_some_and(|tags| tags.len() == 1 && tags.contains_key("Omp"))
-                {
-                    let start = current.get().as_ptr() as usize - raw.get().as_ptr() as usize;
-                    ranges.push(start..start + current.get().len());
+        'path: for path in paths {
+            let mut current = raw;
+            for key in prefix.split_terminator('/').chain(path.split('/')) {
+                let fields = raw_fields(current, key).ok()?;
+                match fields.as_slice() {
+                    [] => continue 'path,
+                    [field] => current = field,
+                    _ => return None,
                 }
+            }
+            let capture =
+                crate::session::serde_helpers::parse_unique(current.get().as_bytes()).ok()?;
+            if is_omp_capture(&capture) {
+                let start = current.get().as_ptr() as usize - raw.get().as_ptr() as usize;
+                ranges.push(start..start + current.get().len());
             }
         }
     }
@@ -181,10 +186,65 @@ fn clean_readable_row(
         cleaned.replace_range(range, "null");
     }
     if serde_json::from_str::<crate::session::Instance>(&cleaned).is_err() {
-        let projected = super::v094_handoff_native_history::session_projection(&cleaned).ok()?;
-        serde_json::from_value::<crate::session::Instance>(projected).ok()?;
+        validate_with_equal_display_fields(&cleaned).ok()?;
     }
     RawValue::from_string(cleaned).ok()
+}
+
+// Keep all other raw fields in the validation copy. Instance can ignore unknown repetitions,
+// but must see repeated recognized fields itself rather than receive a last-key-wins map.
+fn validate_with_equal_display_fields(raw: &str) -> serde_json::Result<()> {
+    use super::v094_handoff_native_history::SESSION_DISPLAY_FIELDS;
+    use serde::de::{Error, MapAccess, Visitor};
+    use serde::Deserializer;
+
+    struct DisplayProjection;
+    impl<'de> Visitor<'de> for DisplayProjection {
+        type Value = ();
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a session object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            let mut display = [None::<&RawValue>; SESSION_DISPLAY_FIELDS.len()];
+            let mut copy = String::from("{");
+            while let Some(key) = map.next_key::<&RawValue>()? {
+                let value = map.next_value::<&RawValue>()?;
+                let name = serde_json::from_str::<String>(key.get()).map_err(A::Error::custom)?;
+                if let Some(index) = SESSION_DISPLAY_FIELDS
+                    .iter()
+                    .position(|field| *field == name)
+                {
+                    if let Some(previous) = display[index] {
+                        let text =
+                            |raw: &RawValue| serde_json::from_str::<Option<String>>(raw.get());
+                        if text(previous).map_err(A::Error::custom)?
+                            != text(value).map_err(A::Error::custom)?
+                        {
+                            return Err(A::Error::custom(format_args!(
+                                "conflicting display field {name:?}"
+                            )));
+                        }
+                        continue;
+                    }
+                    display[index] = Some(value);
+                }
+                if copy.len() > 1 {
+                    copy.push(',');
+                }
+                copy.push_str(key.get());
+                copy.push(':');
+                copy.push_str(value.get());
+            }
+            copy.push('}');
+            serde_json::from_str::<crate::session::Instance>(&copy)
+                .map(|_| ())
+                .map_err(A::Error::custom)
+        }
+    }
+
+    serde_json::Deserializer::from_str(raw).deserialize_map(DisplayProjection)
 }
 
 /// Decode a row that may predate this migration.
@@ -198,7 +258,7 @@ pub(super) fn decode_row(row: &Value) -> serde_json::Result<crate::session::Inst
 
 fn strip_row(row: &mut Object) -> bool {
     let mut changed = row.remove("omp_capture_generation").is_some();
-    changed |= strip_execution(row, "active_execution");
+    changed |= strip_captures(row, ROW_CAPTURES);
     if let Some(authority) = row.get_mut("acp_establishment") {
         changed |= strip_establishment(authority);
     }
@@ -216,18 +276,13 @@ pub(super) fn strip_establishment(authority: &mut Value) -> bool {
 }
 
 fn strip_attempt(attempt: &mut Value) -> bool {
-    let mut changed = false;
-    for path in ["/preimage", "/destination", "/switch_source/binding"] {
-        if let Some(binding) = attempt.pointer_mut(path).and_then(Value::as_object_mut) {
-            changed |= strip_conversation(binding, "choice");
-        }
-    }
-    changed
+    attempt
+        .as_object_mut()
+        .is_some_and(|attempt| strip_captures(attempt, ATTEMPT_CAPTURES))
 }
 
 pub(super) fn strip_handoff(handoff: &mut Object) -> bool {
-    let mut changed = strip_conversation(handoff, "source_conversation");
-    changed |= strip_conversation(handoff, "terminal");
+    let mut changed = strip_captures(handoff, HANDOFF_CAPTURES);
     if let Some(launch) = object(handoff, "launch") {
         changed |= strip_launch(launch);
     }
@@ -236,29 +291,33 @@ pub(super) fn strip_handoff(handoff: &mut Object) -> bool {
 
 fn strip_launch(launch: &mut Object) -> bool {
     let mut changed = launch.remove("omp_capture_metadata").is_some();
-    changed |= strip_conversation(launch, "prior");
-    changed |= strip_conversation(launch, "launched");
+    changed |= strip_captures(launch, LAUNCH_CAPTURES);
     changed
 }
 
-fn strip_conversation(parent: &mut Object, key: &str) -> bool {
-    object(parent, key).is_some_and(|conversation| strip_execution(conversation, "active"))
+fn strip_captures(parent: &mut Object, paths: &[&str]) -> bool {
+    let mut changed = false;
+    for path in paths {
+        let (parents, key) = path.rsplit_once('/').expect("capture has a parent object");
+        let mut current = Some(&mut *parent);
+        for key in parents.split('/') {
+            current = current.and_then(|fields| object(fields, key));
+        }
+        if let Some(capture) = current.and_then(|fields| fields.get_mut(key)) {
+            if is_omp_capture(capture) {
+                *capture = Value::Null;
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
-fn strip_execution(parent: &mut Object, key: &str) -> bool {
-    let Some(capture) = object(parent, key)
-        .and_then(|execution| execution.get_mut("capture"))
-        // An object with another entry too is malformed, and stays for its readers to refuse.
-        .filter(|capture| {
-            capture
-                .as_object()
-                .is_some_and(|entries| entries.len() == 1 && entries.contains_key("Omp"))
-        })
-    else {
-        return false;
-    };
-    *capture = Value::Null;
-    true
+fn is_omp_capture(capture: &Value) -> bool {
+    // Mixed tags are malformed and stay for their readers to refuse.
+    capture
+        .as_object()
+        .is_some_and(|entries| entries.len() == 1 && entries.contains_key("Omp"))
 }
 
 fn object<'a>(parent: &'a mut Object, key: &str) -> Option<&'a mut Object> {
@@ -813,6 +872,98 @@ mod tests {
     #[serial_test::serial]
     fn identical_titles_keep_the_omp_session_through_save() -> Result<()> {
         check_recovered_session(r#"{"tit\u006ce":"readable","#, None, false)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn identical_titles_and_repeated_ignored_keys_keep_the_omp_session_through_save() -> Result<()>
+    {
+        check_recovered_session(
+            r#"{"tit\u006ce":"readable","ignored":1,"ign\u006fred":2,"#,
+            None,
+            false,
+        )
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn identical_titles_and_a_recorded_handoff_survive_in_the_same_omp_session() -> Result<()> {
+        for decision in [false, true] {
+            let home = tempfile::tempdir()?;
+            let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+            let store = crate::session::Storage::new_unwatched("default")?;
+            let mut instance = Instance::new("readable", "/tmp/repo");
+            instance.agent_session_id = Some("native".into());
+            instance.active_execution = Some(serde_json::from_value(execution(Value::Null))?);
+            let mut intent = crate::session::test_support::launch_owed_handoff(&instance);
+            intent.preserve_native_history = decision;
+            let (handoff_id, generation) = (intent.id, intent.generation);
+            let conversation = serde_json::to_value(&intent.source_conversation)?;
+            instance.terminal_handoff = Some(Box::new(intent));
+            let mut clean = serde_json::to_value(&instance)?;
+            let handoff = &mut clean["terminal_handoff"];
+            handoff["terminal"] = conversation.clone();
+            handoff["launch"] = json!({
+                "generation": generation, "prior": conversation, "launched": conversation,
+                "capture_started_at": null, "confirm_desired_conversation": false, "receipt": null,
+            });
+            // Do not change similarly named plugin data.
+            let capture = json!({"Omp": metadata()});
+            clean["opaque"] = json!({"capture": capture});
+            let mut old = clean.clone();
+            let locations = [
+                "/terminal_handoff/source_conversation/active",
+                "/terminal_handoff/terminal/active",
+                "/terminal_handoff/launch/prior/active",
+                "/terminal_handoff/launch/launched/active",
+                "/active_execution",
+            ];
+            for path in locations {
+                old.pointer_mut(path).unwrap()["capture"] = capture.clone();
+            }
+            let raw = |row: &Value| {
+                row.to_string()
+                    .replacen('{', r#"{"tit\u006ce":"readable","#, 1)
+            };
+            let original = format!("[{}]", raw(&old));
+            fs::write(store.sessions_path(), &original)?;
+            super::super::set_version(94)?;
+            crate::migrations::run_migrations()?;
+
+            assert_eq!(super::super::get_current_version(), 95);
+            let migrated = fs::read(store.sessions_path())?;
+            let rows: Vec<&RawValue> = serde_json::from_slice(&migrated)?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get(), raw(&clean));
+            let backups = crate::session::migration_backups(store.sessions_path())?;
+            assert_eq!(backups.len(), 1);
+            assert_eq!(fs::read(&backups[0].1)?, original.as_bytes());
+            store.update(|rows, _| {
+                assert_eq!(rows[0].id, instance.id);
+                rows[0].title = "saved".into();
+                Ok(())
+            })?;
+            let loaded = store.load()?;
+            assert_eq!(loaded.len(), 1);
+            let row = &loaded[0];
+            assert_eq!(row.id, instance.id);
+            assert_eq!(row.title, "saved");
+            assert_eq!(row.agent_session_id.as_deref(), Some("native"));
+            let handoff = row.terminal_handoff.as_deref().unwrap();
+            assert_eq!(handoff.id, handoff_id);
+            assert_eq!(handoff.preserve_native_history, decision);
+            let saved: Vec<Value> = serde_json::from_slice(&fs::read(store.sessions_path())?)?;
+            assert_eq!(
+                saved[0]["terminal_handoff"]["preserve_native_history"],
+                decision
+            );
+            for path in locations {
+                let active = saved[0].pointer(path).unwrap();
+                assert_eq!(active["launch_id"], "l");
+                assert!(active["capture"].is_null());
+            }
+        }
+        Ok(())
     }
 
     #[test]

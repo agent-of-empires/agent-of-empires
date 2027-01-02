@@ -100,9 +100,11 @@ pub(super) fn check_recorded_rows(bytes: &[u8], path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) const SESSION_DISPLAY_FIELDS: [&str; 3] = ["title", "last_auto_title", "group_path"];
+
 // Validation only. Storage can recover repeated display fields, but a rewrite through Value
 // would silently settle conflicting keys. Keep nested data and every other field strict.
-pub(super) fn session_projection(raw: &str) -> serde_json::Result<Value> {
+fn session_projection(raw: &str) -> serde_json::Result<Value> {
     struct SessionFields;
     impl<'de> de::Visitor<'de> for SessionFields {
         type Value = Value;
@@ -116,9 +118,7 @@ pub(super) fn session_projection(raw: &str) -> serde_json::Result<Value> {
             while let Some(key) = map.next_key::<String>()? {
                 let UniqueJson(value) = map.next_value()?;
                 if let Some(previous) = fields.get(&key) {
-                    if matches!(key.as_str(), "title" | "last_auto_title" | "group_path")
-                        && previous == &value
-                    {
+                    if SESSION_DISPLAY_FIELDS.contains(&key.as_str()) && previous == &value {
                         continue;
                     }
                     return Err(de::Error::custom(format_args!(
@@ -492,6 +492,8 @@ mod tests {
             good.replacen('{', r#"{"terminal_hand\u006fff":null,"#, 1),
             good.replacen('{', r#"{"id":"other","#, 1),
         ] {
+            // Allowing equal display fields in this very row cannot excuse ambiguous authority.
+            let bad = bad.replacen('{', r#"{"tit\u006ce":"pending","#, 1);
             let original = format!("[{neighbor},{bad}]");
             fs::write(store.sessions_path(), &original)?;
             super::super::set_version(94)?;

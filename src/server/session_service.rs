@@ -54,7 +54,6 @@ impl RecoverySnapshot {
             && self.row.command == row.command
             && self.row.extra_args == row.extra_args
             && self.row.resume_probe_failed_sid == row.resume_probe_failed_sid
-            && self.row.omp_capture_generation == row.omp_capture_generation
             && self.row.capture_started_at == row.capture_started_at
             && self.row.tool == row.tool
             && self.row.project_path == row.project_path
