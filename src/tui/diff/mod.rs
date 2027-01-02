@@ -173,6 +173,7 @@ pub struct DiffView {
     pub(crate) error_message: Option<String>,
 
     pub(crate) success_message: Option<String>,
+    pending_path_copy: Option<(u64, String)>,
 
     pub(crate) context_lines: usize,
 
@@ -273,6 +274,7 @@ impl DiffView {
             branch_mouse: BranchPickerMouse::default(),
             error_message: None,
             success_message: None,
+            pending_path_copy: None,
             context_lines,
             split_view,
             show_help: false,
@@ -396,9 +398,43 @@ impl DiffView {
     /// surface a confirmation in the footer.
     pub(crate) fn copy_selected_path(&mut self) {
         if let Some(path) = self.selected_path_string() {
-            crate::tui::clipboard::copy_to_clipboard(&path);
-            self.success_message = Some(format!("Copied {path}"));
+            let (message, ticket) = crate::tui::clipboard::copy_to_clipboard_with_ticket(&path);
+            self.success_message = Some(format!("{path}: {message}"));
+            self.pending_path_copy = ticket.map(|ticket| (ticket, path));
         }
+    }
+
+    pub(in crate::tui) fn finish_path_copy(&mut self, ticket: u64, message: &str) -> bool {
+        let Some((_, path)) = self
+            .pending_path_copy
+            .take_if(|pending| pending.0 == ticket)
+        else {
+            return false;
+        };
+        self.success_message = Some(format!("{path}: {message}"));
+        true
+    }
+
+    pub(in crate::tui) fn cancel_superseded_path_copy(&mut self, ticket: u64) -> bool {
+        let Some((_, path)) = self.pending_path_copy.take_if(|pending| pending.0 < ticket) else {
+            return false;
+        };
+        self.success_message = Some(format!("{path}: Copy superseded by a newer request"));
+        true
+    }
+
+    pub(in crate::tui) fn reconcile_superseded_path_copy(&mut self) -> bool {
+        let Some((ticket, _)) = self.pending_path_copy else {
+            return false;
+        };
+        if crate::tui::clipboard::is_latest_ticket(ticket) {
+            return false;
+        }
+        let Some((_, path)) = self.pending_path_copy.take() else {
+            return false;
+        };
+        self.success_message = Some(format!("{path}: Copy superseded by a newer request"));
+        true
     }
 
     /// Starts reading the selected file on a worker if it isn't cached. Only
@@ -768,6 +804,7 @@ impl DiffView {
             branch_mouse: BranchPickerMouse::default(),
             error_message: None,
             success_message: None,
+            pending_path_copy: None,
             context_lines: 3,
             split_view: false,
             show_help: false,

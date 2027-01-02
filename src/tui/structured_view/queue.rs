@@ -41,10 +41,17 @@ impl QueueMirror {
     }
 
     /// Replace the whole mirror with a fresh daemon snapshot, keeping the
-    /// ascending-`seq` order the queue drains in.
-    pub fn set_snapshot(&mut self, mut entries: Vec<QueuedPromptView>) {
+    /// ascending-`seq` order the queue drains in. Returns whether the clear
+    /// targets changed.
+    pub fn set_snapshot(&mut self, mut entries: Vec<QueuedPromptView>) -> bool {
         entries.sort_by_key(|row| row.entry.seq);
+        let changed = self
+            .items
+            .iter()
+            .map(|row| row.entry.id.as_str())
+            .ne(entries.iter().map(|row| row.entry.id.as_str()));
         self.items = entries;
+        changed
     }
 
     /// Optimistically replace a queued entry's text after an edit POST; a

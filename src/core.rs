@@ -35,6 +35,9 @@ pub mod test_diag;
 pub mod test_env_lock;
 #[doc(hidden)]
 pub mod test_mode;
+#[cfg(all(test, unix))]
+#[path = "process/test_pty.rs"]
+mod test_pty;
 #[doc(hidden)]
 pub mod test_require;
 pub mod theme;

@@ -26,8 +26,8 @@ impl DiffView {
             return DiffAction::Continue;
         }
 
-        // Clear transient messages on any key
         self.success_message = None;
+        self.pending_path_copy = None;
 
         // Handle help overlay
         if self.show_help {
@@ -297,16 +297,16 @@ mod tests {
     }
 
     #[test]
-    fn y_key_sets_copied_confirmation() {
+    fn y_key_reports_clipboard_admission_failure_without_claiming_copy() {
         if !crate::process::test_support::isolated_test_process(
-            "tui::diff::input::tests::y_key_sets_copied_confirmation",
+            "tui::diff::input::tests::y_key_reports_clipboard_admission_failure_without_claiming_copy",
             std::time::Duration::from_secs(5),
         ) {
             return;
         }
         let empty_bin = tempfile::tempdir().unwrap();
         let _env = crate::session::test_support::EnvGuard::set(&[("PATH", empty_bin.path())]);
-        // Native clipboard tools cannot launch; OSC52 goes to captured output.
+        // No application executor owns clipboard output in this isolated consumer.
         let mut view = make_diff_view_no_warning();
         view.files = vec![test_file("src/app/foo.rs")];
         view.selected_file = 0;
@@ -314,8 +314,53 @@ mod tests {
         assert!(matches!(action, DiffAction::Continue));
         assert_eq!(
             view.success_message.as_deref(),
-            Some("Copied src/app/foo.rs")
+            Some("src/app/foo.rs: Copy failed: clipboard executor unavailable")
         );
+    }
+
+    #[test]
+    fn newer_clipboard_result_cancels_superseded_path_copy_status() {
+        let mut view = make_diff_view_no_warning();
+        view.success_message = Some("src/old.rs: Copy queued".into());
+        view.pending_path_copy = Some((7, "src/old.rs".into()));
+        assert!(view.cancel_superseded_path_copy(8));
+        assert!(view.pending_path_copy.is_none());
+        assert_eq!(
+            view.success_message.as_deref(),
+            Some("src/old.rs: Copy superseded by a newer request")
+        );
+    }
+
+    #[test]
+    fn superseded_path_copy_is_cleared_without_new_feedback() {
+        let mut view = make_diff_view_no_warning();
+        view.success_message = Some("src/old.rs: Copy queued".into());
+        view.pending_path_copy = Some((7, "src/old.rs".into()));
+        assert!(view.reconcile_superseded_path_copy());
+        assert!(view.pending_path_copy.is_none());
+        assert_eq!(
+            view.success_message.as_deref(),
+            Some("src/old.rs: Copy superseded by a newer request")
+        );
+    }
+
+    #[test]
+    fn unrelated_clipboard_result_does_not_replace_diff_copy_status() {
+        let mut view = make_diff_view_no_warning();
+        view.success_message = Some("src/old.rs: Copy queued".into());
+        view.pending_path_copy = Some((7, "src/old.rs".into()));
+
+        assert!(!view.finish_path_copy(8, "Copied another value"));
+        assert_eq!(
+            view.success_message.as_deref(),
+            Some("src/old.rs: Copy queued")
+        );
+        assert!(view.finish_path_copy(7, "Copy failed"));
+        assert_eq!(
+            view.success_message.as_deref(),
+            Some("src/old.rs: Copy failed")
+        );
+        assert!(!view.finish_path_copy(7, "Copied"));
     }
 
     #[test]

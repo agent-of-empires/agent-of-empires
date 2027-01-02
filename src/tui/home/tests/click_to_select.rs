@@ -2,12 +2,10 @@
 //! inner list rect, on a row past the last item, or while a dialog is open are no-ops.
 
 use super::*;
-use ratatui::layout::Rect;
+use crate::tui::home::{RowClick, RowClickTarget};
 
-/// Inner rect chosen with comfortable headroom so all sessions fit
-/// without "[N more above/below]" indicators consuming a row.
 fn setup_inner(env: &mut TestEnv) {
-    env.view.list_inner_area = Rect::new(1, 1, 28, 10);
+    render_geometry(&mut env.view);
 }
 
 #[test]
@@ -30,6 +28,7 @@ fn click_selects_session_at_clicked_row() {
     let t0 = std::time::Instant::now();
     assert_eq!(env.view.handle_click_at(t0, 5, 3), expected);
     assert_eq!(env.view.cursor, 2);
+    setup_inner(&mut env);
     let t1 = t0 + std::time::Duration::from_millis(1500);
     assert_eq!(env.view.handle_click_at(t1, 5, 3), expected);
     assert_eq!(env.view.cursor, 2);
@@ -127,6 +126,7 @@ fn trash_inspection_never_requests_interaction() {
         assert_eq!(env.view.handle_click_at(now, 5, row), None);
         assert_eq!(env.view.selected_session.as_deref(), Some(id.as_str()));
         assert!(env.view.live_send.is_none());
+        setup_inner(&mut env);
         assert_eq!(
             env.view
                 .handle_click_at(now + std::time::Duration::from_millis(100), 5, row),
@@ -270,10 +270,16 @@ fn a_click_on_the_live_row_leaves_unless_it_ends_a_double_click() {
         let t0 = Instant::now();
 
         env.view.live_send = live.clone();
-        env.view.last_click = Some((t0, 5, 3, Some("another-session".into())));
+        env.view.last_click = Some(RowClick {
+            at: t0,
+            row: 3,
+            target: RowClickTarget::Session("another-session".into()),
+        });
+        setup_inner(&mut env);
         assert_eq!(env.view.handle_click_at(t0, 5, 3), None);
         assert!(env.view.live_send.is_none(), "structured {structured}");
 
+        setup_inner(&mut env);
         let second = env
             .view
             .handle_click_at(t0 + Duration::from_millis(100), 5, 3);
@@ -283,6 +289,7 @@ fn a_click_on_the_live_row_leaves_unless_it_ends_a_double_click() {
         }
         assert_eq!(second, Some(Action::EnterLiveSend(id)));
         env.view.live_send = live;
+        setup_inner(&mut env);
         let third = env
             .view
             .handle_click_at(t0 + Duration::from_millis(200), 5, 3);
@@ -347,6 +354,7 @@ fn a_press_leaves_live_mode_only_away_from_the_preview() {
             "help over {place}"
         );
         view.show_help = false;
+        render_geometry(view);
         assert!(view.leave_live_on_click_away(col, row), "{place}");
         assert!(view.live_send.is_none(), "{place}");
         assert!(!view.leave_live_on_click_away(col, row), "{place} twice");
@@ -368,6 +376,7 @@ fn a_second_click_joins_the_live_entry_still_being_prepared() {
             .unwrap();
         assert!(env.view.pending_native_attachment.is_some());
     }
+    setup_inner(&mut env);
     // One too slow for a double-click asks again, without dropping what is under way.
     let action = env.view.handle_click(5, 1);
     assert_eq!(action, Some(Action::EnterLiveSend(id)));
@@ -468,6 +477,7 @@ fn two_clicks_on_different_rows_do_not_activate() {
         Some(crate::tui::app::Action::EnterLiveSend(id_row2)),
         "first click enters live mode for its row"
     );
+    setup_inner(&mut env);
     let t1 = t0 + Duration::from_millis(100);
     let second = env.view.handle_click_at(t1, 5, 3);
     assert_eq!(
@@ -507,6 +517,7 @@ fn double_click_activates_clicked_row_even_if_cursor_moved_between_clicks() {
     // refresh would.
     env.view.cursor = 0;
     env.view.update_selected();
+    setup_inner(&mut env);
 
     let t1 = t0 + Duration::from_millis(150);
     let action = env.view.handle_click_at(t1, 5, 3);
@@ -595,6 +606,7 @@ fn click_on_session_that_cannot_go_live_only_selects() {
             _ => panic!("flat_items[2] should be a session"),
         };
         env.view.mutate_instance(&target_id, mutate);
+        setup_inner(&mut env);
         let previous = env.view.selected_session.clone().unwrap();
         env.view.live_send = Some(live_send_state(&previous, "previous", "aoe_test_previous"));
 
@@ -609,6 +621,7 @@ fn click_on_session_that_cannot_go_live_only_selects() {
             "{label}: keys would go to the previous row"
         );
         if label != "structured" {
+            setup_inner(&mut env);
             let t1 = t0 + Duration::from_millis(150);
             assert!(
                 env.view.handle_click_at(t1, 5, 3).is_none(),
@@ -656,6 +669,7 @@ async fn click_on_group_row_toggles_collapsed() {
         profile: env.view.profile_for_cursor(group_idx).unwrap(),
         path: group_path.clone(),
     };
+    let first_click = std::time::Instant::now();
     super::pickers_groups_sort::settle_namespace(
         &state,
         &mut env.view,
@@ -665,8 +679,9 @@ async fn click_on_group_row_toggles_collapsed() {
         }),
         |view| {
             view.live_send = Some(live_send_state("live", "live", "aoe_test_group_click"));
+            render_geometry(view);
             assert!(
-                view.handle_click(5, click_row).is_none(),
+                view.handle_click_at(first_click, 5, click_row).is_none(),
                 "single click on a group should not activate"
             );
             assert!(view.live_send.is_none(), "a group click leaves live mode");
@@ -688,4 +703,95 @@ async fn click_on_group_row_toggles_collapsed() {
         })
         .expect("group row should still be present after toggle");
     assert_ne!(was_collapsed, now_collapsed, "group collapsed state flips");
+    render_geometry(&mut env.view);
+    let mut commands = env.view.session_feed.namespace_driver_for_test();
+    assert!(env
+        .view
+        .handle_click_at(
+            first_click + std::time::Duration::from_millis(100),
+            5,
+            click_row
+        )
+        .is_none());
+    assert!(commands(Err("unexpected second collapse".into())).is_none());
+}
+
+#[test]
+#[serial]
+fn sidebar_click_survives_structured_preview_focus_handoff() {
+    use crate::session::config::NarrowLayout;
+    use crate::tui::structured_view::embedded::EmbeddedView;
+
+    for right_click in [false, true] {
+        let mut env = create_test_env_with_sessions(3);
+        let selected = env.view.selected_session.clone().unwrap();
+        env.view.mutate_instance(&selected, |row| {
+            row.runtime = crate::session::View::Structured
+        });
+        env.view.set_view_mode(ViewMode::Structured);
+        let mut preview = EmbeddedView::offline_for_test(&selected, None);
+        preview.activate();
+        env.view.structured_preview = Some(preview);
+        env.view.narrow_layout = NarrowLayout::OnePane;
+        render_home_to_string(&mut env.view, 60, 40);
+        assert!(env.view.list_inner_area.is_empty());
+        env.view.structured_preview.as_mut().unwrap().deactivate();
+        assert!(env.view.handle_click(5, 3).is_none());
+        assert!(!env.view.handle_right_click(5, 3));
+        assert_eq!(
+            env.view.selected_session.as_deref(),
+            Some(selected.as_str())
+        );
+
+        env.view.structured_preview.as_mut().unwrap().activate();
+        render_geometry(&mut env.view);
+        let list = env.view.list_inner_area;
+        assert!(!list.is_empty());
+        env.view.structured_preview.as_mut().unwrap().deactivate();
+        if right_click {
+            assert!(env.view.handle_right_click(list.x, list.y + 2));
+            assert!(env.view.context_menu.is_some());
+        } else {
+            env.view.handle_click(list.x, list.y + 2);
+        }
+        assert_eq!(
+            env.view.cursor, 2,
+            "focus handoff must not discard the row click"
+        );
+    }
+}
+
+#[test]
+#[serial]
+fn reordered_row_does_not_inherit_another_sessions_double_click() {
+    let mut env = create_test_env_with_sessions(3);
+    env.view.sort_order = crate::session::config::SortOrder::Custom;
+    let ids: Vec<_> = env.view.instances().map(|row| row.id.clone()).collect();
+    for (index, id) in ids.iter().enumerate() {
+        env.view
+            .mutate_instance(id, |row| row.sort_index = Some(index as u32));
+    }
+    env.view.refresh_projection_presentation();
+    render_geometry(&mut env.view);
+    let list = env.view.list_inner_area;
+    let first_click = std::time::Instant::now();
+    assert_eq!(
+        env.view.handle_click_at(first_click, list.x, list.y + 2),
+        Some(Action::EnterLiveSend(ids[2].clone()))
+    );
+    env.view
+        .mutate_instance(&ids[1], |row| row.sort_index = Some(2));
+    env.view
+        .mutate_instance(&ids[2], |row| row.sort_index = Some(1));
+    env.view.refresh_projection_presentation();
+    render_geometry(&mut env.view);
+    assert_eq!(
+        env.view.handle_click_at(
+            first_click + std::time::Duration::from_millis(100),
+            list.x,
+            list.y + 2,
+        ),
+        Some(Action::EnterLiveSend(ids[1].clone())),
+        "the newly displayed session receives a single click, not an attach"
+    );
 }

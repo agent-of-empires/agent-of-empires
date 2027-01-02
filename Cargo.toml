@@ -2,6 +2,7 @@
 # CI and contributors name no package, so both crates' tests must run by default.
 default-members = [".", "aoe-core"]
 members = [".", "aoe-core", "xtask", "aoe-settings-derive", "aoe-plugin-api", "aoe-daemon-client", "aoe-featured-pins"]
+exclude = ["vendor/crossterm"]
 
 [workspace.lints.clippy]
 allow_attributes_without_reason = "deny"
@@ -269,3 +270,6 @@ test = false
 [[bin]]
 name = "aoe"
 path = "src/main.rs"
+
+[patch.crates-io]
+crossterm = { path = "vendor/crossterm" }

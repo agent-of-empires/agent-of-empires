@@ -323,6 +323,13 @@ impl HomeView {
             fresh_restart_in_flight: HashMap::new(),
             pending_creation: None,
             structured_transcript_painted: false,
+            presentation_ready: true,
+            rows_revision: crate::tui::terminal_output::next_interaction_revision(),
+            painted_rows: None,
+            presented_rows: None,
+            painted_confirmation: None,
+            presented_confirmation: None,
+            confirmation_input_revision: 0,
             creating_hook_progress: HashMap::new(),
             creating_stub_id: None,
             pending_archive_cursor: None,
@@ -398,7 +405,6 @@ impl HomeView {
             preview_autoscroll_at: None,
             preview_selection: None,
             preview_click_seed: None,
-            preview_copy_pending: false,
             preview_copy_text: None,
             show_preview_info: user_config
                 .as_ref()

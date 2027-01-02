@@ -1,7 +1,7 @@
 //! Remote home screen for cross-machine structured-session attach.
 mod render;
 
-use std::io::Stdout;
+use crate::tui::terminal_output::{FrameId, FrameOutcome, Output};
 
 use crate::acp::client::HttpClient;
 use crate::daemon::DaemonEndpoint;
@@ -110,85 +110,88 @@ impl RemoteHomeState {
 /// Set up alternate-screen terminal, run the remote home loop, tear it
 /// down. Invoked from `tui::run` when `AOE_DAEMON_URL` is set.
 pub async fn run_standalone(endpoint: DaemonEndpoint) -> Result<()> {
-    use crossterm::event::{
-        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
-    };
-    use crossterm::execute;
-    use crossterm::terminal::{
-        disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
-    };
-    use std::io;
     use std::io::IsTerminal;
 
-    if !io::stdin().is_terminal() {
+    if !std::io::stdin().is_terminal() {
         anyhow::bail!("stdin is not a terminal; `aoe` needs an interactive TTY");
     }
 
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(
-        stdout,
-        EnterAlternateScreen,
-        EnableBracketedPaste,
-        EnableMouseCapture
-    )?;
-    // Push the kitty enhancement stack so the remote picker and the
-    // structured-view it hands off to see `Shift+Enter` as a distinct
-    // KeyEvent (#2362). Best-effort like `TerminalGuard::enter`; the
-    // `AOE_DAEMON_URL` flow never enters via `TerminalGuard`.
-    #[cfg(unix)]
-    {
-        _ = execute!(
-            stdout,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
-        );
-    }
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+    // Nested structured views borrow this owner; returning to the picker keeps raw input.
+    // On exit/unwind the guard restores input before the executor's worker joins.
+    let clipboard = super::clipboard::Executor::new()?;
+    let mut guard = super::TerminalGuard::<CrosstermBackend<Output>>::enter(true, false)?;
+    guard.clipboard = Some(clipboard.stop_handle());
+    guard.terminal = Some(crate::tui::terminal_output::Terminal::new(
+        CrosstermBackend::new(Output::default()),
+    )?);
     let mut event_stream = EventStream::new();
     let theme_name = resolve_theme_name();
     let palette_mode = resolve_theme_palette_mode();
     let theme = crate::tui::styles::load_theme_with_mode(&theme_name, palette_mode);
 
-    let result = run(&mut terminal, &mut event_stream, &theme, endpoint).await;
-
-    #[cfg(unix)]
-    {
-        _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
-    }
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableBracketedPaste,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
-    result
+    run(
+        guard
+            .terminal
+            .as_mut()
+            .expect("standalone terminal initialized"),
+        &mut event_stream,
+        &theme,
+        endpoint,
+    )
+    .await
 }
 
 async fn run(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    terminal: &mut Terminal<CrosstermBackend<Output>>,
     event_stream: &mut EventStream,
     theme: &Theme,
     endpoint: DaemonEndpoint,
 ) -> Result<()> {
     let mut state = RemoteHomeState::new(endpoint)?;
     refresh(&mut state).await;
-    terminal.draw(|f| render::render(f, f.area(), theme, &state))?;
     #[cfg(debug_assertions)]
     crate::tui::app::e2e_render_ack(true)?;
+    let mut pending_frame: Option<(FrameId, (usize, Option<String>))> = None;
+    let mut presented_cursor: Option<(usize, Option<String>)> = None;
+    record_draw(
+        draw(terminal, theme, &state)?,
+        selection(&state),
+        &mut pending_frame,
+        &mut presented_cursor,
+    );
 
-    while let Some(evt) = event_stream.next().await {
-        let Ok(evt) = evt else { return Ok(()) };
+    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(120));
+    loop {
+        let evt = tokio::select! {
+            event = event_stream.next() => {
+                let Some(event) = event else { return Ok(()); };
+                let Ok(event) = event else { return Ok(()); };
+                event
+            }
+            _ = ticker.tick() => {
+                if crate::tui::terminal_output::needs_redraw() {
+                    record_draw(
+                        draw(terminal, theme, &state)?,
+                        selection(&state),
+                        &mut pending_frame,
+                        &mut presented_cursor,
+                    );
+                }
+                continue;
+            }
+        };
         let CrosstermEvent::Key(key) = evt else {
             continue;
         };
         #[cfg(debug_assertions)]
         if key.code == KeyCode::F(12) && std::env::var_os("AOE_E2E_INPUT_BARRIER").is_some() {
-            terminal.draw(|f| render::render(f, f.area(), theme, &state))?;
             crate::tui::app::e2e_render_ack(false)?;
+            record_draw(
+                draw(terminal, theme, &state)?,
+                selection(&state),
+                &mut pending_frame,
+                &mut presented_cursor,
+            );
             continue;
         }
         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
@@ -199,13 +202,18 @@ async fn run(
             KeyCode::Char('r') => {
                 state.loading = true;
                 state.status_text = Some("refreshing…".to_string());
-                terminal.draw(|f| render::render(f, f.area(), theme, &state))?;
+                record_draw(
+                    draw(terminal, theme, &state)?,
+                    selection(&state),
+                    &mut pending_frame,
+                    &mut presented_cursor,
+                );
                 refresh(&mut state).await;
             }
             KeyCode::Char('s') => state.cycle_sort(),
             KeyCode::Down | KeyCode::Char('j') => state.move_cursor(1),
             KeyCode::Up | KeyCode::Char('k') => state.move_cursor(-1),
-            KeyCode::Enter => {
+            KeyCode::Enter if presented_cursor.as_ref() == Some(&selection(&state)) => {
                 if let Some(session) = state.sessions.get(state.cursor).cloned() {
                     let endpoint = state.endpoint.clone();
                     super::structured_view::run_for_endpoint(
@@ -217,14 +225,62 @@ async fn run(
                     )
                     .await?;
                     // Avoid a cursor query that races the live event stream.
-                    crate::tui::clear_terminal(terminal)?;
+                    crate::tui::terminal_output::request_redraw();
                 }
+                pending_frame = None;
+                presented_cursor = None;
             }
             _ => {}
         }
-        terminal.draw(|f| render::render(f, f.area(), theme, &state))?;
+        record_draw(
+            draw(terminal, theme, &state)?,
+            selection(&state),
+            &mut pending_frame,
+            &mut presented_cursor,
+        );
     }
-    Ok(())
+}
+
+fn selection(state: &RemoteHomeState) -> (usize, Option<String>) {
+    (
+        state.cursor,
+        state
+            .sessions
+            .get(state.cursor)
+            .map(|session| session.id.clone()),
+    )
+}
+
+fn record_draw(
+    outcome: FrameOutcome,
+    cursor: (usize, Option<String>),
+    pending: &mut Option<(FrameId, (usize, Option<String>))>,
+    presented: &mut Option<(usize, Option<String>)>,
+) {
+    if let Some(frame) = outcome.captured {
+        *pending = Some((frame, cursor));
+        *presented = None;
+    }
+    if let Some((frame, cursor)) = pending.as_ref() {
+        if outcome.presented == Some(*frame) {
+            *presented = Some(cursor.clone());
+            *pending = None;
+        }
+    }
+}
+
+fn draw(
+    terminal: &mut Terminal<CrosstermBackend<Output>>,
+    theme: &Theme,
+    state: &RemoteHomeState,
+) -> Result<FrameOutcome> {
+    crate::tui::terminal_output::frame(|redraw| {
+        if redraw {
+            crate::tui::clear_terminal(terminal)?;
+        }
+        terminal.draw(|f| render::render(f, f.area(), theme, state))?;
+        Ok(())
+    })
 }
 
 fn sessions_from_snapshot(wire_sessions: Vec<SessionResponse>) -> Vec<RemoteSession> {

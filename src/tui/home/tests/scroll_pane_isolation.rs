@@ -178,9 +178,12 @@ fn wheel_over_preview_forwards_only_for_alternate_screen() {
 #[test]
 #[serial]
 fn forward_mouse_to_preview_tracks_press_through_release() {
-    use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
-    // (label, passive preview, drag/release point)
-    for (label, passive, (x, y)) in [("live", false, (1, 1)), ("passive", true, (55, 12))] {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    for (passive, (x, y), button, tracked) in [
+        (false, (1, 1), MouseButton::Left, 0),
+        (true, (55, 12), MouseButton::Middle, 1),
+        (true, (55, 12), MouseButton::Right, 2),
+    ] {
         let cursor = alt_screen_cursor(true, true, true);
         let (mut env, _native_driver) = if passive {
             passive_env_with_cursor(cursor)
@@ -188,20 +191,42 @@ fn forward_mouse_to_preview_tracks_press_through_release() {
             live_env_with_cursor(cursor)
         };
         let steps = [
-            (MouseEventKind::Down(MouseButton::Left), (50, 10), Some(0)),
-            (MouseEventKind::Drag(MouseButton::Left), (x, y), Some(0)),
-            (MouseEventKind::Up(MouseButton::Left), (x, y), None),
+            (MouseEventKind::Down(button), (50, 10), Some(tracked)),
+            (MouseEventKind::Drag(button), (x, y), Some(tracked)),
         ];
         for (kind, (col, row), held) in steps {
             assert!(
                 env.view
                     .forward_mouse_to_preview(kind, KeyModifiers::NONE, col, row),
-                "{label}: {kind:?}"
+                "{button:?}: {kind:?}"
             );
-            assert_eq!(env.view.mouse_forward_btn, held, "{label}: {kind:?}");
+            assert_eq!(env.view.mouse_forward_btn, held, "{button:?}: {kind:?}");
         }
-        assert!(env.view.drag_state.is_none(), "{label}");
-        assert!(env.view.preview_selection.is_none(), "{label}");
+        env.view.invalidate_presentation();
+        let event = |kind| MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(!env
+            .view
+            .finish_preview_mouse_release(event(MouseEventKind::Down(MouseButton::Left))));
+        let unrelated = if button == MouseButton::Right {
+            MouseButton::Middle
+        } else {
+            MouseButton::Right
+        };
+        assert!(!env
+            .view
+            .finish_preview_mouse_release(event(MouseEventKind::Up(unrelated))));
+        assert_eq!(env.view.mouse_forward_btn, Some(tracked));
+        let release = event(MouseEventKind::Up(MouseButton::Left));
+        assert!(env.view.finish_preview_mouse_release(release), "{button:?}");
+        assert_eq!(env.view.mouse_forward_btn, None);
+        assert!(!env.view.finish_preview_mouse_release(release));
+        assert!(env.view.drag_state.is_none());
+        assert!(env.view.preview_selection.is_none());
     }
 }
 
@@ -354,15 +379,17 @@ fn queued_preview_input_cannot_inherit_a_regranted_native_capability() {
 #[serial]
 fn wheel_over_list_still_moves_list_cursor() {
     let mut env = create_test_env_with_sessions(3);
-    setup_panes(&mut env);
     env.view.cursor = 0;
     env.view.update_selected();
+    render_geometry(&mut env.view);
+    let list = env.view.list_inner_area;
 
-    let handled = env.view.handle_scroll_down(5, 10);
+    let handled = env.view.handle_scroll_down(list.x, list.y);
     assert!(handled);
     assert_eq!(env.view.cursor, 1, "wheel over list should advance cursor");
+    render_geometry(&mut env.view);
 
-    let handled = env.view.handle_scroll_up(5, 10);
+    let handled = env.view.handle_scroll_up(list.x, list.y);
     assert!(handled);
     assert_eq!(env.view.cursor, 0, "wheel over list should retreat cursor");
 }

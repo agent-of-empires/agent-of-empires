@@ -9,7 +9,6 @@ use crate::session::{Item, LegacyToolObservation};
 use crate::tmux::test_helpers::{require_tmux, TmuxTestSession};
 use crate::tui::home::plugin_pages::{PageIntent, PageKey, PageOpened, PendingPluginPage};
 use crate::tui::session_feed::{NativeLease, NativePreparation, PreparedTerminal};
-use ratatui::layout::Rect;
 
 /// One session below two rows: Desks, with a count, and a plugin that needs approval.
 fn env_with_rows() -> TestEnv {
@@ -428,7 +427,6 @@ fn a_page_takes_keys_only_while_its_row_is_selected() {
     assert!(env.view.leave_live_on_click_away(0, 0));
     assert!(env.view.take_plugin_page().is_none());
 
-    env.view.list_inner_area = Rect::new(1, 1, 28, 10);
     for leave in ["selection", "click on its row", "plugin"] {
         open_desks(&mut env, &pane);
         assert!(matches!(
@@ -446,7 +444,10 @@ fn a_page_takes_keys_only_while_its_row_is_selected() {
                 env.view.refresh_projection_presentation();
             }
             _ => {
-                env.view.handle_click(5, 2);
+                render_geometry(&mut env.view);
+                let area = env.view.list_inner_area;
+                env.view
+                    .handle_click(area.x, area.y + env.view.cursor as u16);
                 assert!(env.view.info_dialog.is_none(), "the click opened it again");
             }
         }
@@ -753,8 +754,8 @@ fn a_click_only_selects_an_unapproved_row_and_a_double_click_or_tab_opens_it() {
     let mut env = env_with_rows();
     let session = env.view.selected_session.clone().unwrap();
     env.view.refresh_projection_presentation();
-    env.view.list_inner_area = Rect::new(1, 1, 28, 10);
     env.view.live_send = Some(live_send_state(&session, "live", "aoe_test_plugin_row"));
+    render_geometry(&mut env.view);
     let now = std::time::Instant::now();
 
     assert_eq!(env.view.handle_click_at(now, 5, 1), None);
@@ -762,6 +763,7 @@ fn a_click_only_selects_an_unapproved_row_and_a_double_click_or_tab_opens_it() {
     assert!(env.view.live_send.is_none());
     assert!(env.view.plugin_manager_dialog.is_none());
 
+    render_geometry(&mut env.view);
     assert_eq!(env.view.handle_click_at(now, 5, 1), None);
     assert!(env.view.plugin_manager_dialog.take().is_some());
 
@@ -776,7 +778,7 @@ fn a_rows_menu_ends_live_mode_and_goes_when_the_row_does() {
     let session = env.view.selected_session.clone().unwrap();
     env.view.refresh_projection_presentation();
     env.view.live_send = Some(live_send_state(&session, "live", "aoe_test_live"));
-    env.view.list_inner_area = Rect::new(1, 1, 28, 10);
+    render_geometry(&mut env.view);
     assert!(env.view.handle_right_click(5, 1));
     assert!(env.view.context_menu.is_some());
     assert!(env.view.live_send.is_none());
@@ -787,10 +789,13 @@ fn a_rows_menu_ends_live_mode_and_goes_when_the_row_does() {
 
     // So does the last row; the menu of the empty list then stays.
     env.view.instances.clear();
+    env.view.refresh_projection_presentation();
+    render_geometry(&mut env.view);
     assert!(env.view.handle_right_click(5, 1));
     env.view.plugin_ui.snapshot.terminal_pages.clear();
     env.view.refresh_projection_presentation();
     assert!(env.view.flat_items.is_empty() && env.view.context_menu.is_none());
+    render_geometry(&mut env.view);
     assert!(env.view.handle_right_click(5, 1));
     env.view.refresh_projection_presentation();
     assert!(env.view.context_menu.is_some());
@@ -826,13 +831,17 @@ fn a_double_click_is_two_clicks_on_the_same_page() {
     agenda.title = "Agenda".into();
     agenda.state = crate::plugin::ui_state::TerminalPageState::NeedsApproval;
     env.view.refresh_projection_presentation();
-    env.view.list_inner_area = Rect::new(1, 1, 28, 10);
-    env.view.handle_click(5, 1);
+    let now = std::time::Instant::now();
+    render_geometry(&mut env.view);
+    env.view.handle_click_at(now, 5, 1);
+    assert_eq!(env.view.plugin_page_at_cursor().unwrap().title, "Agenda");
     // Agenda goes, so Board takes its place.
     env.view.plugin_ui.snapshot.terminal_pages.remove(0);
     env.view.refresh_projection_presentation();
-    env.view.handle_click(5, 1);
+    render_geometry(&mut env.view);
+    env.view.handle_click_at(now, 5, 1);
     assert!(env.view.plugin_manager_dialog.is_none());
-    env.view.handle_click(5, 1);
+    render_geometry(&mut env.view);
+    env.view.handle_click_at(now, 5, 1);
     assert!(env.view.plugin_manager_dialog.is_some());
 }

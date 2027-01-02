@@ -156,7 +156,7 @@ impl HomeView {
         // Show the pane the keys now reach. A no-op on entry, where the target was picked
         // from the view; it flips the view on a leader `t` swap.
         if let Some(view_mode) = target.view_mode().filter(|mode| *mode != self.view_mode) {
-            self.view_mode = view_mode;
+            self.set_view_mode(view_mode);
             self.preview_scroll_offset = 0;
         }
         let state = self.live_state(Some(inst.id.clone()), inst.title, tmux_name, target);

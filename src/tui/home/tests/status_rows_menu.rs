@@ -371,6 +371,7 @@ async fn empty_trash_escalates_a_row_that_keeps_failing() {
                 dialog.handle_key(key(KeyCode::Down));
                 dialog.handle_key(key(KeyCode::Char(' ')));
             }
+            render_geometry(&mut env.view);
             let before = payload_bytes("test");
             let lock = (round == 2 && peer == "holds_lock")
                 .then(|| storage.acquire_instance_lifecycle_lock(&id).unwrap());
@@ -467,6 +468,7 @@ async fn captured_trash_purge_keeps_a_peer_restored_or_retrashed_row() {
         env.view.view_mode = ViewMode::Terminal;
         let mut requests = env.view.session_feed.request_driver_for_test();
         env.view.open_delete_for_selected();
+        render_geometry(&mut env.view);
         env.view
             .handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), None);
         let (_, SessionRequest::Purge(body)) =
@@ -651,6 +653,7 @@ async fn empty_trash_confirm_purges_every_trashed_row() {
                 view.confirm_dialog.as_ref().unwrap().action(),
                 "empty_trash"
             );
+            render_geometry(&mut view);
             view.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), None);
         } else {
             view.restore_all_from_trash();
@@ -1056,6 +1059,18 @@ fn web_link_click_and_palette_entry_open_the_dashboard() {
     env.view.handle_key(key(KeyCode::Enter), None);
     assert!(env.view.command_palette.is_none());
     assert_eq!(read(), format!("{url}\n{url}\n"));
+
+    // A failed browser launch reports clipboard admission, not delivery.
+    {
+        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_OPEN_URL_TO", dir.path())]);
+        assert!(env.view.handle_web_link_click(rect.right() - 1, rect.y));
+        let status = env.view.status_flash_text().unwrap();
+        assert!(
+            status.contains("Copy queued") || status.contains("Copy failed:"),
+            "{status}"
+        );
+        assert!(!status.contains("secret"), "{status}");
+    }
 
     // With no dashboard served the palette offers no such entry.
     env.view.serve_running = false;
