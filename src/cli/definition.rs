@@ -354,6 +354,14 @@ struct ServeCli {
     args: ServeArgs,
 }
 
+/// Whether a parsed command counts as interactive CLI usage telemetry.
+pub fn records_cli_usage(command: Option<&Commands>) -> bool {
+    !matches!(
+        command,
+        Some(Commands::Agents(args)) if args.internal_catalog
+    )
+}
+
 pub fn command_name(command: &Commands) -> Option<&'static str> {
     Some(match command {
         Commands::Add(_) => "add",
@@ -420,6 +428,18 @@ mod tests {
             .expect("empty explicit endpoint must not select the local Daemon");
             assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
         }
+    }
+
+    #[test]
+    fn internal_catalog_requests_do_not_count_as_cli_usage() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).unwrap().command;
+        assert!(records_cli_usage(
+            parse(&["aoe", "agents", "--json"]).as_ref()
+        ));
+        assert!(records_cli_usage(parse(&["aoe", "list"]).as_ref()));
+        assert!(!records_cli_usage(
+            parse(&["aoe", "agents", "--json", "--internal-catalog"]).as_ref()
+        ));
     }
 
     #[test]

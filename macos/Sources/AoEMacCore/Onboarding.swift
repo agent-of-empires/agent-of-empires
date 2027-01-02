@@ -428,7 +428,7 @@ public struct OnboardingProbe: @unchecked Sendable {
         do {
             let result = try runner.run(
                 executable: aoe,
-                arguments: ["agents", "--json"],
+                arguments: ["agents", "--json", "--internal-catalog"],
                 stdin: nil,
                 environment: ChildEnvironment.localValue(
                     current: ProcessInfo.processInfo.environment

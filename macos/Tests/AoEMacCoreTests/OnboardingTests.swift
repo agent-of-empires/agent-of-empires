@@ -281,7 +281,7 @@ final class OnboardingTests: XCTestCase {
         let credentials = home.appendingPathComponent(".claude/.credentials.json").path
         let runner = FakeRunner()
         runner.handler = { invocation in
-            XCTAssertEqual(invocation.arguments, ["agents", "--json"])
+            XCTAssertEqual(invocation.arguments, ["agents", "--json", "--internal-catalog"])
             return CommandResult(
                 stdout: """
                 [{"id":"claude","display_name":"Claude Code","command":"claude",\

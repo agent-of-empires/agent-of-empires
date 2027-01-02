@@ -14,6 +14,10 @@ pub struct AgentsArgs {
     #[arg(long)]
     pub json: bool,
 
+    /// Internal catalog request from the Mac app; it does not count as CLI usage
+    #[arg(long, hide = true)]
+    pub internal_catalog: bool,
+
     #[command(subcommand)]
     pub command: Option<AgentsCommand>,
 }

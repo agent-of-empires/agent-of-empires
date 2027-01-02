@@ -352,8 +352,9 @@ async fn run(
         run_startup_migrations(command_name, is_daemon_child, None).await?;
     }
 
-    // Skipped for the detached daemon child so a background `aoe serve` counts once.
-    if !is_daemon_child {
+    // Skipped for the detached daemon child so a background `aoe serve` counts once,
+    // and for the Mac app's internal agent catalog request.
+    if !is_daemon_child && cli::definition::records_cli_usage(cli.command.as_ref()) {
         if let Some(name) = command_name {
             agent_of_empires::telemetry::track_cli_command(name).await;
         }
