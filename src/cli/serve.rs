@@ -3541,7 +3541,9 @@ fn bail_foreign_pid(pid: i32) -> Result<()> {
 #[tracing::instrument(target = "serve.shutdown", skip_all)]
 pub(crate) async fn stop_daemon() -> Result<()> {
     let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
-    if crate::cli::service::service_installed()? {
+    // A damaged service record does not prove the login service owns this
+    // Daemon; let the stop proceed so a corrupt file cannot strand it.
+    if crate::cli::service::service_installed().unwrap_or(false) {
         bail!(
             "This Daemon is managed by the aoe login service. Stop it with `aoe service uninstall` or your service manager."
         );

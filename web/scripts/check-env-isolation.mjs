@@ -19,6 +19,10 @@ const INHERITED_BY_CONTRACT = new Set([
   // systemd's id of the unit invocation; aoe only restores the caller's value
   // after `systemd-run` overwrites it and resolves nothing from it.
   "INVOCATION_ID",
+  // systemd's pid of the manager that spawned this unit; aoe only compares it
+  // with its parent pid to confirm the manager started it and resolves nothing
+  // from it.
+  "MANAGERPID",
   // Timing, tracing, and test switches. Their values are numbers or flags, so
   // a hostile one can slow a spec down but cannot point the daemon anywhere.
   "AOE_ACP_RUNNER_SOCKET_TIMEOUT_MS",
