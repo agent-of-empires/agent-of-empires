@@ -1783,7 +1783,7 @@ export function useAcpSession(
       },
       restoreUnsentPrompt: (id: string, message?: string) => {
         if (!sessionId) return;
-        // At once, so that the draft it becomes has room.
+        // The composer has stored it as its draft.
         releaseUnsentText(sessionId, id);
         dispatchQueueAction(sessionId, { kind: "unsent_prompt_restored", id, message });
       },
