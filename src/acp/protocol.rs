@@ -102,6 +102,14 @@ impl AcpPromptWindowId {
     pub fn new() -> Self {
         Self(uuid::Uuid::new_v4())
     }
+
+    pub fn from_uuid(id: uuid::Uuid) -> Self {
+        Self(id)
+    }
+
+    pub fn uuid(self) -> uuid::Uuid {
+        self.0
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -464,6 +472,53 @@ pub struct ReplayResponse {
     /// stamps rows with that time rather than its own clock.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub recorded_at: std::collections::BTreeMap<u64, crate::time::Timestamp>,
+}
+
+pub const RETAINED_SOURCE_BLOCK_BYTES: usize = 64 * 1024;
+pub const RETAINED_SOURCE_HEADER: &str = "aoe-retained-source";
+
+/// Byte cursor for a pinned retained transcript, independent of event size.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct RetainedSourceQuery {
+    #[serde(default)]
+    pub after: u64,
+    pub seq: Option<u64>,
+    #[serde(default)]
+    pub offset: u64,
+    pub history_identity: Option<String>,
+}
+
+/// Metadata accompanying one binary retained-source block.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RetainedSourceMeta {
+    pub history_identity: String,
+    pub highest_seq: u64,
+    pub lowest_seq: Option<u64>,
+    pub seq: Option<u64>,
+    pub total_bytes: u64,
+    pub offset: u64,
+    /// Metadata-only events have no transcript payload on this endpoint.
+    pub omitted: bool,
+    pub invalid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_at: Option<crate::time::Timestamp>,
+    /// An omitted session assignment ends imported history without exposing its payload.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ends_import: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<AcpEventScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<AcpOperationMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_observation: Option<AcpPromptObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_uncertainty: Option<AcpPromptWindowId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_after_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_autonomous: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub connection_unavailable: bool,
 }
 
 /// `GET /api/sessions/{id}/acp/files` response.

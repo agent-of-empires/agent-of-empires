@@ -38,6 +38,7 @@ pub mod protocol;
 pub mod prune;
 pub mod quickstart;
 pub mod resolved_agent;
+pub mod retained;
 pub mod runner_lifecycle;
 pub mod session_listing;
 pub mod session_paths;

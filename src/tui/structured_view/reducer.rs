@@ -346,8 +346,7 @@ impl AcpTranscript {
         &self.server_rows
     }
 
-    /// Replace the whole row buffer (a replay reseed, or a fold this view
-    /// built itself in the retained reader).
+    #[cfg(test)]
     pub fn set_rows(&mut self, rows: Vec<TranscriptRow>) {
         self.server_rows = rows;
         crate::acp::transcript::project_transcript_clear_boundaries(&mut self.server_rows);

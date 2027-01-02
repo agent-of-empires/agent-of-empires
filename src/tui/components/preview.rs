@@ -2,7 +2,6 @@
 
 use std::time::Duration;
 
-use ansi_to_tui::IntoText;
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 
@@ -575,18 +574,19 @@ pub fn format_scroll_indicator(
     Some(format!(" [{}/{}] ", clamped, max_offset))
 }
 
-/// Parse a captured ANSI string into a ratatui `Text`.
-///
-/// Visible at the module level so `PreviewCache::ensure_parsed` can
-/// call it from `src/tui/home/preview.rs` to drive the cache.
-///
-/// OSC 8 is stripped rather than carried: `ansi-to-tui` drops the visible text
-/// around an ST-terminated OSC (#1181), and a ratatui cell has no attribute to
-/// hold a hyperlink target anyway. The targets are kept beside the text in
-/// `PreviewCache::links` and re-anchored by `crate::tui::links`.
+/// Parse terminal output; OSC 8 targets remain in `PreviewCache::links`.
 pub fn parse_output_text(content: &str) -> Text<'static> {
+    use crate::tui::rich_text::{ansi, MemoryLines};
     let cleaned = crate::tmux::utils::strip_osc_st(content);
-    cleaned.into_text().unwrap_or_else(|_| Text::from(cleaned))
+    let mut output = MemoryLines::default();
+    ansi::render_str(
+        &cleaned,
+        ansi::Mode::Terminal,
+        |range| Ok(cleaned[range.start as usize..range.end as usize].to_owned()),
+        &mut output,
+    )
+    .expect("valid in-memory terminal output");
+    Text::from(output.lines)
 }
 
 fn shorten_path(path: &str) -> String {

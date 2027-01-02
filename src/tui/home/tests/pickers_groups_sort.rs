@@ -62,6 +62,12 @@ pub(super) async fn settle_namespace(
     let before_rows = serde_json::to_value(view.cloned_instances()).unwrap();
     let before_groups = group_snapshot(view);
     let mut respond = view.session_feed.namespace_driver_for_test();
+    if view.confirm_dialog.is_some()
+        || view.unified_delete_dialog.is_some()
+        || view.group_delete_options_dialog.is_some()
+    {
+        render_geometry(view);
+    }
     action(view)?;
     assert_eq!(
         serde_json::to_value(view.cloned_instances()).unwrap(),
@@ -192,6 +198,12 @@ pub(super) async fn settle_row_command(
     }
     let before_rows = serde_json::to_value(view.cloned_instances()).unwrap();
     let mut capture = view.session_feed.capture_request_driver_for_test();
+    if view.confirm_dialog.is_some()
+        || view.unified_delete_dialog.is_some()
+        || view.group_delete_options_dialog.is_some()
+    {
+        render_geometry(view);
+    }
     let opened_epoch = view.session_feed.applied_epoch().unwrap().to_owned();
     action(view)?;
     assert_eq!(
@@ -200,10 +212,7 @@ pub(super) async fn settle_row_command(
     );
     let captured = capture().expect("typed request admitted");
     assert_eq!(captured.id, id);
-    assert_eq!(
-        std::mem::discriminant(&captured.request),
-        std::mem::discriminant(&expected)
-    );
+    assert_eq!(wire(&captured.id, &captured.request), wire(id, &expected));
     let epoch = match &captured.request {
         SessionRequest::Trash { expected_epoch, .. } => expected_epoch.as_str(),
         _ => &opened_epoch,
@@ -2869,7 +2878,7 @@ async fn rejected_reveal_waits_for_the_structured_input_owner() {
     assert!(!view.reveal_session(&target.id, true).unwrap());
     view.select_session_by_id(&owner.id);
     view.view_mode = ViewMode::Structured;
-    let mut embedded = EmbeddedView::for_test(&owner.id);
+    let mut embedded = EmbeddedView::for_test(&owner.id, None);
     embedded.activate();
     embedded
         .handle_event(crossterm::event::Event::Paste("draft".into()))
@@ -2975,7 +2984,7 @@ async fn synchronous_reveal_refusal_waits_for_the_input_owner() {
                 view.structured_preview_pending = true;
                 view.structured_mount_activate = Some(owner.id.clone());
             } else {
-                let mut embedded = EmbeddedView::for_test(&owner.id);
+                let mut embedded = EmbeddedView::for_test(&owner.id, None);
                 embedded.activate();
                 embedded
                     .handle_event(crossterm::event::Event::Paste("draft".into()))
@@ -2993,7 +3002,7 @@ async fn synchronous_reveal_refusal_waits_for_the_input_owner() {
             view.apply_session_feed();
             assert!(view.confirm_dialog.is_none());
             if input_owner == "mount" {
-                let mut embedded = EmbeddedView::for_test(&owner.id);
+                let mut embedded = EmbeddedView::for_test(&owner.id, None);
                 embedded.activate();
                 embedded
                     .handle_event(crossterm::event::Event::Paste("draft".into()))

@@ -34,11 +34,8 @@ vt100 = "0.18"
 # vt100's own escape parser, run beside it to place OSC 8 targets on cells
 # (`src/tmux/osc8.rs`).
 vte = "0.15"
-# Markdown parsing for the structured view transcript. We map events to ratatui
-# Lines ourselves (see src/tui/structured_view/render.rs) so raw markers are
-# stripped and styling tracks the app theme; default-features = false
-# drops the unused HTML renderer.
-pulldown-cmark = { version = "0.13", default-features = false }
+# The pinned fork shares Markdown grammar between memory and disk storage.
+pulldown-cmark = { version = "=0.13.6", default-features = false, features = ["disk"] }
 
 # Async runtime. `test-util` matches the test build so both share one tokio (#5797).
 tokio = { version = "1.52", features = ["full", "test-util"] }
@@ -144,7 +141,7 @@ tempfile = "3.14"
 which = "8.0"
 
 # SQLite
-rusqlite = { version = "0.43", features = ["backup"] }
+rusqlite = { version = "0.43", features = ["blob", "backup"] }
 
 axum = { version = "0.8", features = ["ws"] }
 # Cross-platform browser launcher: `aoe serve` startup, the plugin host's

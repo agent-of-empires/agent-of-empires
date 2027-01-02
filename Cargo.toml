@@ -2,6 +2,7 @@
 # CI and contributors name no package, so both crates' tests must run by default.
 default-members = [".", "aoe-core"]
 members = [".", "aoe-core", "xtask", "aoe-settings-derive", "aoe-plugin-api", "aoe-daemon-client", "aoe-featured-pins"]
+exclude = ["vendor/crossterm", "vendor/pulldown-cmark", "vendor/unicode-width"]
 
 [workspace.lints.clippy]
 allow_attributes_without_reason = "deny"
@@ -14,9 +15,8 @@ edition = "2021"
 rust-version = "1.95"
 authors = ["Agent of Empires Contributors"]
 description = "Terminal session manager for AI coding agents"
-# MIT throughout, except the OSC 8 emission state machine in
-# src/tui/hyperlink.rs, which is derived from herdr under Apache-2.0.
-# See THIRD_PARTY_NOTICES.md.
+# The herdr-derived OSC 8 state machine uses Apache-2.0.
+# See THIRD_PARTY_NOTICES.md for ported and vendored code.
 license = "MIT AND Apache-2.0"
 repository = "https://github.com/agent-of-empires/agent-of-empires"
 keywords = ["tmux", "tui", "ai", "claude", "terminal"]
@@ -38,14 +38,10 @@ clap_complete = "4.6"
 # TUI
 ratatui = { version = "0.30", features = ["crossterm"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
-ansi-to-tui = "8.0"
 ratatui-textarea = "0.9"
 tui-input = "0.15"
-# Markdown parsing for the structured view transcript. We map events to ratatui
-# Lines ourselves (see src/tui/structured_view/render.rs) so raw markers are
-# stripped and styling tracks the app theme; default-features = false
-# drops the unused HTML renderer.
-pulldown-cmark = { version = "0.13", default-features = false }
+# The pinned fork shares Markdown grammar between memory and disk storage.
+pulldown-cmark = { version = "=0.13.6", default-features = false, features = ["disk"] }
 
 # Async runtime. `test-util` matches the test build so both share one tokio (#5797).
 tokio = { version = "1.52", features = ["full", "test-util"] }
@@ -213,6 +209,7 @@ web = ["rust-embed", "qrcode"]
 ctor = "1"
 hyper = { version = "1", features = ["http1"] }
 serial_test = "4.0"
+vt100 = "0.18"
 jsonschema = { version = "0.61.2", default-features = false }
 syn = { version = "3.0", features = ["full", "visit"] }
 proc-macro2 = { version = "1.0", features = ["span-locations"] }
@@ -269,3 +266,8 @@ test = false
 [[bin]]
 name = "aoe"
 path = "src/main.rs"
+
+[patch.crates-io]
+pulldown-cmark = { path = "vendor/pulldown-cmark" }
+unicode-width = { path = "vendor/unicode-width" }
+crossterm = { path = "vendor/crossterm" }

@@ -6,10 +6,70 @@ use std::process::Command;
 
 pub(super) use super::unix::{
     close_frozen_payload, configure_process_group, exec_command, kill_process_group,
-    restore_environment_value, terminate_process_group, try_wait_status_hook,
+    restore_environment_value, terminate_process_group, try_wait_group_status,
 };
 
 use super::unix::mark_close_on_exec;
+
+pub(super) fn reopen_terminal_fd(
+    fd: std::os::fd::BorrowedFd<'_>,
+) -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let mut path = [0; 4096];
+    // SAFETY: the buffer is writable and larger than Darwin's MAXPATHLEN.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let path = std::ffi::CStr::from_bytes_until_nul(&path)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    super::unix::open_terminal_path(std::path::Path::new(std::ffi::OsStr::from_bytes(
+        path.to_bytes(),
+    )))
+}
+
+pub(super) fn clipboard_commands() -> impl Iterator<Item = (&'static str, &'static [&'static str])>
+{
+    std::iter::once(("pbcopy", &[] as &'static [&'static str]))
+}
+
+pub(super) fn terminal_writable(
+    file: &std::fs::File,
+    remaining: std::time::Duration,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    if remaining.is_zero() {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    let fd = file.as_raw_fd();
+    if fd < 0 || fd as usize >= libc::FD_SETSIZE {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut writable = unsafe { std::mem::zeroed::<libc::fd_set>() };
+    let timeout = libc::timespec {
+        tv_sec: remaining.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
+        tv_nsec: remaining.subsec_nanos().into(),
+    };
+    // Darwin's controlling-terminal alias supports select, not poll.
+    // SAFETY: the checked descriptor fits the live set; pselect borrows both locals.
+    let ready = unsafe {
+        libc::FD_ZERO(&mut writable);
+        libc::FD_SET(fd, &mut writable);
+        libc::pselect(
+            fd + 1,
+            std::ptr::null_mut(),
+            &mut writable,
+            std::ptr::null_mut(),
+            &timeout,
+            std::ptr::null(),
+        )
+    };
+    match ready {
+        0 => Err(std::io::ErrorKind::TimedOut.into()),
+        -1 => Err(std::io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
 
 /// Has libnotify set itself up. Every forked child waits for that, and macOS kills the child if
 /// another thread was in the middle of it at the fork (#8566).
@@ -1747,9 +1807,25 @@ pub(super) fn processes_matching(
 }
 
 pub(super) fn runner_group_executing(group: u32) -> anyhow::Result<bool> {
-    Ok(list_processes()?
+    runner_group_executing_before(
+        group,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+    )
+}
+
+pub(super) fn runner_group_executing_before(
+    group: u32,
+    deadline: std::time::Instant,
+) -> anyhow::Result<bool> {
+    let deadline = deadline.min(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    let executing = list_processes_until(Some(deadline))?
         .iter()
-        .any(|process| process.executes_in(group)))
+        .any(|process| process.executes_in(group));
+    anyhow::ensure!(
+        std::time::Instant::now() < deadline,
+        "runner group census timed out"
+    );
+    Ok(executing)
 }
 
 /// Like [`runner_group_executing`], without the members that are already exiting. It does not
@@ -1781,11 +1857,19 @@ impl ListedProcess {
     }
 }
 
-/// Every account's processes, from the call `ps -A` makes. Starting `ps` can stall past any
-/// deadline on a Mac short of memory (#7821).
 fn list_processes() -> anyhow::Result<Vec<ListedProcess>> {
+    list_processes_until(None)
+}
+
+/// Every account's processes, without spawning `ps` (#7821).
+fn list_processes_until(
+    deadline: Option<std::time::Instant>,
+) -> anyhow::Result<Vec<ListedProcess>> {
     let mut name = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL, 0];
     let mut read = |buffer: *mut libc::c_void, length: &mut usize| {
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
         // SAFETY: the kernel writes at most `length` bytes, all owned by `buffer`; a null one
         // only asks for the size.
         let result = unsafe {
@@ -3128,6 +3212,16 @@ mod tests {
         assert_eq!(row(grandchild), (child, root, false));
         assert_eq!(row(1).0, 0, "launchd belongs to root");
         finished.wait().unwrap();
+    }
+
+    #[test]
+    fn expired_group_census_cannot_report_an_empty_group() {
+        let error = runner_group_executing_before(std::process::id(), std::time::Instant::now())
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::TimedOut
+        );
     }
 
     /// Pre-signal capture must not depend on `ps` starting (#7978): with `ps` unavailable on

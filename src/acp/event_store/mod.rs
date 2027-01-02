@@ -32,6 +32,7 @@ mod rate_limit;
 pub mod read_stats;
 mod replay;
 mod search;
+mod source;
 mod transcript_checkpoint;
 pub mod transcript_grouping;
 mod turns;
@@ -60,6 +61,7 @@ pub use replay::last_replay_gap_end;
 pub(super) use replay::ControlReplay;
 pub use replay::{cursor_evicted, cursor_outside_retained, ReplayPage, ReplaySnapshot};
 pub use search::ContentHit;
+pub use source::RetainedSourceRead;
 pub use transcript_checkpoint::TRANSCRIPT_RUNGS_KEPT;
 pub use turns::{
     CompletedTurn, TerminalRepairLimit, TerminalRepairProbe, UnresolvedBackgroundAgentLaunch,
@@ -176,7 +178,7 @@ pub struct EventStore {
     #[cfg(any(test, debug_assertions))]
     largest_read: AtomicU64,
     #[cfg(any(test, debug_assertions))]
-    retained_read_gate: Mutex<Option<test_support::RetainedReadGate>>,
+    retained_read_gate: Mutex<Option<retained_test_support::RetainedReadGate>>,
     #[cfg(any(test, debug_assertions))]
     floor_fails: std::sync::atomic::AtomicBool,
     #[cfg(any(test, debug_assertions))]
@@ -685,6 +687,19 @@ impl EventStore {
                 ReadConn::Writer(self.conn())
             }
         }
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn test_replace_event_json(&self, session_id: &str, seq: i64, json: &str) {
+        let changed = self
+            .conn()
+            .execute(
+                "UPDATE acp_events SET event_json = ?1 WHERE session_id = ?2 AND seq = ?3",
+                rusqlite::params![json, session_id, seq],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
     }
 
     /// Make every query on the event table fail, or restore it.
@@ -1550,9 +1565,9 @@ fn event_kind(json: &str) -> &str {
 }
 
 #[cfg(any(test, debug_assertions))]
-pub mod test_support {
-    use super::*;
-    use tempfile::TempDir;
+#[doc(hidden)]
+pub mod retained_test_support {
+    use super::EventStore;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum RetainedReadStage {
@@ -1605,6 +1620,13 @@ pub mod test_support {
             }
         }
     }
+}
+
+#[cfg(any(test, debug_assertions))]
+pub mod test_support {
+    pub use super::retained_test_support::{gate_retained_read, RetainedReadStage};
+    use super::*;
+    use tempfile::TempDir;
 
     pub fn open_store(max: usize) -> (TempDir, EventStore) {
         let tmp = TempDir::new().unwrap();

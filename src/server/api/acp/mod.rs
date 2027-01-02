@@ -32,8 +32,8 @@ pub(crate) use attachments::{
 };
 pub use config::{acp_set_config_option, acp_set_mode};
 pub use history::{
-    acp_context_primer, acp_files, acp_replay, acp_task_output, acp_worker_log,
-    list_importable_sessions,
+    acp_context_primer, acp_files, acp_replay, acp_retained_source, acp_task_output,
+    acp_worker_log, list_importable_sessions,
 };
 pub(crate) use history::{importable_sessions, list_error_response, read_log_tail};
 pub use install::{agent_install_info, install_agent};
@@ -252,7 +252,6 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
         | SupervisorError::Acp(AcpError::RegistryBusy) => {
             (StatusCode::SERVICE_UNAVAILABLE, err.to_string())
         }
-        // The worker is mid-restart (e.g. a force stop); the client re-queues.
         SupervisorError::Acp(AcpError::AgentExited | AcpError::NotRunning) => {
             return worker_not_ready_response(format!("worker_not_ready: {context}: {err}"));
         }
@@ -737,7 +736,6 @@ mod tests {
             );
         }
 
-        // The composer re-queues on a 503 body starting with this prefix.
         let body = supervisor_error_response(
             "prompt failed",
             &SupervisorError::Acp(AcpError::AgentExited),

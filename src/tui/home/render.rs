@@ -12,6 +12,7 @@ use super::ask::AskText;
 use super::bindings::ActionId;
 use super::hover_preview::HoverBody;
 use super::update_bar::UpdateBar;
+use super::ConfirmationToken;
 use super::{
     get_indent, live_send, DragKind, HomeView, TerminalMode, ViewMode, ICON_ARCHIVED_SECTION,
     ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED, ICON_HOME_TERMINAL,
@@ -1086,6 +1087,8 @@ impl HomeView {
         theme: &Theme,
         update_bar: Option<UpdateBar<'_>>,
     ) {
+        self.painted_confirmation = None;
+        self.painted_rows = None;
         if let Some(dialog) = &mut self.restart_dialog {
             let transport_available = self
                 .selected_session
@@ -1191,6 +1194,12 @@ impl HomeView {
             if self.settings_close_confirm {
                 if let Some(dialog) = &mut self.confirm_dialog {
                     dialog.render(frame, area, theme);
+                    if !area.is_empty() {
+                        self.painted_confirmation = Some(ConfirmationToken {
+                            dialog: dialog.presentation_id(),
+                            input: self.confirmation_input_revision,
+                        });
+                    }
                 }
             }
             return;
@@ -1423,6 +1432,7 @@ impl HomeView {
                 $(
                     if let Some(dialog) = &mut self.$field {
                         dialog.render(frame, area, theme);
+                        self.painted_confirmation = None;
                     }
                 )*
             };
@@ -1430,13 +1440,35 @@ impl HomeView {
 
         render_dialogs!(new_dialog);
         if self.snooze_duration_dialog.is_none() {
-            render_dialogs!(confirm_dialog);
+            if let Some(dialog) = &mut self.confirm_dialog {
+                dialog.render(frame, area, theme);
+                if !area.is_empty() {
+                    self.painted_confirmation = Some(ConfirmationToken {
+                        dialog: dialog.presentation_id(),
+                        input: self.confirmation_input_revision,
+                    });
+                }
+            }
         }
         if let Some(pending) = &mut self.unified_delete_dialog {
             pending.dialog.render(frame, area, theme);
+            if !area.is_empty() {
+                self.painted_confirmation = Some(ConfirmationToken {
+                    dialog: pending.dialog.presentation_id(),
+                    input: self.confirmation_input_revision,
+                });
+            }
+        }
+        if let Some(dialog) = &mut self.group_delete_options_dialog {
+            dialog.render(frame, area, theme);
+            if !area.is_empty() {
+                self.painted_confirmation = Some(ConfirmationToken {
+                    dialog: dialog.presentation_id(),
+                    input: self.confirmation_input_revision,
+                });
+            }
         }
         render_dialogs!(
-            group_delete_options_dialog,
             rename_dialog,
             worktree_name_dialog,
             sandbox_login_dialog,
@@ -1472,7 +1504,16 @@ impl HomeView {
         render_dialogs!(snooze_duration_dialog);
         render_dialogs!(session_filter_dialog);
         if self.snooze_duration_dialog.is_some() {
-            render_dialogs!(info_dialog, confirm_dialog);
+            render_dialogs!(info_dialog);
+            if let Some(dialog) = &mut self.confirm_dialog {
+                dialog.render(frame, area, theme);
+                if !area.is_empty() {
+                    self.painted_confirmation = Some(ConfirmationToken {
+                        dialog: dialog.presentation_id(),
+                        input: self.confirmation_input_revision,
+                    });
+                }
+            }
         }
         render_dialogs!(
             profile_picker_dialog,
@@ -1774,6 +1815,9 @@ impl HomeView {
             };
             frame.render_widget(para, below);
             if self.flat_items.is_empty() {
+                if !inner.is_empty() {
+                    self.painted_rows = Some(self.rows_paint());
+                }
                 return;
             }
         }
@@ -1968,6 +2012,9 @@ impl HomeView {
             if self.search_active && !self.has_overlay_above_search() {
                 set_prefixed_input_cursor_position(frame, search_area, "/", &self.search_query);
             }
+        }
+        if !inner.is_empty() {
+            self.painted_rows = Some(self.rows_paint());
         }
     }
 
@@ -3440,17 +3487,16 @@ impl HomeView {
         }
     }
 
-    /// Forward the shown program's OSC 52 copy to the host clipboard (#2420). Called on the render
-    /// thread, so the re-emitted escape can't interleave with a frame flush. A copy that arrives
-    /// while the setting is off is dropped, not kept to clobber the clipboard later.
-    fn forward_clipboard(&self) {
+    /// Discard OSC 52 copies received while forwarding is off.
+    fn forward_clipboard(&mut self) {
         if let Some(text) = self
             .preview_capture_worker
             .as_ref()
             .and_then(|worker| worker.take_agent_clipboard())
         {
             if self.agent_clipboard_forward {
-                crate::tui::clipboard::copy_to_clipboard(&text);
+                let message = crate::tui::clipboard::copy_to_clipboard(&text);
+                self.flash_status(message);
             }
         }
     }
@@ -4526,7 +4572,9 @@ impl HomeView {
         let capture = self.preview_copy_pending;
         if capture {
             self.preview_copy_pending = false;
-            self.preview_copy_text = self.extract_preview_selection_text();
+            if !self.request_retained_selection_copy() {
+                self.preview_copy_text = self.extract_preview_selection_text();
+            }
         }
         if segments.is_empty() {
             return;
@@ -4772,12 +4820,12 @@ impl HomeView {
             if changed || previous_text_area != geometry.text_area {
                 self.clear_preview_selection();
             }
-            if geometry.total_lines > 0 {
-                self.retained_scroll_offset = self.retained_scroll_offset.min(
-                    geometry
-                        .total_lines
-                        .saturating_sub(geometry.text_area.height as usize),
-                );
+            if let Some(offset) = self
+                .retained_preview
+                .as_ref()
+                .and_then(|view| view.effective_offset())
+            {
+                self.retained_scroll_offset = offset;
             }
             self.preview_pane_area = geometry.text_area;
             self.preview_visible_rows = geometry.text_area.height as usize;

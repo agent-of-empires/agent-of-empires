@@ -107,6 +107,29 @@ pub struct NativeAutonomousMetadata {
     pub qualified: bool,
 }
 
+impl NativeAutonomousMetadata {
+    pub(crate) fn retained_marker() -> Self {
+        Self {
+            identity: Arc::new(NativeAutonomousIdentity {
+                origin: crate::acp::state::NativeEventOrigin {
+                    context: crate::acp::state::NativeEventContext::retained_marker(),
+                    generation: 0,
+                    attempt_id: super::establishment::AttemptId::retained_marker(),
+                    producer: uuid::Uuid::nil(),
+                    owner: None,
+                },
+                root_session_id: agent_client_protocol::v1::schema::SessionId::new(""),
+                run_id: uuid::Uuid::nil(),
+                ordinal: 1,
+                source: super::control_protocol::NativeAutonomousSource::QueuedMessage,
+            }),
+            phase: super::control_protocol::NativeAutonomousPhase::Started,
+            stop_reason: None,
+            qualified: false,
+        }
+    }
+}
+
 /// Quota-only provenance for Claude's pre-autonomous-protocol idle output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

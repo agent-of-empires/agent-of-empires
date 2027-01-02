@@ -637,6 +637,62 @@ pub async fn acp_replay(
     .into_response()
 }
 
+fn ascii_json<T: serde::Serialize>(value: &T) -> serde_json::Result<String> {
+    use std::fmt::Write;
+    let raw = serde_json::to_string(value)?;
+    let mut ascii = String::with_capacity(raw.len());
+    for character in raw.chars() {
+        if (' '..='~').contains(&character) {
+            ascii.push(character);
+        } else {
+            let mut units = [0u16; 2];
+            for unit in character.encode_utf16(&mut units) {
+                write!(ascii, "\\u{unit:04x}").expect("write to string");
+            }
+        }
+    }
+    Ok(ascii)
+}
+
+/// Read retained transcript bytes without preparing a pane or starting a worker.
+pub async fn acp_retained_source(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<crate::acp::protocol::RetainedSourceQuery>,
+) -> Response {
+    use crate::acp::event_store::RetainedSourceRead;
+    use crate::acp::protocol::RETAINED_SOURCE_HEADER;
+    if let Some(response) = cityhall_block_non_structured(&state, &id).await {
+        return response;
+    }
+    let store = Arc::clone(&state.acp_event_store);
+    match tokio::task::spawn_blocking(move || store.retained_source(&id, &query)).await {
+        Ok(Ok(RetainedSourceRead::Changed)) => {
+            (StatusCode::CONFLICT, "retained history changed during read").into_response()
+        }
+        Ok(Ok(RetainedSourceRead::InvalidCursor)) => {
+            (StatusCode::BAD_REQUEST, "invalid retained history cursor").into_response()
+        }
+        Ok(Ok(RetainedSourceRead::Block { meta, bytes })) => {
+            let encoded = match ascii_json(&meta) {
+                Ok(encoded) => encoded,
+                Err(error) => return blocking_failed("retained source metadata failed", error),
+            };
+            let header = match axum::http::HeaderValue::from_str(&encoded) {
+                Ok(header) => header,
+                Err(error) => return blocking_failed("retained source metadata failed", error),
+            };
+            let mut response = bytes.into_response();
+            response
+                .headers_mut()
+                .insert(RETAINED_SOURCE_HEADER, header);
+            response
+        }
+        Ok(Err(error)) => blocking_failed("retained source read failed", error),
+        Err(error) => blocking_failed("blocking task failed", error),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ImportableSessionsQuery {
     pub agent: String,
@@ -727,6 +783,9 @@ pub async fn list_importable_sessions(
         Err(e) => list_error_response(e),
     }
 }
+
+#[cfg(test)]
+mod retained_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1568,6 +1627,16 @@ done
                 assert_eq!((page.highest_seq, page.next_cursor), (3, Some(3)));
             }
         }
+    }
+
+    #[test]
+    fn retained_source_header_json_escapes_non_ascii_text() {
+        let value = serde_json::json!({"stop_reason": "arrêt\n\u{1F600}"});
+        let encoded = ascii_json(&value).unwrap();
+        assert!(encoded.is_ascii());
+        let header = axum::http::HeaderValue::from_str(&encoded).unwrap();
+        let roundtrip: serde_json::Value = serde_json::from_slice(header.as_bytes()).unwrap();
+        assert_eq!(roundtrip, value);
     }
 
     #[tokio::test]

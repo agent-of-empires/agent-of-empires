@@ -2116,7 +2116,7 @@ async fn runtime_confirmation_waits_for_the_structured_composer() {
     env.view.apply_session_feed();
     assert!(env.view.confirm_dialog.is_none());
     assert!(!env.view.session_feed.can_submit(&other));
-    let mut view = EmbeddedView::for_test(&owner);
+    let mut view = EmbeddedView::for_test(&owner, None);
     view.activate();
     view.handle_event(crossterm::event::Event::Paste("structured draft".into()))
         .await

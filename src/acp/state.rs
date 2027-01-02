@@ -48,32 +48,61 @@ pub struct Todo {
     pub completed: bool,
 }
 
+/// A payload collection whose size is available without loading its contents.
+pub trait PayloadCollection {
+    fn is_empty(&self) -> bool;
+}
+
+impl<T> PayloadCollection for Vec<T> {
+    fn is_empty(&self) -> bool {
+        Vec::is_empty(self)
+    }
+}
+
+impl<T> PayloadCollection for &[T] {
+    fn is_empty(&self) -> bool {
+        (*self).is_empty()
+    }
+}
+
+pub(crate) fn payload_is_empty<T: PayloadCollection>(value: &T) -> bool {
+    value.is_empty()
+}
+
 /// Ends an `args_preview` that was cut at the ingest cap.
 pub const ARGS_CUT_MARKER: &str = "\u{2026}[truncated]";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ToolCall {
-    pub id: String,
-    pub name: String,
+#[serde(bound(
+    deserialize = "Text: Deserialize<'de> + Default, Recall: Deserialize<'de>, Diffs: Deserialize<'de> + Default, Presentation: Deserialize<'de>"
+))]
+pub struct ToolCall<
+    Text = String,
+    Recall = MemoryRecall,
+    Diffs: PayloadCollection = Vec<DiffPreview>,
+    Presentation = ToolPresentation,
+> {
+    pub id: Text,
+    pub name: Text,
     /// ACP `ToolKind`, lowercased.
     #[serde(default)]
-    pub kind: String,
+    pub kind: Text,
     /// Capped at 16 KB at ingest; removed control characters mark it truncated.
-    pub args_preview: String,
+    pub args_preview: Text,
     /// The `prompt` argument in full, set only when `args_preview` was cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt: Option<String>,
+    pub prompt: Option<Text>,
     pub started_at: Timestamp,
     /// The sub-agent `Task` call this call runs under, from `_meta.claudeCode.parentToolUseId`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_tool_call_id: Option<String>,
+    pub parent_tool_call_id: Option<Text>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_recall: Option<MemoryRecall>,
+    pub memory_recall: Option<Recall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_presentation: Option<ToolPresentation>,
+    pub tool_presentation: Option<Presentation>,
     /// File diffs attached via ACP `ToolCallContent::Diff`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub diffs: Vec<DiffPreview>,
+    #[serde(default, skip_serializing_if = "payload_is_empty")]
+    pub diffs: Diffs,
 }
 
 /// Structured payload for a `memory_recall` tool call.
@@ -687,6 +716,10 @@ fn deserialize_optional_receipt<'de, D: serde::Deserializer<'de>>(
 pub struct NativeEventContext([u8; 32]);
 
 impl NativeEventContext {
+    pub(crate) const fn retained_marker() -> Self {
+        Self([0; 32])
+    }
+
     pub fn capture(
         row: &crate::session::Instance,
         storage: &crate::session::Storage,
@@ -2077,9 +2110,9 @@ pub enum PromptHandoffOutcome {
 
 /// Why a stored prompt has no confirmed handoff to the agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PromptHandoffFailure {
+pub struct PromptHandoffFailure<Text = String> {
     pub outcome: PromptHandoffOutcome,
-    pub reason: String,
+    pub reason: Text,
     /// The seq the prompt was stored at. A retry under the same id has its own.
     pub attempt: u64,
 }

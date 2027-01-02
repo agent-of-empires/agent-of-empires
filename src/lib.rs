@@ -5,6 +5,9 @@
 
 pub mod cli;
 pub mod server;
+#[cfg(all(test, unix))]
+#[path = "process/test_pty.rs"]
+mod test_pty;
 pub mod tui;
 
 pub use aoe_core::{
