@@ -301,10 +301,11 @@ mod tests {
         let (home, _app_dir) = zinc_home();
         set_themes("zinc", "light");
         let _keep = start_named("theme_hooks".to_owned(), SessionKind::Agent);
-        let [answer, gate] = ["answer", "gate"].map(|name| home.path().join(name));
+        let [answer, gate, held] = ["answer", "gate", "held"].map(|name| home.path().join(name));
         let hold = format!(
-            "run-shell 'for i in $(seq 500); do [ -e {} ] && break; sleep .02; done'",
-            gate.display()
+            "run-shell 'for i in $(seq 1500); do [ -e {} ] && : > {} && break; sleep .02; done'",
+            gate.display(),
+            held.display()
         );
         tmux(&["set-hook", "-g", "after-new-session", &hold]);
         let ask = format!(
@@ -326,9 +327,12 @@ mod tests {
             PromptOrigin::Dashboard,
             std::process::Command::spawn,
         );
-        std::fs::write(&gate, "").unwrap();
         tmux(&["set-hook", "-gu", "after-new-session"]);
         created.unwrap();
+        assert!(
+            held.exists(),
+            "the hook gave up before the program had answered"
+        );
         let answer = std::fs::read_to_string(&answer).unwrap();
         assert_eq!(answer, "\u{1b}]11;rgb:fafa/f9f9/f5f5 0;15");
         assert_eq!(synced(&session), style_of("light"), "no view held it yet");
