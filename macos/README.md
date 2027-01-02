@@ -56,10 +56,11 @@ rebuilds the ZIP after stapling.
 - Shows a one-time pairing code as a QR code for the iPhone app, polls its
   state with `aoe pair status`, asks Allow or Deny when a phone claims it with
   the same number, and opens the same flow the dashboard's Add a device uses.
-  Pairing needs a Daemon that serves the Web dashboard. The bundled `aoe`
-  binary includes it; an unbundled binary must be built with `--features web`
-  and run without `--core-only`. Creating a code needs a published tunnel
-  address (Tailscale Funnel or a named tunnel); behind other reverse proxies,
-  use the dashboard's Add a device instead.
+  Pairing needs a running Daemon that serves the Web dashboard, whether it was
+  started by the app or by the CLI or TUI: start it without `--core-only` and
+  build the `aoe` binary it runs with `--features web` (both the bundled copy
+  and an unbundled install). Creating a code needs a published tunnel address
+  (Tailscale Funnel or a named tunnel); behind other reverse proxies, use the
+  dashboard's Add a device instead.
 - Gives child processes a `PATH` that includes `/opt/homebrew/bin` and
   `/usr/local/bin`, because Finder-launched apps get a minimal `PATH`.

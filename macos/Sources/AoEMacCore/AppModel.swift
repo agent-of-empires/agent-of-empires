@@ -536,7 +536,7 @@ public final class AppModel: ObservableObject {
         let client = controller.makePairingClient()
         switch pairing {
         case .unconfirmed(let code, _) where activePairCode?.id == code.id:
-            pairing = .deciding(code)
+            pairing = .checking(code)
             Task { @MainActor [weak self] in
                 await self?.reconcile(client: client, code: code, failureMessage: nil, generation: generation)
             }
@@ -570,7 +570,9 @@ public final class AppModel: ObservableObject {
         case .failure:
             pairing = .unavailable(
                 code,
-                "Could not check whether the iPhone signed in. Start the Daemon, then try again."
+                allowOutcomePending
+                    ? "Could not check whether the iPhone signed in. Start the Daemon, then try again."
+                    : "Could not check this pairing code. Start the Daemon, then try again."
             )
         case .success(let state):
             switch state {
