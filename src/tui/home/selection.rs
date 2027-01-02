@@ -237,6 +237,16 @@ impl HomeView {
             .ok_or_else(|| anyhow::anyhow!("The original session is not visible in this view"))?;
         self.cursor = position;
         self.update_selected();
+        // A successful explicit reveal selects its own row. Do not reopen an
+        // unrelated send on top of it: pane preparation requires its owner to
+        // be selected. The existing per-target draft remains available there.
+        if self
+            .refused_send
+            .as_ref()
+            .is_some_and(|(owner, ..)| owner != id)
+        {
+            self.keep_refused_send_as_draft();
+        }
         self.preview_scroll_offset = 0;
         self.manual_unread_hold = None;
         if *attach {
@@ -274,11 +284,22 @@ impl HomeView {
     }
 
     pub(super) fn offer_retained_reveal(&mut self) {
-        if self.retained_reveal.is_some() {
-            self.confirm_dialog = Some(ConfirmDialog::new(
-                "Reveal Not Changed", "The original reveal is retained. Retry only after reviewing the current canonical state. A changed epoch or target cancels attachment.",
-                "resume_reveal",
-            ).buttons("Retry", "Keep Draft"));
+        if self.retained_reveal.is_none() {
+            self.retained_reveal_dialog_pending = false;
+            return;
         }
+        if self.defer_runtime_dialogs
+            || !self.runtime_dialog_surface_available()
+            || self.runtime_dialog_input_blocked()
+            || self.has_non_live_send_overlay()
+        {
+            self.retained_reveal_dialog_pending = true;
+            return;
+        }
+        self.retained_reveal_dialog_pending = false;
+        self.confirm_dialog = Some(ConfirmDialog::new(
+            "Reveal Not Changed", "The original reveal is retained. Retry only after reviewing the current canonical state. A changed epoch or target cancels attachment.",
+            "resume_reveal",
+        ).buttons("Retry", "Keep Draft"));
     }
 }

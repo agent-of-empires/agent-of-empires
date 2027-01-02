@@ -180,6 +180,21 @@ pub(crate) enum SessionRequest {
 }
 
 impl SessionRequest {
+    fn operation_label(&self) -> &'static str {
+        match self {
+            Self::Mutation(mutation) => mutation_label(mutation),
+            Self::Trash { .. } => "Move to Trash",
+            Self::Purge(_) => "Delete permanently",
+            Self::Restore => "Restore",
+            Self::Rename(_) | Self::SmartRename => "Rename",
+            Self::SetWorktreeName(_) => "Rename worktree",
+            Self::AttachProject(_) => "Attach Project",
+            Self::EnsureAuxiliary { .. } | Self::EnsureAgent { .. } => "Prepare terminal",
+            Self::StartAgent { .. } => "Start agent",
+            Self::CancelCreation => "Cancel creation",
+        }
+    }
+
     /// A click's request: it changes nothing, so however it fails there is no outcome to resolve.
     fn changes_nothing(&self) -> bool {
         matches!(
@@ -193,6 +208,26 @@ impl SessionRequest {
                 ..
             }
         )
+    }
+}
+
+fn mutation_label(mutation: &SessionMutation) -> &'static str {
+    match mutation {
+        SessionMutation::Start(_) => "Start",
+        SessionMutation::Restart(_) => "Restart",
+        SessionMutation::Stop => "Stop",
+        SessionMutation::StopAuxiliary(_) => "Stop terminal",
+        SessionMutation::AbandonPurge(_) => "Abandon deletion",
+        SessionMutation::Archive(_) => "Change archive state",
+        SessionMutation::Access => "Record access",
+        SessionMutation::Pin(_) => "Change pin",
+        SessionMutation::Hidden(_) => "Change visibility",
+        SessionMutation::Group(_) => "Change group",
+        SessionMutation::McpAccess(_) => "Change MCP access",
+        SessionMutation::Notifications(_) => "Change notifications",
+        SessionMutation::Snooze(_) => "Change snooze",
+        SessionMutation::Unread(_) => "Change unread status",
+        SessionMutation::DiffBase(_) => "Change diff base",
     }
 }
 
@@ -248,6 +283,8 @@ impl CommandReply {
 #[derive(Debug, Clone)]
 pub(crate) enum CommandFailure {
     Rejected(String),
+    /// Known row failure with a usable, typed client explanation.
+    RejectedWithReason(String),
     /// A refused creation whose `on_create` hook failed, with the daemon's text. Retrying, or
     /// creating without setup, can succeed where an ordinary refusal can't.
     CreateHookFailed(String),
@@ -318,11 +355,36 @@ impl CommandFailure {
         }
     }
 
+    fn row_rejection(error: &crate::daemon::DaemonClientError) -> Self {
+        let message = error.to_string();
+        let coded = matches!(
+            error,
+            crate::daemon::DaemonClientError::Status { code: Some(_), .. }
+                | crate::daemon::DaemonClientError::Committed { .. }
+        );
+        // The client's fallback for an unrecognized status is raw HTTP text,
+        // not an explanation for the person using the TUI.
+        if coded && !message.trim().is_empty() && !message.starts_with("daemon returned HTTP ") {
+            Self::RejectedWithReason(message)
+        } else {
+            Self::Rejected(message)
+        }
+    }
+
+    fn submitted_row(error: crate::daemon::DaemonClientError) -> Self {
+        let rejection = Self::row_rejection(&error);
+        match Self::submitted(error) {
+            Self::Rejected(_) => rejection,
+            failure => failure,
+        }
+    }
+
     fn message(self) -> String {
         match self {
-            Self::Rejected(message) | Self::CreateHookFailed(message) | Self::Unknown(message) => {
-                message
-            }
+            Self::Rejected(message)
+            | Self::RejectedWithReason(message)
+            | Self::CreateHookFailed(message)
+            | Self::Unknown(message) => message,
         }
     }
 }
@@ -493,6 +555,13 @@ impl CapturedRequest {
         assert!(self.reply.send(reply).is_ok());
     }
 
+    pub fn fail_client(self, error: crate::daemon::DaemonClientError) {
+        assert!(self
+            .reply
+            .send(Err(CommandFailure::submitted_row(error)))
+            .is_ok());
+    }
+
     /// Answer with the pane the Daemon confirmed.
     pub fn prepared(self, cursor: RuntimeCursor, outcome: TerminalTarget) {
         let reply = CommandReply::Terminal(MutationReceipt { cursor, outcome });
@@ -599,6 +668,7 @@ pub(crate) type MutationConfirmation =
     tokio::sync::oneshot::Receiver<Result<RuntimeCursor, CommandFailure>>;
 
 struct PendingCommand {
+    operation: &'static str,
     grant: Arc<AtomicU64>,
     lease: u64,
     result: tokio::sync::oneshot::Receiver<Result<CommandReply, CommandFailure>>,
@@ -647,6 +717,10 @@ impl PendingCommand {
         if let Some(result) = self.mutation_receipt.take() {
             _ = result.send(Err(failure.clone()));
         }
+        let reason = match &failure {
+            CommandFailure::RejectedWithReason(message) => Some(message.clone()),
+            _ => None,
+        };
         let message = failure.message();
         if let Some(deferred) = self.deferred_native.take() {
             deferred.reject(&message);
@@ -667,6 +741,8 @@ impl PendingCommand {
         errors.push(SessionCommandError {
             id: id.into(),
             message,
+            reason,
+            operation: self.operation,
             marks_unread: self.marks_unread,
             outcome_unknown: unknown,
         });
@@ -675,7 +751,9 @@ impl PendingCommand {
 
 pub(crate) struct SessionCommandError {
     pub id: String,
+    pub operation: &'static str,
     pub message: String,
+    pub(crate) reason: Option<String>,
     pub marks_unread: bool,
     pub(crate) outcome_unknown: bool,
 }
@@ -878,6 +956,7 @@ async fn run_queued_command(
         || grant.load(Ordering::SeqCst) == request.lease,
         NativeLease::is_valid,
     );
+    let row_command = matches!(&request.request, CommandRequest::Session { .. });
     let changes_nothing = matches!(
         &request.request,
         CommandRequest::Session { request, .. } if request.changes_nothing()
@@ -1034,11 +1113,12 @@ async fn run_queued_command(
                                         | crate::daemon::ApiErrorCode::LaunchIndeterminate
                                         | crate::daemon::ApiErrorCode::SandboxMigrationFailed,
                                     ..
-                                } => CommandFailure::Rejected(error.to_string()),
-                                error => CommandFailure::submitted(error),
+                                } => CommandFailure::row_rejection(&error),
+                                error => CommandFailure::submitted_row(error),
                             };
                             match &mut failure {
                                 CommandFailure::Rejected(message)
+                                | CommandFailure::RejectedWithReason(message)
                                 | CommandFailure::CreateHookFailed(message)
                                 | CommandFailure::Unknown(message) => {
                                     message.insert_str(
@@ -1059,8 +1139,9 @@ async fn run_queued_command(
             },
         }
         .or_else(|error| match error {
-            error if changes_nothing => Err(CommandFailure::Rejected(error.to_string())),
+            error if changes_nothing => Err(CommandFailure::row_rejection(&error)),
             error @ crate::daemon::DaemonClientError::Committed { .. } => {
+                let rejection = CommandFailure::row_rejection(&error);
                 let message = error.to_string();
                 let crate::daemon::DaemonClientError::Committed { cursor, code, .. } = error else {
                     unreachable!();
@@ -1073,12 +1154,17 @@ async fn run_queued_command(
                         | crate::daemon::ApiErrorCode::LaunchIndeterminate
                         | crate::daemon::ApiErrorCode::SandboxMigrationFailed
                 ) {
-                    CommandFailure::Rejected(message)
+                    if row_command {
+                        rejection
+                    } else {
+                        CommandFailure::Rejected(message)
+                    }
                 } else {
                     CommandFailure::Unknown(message)
                 };
                 Ok(CommandReply::CommittedFailure { cursor, failure })
             }
+            error if row_command => Err(CommandFailure::submitted_row(error)),
             error => Err(CommandFailure::submitted(error)),
         })
     };
@@ -1638,7 +1724,9 @@ impl SessionFeed {
                     return self.poll_write(slot);
                 }
                 Ok(Err(
-                    CommandFailure::Rejected(message) | CommandFailure::CreateHookFailed(message),
+                    CommandFailure::Rejected(message)
+                    | CommandFailure::RejectedWithReason(message)
+                    | CommandFailure::CreateHookFailed(message),
                 )) => ViewWriteFailure::Refused(message),
                 Ok(Err(CommandFailure::Unknown(message))) => ViewWriteFailure::Unconfirmed(message),
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
@@ -1782,13 +1870,15 @@ impl SessionFeed {
 
     fn pump_batch(&mut self) {
         while self.pending.len() < COMMAND_CAPACITY {
-            let Some((id, mutation)) = self.bulk_queue.pop_front() else {
+            let Some((id, request)) = self.bulk_queue.pop_front() else {
                 break;
             };
             if !self.mutations_available() {
                 self.bulk_errors.push(SessionCommandError {
                     id,
+                    operation: request.operation_label(),
                     message: "Runtime permission revoked before bulk submission".into(),
+                    reason: None,
                     marks_unread: false,
                     outcome_unknown: false,
                 });
@@ -1796,9 +1886,11 @@ impl SessionFeed {
                     .extend(
                         self.bulk_queue
                             .drain(..)
-                            .map(|(id, _)| SessionCommandError {
+                            .map(|(id, request)| SessionCommandError {
                                 id,
+                                operation: request.operation_label(),
                                 message: "Runtime permission revoked before bulk submission".into(),
+                                reason: None,
                                 marks_unread: false,
                                 outcome_unknown: false,
                             }),
@@ -1810,13 +1902,16 @@ impl SessionFeed {
                 .as_ref()
                 .is_some_and(|channel| channel.capacity() == 0)
             {
-                self.bulk_queue.push_front((id, mutation));
+                self.bulk_queue.push_front((id, request));
                 break;
             }
-            if let Err(error) = self.enqueue(id.clone(), mutation, None, None) {
+            let operation = request.operation_label();
+            if let Err(error) = self.enqueue(id.clone(), request, None, None) {
                 self.bulk_errors.push(SessionCommandError {
                     id,
+                    operation,
                     message: error.to_string(),
+                    reason: None,
                     marks_unread: false,
                     outcome_unknown: false,
                 });
@@ -2380,6 +2475,7 @@ impl SessionFeed {
         let (result, receiver) = tokio::sync::oneshot::channel();
         let marks_unread = matches!(&request, SessionRequest::Mutation(SessionMutation::Unread(body)) if body.unread);
         let changes_nothing = request.changes_nothing();
+        let operation = request.operation_label();
         let is_engagement = matches!(&request, SessionRequest::Mutation(SessionMutation::Access))
             || matches!(&request, SessionRequest::Mutation(SessionMutation::Unread(body)) if !body.unread);
         commands
@@ -2398,6 +2494,7 @@ impl SessionFeed {
         self.pending.insert(
             id,
             PendingCommand {
+                operation,
                 grant,
                 lease,
                 result: receiver,
@@ -3382,6 +3479,11 @@ mod tests {
             let errors = feed.drain_command_errors();
             assert_eq!(errors.len(), 1);
             assert_eq!(errors[0].outcome_unknown, !known);
+            assert_eq!(errors[0].reason.is_some(), known, "{code}");
+            if let Some(reason) = &errors[0].reason {
+                assert!(!reason.contains("private refusal detail"), "{reason}");
+                assert!(!reason.starts_with("daemon returned HTTP"), "{reason}");
+            }
             assert_eq!(feed.can_submit("partial"), known);
             if !known {
                 feed.resolve_indeterminate("partial").unwrap();
@@ -4446,7 +4548,7 @@ mod tests {
                 .unwrap();
             if let Some(revision) = committed_revision {
                 assert!(matches!(&reply,
-                    Ok(CommandReply::CommittedFailure { cursor, failure: CommandFailure::Rejected(_) })
+                    Ok(CommandReply::CommittedFailure { cursor, failure: CommandFailure::Rejected(_) | CommandFailure::RejectedWithReason(_) })
                     if cursor.revision == revision.parse::<u64>().unwrap().max(2)));
             }
             original.send(reply).unwrap();
