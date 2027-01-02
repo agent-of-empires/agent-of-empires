@@ -4,6 +4,12 @@ import type { Page } from "@playwright/test";
 import { installDefaultMocks, test, expect } from "./helpers/mockedTest";
 import { installSidebarMocks, type MockSessionInput } from "./helpers/sidebarMocks";
 
+// These globals live in the service worker, not in the page.
+declare const clients: {
+  matchAll(options: { type: "window"; includeUncontrolled: boolean }): Promise<{ url: string }[]>;
+};
+declare function focusSessionOf(client: { url: string }): string | null;
+
 const SIDEBAR = '[role="navigation"][aria-label="Sessions sidebar"]';
 
 const SESSIONS: MockSessionInput[] = [
@@ -27,12 +33,8 @@ async function workerFocusSessions(page: Page): Promise<(string | null)[]> {
   const context = page.context();
   const worker = context.serviceWorkers()[0] ?? (await context.waitForEvent("serviceworker"));
   return worker.evaluate(async () => {
-    const sw = self as unknown as {
-      clients: { matchAll: (options: object) => Promise<{ url: string }[]> };
-      focusSessionOf: (client: { url: string }) => string | null;
-    };
-    const clients = await sw.clients.matchAll({ type: "window", includeUncontrolled: true });
-    return clients.map((client) => sw.focusSessionOf(client));
+    const windows = await clients.matchAll({ type: "window", includeUncontrolled: true });
+    return windows.map((client) => focusSessionOf(client));
   });
 }
 

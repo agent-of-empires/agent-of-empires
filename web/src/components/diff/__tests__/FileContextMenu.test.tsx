@@ -1,16 +1,22 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { FileContextMenu, type PathMenuState } from "../FileContextMenu";
 import { closeOtherContextMenus, menuBus } from "../../../lib/menuBus";
 import { toastBus } from "../../../lib/toastBus";
+import { makeToast } from "../../__tests__/toastFixture";
 
 function stubClipboard(secure: boolean, execResult = true) {
   Object.defineProperty(window, "isSecureContext", { value: secure, configurable: true });
   const writeText = vi.fn().mockResolvedValue(undefined);
   Object.defineProperty(navigator, "clipboard", { value: secure ? { writeText } : undefined, configurable: true });
-  const execCommand = vi.fn().mockReturnValue(execResult);
-  (document as unknown as { execCommand: typeof execCommand }).execCommand = execCommand;
+  const execCommand = vi.fn<typeof document.execCommand>().mockReturnValue(execResult);
+  const ownExecCommand = Object.getOwnPropertyDescriptor(document, "execCommand");
+  document.execCommand = execCommand;
+  onTestFinished(() => {
+    if (ownExecCommand) Object.defineProperty(document, "execCommand", ownExecCommand);
+    else Reflect.deleteProperty(document, "execCommand");
+  });
   return { writeText, execCommand, toast: stubToast() };
 }
 
@@ -23,7 +29,7 @@ function stubTab() {
 
 function stubToast() {
   const toast = { push: vi.fn(), info: vi.fn(), error: vi.fn() };
-  toastBus.handler = toast;
+  toastBus.handler = makeToast(toast);
   return toast;
 }
 

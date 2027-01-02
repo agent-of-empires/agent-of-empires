@@ -109,21 +109,13 @@ test.describe("PWA last-session restore", () => {
   test.beforeEach(async ({ page }) => {
     await page.addInitScript(() => {
       const orig = window.matchMedia.bind(window);
-      window.matchMedia = ((query: string) => {
+      window.matchMedia = (query) => {
+        const result = orig(query);
         if (query === "(display-mode: standalone)") {
-          return {
-            matches: true,
-            media: query,
-            onchange: null,
-            addListener: () => {},
-            removeListener: () => {},
-            addEventListener: () => {},
-            removeEventListener: () => {},
-            dispatchEvent: () => false,
-          } as unknown as MediaQueryList;
+          Object.defineProperty(result, "matches", { value: true });
         }
-        return orig(query);
-      }) as typeof window.matchMedia;
+        return result;
+      };
     });
   });
 

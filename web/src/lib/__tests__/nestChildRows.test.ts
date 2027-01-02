@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { nestChildRows, type SidebarWorkspaceView } from "../sidebarGroups";
 import type { SessionResponse } from "../types";
+import { session, workspace } from "../../hooks/__tests__/fixtures";
 
-const view = (id: string, parent?: string, extra: Partial<SessionResponse> = {}) =>
-  ({
-    key: id,
-    workspace: { id, sessions: [{ id, parent_session_id: parent ?? null, ...extra }] },
-  }) as unknown as SidebarWorkspaceView;
+const view = (id: string, parent?: string, extra: Partial<SessionResponse> = {}): SidebarWorkspaceView => ({
+  key: id,
+  workspace: workspace(id, "/repo", [session({ id, parent_session_id: parent ?? null, ...extra })]),
+});
 const shape = (views: SidebarWorkspaceView[], rollUp = false) =>
   nestChildRows(views, rollUp).map((v) => [v.key, v.depth ?? 0]);
 const pinned = { pinned_at: "2026-12-17T00:00:00Z" };
@@ -101,11 +101,14 @@ describe("nestChildRows", () => {
     ]);
   });
   it("nests a row of several Sessions only when they all name the same parent", () => {
-    const row = (id: string, ...parents: (string | null)[]) =>
-      ({
-        key: id,
-        workspace: { id, sessions: parents.map((p, n) => ({ id: `${id}-${n}`, parent_session_id: p })) },
-      }) as unknown as SidebarWorkspaceView;
+    const row = (id: string, ...parents: (string | null)[]): SidebarWorkspaceView => ({
+      key: id,
+      workspace: workspace(
+        id,
+        "/repo",
+        parents.map((p, n) => session({ id: `${id}-${n}`, parent_session_id: p })),
+      ),
+    });
     expect(
       shape([row("p", null), row("mixed", null, "p-0"), row("reversed", "p-0", null), row("both", "p-0", "p-0")]),
     ).toEqual([

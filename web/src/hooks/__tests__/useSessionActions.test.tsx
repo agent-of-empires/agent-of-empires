@@ -6,6 +6,7 @@ import { act, renderHook } from "@testing-library/react";
 import { useSessionActions } from "../app/useSessionActions";
 import { startSession, stopSessionWithReceipt } from "../../lib/api";
 import { toastBus } from "../../lib/toastBus";
+import { makeToast } from "../../components/__tests__/toastFixture";
 import { sessionResponse } from "../../../tests/helpers/sessions";
 
 vi.mock("../../lib/api", () => ({ startSession: vi.fn(), stopSessionWithReceipt: vi.fn() }));
@@ -18,7 +19,7 @@ const mutation = { session: row, cursor: { epoch: "e", revision: 1n } };
 
 beforeEach(() => {
   vi.resetAllMocks();
-  toastBus.handler = { error, info } as unknown as typeof toastBus.handler;
+  toastBus.handler = makeToast({ error, info });
 });
 afterEach(() => {
   toastBus.handler = null;

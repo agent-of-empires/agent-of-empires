@@ -7,7 +7,9 @@ import { useProjectActions } from "../app/useProjectActions";
 import { createProject, updateProject } from "../../lib/api";
 import type * as Api from "../../lib/api";
 import { toastBus } from "../../lib/toastBus";
-import type { SidebarGroup } from "../../lib/sidebarGroups";
+import { repoGroupToSidebarGroup } from "../../lib/sidebarGroups";
+import { makeToast } from "../../components/__tests__/toastFixture";
+import { repoGroup } from "./fixtures";
 import type { ProjectInfo } from "../../lib/types";
 
 vi.mock("../../lib/api", async (original) => ({
@@ -18,11 +20,11 @@ vi.mock("../../lib/api", async (original) => ({
 
 const error = vi.fn();
 const project = { name: "alpha", path: "/repo/alpha", scope: "profile", pinned: true } as ProjectInfo;
-const group = { registeredProjects: [project] } as unknown as SidebarGroup;
+const group = repoGroupToSidebarGroup(repoGroup({ registeredProjects: [project] }));
 
 beforeEach(() => {
   vi.resetAllMocks();
-  toastBus.handler = { error } as unknown as typeof toastBus.handler;
+  toastBus.handler = makeToast({ error });
 });
 afterEach(() => {
   toastBus.handler = null;

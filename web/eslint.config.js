@@ -2,6 +2,7 @@ import js from "@eslint/js";
 import globals from "globals";
 import reactHooks from "eslint-plugin-react-hooks";
 import reactRefresh from "eslint-plugin-react-refresh";
+import slop from "eslint-plugin-slop";
 import youMightNotNeedAnEffect from "eslint-plugin-react-you-might-not-need-an-effect";
 import tseslint from "typescript-eslint";
 import { defineConfig, globalIgnores } from "eslint/config";
@@ -10,6 +11,7 @@ export default defineConfig([
   globalIgnores(["dist"]),
   {
     files: ["**/*.{ts,tsx}"],
+    plugins: { slop },
     extends: [
       js.configs.recommended,
       tseslint.configs.recommended,
@@ -21,6 +23,7 @@ export default defineConfig([
       globals: globals.browser,
     },
     rules: {
+      "slop/no-chained-type-assertions": "error",
       // Playwright tests destructure an empty fixture bag (`({}, testInfo) => ...`)
       // to reach the second argument. v10's no-empty-pattern flags this; allow it.
       "no-empty-pattern": ["error", { allowObjectPatternsAsParameters: true }],

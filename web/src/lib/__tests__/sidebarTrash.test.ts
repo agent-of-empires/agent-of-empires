@@ -1,16 +1,11 @@
 // @vitest-environment jsdom
 
 import { expect, it } from "vitest";
-import type { SessionResponse, Workspace } from "../types";
+import type { SessionResponse } from "../types";
 import { workspaceIsTrashed } from "../sidebarSort";
+import { session, workspace as makeWorkspace } from "../../hooks/__tests__/fixtures";
 
-function session(over: Partial<SessionResponse>): SessionResponse {
-  return { id: "s", title: "t", archived_at: null, snoozed_until: null, trashed_at: null, ...over } as SessionResponse;
-}
-
-function workspace(sessions: SessionResponse[]): Workspace {
-  return { id: "w", displayName: "w", sessions } as unknown as Workspace;
-}
+const workspace = (sessions: SessionResponse[]) => makeWorkspace("w", "/repo", sessions);
 
 it("workspaceIsTrashed only when every session is trashed (#2489)", () => {
   expect(workspaceIsTrashed(workspace([]))).toBe(false);

@@ -5,7 +5,7 @@ import { useEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { setDraft, setDraftAttachments, getDraftAttachments } from "../../../lib/acpDrafts";
-import { nextRevision } from "../../../lib/attachmentStore";
+import { nextRevision, type saveAttachments } from "../../../lib/attachmentStore";
 import { toastBus } from "../../../lib/toastBus";
 import { emptyAcpState, type ActivityRow, type PromptAttachmentInput } from "../../../lib/acpTypes";
 
@@ -36,16 +36,18 @@ const store = vi.hoisted(() => ({
   gate: null as Promise<void> | null,
   saveGate: null as Promise<void> | null,
   clearGate: null as Promise<void> | null,
-  // Another tab's save, which no gate holds.
-  saveElsewhere: null as unknown as typeof import("../../../lib/attachmentStore").saveAttachments,
   fail: false,
   reads: 0,
   saves: 0,
   lastRead: Promise.resolve() as Promise<unknown>,
 }));
+// Another tab's save bypasses this test's local save gate.
+const { saveAttachments: saveElsewhere } = await vi.importActual<{ saveAttachments: typeof saveAttachments }>(
+  "../../../lib/attachmentStore",
+);
+
 vi.mock("../../../lib/attachmentStore", async (importOriginal) => {
   const real = await importOriginal<typeof import("../../../lib/attachmentStore")>();
-  store.saveElsewhere = real.saveAttachments;
   return {
     ...real,
     loadAttachments: (id: string) => {
@@ -399,7 +401,7 @@ describe("AcpRuntime", () => {
       await click(view, "put back");
       // Send's clear queues behind Put back's held write, so a read of storage afterwards finds nothing.
       if (shape === "sent") void setDraftAttachments(id, []);
-      if (shape === "superseded") await store.saveElsewhere(id, [stored], [Date.now() + 10_000, "tab"]);
+      if (shape === "superseded") await saveElsewhere(id, [stored], [Date.now() + 10_000, "tab"]);
       if (shape === "sent" || shape === "superseded") {
         await flush();
         expect(unsentRows.removeLabelledPrompt).not.toHaveBeenCalled();
@@ -545,7 +547,7 @@ describe("AcpRuntime", () => {
       if (savePending) {
         expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-r", "go", [staged], "Refused (400): too long");
         expect(field.load).not.toHaveBeenCalled();
-        expect(await store.saveElsewhere(id, [stored], theirs)).toBe(true);
+        expect(await saveElsewhere(id, [stored], theirs)).toBe(true);
         expect(await getDraftAttachments(id)).toEqual([stored]);
         return;
       }
@@ -605,7 +607,7 @@ describe("AcpRuntime", () => {
       await vi.waitFor(() => expect(store.saves).toBe(saves + 1));
       await getDraftAttachments(id);
       view.unmount();
-      expect(await store.saveElsewhere(id, [stored], [theirs![0], "other-tab"])).toBe(true);
+      expect(await saveElsewhere(id, [stored], [theirs![0], "other-tab"])).toBe(true);
       expect(await reload(id)).toEqual([stored]);
     });
 

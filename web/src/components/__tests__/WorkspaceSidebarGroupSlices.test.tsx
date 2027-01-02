@@ -5,9 +5,9 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import { WorkspaceSidebar } from "../WorkspaceSidebar";
 import { SessionActionProvider } from "../sidebar/SessionActionProvider";
-import type { Workspace } from "../../lib/types";
+import type { RepoGroup, Workspace } from "../../lib/types";
 import { buildNestedSidebarGroups } from "../../lib/sidebarGroups";
-import { SCRATCH_GROUP_ID, type RepoGroup } from "../../hooks/useRepoGroups";
+import { SCRATCH_GROUP_ID } from "../../hooks/useRepoGroups";
 import { makeSession, makeWorkspace, sidebarProps, stubFetch } from "./fixtures";
 
 type Props = React.ComponentProps<typeof WorkspaceSidebar>;
@@ -56,16 +56,17 @@ describe("the + on the Scratch header", () => {
       [makeSession({ id: "s1", title: "one", project_path: "/app/scratch/s1", scratch: true })],
       { projectPath: "/app/scratch/s1" },
     );
-    const scratchRepoGroup = {
+    const scratchRepoGroup: RepoGroup = {
       id: SCRATCH_GROUP_ID,
       repoPath: "",
       displayName: "Scratch",
       remoteOwner: null,
+      remoteOwnerKey: null,
       workspaces: [ws],
       status: "idle",
       collapsed: false,
       registeredProjects: [],
-    } as unknown as RepoGroup;
+    };
     render(
       <SessionActionProvider sessions={ws.sessions} runtimeEpoch="boot" observedById={{}} onSessionMutation={noop}>
         <WorkspaceSidebar

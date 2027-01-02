@@ -162,8 +162,10 @@ function TableWithScroll({ children, node, ...rest }: React.ComponentPropsWithou
   );
 }
 
+export type ShikiCodeProps = Pick<SyntaxHighlighterProps, "code" | "components"> & { language: string | undefined };
+
 /** Plain <pre> until shiki loads the language; unknown languages stay plain. */
-function ShikiSyntaxHighlighter({ language, code }: SyntaxHighlighterProps) {
+function ShikiSyntaxHighlighter({ language, code }: ShikiCodeProps) {
   // Keyed by the inputs that produced it, so a superseded request resolving
   // before its effect cleanup renders nothing. Theme is left out of the key
   // so a theme switch keeps the old palette until the re-highlight lands.

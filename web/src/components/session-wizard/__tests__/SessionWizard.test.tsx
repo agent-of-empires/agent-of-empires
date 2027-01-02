@@ -2486,12 +2486,18 @@ describe("SessionWizard suggestion link", () => {
 
 describe("SessionWizard suggestion source", () => {
   it("keeps the preset's sandbox over the Project's override", async () => {
-    const prepared = {
+    const prepared: SuggestionPrepared = {
       title: "t",
       initial_prompt: "p",
+      source_ref: "issue-1",
       project: null,
+      tool: "claude",
+      customized: true,
+      view: "structured",
+      yolo: false,
       sandbox: true,
-    } as unknown as SuggestionPrepared;
+      worktree: false,
+    };
     expect(toWizardPrefill(prepared, { label: "G", title: "t", url: "" }).useSandbox).toBe(true);
     vi.mocked(fetchProjects).mockResolvedValue([
       {

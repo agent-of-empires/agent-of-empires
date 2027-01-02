@@ -5,9 +5,9 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import type { ElicitationResolution, UrlElicitation } from "../../lib/acpTypes";
 import { setServerDown } from "../../lib/connectionState";
 import { UrlElicitationCard } from "./UrlElicitationCard";
+import { makePopup } from "../__tests__/popupFixture";
 
-const launched = () => ({ opener: {} }) as unknown as Window;
-const openSpy = vi.spyOn(window, "open").mockImplementation(launched);
+const openSpy = vi.spyOn(window, "open").mockImplementation(makePopup);
 const uaSpy = vi.spyOn(navigator, "userAgent", "get");
 
 afterEach(() => {
@@ -45,16 +45,15 @@ describe("UrlElicitationCard", () => {
   it("shows the normalized href that Open link opens", () => {
     renderCard("https://Example.com:443/a b");
     fireEvent.click(button("Open link"));
-    const opened = openSpy.mock.calls[0][0] as string;
-    expect(opened).toBe("https://example.com/a%20b");
-    expect(screen.getByText(opened)).toBeTruthy();
+    expect(openSpy).toHaveBeenCalledWith("https://example.com/a%20b", "_blank");
+    expect(screen.getByText("https://example.com/a%20b")).toBeTruthy();
   });
 
   it("opens the link from the click, then accepts with empty answers", async () => {
     const onResolve = renderCard();
     fireEvent.click(button("Open link"));
     expect(openSpy).toHaveBeenCalledWith(URL_, "_blank");
-    expect((openSpy.mock.results[0].value as Window).opener).toBeNull();
+    expect(openSpy.mock.results[0]?.value?.opener).toBeNull();
     await waitFor(() => expect(onResolve).toHaveBeenCalledWith({ action: "open" }));
   });
 

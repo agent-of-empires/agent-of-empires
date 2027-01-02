@@ -22,7 +22,7 @@ beforeEach(() => {
   // jsdom has no layout; all controls are visible unless a test hides one with CSS.
   vi.spyOn(Element.prototype, "getClientRects").mockImplementation(function (this: Element) {
     const rects = getComputedStyle(this).display === "none" ? [] : [new DOMRect(0, 0, 1, 1)];
-    return Object.assign(rects, { item: (i: number) => rects[i] ?? null }) as unknown as DOMRectList;
+    return Object.assign(rects, { item: (i: number) => rects[i] ?? null });
   });
 });
 

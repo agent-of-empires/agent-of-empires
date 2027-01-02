@@ -112,7 +112,14 @@ test("a Settings view that fails to load leaves the app its own way to its setti
       aoeApp: { serverName: "Studio", openServers: nothing, hasSwitcher: nothing, openSettings: nothing, hasSettings },
     });
   });
-  const said = () => page.evaluate(() => (window as unknown as { said: boolean[] }).said);
+  const said = () =>
+    page.evaluate(() => {
+      const values = "said" in window ? window.said : undefined;
+      if (!Array.isArray(values) || !values.every((value): value is boolean => typeof value === "boolean")) {
+        throw new Error("Missing Settings availability history");
+      }
+      return values;
+    });
 
   await page.goto("/");
   await expect(page.getByRole("button", { name: "Studio, switch server" })).toBeVisible();

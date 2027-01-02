@@ -8,33 +8,30 @@ import { test, expect } from "./helpers/mockedTest";
 import { mockStaticApis } from "./helpers/apiMocks";
 import type { Page } from "@playwright/test";
 
+declare global {
+  interface Window {
+    __enableQuotaThrow: (key: string) => void;
+  }
+}
+
 const SIDEBAR_WIDTH_KEY = "aoe-sidebar-width";
 
-async function stubQuotaForKey(page: Page, key: string) {
-  await page.addInitScript(
-    ({ key: _key }) => {
-      (window as unknown as { __throwQuotaFor?: Set<string> }).__throwQuotaFor = new Set();
-      const original = Storage.prototype.setItem;
-      Storage.prototype.setItem = function (k: string, v: string) {
-        const throwSet = (window as unknown as { __throwQuotaFor?: Set<string> }).__throwQuotaFor;
-        if (throwSet && throwSet.has(k)) {
-          throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
-        }
-        return original.call(this, k, v);
-      };
-      (window as unknown as { __enableQuotaThrow: (k: string) => void }).__enableQuotaThrow = (k: string) => {
-        const set = (window as unknown as { __throwQuotaFor?: Set<string> }).__throwQuotaFor;
-        if (set) set.add(k);
-      };
-    },
-    { key },
-  );
+async function stubQuotaForKey(page: Page) {
+  await page.addInitScript(() => {
+    const throwSet = new Set<string>();
+    const original = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (throwSet.has(key)) {
+        throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+      }
+      return original.call(this, key, value);
+    };
+    window.__enableQuotaThrow = (key) => void throwSet.add(key);
+  });
 }
 
 async function enableThrow(page: Page, key: string) {
-  await page.evaluate((k) => {
-    (window as unknown as { __enableQuotaThrow: (k: string) => void }).__enableQuotaThrow(k);
-  }, key);
+  await page.evaluate((k) => window.__enableQuotaThrow(k), key);
 }
 
 async function mockApis(page: Page) {
@@ -49,7 +46,7 @@ async function mockApis(page: Page) {
 
 test.describe("#1345 localStorage QuotaExceeded crash regression", () => {
   test("sidebar resize bar click does not crash when setItem throws QuotaExceeded", async ({ page }) => {
-    await stubQuotaForKey(page, SIDEBAR_WIDTH_KEY);
+    await stubQuotaForKey(page);
     await mockApis(page);
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.goto("/");

@@ -13,6 +13,12 @@ import {
 } from "../helpers/liveTest";
 import { appDirFor, loginWithPassphrase, resolveAoeBinary } from "../helpers/aoeServe";
 
+declare global {
+  interface Window {
+    __elevationFired?: boolean;
+  }
+}
+
 const DRACULA_SURFACE = "#282a36";
 const labelledSelect = (page: Page, name: string) => page.getByRole("combobox", { name, exact: true });
 const getJson = (url: string, handle?: ServeHandle) =>
@@ -141,10 +147,9 @@ test.describe("passphrase mode", () => {
     const settingsUrl = `${servePreauthed.baseUrl}/api/settings`;
     await bootDashboard(page, servePreauthed, "/settings/theme");
     await page.evaluate(() => {
-      const w = window as unknown as { __elevationFired?: boolean };
-      w.__elevationFired = false;
+      window.__elevationFired = false;
       window.addEventListener("aoe:elevation-required", () => {
-        w.__elevationFired = true;
+        window.__elevationFired = true;
       });
     });
 
@@ -153,9 +158,7 @@ test.describe("passphrase mode", () => {
       expect((await getJson(settingsUrl, servePreauthed))?.theme?.name).toBe("dracula");
     }).toPass({ timeout: 5_000 });
     await expect(confirmPassphraseDialog(page)).toHaveCount(0);
-    expect(
-      await page.evaluate(() => (window as unknown as { __elevationFired?: boolean }).__elevationFired ?? false),
-    ).toBe(false);
+    expect(await page.evaluate(() => window.__elevationFired ?? false)).toBe(false);
     await expectRepaint(page);
 
     await Promise.all([

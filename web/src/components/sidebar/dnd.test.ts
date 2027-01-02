@@ -16,18 +16,24 @@ describe("typedClosestCenter", () => {
       ["b1", "workspace", "B", 60],
     ] as const;
     const rect = (top: number) => ({ top, left: 0, width: 100, height: 20, bottom: top + 20, right: 100 });
-    const droppableContainers = items.map(([id, type, list]) => ({
-      id,
-      data: { current: { type, sortable: { containerId: list } } },
-    }));
-    const target = (y: number, active = droppableContainers[0]) =>
+    const droppableContainers: Parameters<CollisionDetection>[0]["droppableContainers"] = items.map(
+      ([id, type, list]) => ({
+        id,
+        key: id,
+        data: { current: { type, sortable: { containerId: list } } },
+        disabled: false,
+        node: { current: null },
+        rect: { current: null },
+      }),
+    );
+    const target = (y: number, { id, data } = droppableContainers[0]!) =>
       typedClosestCenter({
-        active,
+        active: { id, data, rect: { current: { initial: null, translated: null } } },
         collisionRect: rect(y - 10),
         droppableRects: new Map(items.map(([id, , , top]) => [id, rect(top)])),
         droppableContainers,
         pointerCoordinates: { x: 50, y },
-      } as unknown as Parameters<CollisionDetection>[0])[0]?.id;
+      })[0]?.id;
     expect(target(34)).toBe("a2");
     // Over the header or B's row, both closer to A's last row than anything else of A's.
     expect(target(48)).toBeUndefined();

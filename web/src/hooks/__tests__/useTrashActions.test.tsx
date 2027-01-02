@@ -7,6 +7,7 @@ import { useTrashActions } from "../app/useTrashActions";
 import { deleteWorkspace, restoreSession, retryTrashSession, trashSession } from "../../lib/api";
 import type * as Api from "../../lib/api";
 import { toastBus } from "../../lib/toastBus";
+import { makeToast } from "../../components/__tests__/toastFixture";
 import { trashRecoveryTarget } from "../../lib/trashActions";
 import type { Workspace } from "../../lib/types";
 import { sessionResponse } from "../../../tests/helpers/sessions";
@@ -31,7 +32,7 @@ const mutation = { session: row, cursor: { epoch: "e", revision: 1 } };
 
 beforeEach(() => {
   vi.resetAllMocks();
-  toastBus.handler = { error, info } as unknown as typeof toastBus.handler;
+  toastBus.handler = makeToast({ error, info });
 });
 afterEach(() => {
   toastBus.handler = null;

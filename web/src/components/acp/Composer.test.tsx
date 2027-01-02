@@ -16,7 +16,8 @@ import type { PluginUiEntry, SpeechText } from "../../lib/api";
 import type { PromptAttachmentInput, QueuedPrompt } from "../../lib/acpTypes";
 import { buildSkillIndex, type SkillIndex } from "../../lib/skillProvenance";
 import { NoSound, startRecorder, type RecorderEvents } from "../../lib/speechRecorder";
-import { toastBus, type ToastApi } from "../../lib/toastBus";
+import { toastBus } from "../../lib/toastBus";
+import { makeToast } from "../__tests__/toastFixture";
 import type { ComposerField } from "./composerField";
 import { Composer } from "./Composer";
 import { useCancelEscalation } from "./useCancelEscalation";
@@ -1505,7 +1506,7 @@ describe("dictation", () => {
     ["after a press that said save, keeps the text and says so", true, null, ["Queued message not saved"]],
   ] as const)("the arrow, when the recalled message was delivered %s", async (_, pressedFirst, sent, said) => {
     const error = vi.fn();
-    toastBus.handler = { error } as unknown as ToastApi;
+    toastBus.handler = makeToast({ error });
     onTestFinished(() => void (toastBus.handler = null));
     const final = Promise.withResolvers<SpeechText>();
     vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => () => final.promise, cancel: () => {} });
@@ -1543,7 +1544,7 @@ describe("dictation", () => {
 
   it("says so when the box closes between the arrow and the final text, and not after a plain Stop", async () => {
     const error = vi.fn();
-    toastBus.handler = { error } as unknown as ToastApi;
+    toastBus.handler = makeToast({ error });
     onTestFinished(() => void (toastBus.handler = null));
     for (const [button, times] of [
       ["Stop dictating", 0],

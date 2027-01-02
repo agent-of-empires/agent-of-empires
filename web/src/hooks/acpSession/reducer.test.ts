@@ -8,7 +8,6 @@ import {
   type AcpState,
   type ActivityRow,
   type Approval,
-  type Elicitation,
   type FormElicitation,
   type StartupCause,
 } from "../../lib/acpTypes";
@@ -36,8 +35,13 @@ describe("classifyResolveResponse", () => {
 });
 
 describe("locally resolved cards", () => {
-  const approval = (nonce: string) => ({ nonce }) as unknown as Approval;
-  const elicitation = (nonce: string, withQuestion = false): Elicitation => ({
+  const approval = (nonce: string): Approval => ({
+    nonce,
+    destructive: false,
+    tool_call: { id: nonce, name: "Read", kind: "read", args_preview: "", started_at: "2026-01-01T00:00:00Z" },
+    requested_at: "2026-01-01T00:00:00Z",
+  });
+  const elicitation = (nonce: string, withQuestion = false): FormElicitation => ({
     mode: "form",
     nonce,
     message: "Pick",
@@ -95,7 +99,7 @@ describe("locally resolved cards", () => {
     [{ question_0: "yes_internal", question_0__other: " later " }, "Yes; Other: later"],
     [{ question_0__other: "later" }, "later"],
   ])("the optimistic row for %j reads %s", (answers, answer) => {
-    const card = elicitation("e-1", true) as FormElicitation;
+    const card = elicitation("e-1", true);
     card.questions.push({
       field_key: "question_0__other",
       required: false,

@@ -14,7 +14,7 @@ export interface WakeLockNavigatorLike {
 }
 
 function navigatorWakeLock(): WakeLockNavigatorLike {
-  return navigator as unknown as WakeLockNavigatorLike;
+  return navigator;
 }
 
 /** Whether this browser can keep the screen on, so callers can say so up front. */

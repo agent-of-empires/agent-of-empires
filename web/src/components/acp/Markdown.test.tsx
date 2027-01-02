@@ -20,8 +20,10 @@ vi.mock("../../lib/snippetHighlighter", () => ({
 interface PrimitiveCall {
   text: string;
   smooth: boolean;
-  remarkPlugins: unknown[];
-  components: Record<string, React.ComponentType<Record<string, unknown>>>;
+  remarkPlugins: NonNullable<MarkdownTextPrimitiveProps["remarkPlugins"]>;
+  components: Omit<NonNullable<MarkdownTextPrimitiveProps["components"]>, "SyntaxHighlighter"> & {
+    SyntaxHighlighter?: React.ComponentType<ShikiCodeProps>;
+  };
 }
 
 const primitiveCalls: PrimitiveCall[] = [];
@@ -30,7 +32,7 @@ vi.mock("@assistant-ui/react-markdown", () => ({
   MarkdownTextPrimitive: (props: {
     preprocess: () => string;
     smooth?: boolean;
-    remarkPlugins?: unknown[];
+    remarkPlugins?: MarkdownTextPrimitiveProps["remarkPlugins"];
     className?: string;
     components?: PrimitiveCall["components"];
   }) => {
@@ -41,9 +43,10 @@ vi.mock("@assistant-ui/react-markdown", () => ({
       remarkPlugins: props.remarkPlugins ?? [],
       components: props.components ?? {},
     });
+    const { a, img, table, blockquote } = props.components ?? {};
     return (
       <div data-testid="markdown-primitive" className={props.className}>
-        <ReactMarkdown remarkPlugins={props.remarkPlugins as never} components={props.components as never}>
+        <ReactMarkdown remarkPlugins={props.remarkPlugins} components={{ a, img, table, blockquote }}>
           {text}
         </ReactMarkdown>
       </div>
@@ -55,11 +58,11 @@ vi.mock("../../lib/clipboard", () => ({
   writeClipboard: vi.fn().mockResolvedValue(true),
 }));
 
-import { Markdown } from "./Markdown";
+import { Markdown, type ShikiCodeProps } from "./Markdown";
 import { AcpFileRefContext } from "./AcpFileRefContext";
 import { highlightSnippet } from "../../lib/snippetHighlighter";
 import { writeClipboard } from "../../lib/clipboard";
-import type { SyntaxHighlighterProps } from "@assistant-ui/react-markdown";
+import type { MarkdownTextPrimitiveProps } from "@assistant-ui/react-markdown";
 import { renderWithLateResolution } from "../../__tests__/lateResolution";
 
 beforeEach(() => {
@@ -71,10 +74,17 @@ afterEach(() => {
 });
 
 /** The override the wrapper registers under `key`. */
-function override<P>(key: string): React.ComponentType<P> {
+function override<K extends keyof PrimitiveCall["components"]>(key: K): NonNullable<PrimitiveCall["components"][K]> {
   render(<Markdown text="x" />);
-  return primitiveCalls.at(-1)!.components[key] as unknown as React.ComponentType<P>;
+  const component = primitiveCalls.at(-1)?.components[key];
+  if (!component) throw new Error(`Missing markdown override: ${key}`);
+  return component;
 }
+
+const codeComponents: ShikiCodeProps["components"] = {
+  Pre: ({ node: _node, ...props }) => <pre {...props} />,
+  Code: ({ node: _node, ...props }) => <code {...props} />,
+};
 
 function renderIn(node: React.ReactNode, ctx: Parameters<typeof AcpFileRefContext.Provider>[0]["value"] = {}) {
   return render(<AcpFileRefContext.Provider value={ctx}>{node}</AcpFileRefContext.Provider>);
@@ -103,7 +113,7 @@ describe("anchor override", () => {
   const IN_REPO = "/Users/me/repo/src/app.ts:42";
 
   it("opens external links in a new tab with a safe rel, preserving props", () => {
-    const Anchor = override<React.ComponentPropsWithoutRef<"a">>("a");
+    const Anchor = override("a");
     const onOpenFileRef = vi.fn();
     const { container } = renderIn(
       <Anchor href="https://example.com/path" title="t">
@@ -125,7 +135,7 @@ describe("anchor override", () => {
     ["without a session", undefined],
     ["inside the session repo", session],
   ])("routes a local file link to the viewer %s", (_label, fileRefSession) => {
-    const Anchor = override<React.ComponentPropsWithoutRef<"a">>("a");
+    const Anchor = override("a");
     const onOpenFileRef = vi.fn();
     const { container } = renderIn(<Anchor href={IN_REPO}>app.ts</Anchor>, { onOpenFileRef, fileRefSession });
     expect(click(container.querySelector("a")!).defaultPrevented).toBe(true);
@@ -136,7 +146,7 @@ describe("anchor override", () => {
     ["/aoe/artifacts/shot.png", "/api/sessions/sess-1/artifacts/shot.png"],
     ["/home/u/.aoe/artifacts/sess-1/sub/x.png", "/api/sessions/sess-1/artifacts/sub/x.png"],
   ])("maps artifact path %s to the authenticated route", (href, route) => {
-    const Anchor = override<React.ComponentPropsWithoutRef<"a">>("a");
+    const Anchor = override("a");
     const { container } = renderIn(<Anchor href={href}>x</Anchor>, {
       onOpenFileRef: vi.fn(),
       fileRefSession: artSession,
@@ -145,7 +155,7 @@ describe("anchor override", () => {
   });
 
   it("img never emits a raw local path as src, and leaves external images alone", () => {
-    const Img = override<React.ComponentPropsWithoutRef<"img">>("img");
+    const Img = override("img");
     const renderImg = (src: string, alt: string) => {
       cleanup();
       return renderIn(<Img src={src} alt={alt} />, { fileRefSession: artSession }).container;
@@ -167,8 +177,10 @@ describe("code block header", () => {
     ["rust", "rust"],
     [undefined, "text"],
   ])("labels language %s and copies the raw source", (language, label) => {
-    const Highlighter = override<{ language?: string; code: string }>("SyntaxHighlighter");
-    const { container, getByText } = render(<Highlighter language={language} code="alert('hi')" />);
+    const Highlighter = override("SyntaxHighlighter");
+    const { container, getByText } = render(
+      <Highlighter components={codeComponents} language={language} code="alert('hi')" />,
+    );
     expect(container.textContent).toContain(label);
     fireEvent.click(getByText("copy"));
     expect(writeClipboard).toHaveBeenCalledWith("alert('hi')");
@@ -176,11 +188,6 @@ describe("code block header", () => {
 });
 
 describe("ShikiSyntaxHighlighter stale-content transitions (#3974)", () => {
-  function getSyntaxHighlighter(): React.ComponentType<SyntaxHighlighterProps> {
-    render(<Markdown text="x" />);
-    return primitiveCalls.at(-1)!.components.SyntaxHighlighter as React.ComponentType<SyntaxHighlighterProps>;
-  }
-
   afterEach(() => {
     vi.mocked(highlightSnippet).mockReset();
     vi.mocked(highlightSnippet).mockResolvedValue("<pre><code>highlighted</code></pre>");
@@ -193,11 +200,11 @@ describe("ShikiSyntaxHighlighter stale-content transitions (#3974)", () => {
       started.resolve();
       return pending.promise;
     });
-    const Comp = getSyntaxHighlighter();
+    const Comp = override("SyntaxHighlighter");
 
     const { html, text } = await renderWithLateResolution({
-      a: <Comp language="rust" code="fn a() {}" />,
-      b: <Comp language={undefined} code="plain b text" />,
+      a: <Comp components={codeComponents} language="rust" code="fn a() {}" />,
+      b: <Comp components={codeComponents} language={undefined} code="plain b text" />,
       requestStarted: started.promise,
       resolveStale: () => pending.resolve('<pre class="shiki">OLD_A</pre>'),
     });

@@ -8,11 +8,13 @@ import { useTranscriptScroll } from "./useTranscriptScroll";
 import { clearAcpCache } from "../../hooks/acpSession/stateCache";
 import { loadScrollState, saveScrollState } from "../../lib/acpScrollState";
 
-class FakeResizeObserver {
+class FakeResizeObserver implements ResizeObserver {
   static instances: FakeResizeObserver[] = [];
   readonly targets = new Set<Element>();
+  private readonly callback: ResizeObserverCallback;
 
-  constructor(private readonly callback: ResizeObserverCallback) {
+  constructor(callback: ResizeObserverCallback) {
+    this.callback = callback;
     FakeResizeObserver.instances.push(this);
   }
 
@@ -20,10 +22,16 @@ class FakeResizeObserver {
     this.targets.add(target);
   }
 
-  disconnect(): void {}
+  unobserve(target: Element): void {
+    this.targets.delete(target);
+  }
+
+  disconnect(): void {
+    this.targets.clear();
+  }
 
   fire(): void {
-    this.callback([], this as unknown as ResizeObserver);
+    this.callback([], this);
   }
 }
 

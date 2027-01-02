@@ -112,7 +112,7 @@ function setInsecureHost(hostname: string) {
   Object.defineProperty(window, "location", { configurable: true, value: { hostname } });
 }
 
-const removePushManager = () => delete (window as unknown as { PushManager?: unknown }).PushManager;
+const removePushManager = () => Reflect.deleteProperty(window, "PushManager");
 const noSubscription = () => {
   currentSub = null;
 };

@@ -37,8 +37,13 @@ function renderTerm(uploadPastedImage: (f: File) => Promise<string | null> = vi.
   return { input: view.input(), sendData, sendPaste, unmount: view.unmount };
 }
 
-const imageItem = (file: File) =>
-  ({ kind: "file", type: file.type, getAsFile: () => file }) as unknown as DataTransferItem;
+const imageItem = (file: File): DataTransferItem => ({
+  kind: "file",
+  type: file.type,
+  getAsFile: () => file,
+  getAsString: () => {},
+  webkitGetAsEntry: () => null,
+});
 const png = (name = "s.png") => new File([new Uint8Array([1])], name, { type: "image/png" });
 const clipboard = (text: string, items: DataTransferItem[] = []) => ({
   clipboardData: { getData: (t: string) => (t === "text/plain" ? text : ""), items },
@@ -238,14 +243,22 @@ describe("MobileLiveTerminal key sequences", () => {
     ["is a no-op without a selection", "", []],
   ])("Ctrl+Shift+C %s and never sends ^C", (_n, selected, copied) => {
     writeClipboard.mockClear();
-    const spy = vi.spyOn(window, "getSelection").mockReturnValue({ toString: () => selected } as unknown as Selection);
+    const span = document.createElement("span");
+    span.textContent = selected;
+    document.body.append(span);
+    const selection = window.getSelection()!;
+    const range = document.createRange();
+    range.selectNodeContents(span);
+    selection.removeAllRanges();
+    selection.addRange(range);
     try {
       const { input, sendData } = renderTerm();
       fireEvent.keyDown(input, { key: "C", ctrlKey: true, shiftKey: true });
       expect(writeClipboard.mock.calls.map(([t]) => t)).toEqual(copied);
       expect(sendData).not.toHaveBeenCalledWith("\x03");
     } finally {
-      spy.mockRestore();
+      selection.removeAllRanges();
+      span.remove();
     }
   });
 });

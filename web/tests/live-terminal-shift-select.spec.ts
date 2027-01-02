@@ -3,6 +3,12 @@ import type { Page } from "@playwright/test";
 import { openLiveTerminal } from "./helpers/liveTerminal";
 import { DESKTOP } from "./helpers/viewports";
 
+declare global {
+  interface Window {
+    seedClipboard: (text: string) => Promise<void>;
+  }
+}
+
 // Shift+drag is the local selection in both screens; jsdom has no caret hit-testing, so this runs in a browser.
 test.describe("Live terminal Shift-drag copy (desktop)", () => {
   test.use(DESKTOP);
@@ -12,10 +18,7 @@ test.describe("Live terminal Shift-drag copy (desktop)", () => {
   const content = [`${FIRST}     `, "second row", ...Array<string>(22).fill("")].join("\n") + "\n";
   const clipboard = (page: Page) => page.evaluate(() => navigator.clipboard.readText());
   // The browser's clipboard outlives a test, so each run seeds it, through the real write even where the page lacks one.
-  const seed = (page: Page) =>
-    page.evaluate(() =>
-      (window as unknown as { seedClipboard: (text: string) => Promise<void> }).seedClipboard("BEFORE"),
-    );
+  const seed = (page: Page) => page.evaluate(() => window.seedClipboard("BEFORE"));
   // Playwright can't press a native Cmd+C here (Ctrl+C goes to the terminal on Linux), so this dispatches the copy
   // event the browser would send the focused input.
   const copyEvent = (page: Page) =>
@@ -53,9 +56,7 @@ test.describe("Live terminal Shift-drag copy (desktop)", () => {
       await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
       await page.addInitScript((asyncWrite) => {
         const write = Clipboard.prototype.writeText;
-        Object.defineProperty(window, "seedClipboard", {
-          value: (text: string) => write.call(navigator.clipboard, text),
-        });
+        window.seedClipboard = (text) => write.call(navigator.clipboard, text);
         if (!asyncWrite)
           Object.defineProperty(Clipboard.prototype, "writeText", { value: undefined, configurable: true });
       }, asyncWrite);

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
 import { isLoginAttemptPath } from "./fetchInterceptor";
 import { READ_RETRY_PAUSE_MS } from "./readRetry";
@@ -48,15 +48,15 @@ it.each([
 });
 
 describe("installFetchErrorToasts", () => {
-  let original: ReturnType<typeof vi.fn>;
+  let original: Mock<typeof fetch>;
   let mod: typeof import("./fetchInterceptor");
   const listeners: [string, EventListener][] = [];
 
   async function install() {
     vi.resetModules();
-    delete (window as unknown as { __aoeFetchPatched?: boolean }).__aoeFetchPatched;
-    original = vi.fn();
-    window.fetch = original as unknown as typeof fetch;
+    delete window.__aoeFetchPatched;
+    original = vi.fn<typeof fetch>();
+    window.fetch = original;
     mod = await import("./fetchInterceptor");
     mod.installFetchErrorToasts();
   }
@@ -68,7 +68,7 @@ describe("installFetchErrorToasts", () => {
     return spy;
   }
 
-  const sentHeaders = (call = 0) => new Headers((original.mock.calls[call]![1] as RequestInit).headers);
+  const sentHeaders = (call = 0) => new Headers(original.mock.calls[call]![1]?.headers);
   const networkToast = "Network error contacting /api/projects. Check your connection.";
 
   beforeEach(() => {

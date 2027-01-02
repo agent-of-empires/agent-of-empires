@@ -5,7 +5,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import type { SessionResponse } from "../../lib/types";
 import { makeSession as baseSession } from "./fixtures";
-import type { useDiffComments } from "../../hooks/useDiffComments";
+import type { UseDiffCommentsResult } from "../../hooks/useDiffComments";
 
 vi.mock("../TerminalSessionStack", () => ({
   TerminalSessionStack: () => <div data-testid="agent-terminal" />,
@@ -52,7 +52,7 @@ import { MobileMainPane } from "../MobileMainPane";
 const session = (overrides: Partial<SessionResponse> = {}) =>
   baseSession({ id: "s1", title: "t", project_path: "/tmp/t", status: "Running", ...overrides });
 
-function makeStore(overrides: Partial<ReturnType<typeof useDiffComments>> = {}): ReturnType<typeof useDiffComments> {
+function makeStore(overrides: Partial<UseDiffCommentsResult> = {}): UseDiffCommentsResult {
   return {
     count: 0,
     comments: [],
@@ -62,9 +62,16 @@ function makeStore(overrides: Partial<ReturnType<typeof useDiffComments>> = {}):
     setIntroDraft: vi.fn(),
     setOutroDraft: vi.fn(),
     setClearAfterSend: vi.fn(),
+    addComment: vi.fn<UseDiffCommentsResult["addComment"]>((draft) => ({
+      ...draft,
+      id: "c1",
+      createdAt: "2026-01-01T00:00:00Z",
+    })),
+    updateComment: vi.fn(),
+    deleteComment: vi.fn(),
     clearComments: vi.fn(),
     ...overrides,
-  } as unknown as ReturnType<typeof useDiffComments>;
+  };
 }
 
 const diffComments = makeStore();
@@ -77,6 +84,8 @@ function setup(overrides: Partial<Parameters<typeof MobileMainPane>[0]> = {}) {
     pluginPanes: [],
     onBackToAgent,
     onOpenAgentsPane: vi.fn(),
+    agentFocus: null,
+    canRestartAgent: false,
     pairedMounted: false,
     pairedShell: { session: session(), index: 0 },
     shellMode: "host",
@@ -95,23 +104,26 @@ function setup(overrides: Partial<Parameters<typeof MobileMainPane>[0]> = {}) {
     },
     selectedFilePath: null,
     selectedRepoName: undefined,
+    selectedFileLine: undefined,
     revision: 0,
     diffFiles: [],
     perRepoBases: [],
     warning: null,
     diffFilesLoading: false,
     onSelectFile: vi.fn(),
+    onOpenFileRef: vi.fn(),
     onCloseFile: vi.fn(),
     onDiffRefresh: vi.fn(),
     commentsEnabled: false,
     commentSendEnabled: false,
-    commentSendDisabledReason: undefined,
+    commentSendDisabledReason: "",
     diffComments,
     commentsIsMultiRepo: false,
     sendDialogOpen: false,
     onOpenSendDialog: vi.fn(),
     onCloseSendDialog: vi.fn(),
     onClearSelectedFile: vi.fn(),
+    onOpenSettings: vi.fn(),
     ...overrides,
   };
   render(<MobileMainPane {...props} />);
@@ -204,7 +216,7 @@ describe("MobileMainPane", () => {
     setup({
       view: "diff",
       commentsEnabled: true,
-      diffComments: { ...diffComments, count: 2 } as ReturnType<typeof useDiffComments>,
+      diffComments: { ...diffComments, count: 2 },
     });
     expect(screen.getByTestId("comments-banner")).toBeDefined();
   });

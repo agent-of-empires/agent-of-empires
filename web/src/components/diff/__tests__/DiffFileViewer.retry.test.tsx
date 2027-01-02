@@ -6,6 +6,7 @@ import { DiffFileViewer } from "../DiffFileViewer";
 import { __resetFileContentsCache } from "../../../hooks/useFileContents";
 import * as api from "../../../lib/api";
 import type { RichFileContentsResponse } from "../../../lib/types";
+import { stubWideResizeObserver } from "./resizeObserver";
 
 vi.mock("../../../hooks/useShikiTheme", () => ({
   useShikiTheme: () => ({ theme: "dark" }),
@@ -35,15 +36,7 @@ const contents: RichFileContentsResponse = {
 
 beforeEach(() => {
   __resetFileContentsCache();
-  class WideRO {
-    constructor(private cb: ResizeObserverCallback) {}
-    observe() {
-      this.cb([{ contentRect: { width: 1000 } } as ResizeObserverEntry], this as unknown as ResizeObserver);
-    }
-    unobserve() {}
-    disconnect() {}
-  }
-  vi.stubGlobal("ResizeObserver", WideRO);
+  stubWideResizeObserver();
 });
 
 afterEach(() => {

@@ -10,6 +10,13 @@ import { mockSessionsList } from "./helpers/sessions";
 import { iPhone13 } from "./helpers/viewports";
 import type { Page } from "@playwright/test";
 
+declare global {
+  interface Window {
+    __hints: Hint[];
+    __replies: unknown[];
+  }
+}
+
 const bridge = readFileSync(
   resolve(dirname(fileURLToPath(import.meta.url)), "../public/plugin-page-bridge.js"),
   "utf8",
@@ -79,7 +86,7 @@ async function hints(page: Page) {
   return page
     .frameLocator("[data-testid=plugin-page-frame]")
     .locator("body")
-    .evaluate(() => (window as unknown as { __hints: Hint[] }).__hints);
+    .evaluate(() => window.__hints);
 }
 
 async function keys(page: Page) {
@@ -120,7 +127,7 @@ test("a right swipe on a sidebar page body opens the session drawer", async ({ p
   const replies = await page
     .frameLocator("[data-testid=plugin-page-frame]")
     .locator("body")
-    .evaluate(() => (window as unknown as { __replies: unknown[] }).__replies);
+    .evaluate(() => window.__replies);
   expect(replies).toEqual([1]);
 });
 

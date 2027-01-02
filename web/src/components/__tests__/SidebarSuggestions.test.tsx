@@ -81,10 +81,11 @@ describe("SidebarSuggestions", () => {
   });
 
   it("shows the hooks review when a start needs trust, and resumes with the approval", async () => {
+    const fingerprint = { project_path: "/repo", base_hooks_hash: "base", hooks_hash: "repo", mcp_hash: null };
     startSuggestion
       .mockResolvedValueOnce({
         kind: "hooks_need_trust",
-        review: { commands: { on_create: ["npm ci"] }, review_fingerprint: "fp1" },
+        review: { commands: { on_create: ["npm ci"] }, review_fingerprint: fingerprint },
       })
       .mockResolvedValueOnce({ kind: "started", sessionId: "s1", title: "Item 1" });
     fetchSuggestions.mockResolvedValue(snap(ITEMS, true));
@@ -96,7 +97,7 @@ describe("SidebarSuggestions", () => {
     await waitFor(() =>
       expect(startSuggestion).toHaveBeenLastCalledWith("github", "i1", {
         approve_hooks: true,
-        review_fingerprint: "fp1",
+        review_fingerprint: fingerprint,
       }),
     );
   });

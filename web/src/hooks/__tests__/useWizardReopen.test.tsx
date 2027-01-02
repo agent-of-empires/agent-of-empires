@@ -8,6 +8,7 @@ import { REOPEN_REFUSED_MESSAGE, useWizardReopen } from "../app/useWizardReopen"
 import type { WizardRestore } from "../../components/session-wizard/SessionWizard";
 import { initialData } from "../../components/session-wizard/wizardReducer";
 import { toastBus } from "../../lib/toastBus";
+import { mockToastApi } from "./fixtures";
 
 afterEach(() => {
   toastBus.handler = null;
@@ -20,7 +21,7 @@ const restore = (title: string): WizardRestore => ({
 
 function setup(initiallyOpen: boolean) {
   const info = vi.fn();
-  toastBus.handler = { info } as unknown as typeof toastBus.handler;
+  toastBus.handler = mockToastApi({ info });
   const hook = renderHook(() => {
     const [open, setOpen] = useState(initiallyOpen);
     return { open, setOpen, ...useWizardReopen(open, setOpen) };

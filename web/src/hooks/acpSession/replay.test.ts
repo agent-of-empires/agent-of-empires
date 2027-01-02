@@ -6,35 +6,35 @@ import { fetchReplay, reloadTailAfterBoundedReset } from "./replay";
 
 type Page = { rows: TranscriptRow[]; next_cursor: number | null; has_more: boolean; highest_seq?: number };
 
-const row = (id: string, kind: TranscriptRow["kind"]): TranscriptRow => ({
-  id,
-  group_id: id,
-  kind,
-  at: "2026-01-01T00:00:00Z",
-  text: id,
-});
+const row = (id: string, kind: TranscriptRow["kind"]) =>
+  ({
+    id,
+    group_id: id,
+    kind,
+    at: "2026-01-01T00:00:00Z",
+    text: id,
+  }) satisfies TranscriptRow;
 
 // `pages` are keyed by the `before` cursor they answer; the tail answers `before=MAX_SAFE_INTEGER`.
 // `since` pages answer `since=N` by cursor; the rows view carries `rows`, the frames view none.
 function mockReplay(pages: Record<string, Page>, since: Record<string, TranscriptRow[]> = {}) {
   const requests: string[] = [];
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (url: string) => {
-      requests.push(url);
-      const params = new URLSearchParams(url.split("?")[1]);
-      if (params.has("since")) {
-        const rows = params.get("view") === "rows" ? (since[params.get("since")!] ?? []) : null;
-        return new Response(JSON.stringify({ frames: [], rows, lost: false, highest_seq: 3000 }));
-      }
-      const page = pages[params.get("before") ?? ""] ?? { rows: [], next_cursor: null, has_more: false };
-      const body = params.has("before")
-        ? { frames: [], rows: params.get("view") === "rows" ? page.rows : null, lost: false, highest_seq: 100, ...page }
-        : { frames: [], lost: false, highest_seq: 100 };
-      return new Response(JSON.stringify(body));
-    }),
-  );
-  return requests;
+  const impl = async (url: string) => {
+    requests.push(url);
+    const params = new URLSearchParams(url.split("?")[1]);
+    if (params.has("since")) {
+      const rows = params.get("view") === "rows" ? (since[params.get("since")!] ?? []) : null;
+      return new Response(JSON.stringify({ frames: [], rows, lost: false, highest_seq: 3000 }));
+    }
+    const page = pages[params.get("before") ?? ""] ?? { rows: [], next_cursor: null, has_more: false };
+    const body = params.has("before")
+      ? { frames: [], lost: false, highest_seq: 100, ...page, rows: params.get("view") === "rows" ? page.rows : null }
+      : { frames: [], lost: false, highest_seq: 100 };
+    return new Response(JSON.stringify(body));
+  };
+  const fetchMock = vi.fn(impl);
+  vi.stubGlobal("fetch", fetchMock);
+  return { requests, fetchMock, impl };
 }
 
 async function coldOpen() {
@@ -53,7 +53,7 @@ afterEach(() => vi.unstubAllGlobals());
 describe("rows recovery for a cached cursor without history", () => {
   it("keeps older forward rows out of the recovered transcript, but takes rows newer than the tail", async () => {
     // The tail ends at seq 3000; rows from the cached cursor, or from inside the 50-seq overlap before the tail, would append older rows after it.
-    const requests = mockReplay(
+    const { requests } = mockReplay(
       {
         [TAIL]: {
           rows: [row("u2", "user_prompt"), row("t2", "tool_start")],
@@ -64,8 +64,8 @@ describe("rows recovery for a cached cursor without history", () => {
       },
       {
         "850": [row("u1", "user_prompt"), row("t1", "tool_start")],
-        "2950": [row("old-in-overlap", "agent_message"), row("t2", "tool_start")],
-        "3000": [row("new", "agent_message")],
+        "2950": [row("old-in-overlap", "message"), row("t2", "tool_start")],
+        "3000": [row("new", "message")],
       },
     );
     const actions: Parameters<typeof reducer>[1][] = [];
@@ -90,9 +90,7 @@ describe("rows recovery for a cached cursor without history", () => {
       },
     };
     const interrupt = (onFrames: (url: string) => Response | void) => {
-      mockReplay(tailPage, { "3000": [row("new", "agent_message")] });
-      const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
-      const impl = fetchMock.getMockImplementation()!;
+      const { fetchMock, impl } = mockReplay(tailPage, { "3000": [row("new", "message")] });
       fetchMock.mockImplementation(async (url: string) =>
         url.includes("since=850") && !url.includes("view=rows") ? (onFrames(url) ?? impl(url)) : impl(url),
       );
@@ -150,12 +148,10 @@ describe("fetchTail", () => {
   });
 
   it("still fetches the handshake when paging reaches the start of history", async () => {
-    const requests = mockReplay({
+    const { fetchMock, impl, requests } = mockReplay({
       [TAIL]: { rows: [row("t1", "tool_start")], next_cursor: 80, has_more: true },
       "80": { rows: [row("u", "user_prompt")], next_cursor: 1, has_more: false },
     });
-    const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
-    const impl = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation(async (url: string) => {
       if (!url.includes("since=0")) return impl(url);
       requests.push(url);

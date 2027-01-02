@@ -8,8 +8,8 @@ import type {
   Elicitation,
   ElicitationQuestion,
   ElicitationResolution,
+  UrlElicitation,
 } from "../../lib/acpTypes";
-import type { AcpContext } from "./AcpRuntime";
 import { NeedsYouBar } from "./NeedsYouBar";
 import { UrlElicitationCard } from "./UrlElicitationCard";
 
@@ -58,13 +58,12 @@ function setup(canDecide = (_nonce: string) => true) {
     .mockResolvedValue(undefined);
   const onKeepPlanning = vi.fn();
   const onEmptied = vi.fn();
-  const ctx = (approvals: Approval[], elicitations: Elicitation[] = []) =>
-    ({
-      state: { pendingApprovals: approvals, pendingElicitations: elicitations },
-      snapshotSeen: true,
-      resolveApproval,
-      resolveElicitation,
-    }) as unknown as AcpContext;
+  const ctx = (approvals: Approval[], elicitations: Elicitation[] = []) => ({
+    state: { pendingApprovals: approvals, pendingElicitations: elicitations },
+    snapshotSeen: true,
+    resolveApproval,
+    resolveElicitation,
+  });
   const bar = (approvals: Approval[], elicitations: Elicitation[] = []) => (
     <NeedsYouBar
       ctx={ctx(approvals, elicitations)}
@@ -79,7 +78,7 @@ function setup(canDecide = (_nonce: string) => true) {
 }
 
 const plan = (nonce: string, at: string) => approval(nonce, "ExitPlanMode", at, { plan: "# Plan\n\n1. Do it" });
-const link = (nonce: string, at: string): Elicitation => ({
+const link = (nonce: string, at: string): UrlElicitation => ({
   mode: "url",
   nonce,
   message: "Sign in to continue",

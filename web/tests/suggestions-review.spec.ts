@@ -241,7 +241,7 @@ test("a repo with hooks pauses Start on the review, and Approve and start sends 
     json: {
       error: "hooks_need_trust",
       commands: { on_create: ["npm ci"] },
-      review_fingerprint: "fp-1",
+      review_fingerprint: { project_path: "/repo", base_hooks_hash: "base", hooks_hash: "repo", mcp_hash: null },
     },
   });
   await page.goto("/suggestions");

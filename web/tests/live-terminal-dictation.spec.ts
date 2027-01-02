@@ -5,6 +5,12 @@ import { test, expect } from "./helpers/mockedTest";
 import { openLiveTerminal } from "./helpers/liveTerminal";
 import { iPhone13 } from "./helpers/viewports";
 
+declare global {
+  interface Window {
+    heard: number;
+  }
+}
+
 test.use(iPhone13);
 
 /** A microphone that hears a short tone, then a pause long enough to end a piece, over and over. */
@@ -91,11 +97,10 @@ test("an own server writes along without a pause, and cancel brings the old text
   await page.addInitScript(() => {
     // Counts the transcriptions the page has read.
     const json = Response.prototype.json;
-    const seen = window as unknown as { heard: number };
-    seen.heard = 0;
+    window.heard = 0;
     Response.prototype.json = function (this: Response) {
       const read = json.call(this);
-      if (this.url.endsWith("/api/speech/transcriptions")) void read.finally(() => seen.heard++);
+      if (this.url.endsWith("/api/speech/transcriptions")) void read.finally(() => window.heard++);
       return read;
     };
     navigator.mediaDevices.getUserMedia = async () => {
@@ -132,7 +137,7 @@ test("an own server writes along without a pause, and cancel brings the old text
   await expect(message).toHaveValue("Please");
   await expect(page.getByRole("button", { name: "Send" })).toBeEnabled();
 
-  const heard = () => page.evaluate(() => (window as unknown as { heard: number }).heard);
+  const heard = () => page.evaluate(() => window.heard);
   const before = await heard();
   late.resolve();
   await expect.poll(heard).toBe(before + 1);

@@ -13,7 +13,7 @@ export const isNativeApp = (): boolean => typeof navigator !== "undefined" && /\
 
 export const isStandalone = (): boolean => {
   if (typeof window === "undefined") return false;
-  const ios = (window.navigator as unknown as { standalone?: boolean }).standalone === true;
+  const ios = "standalone" in navigator && navigator.standalone === true;
   const displayMode = window.matchMedia?.("(display-mode: standalone)").matches;
   return ios || !!displayMode;
 };

@@ -13,7 +13,8 @@ import { PluginUiProvider } from "../../../lib/pluginUiContext";
 import { feedDrawerSwipe, useDrawerSwipe } from "../../../hooks/useDrawerSwipe";
 import { mayHaveSoftKeyboard } from "../../../lib/editingFocus";
 import { microphoneInUse, NoSound, startRecorder } from "../../../lib/speechRecorder";
-import { toastBus, type ToastApi } from "../../../lib/toastBus";
+import { toastBus } from "../../../lib/toastBus";
+import { makeToast } from "../../__tests__/toastFixture";
 import { useSplitPaneSession } from "../../../lib/splitPaneSession";
 import type { SessionMenuRequest } from "../PluginSessionMenu";
 import { READ_RETRY_PAUSE_MS } from "../../../lib/readRetry";
@@ -917,7 +918,7 @@ describe("PluginPageView", () => {
 
     it("says that a pressed arrow sent nothing when the page cancels, and forgets it for the next recording", async () => {
       const error = vi.fn();
-      toastBus.handler = { error } as unknown as ToastApi;
+      toastBus.handler = makeToast({ error });
       onTestFinished(() => void (toastBus.handler = null));
       const { ask, answers, last } = await record({ send: true });
       await press("Stop and send");

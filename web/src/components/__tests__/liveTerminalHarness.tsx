@@ -83,28 +83,35 @@ export function renderLiveTerminal(over: Partial<MobileLiveTerminalProps> = {}) 
 
 /** Installs a ResizeObserver whose callbacks tests fire by hand. */
 export function installResizeObserver() {
-  const callbacks = new Set<() => void>();
-  globalThis.ResizeObserver = class {
-    private cb: () => void;
-    constructor(cb: () => void) {
-      this.cb = cb;
+  const observers = new Set<ManualResizeObserver>();
+  class ManualResizeObserver implements ResizeObserver {
+    private readonly callback: ResizeObserverCallback;
+
+    constructor(callback: ResizeObserverCallback) {
+      this.callback = callback;
     }
     observe() {
-      callbacks.add(this.cb);
+      observers.add(this);
     }
-    unobserve() {}
+    unobserve() {
+      observers.delete(this);
+    }
     disconnect() {
-      callbacks.delete(this.cb);
+      observers.delete(this);
     }
-  } as unknown as typeof ResizeObserver;
+    fire() {
+      this.callback([], this);
+    }
+  }
+  globalThis.ResizeObserver = ManualResizeObserver;
   return {
     /** Fires every observer and lets the resize debounce run (fake timers). */
     settle: (ms = RESIZE_DEBOUNCE_MS + 10) =>
       act(() => {
-        for (const cb of [...callbacks]) cb();
+        for (const observer of [...observers]) observer.fire();
         vi.advanceTimersByTime(ms);
       }),
-    clear: () => callbacks.clear(),
+    clear: () => observers.clear(),
   };
 }
 

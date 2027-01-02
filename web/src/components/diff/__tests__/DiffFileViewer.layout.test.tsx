@@ -4,6 +4,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DiffFileViewer } from "../DiffFileViewer";
 import type { RichFileContentsResponse } from "../../../lib/types";
+import { stubWideResizeObserver } from "./resizeObserver";
 
 const contents: RichFileContentsResponse = {
   file: { path: "a.ts", old_path: null, status: "modified", additions: 1, deletions: 1 },
@@ -38,18 +39,7 @@ vi.mock("@pierre/diffs/react", () => ({
 
 beforeEach(() => {
   window.localStorage.clear();
-  class WideRO {
-    cb: ResizeObserverCallback;
-    constructor(cb: ResizeObserverCallback) {
-      this.cb = cb;
-    }
-    observe() {
-      this.cb([{ contentRect: { width: 1000 } } as ResizeObserverEntry], this as unknown as ResizeObserver);
-    }
-    unobserve() {}
-    disconnect() {}
-  }
-  vi.stubGlobal("ResizeObserver", WideRO);
+  stubWideResizeObserver();
 });
 
 afterEach(() => {

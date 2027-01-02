@@ -1,33 +1,33 @@
 // Session, workspace, and repo-group builders plus the matchMedia stub shared by the hook tests.
 
 import { vi } from "vitest";
+import type { ToastApi } from "../../lib/toastBus";
 import type { RepoGroup, SessionResponse, Workspace } from "../../lib/types";
 
-type Listener = () => void;
-
-/** Replace `window.matchMedia` with a controllable stub for `media`. */
-export function stubMatchMedia(initialMatches: boolean, media: string) {
-  let matches = initialMatches;
-  const listeners = new Set<Listener>();
-  const mql = {
-    get matches() {
-      return matches;
-    },
-    media,
-    addEventListener: (_: string, cb: Listener) => listeners.add(cb),
-    removeEventListener: (_: string, cb: Listener) => listeners.delete(cb),
-  };
-  window.matchMedia = vi.fn().mockReturnValue(mql) as unknown as typeof window.matchMedia;
+export function mockToastApi(overrides: Partial<ToastApi> = {}): ToastApi {
   return {
-    setWithoutEvent(next: boolean) {
-      matches = next;
-    },
-    set(next: boolean) {
-      matches = next;
-      listeners.forEach((cb) => cb());
-    },
-    listenerCount: () => listeners.size,
+    push: vi.fn(),
+    error: vi.fn(),
+    info: vi.fn(),
+    openLink: vi.fn(),
+    action: vi.fn(),
+    infoAction: vi.fn(() => vi.fn()),
+    ...overrides,
   };
+}
+
+/** Replace `window.matchMedia` with a stub for `media`. */
+export function stubMatchMedia(matches: boolean, media: string) {
+  const legacy: Pick<MediaQueryList, "addListener" | "removeListener"> = {
+    addListener(listener) {
+      if (listener) mql.addEventListener("change", listener);
+    },
+    removeListener(listener) {
+      if (listener) mql.removeEventListener("change", listener);
+    },
+  };
+  const mql: MediaQueryList = Object.assign(new EventTarget(), { matches, media, onchange: null }, legacy);
+  window.matchMedia = vi.fn(() => mql);
 }
 
 export function session(over: Partial<SessionResponse> = {}): SessionResponse {
@@ -35,9 +35,11 @@ export function session(over: Partial<SessionResponse> = {}): SessionResponse {
     id: "s1",
     title: "t",
     project_path: "/repo",
+    artifact_dir: "/artifacts/s1",
     group_path: "/repo",
     tool: "claude",
     status: "Idle",
+    dormant: false,
     yolo_mode: false,
     lifecycle_generation: 0,
     created_at: "2025-01-01T00:00:00Z",
@@ -51,14 +53,15 @@ export function session(over: Partial<SessionResponse> = {}): SessionResponse {
     has_managed_worktree: false,
     has_terminal: true,
     profile: "default",
-    cleanup_defaults: { delete_worktree: false, delete_branch: false, delete_sandbox: false },
+    cleanup_defaults: { delete_worktree: false, delete_branch: false, delete_sandbox: false, delete_to_trash: false },
     remote_owner: null,
+    remote_owner_key: null,
     notify_on_waiting: null,
     notify_on_idle: null,
     notify_on_error: null,
     workspace_repos: [],
     ...over,
-  } as SessionResponse;
+  };
 }
 
 export function workspace(

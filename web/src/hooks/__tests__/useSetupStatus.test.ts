@@ -5,6 +5,7 @@ import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import { toastBus } from "../../lib/toastBus";
 import { SETUP_READ_DEADLINE_MS, useFirstSessionOpen, useSetupStatus } from "../useSetupStatus";
+import { mockToastApi } from "./fixtures";
 
 const server = setupServer();
 beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
@@ -39,7 +40,7 @@ it("a first read that never answers counts as failed after the deadline", async 
 it("a failed first-run save is reported and still lets the form open, without blocking the page", async () => {
   server.use(http.patch("*/api/setup", () => HttpResponse.json({ error: "disk full" }, { status: 500 })));
   const errors: string[] = [];
-  toastBus.handler = { error: (m: string) => errors.push(m) } as unknown as typeof toastBus.handler;
+  toastBus.handler = mockToastApi({ error: (message) => errors.push(message) });
   const open = vi.fn();
   const refresh = vi.fn(async () => null);
   const { result } = renderHook(() => useFirstSessionOpen(true, open, refresh));

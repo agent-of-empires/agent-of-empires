@@ -6,12 +6,12 @@ import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginUiEntry, SidebarView, WorkspaceOrderingPatch } from "../../lib/api";
 import { reportFeatureUse } from "../../lib/featureUse";
-import { toastBus, type ToastApi } from "../../lib/toastBus";
+import { toastBus } from "../../lib/toastBus";
 import type { SessionResponse } from "../../lib/types";
 import { useSidebarModel } from "../app/useSidebarModel";
 import { useSessions } from "../useSessions";
 import { useWorkspaces } from "../useWorkspaces";
-import { session } from "./fixtures";
+import { mockToastApi, session } from "./fixtures";
 
 let pluginEntries: PluginUiEntry[] = [];
 const pluginPages: never[] = [];
@@ -151,14 +151,14 @@ const toasts = {
   info: vi.fn(),
   undo: [] as { message: string; run: () => boolean | void; dismissed: boolean }[],
 };
-const toastApi = {
+const toastApi = mockToastApi({
   info: toasts.info,
   infoAction: (message: string, _label: string, run: () => boolean | void) => {
     const offer = { message, run, dismissed: false };
     toasts.undo.push(offer);
     return () => void (offer.dismissed = true);
   },
-} as unknown as ToastApi;
+});
 
 /** A handler that answers its requests only once released, in the order they arrived. */
 function heldWrites(method: "patch" | "put", path: string) {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { type SidebarGroup, type SidebarWorkspaceView } from "../../lib/sidebarGroups";
-import type { Workspace } from "../../lib/types";
+import type { SessionResponse } from "../../lib/types";
+import { makeSession, makeWorkspace } from "../__tests__/fixtures";
 import {
   filterFlat,
   makeRowFilter,
@@ -11,19 +12,23 @@ import {
   type MenuSelection,
 } from "./filterGroups";
 
-type SessionStub = {
-  id: string;
-  status?: string;
-  tool?: string;
-  unread?: boolean;
-  archived_at?: string;
-  hidden?: boolean;
-  hidden_group?: string;
-};
+type SessionStub = Pick<SessionResponse, "id"> & Partial<SessionResponse>;
 
-const workspace = (id: string, sessions: SessionStub[]): Workspace => ({ id, sessions }) as unknown as Workspace;
+const workspace = (id: string, sessions: SessionStub[]) => makeWorkspace(id, sessions.map(makeSession));
 
-const group = (id: string, views: SidebarWorkspaceView[]): SidebarGroup => ({ id, workspaces: views }) as SidebarGroup;
+const group = (id: string, views: SidebarWorkspaceView[]): SidebarGroup => ({
+  id,
+  kind: "sessionGroup",
+  displayName: id,
+  remoteOwnerKey: null,
+  workspaces: views,
+  status: "idle",
+  collapsed: false,
+  capabilities: { create: "generic" },
+  registeredProjects: [],
+  pinned: false,
+  pinnedEmpty: false,
+});
 
 const archived = (status: string, workspaceId: string, sessionId: string): SidebarWorkspaceView => ({
   key: `${status}::${workspaceId}`,
@@ -108,7 +113,7 @@ describe("the Filter menu", () => {
   });
   const view = (id: string, projectPath: string, sessions: SessionStub[]): SidebarWorkspaceView => ({
     key: id,
-    workspace: { ...workspace(id, sessions), projectPath } as Workspace,
+    workspace: { ...workspace(id, sessions), projectPath },
   });
   // `mixed` has a Running claude Session and an Idle codex one.
   const groups = [
@@ -120,7 +125,7 @@ describe("the Filter menu", () => {
       view("idle", "/r/thyme", [{ id: "i1", status: "Idle", tool: "claude" }]),
     ]),
   ];
-  const shown = (sel: MenuSelection, extra: ((s: Workspace["sessions"][number]) => boolean)[] = []) => {
+  const shown = (sel: MenuSelection, extra: ((s: SessionResponse) => boolean)[] = []) => {
     const t = menuTests(sel, true);
     const keep = makeRowFilter("", t.path, [...(t.session ? [t.session] : []), ...extra]);
     return filterFlat(groups, keep).flatMap((g) => g.workspaces.map((v) => v.key));
@@ -131,8 +136,8 @@ describe("the Filter menu", () => {
     expect(shown(pick({ status: ["Running"], agent: ["claude"] }))).toEqual(["mixed"]);
     expect(shown(pick({ status: ["Running"], agent: ["codex"] }))).toEqual([]);
     // A change from #6478: a facet and Needs you met by different Sessions of one row no longer keep it.
-    const onM1 = (s: Workspace["sessions"][number]) => s.id === "m1";
-    const onM2 = (s: Workspace["sessions"][number]) => s.id === "m2";
+    const onM1 = (s: SessionResponse) => s.id === "m1";
+    const onM2 = (s: SessionResponse) => s.id === "m2";
     expect(shown(pick({}), [onM1, onM2])).toEqual([]);
     expect(shown(pick({}), [onM1])).toEqual(["mixed"]);
   });

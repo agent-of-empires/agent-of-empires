@@ -4,6 +4,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginPage } from "../../../lib/api";
 import { PluginPageView } from "../PluginPageView";
+import { makePopup } from "../../__tests__/popupFixture";
 
 const h = vi.hoisted(() => ({
   pages: null as PluginPage[] | null,
@@ -103,7 +104,7 @@ describe("PluginPageView web links", () => {
 
 describe("PluginPageView openUrl", () => {
   it("opens the link in a new tab cut off from the dashboard", async () => {
-    const tab = { opener: window } as unknown as Window;
+    const tab = makePopup();
     open.mockReturnValue(tab);
     const { port, request } = await readyFrame();
     await request(2, "https://example.org/a");

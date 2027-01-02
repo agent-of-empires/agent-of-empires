@@ -7,6 +7,14 @@ import { join } from "node:path";
 import { test, expect } from "../../helpers/liveTest";
 import { listSessions, seedSessionViaAoeAdd } from "../../helpers/aoeServe";
 
+declare global {
+  interface Window {
+    __WS_SENT__: string[];
+    __INPUT_SOCKET__?: WebSocket;
+    __INPUT_SEND__: WebSocket["send"];
+  }
+}
+
 test.use({ ...devices["iPhone 13"] });
 
 // `toContain` on an array is element equality, so an arrow cannot satisfy the plain ESC row.
@@ -16,12 +24,7 @@ const KEYS: Array<[string, string]> = [
   ["Ctrl+C interrupt", "\x03"],
 ];
 
-const sent = (page: Page) => page.evaluate(() => (window as unknown as WireWindow).__WS_SENT__);
-type WireWindow = {
-  __WS_SENT__: string[];
-  __INPUT_SOCKET__?: WebSocket;
-  __INPUT_SEND__: WebSocket["send"];
-};
+const sent = (page: Page) => page.evaluate(() => window.__WS_SENT__);
 
 test("mobile toolbar buttons send their key sequences", async ({ page, spawnServe }) => {
   const serve = await spawnServe({
@@ -63,17 +66,16 @@ while True:
         mobileToolbarKeys: ["ctrl", "enter", "ctrl-c", "backspace", "esc", "tab", "compose"],
       }),
     );
-    const w = window as unknown as WireWindow;
-    w.__WS_SENT__ = [];
+    window.__WS_SENT__ = [];
     const origSend = WebSocket.prototype.send;
-    w.__INPUT_SEND__ = origSend;
-    WebSocket.prototype.send = function (data: BufferSource | string) {
-      const result = origSend.call(this, data as never);
+    window.__INPUT_SEND__ = origSend;
+    WebSocket.prototype.send = function (data: Parameters<WebSocket["send"]>[0]) {
+      const result = origSend.call(this, data);
       if (this.url !== socketUrl) return result;
-      if (typeof data === "string") w.__WS_SENT__.push(data);
+      if (typeof data === "string") window.__WS_SENT__.push(data);
       else if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
-        w.__WS_SENT__.push(new TextDecoder().decode(data));
-        w.__INPUT_SOCKET__ ??= this;
+        window.__WS_SENT__.push(new TextDecoder().decode(data));
+        window.__INPUT_SOCKET__ ??= this;
       }
       return result;
     };
@@ -87,12 +89,11 @@ while True:
   let consumed = 0;
   let barriers = 0;
   const received = async () => {
-    await expect.poll(() => page.evaluate(() => !!(window as unknown as WireWindow).__INPUT_SOCKET__)).toBe(true);
+    await expect.poll(() => page.evaluate(() => !!window.__INPUT_SOCKET__)).toBe(true);
     await page.evaluate(() => {
-      const w = window as unknown as WireWindow;
-      if (!w.__INPUT_SOCKET__ || w.__INPUT_SOCKET__.readyState !== WebSocket.OPEN)
+      if (!window.__INPUT_SOCKET__ || window.__INPUT_SOCKET__.readyState !== WebSocket.OPEN)
         throw new Error("input socket changed");
-      w.__INPUT_SEND__.call(w.__INPUT_SOCKET__, new Uint8Array([0x1e]));
+      window.__INPUT_SEND__.call(window.__INPUT_SOCKET__, new Uint8Array([0x1e]));
     });
     barriers++;
     await expect.poll(() => readFileSync(file).filter((b) => b === 0x1e).length, { timeout: 10_000 }).toBe(barriers);
