@@ -324,6 +324,7 @@ impl<'a> DefinitionData<'a> {
                 .and_then(|profile| profile.sign_in.as_ref())
                 .map(|sign_in| sign_in.command.as_str()),
             credential_files: &self.credential_files,
+            auth_state_may_be_elsewhere: false,
             keychain_service: entry
                 .profile
                 .as_ref()
