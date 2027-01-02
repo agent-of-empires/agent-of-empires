@@ -105,8 +105,12 @@ export type Action =
   | { kind: "blocked_launch"; message: string; cause: StartupCause | null; promptId: string }
   /** The prompt's POST ended: a refused launch can no longer arrive for it. */
   | { kind: "prompt_answered"; promptId: string }
-  // With `message`, clears that error only.
-  | { kind: "clear_error"; message?: string; owner?: string }
+  | {
+      kind: "clear_error";
+      message?: string;
+      owner?: string;
+      target?: NonNullable<AcpState["interactionError"]>["target"];
+    }
   | { kind: "removal_unresolved"; id: string; unresolved: boolean }
   | { kind: "approval_resolved_locally"; nonce: string }
   | {
@@ -469,6 +473,10 @@ export function reducer(state: AcpState, action: Action): AcpState {
       return { ...state, promptRecoveries };
     }
     case "clear_error":
+      if (action.target) {
+        const target = state.interactionError?.target;
+        if (target?.kind !== action.target.kind || target.nonce !== action.target.nonce) return state;
+      }
       if (action.message !== undefined && state.interactionError?.message !== action.message) return state;
       if (action.owner !== undefined && state.interactionError?.owner !== action.owner) return state;
       return state.interactionError

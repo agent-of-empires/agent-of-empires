@@ -240,6 +240,8 @@ pub struct AppState {
     /// with 403; a request with no `Origin` (curl, native TUI, non-browser
     /// WS) is exempt. Resolved alongside `allowed_hosts`. See #2735.
     pub allowed_origins: Vec<String>,
+    /// Actual TCP listener ports, excluded from elicitation callback forwarding.
+    pub(crate) listening_ports: Vec<u16>,
     /// Per-instance mutex guarding mutations that must not interleave
     /// (e.g. `ensure_session` decide-and-restart). Entries are created on
     /// first use and live for the lifetime of the process; there are only

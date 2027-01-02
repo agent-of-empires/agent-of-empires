@@ -254,9 +254,12 @@ export function withElicitationMode(e: Elicitation): Elicitation {
 
 export type ElicitationOutcome = "Accepted" | "Declined" | "Cancelled";
 
+export class ElicitationBusyError extends Error {}
+
 export type ElicitationResolution =
   | { action: "accept"; answers: Record<string, AnswerValue> }
   | { action: "open" }
+  | { action: "open_callback"; callback_url: string }
   | { action: "decline" }
   | { action: "cancel" };
 

@@ -1454,11 +1454,44 @@ pub async fn resolve_approval(
     }
 }
 
-/// Resolve a pending `AskUserQuestion` elicitation.
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ResolveElicitationRequest {
+    Accept {
+        #[serde(default)]
+        answers: std::collections::BTreeMap<String, crate::acp::elicitations::AnswerValue>,
+    },
+    Open {},
+    OpenCallback {
+        callback_url: String,
+    },
+    Decline {},
+    Cancel {},
+}
+
+fn callback_error_response(error: crate::acp::acp_client::ElicitationCallbackError) -> Response {
+    use crate::acp::acp_client::ElicitationCallbackError;
+    use crate::daemon::ApiErrorCode;
+    let code = match error {
+        ElicitationCallbackError::Unsupported | ElicitationCallbackError::Invalid => {
+            ApiErrorCode::ElicitationCallbackInvalid
+        }
+        ElicitationCallbackError::Sandbox | ElicitationCallbackError::DaemonPort => {
+            ApiErrorCode::ElicitationCallbackRefused
+        }
+        ElicitationCallbackError::Failed => ApiErrorCode::ElicitationCallbackFailed,
+        ElicitationCallbackError::Busy => ApiErrorCode::ElicitationCallbackBusy,
+    };
+    crate::server::api::api_error_with_code_header(code, error.to_string())
+}
+
+/// Resolve a pending form or URL elicitation.
 pub async fn resolve_elicitation(
     State(state): State<Arc<AppState>>,
     Path((id, nonce_str)): Path<(String, String)>,
-    req: Result<Json<ElicitationResolution>, axum::extract::rejection::JsonRejection>,
+    session: Option<axum::Extension<crate::server::auth::AuthenticatedBrowserSession>>,
+    principal: Option<axum::Extension<crate::server::principal::Principal>>,
+    req: Result<Json<ResolveElicitationRequest>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if let Some(resp) = cityhall_block_non_structured(&state, &id).await {
         return resp;
@@ -1466,12 +1499,71 @@ pub async fn resolve_elicitation(
     if let Some(resp) = read_only_block(&state) {
         return resp;
     }
-    let Json(resolution) = match req {
+    let Json(req) = match req {
         Ok(j) => j,
         Err(rej) => return rej.into_response(),
     };
     let nonce = Nonce(nonce_str.clone());
-    let outcome = if let Some(pending) = state
+    let (resolution, callback_url) = match req {
+        ResolveElicitationRequest::Accept { answers } => {
+            (ElicitationResolution::Accept { answers }, None)
+        }
+        ResolveElicitationRequest::Open {} => (ElicitationResolution::Open, None),
+        ResolveElicitationRequest::OpenCallback { callback_url } => {
+            (ElicitationResolution::Open, Some(callback_url))
+        }
+        ResolveElicitationRequest::Decline {} => (ElicitationResolution::Decline, None),
+        ResolveElicitationRequest::Cancel {} => (ElicitationResolution::Cancel, None),
+    };
+    let result = if let Some(callback_url) = callback_url {
+        let local_owner = crate::server::principal::authorize(
+            principal.as_deref(),
+            crate::server::principal::Capability::SkipElevation,
+        );
+        if let Err(response) = crate::server::api::mutation_guard::mutation_gate(
+            &state,
+            session.as_deref(),
+            local_owner,
+        )
+        .await
+        {
+            return response;
+        }
+        let callback_state = state.clone();
+        state
+            .runtime
+            .work
+            .run("elicitation_callback", async move {
+                if let Some(pending) = callback_state
+                    .session_service
+                    .acp_control_cache
+                    .original_responders(&id)
+                {
+                    crate::acp::acp_client::pending::forward_elicitation_callback(
+                        &pending,
+                        nonce,
+                        &callback_url,
+                        &callback_state.listening_ports,
+                    )
+                    .await
+                    .map_err(SupervisorError::Acp)
+                } else {
+                    callback_state
+                        .acp_supervisor
+                        .forward_elicitation_callback(
+                            &id,
+                            nonce,
+                            &callback_url,
+                            &callback_state.listening_ports,
+                        )
+                        .await
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(AcpError::from(crate::acp::acp_client::ElicitationCallbackError::Failed).into())
+            })
+    } else if let Some(pending) = state
         .session_service
         .acp_control_cache
         .original_responders(&id)
@@ -1485,7 +1577,7 @@ pub async fn resolve_elicitation(
             .resolve_elicitation(&id, nonce, resolution)
             .await
     };
-    match outcome {
+    match result {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(SupervisorError::Acp(AcpError::UnknownNonce)) => (
             StatusCode::NOT_FOUND,
@@ -1493,6 +1585,9 @@ pub async fn resolve_elicitation(
             format!("no pending elicitation with nonce {nonce_str}"),
         )
             .into_response(),
+        Err(SupervisorError::Acp(AcpError::ElicitationCallback(error))) => {
+            callback_error_response(error)
+        }
         // The elicitation stays pending, so the client can correct and resubmit.
         Err(SupervisorError::Acp(AcpError::InvalidAnswer(msg))) => {
             (StatusCode::UNPROCESSABLE_ENTITY, msg).into_response()

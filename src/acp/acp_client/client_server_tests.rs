@@ -317,6 +317,8 @@ mod permission_handlers {
                 crate::server::api::resolve_elicitation(
                     state,
                     path,
+                    None,
+                    None,
                     Ok(Json(
                         serde_json::from_value(json!({
                             "action": "accept", "answers": {"name": "Not published"}
@@ -521,7 +523,6 @@ mod permission_handlers {
     #[serial_test::serial]
     async fn managed_native_original_decisions_do_not_grant_current_and_current_resolves_through_http(
     ) {
-        use crate::acp::elicitations::ElicitationResolution;
         use crate::server::managed::with_managed;
         use axum::extract::{Path, State};
         use axum::http::StatusCode;
@@ -626,6 +627,18 @@ mod permission_handlers {
                         ),
                         "Please enter your name",
                     );
+                    let callback_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let callback_url = format!("http://{}/callback?state=synthetic&code=synthetic",
+                        callback_listener.local_addr().unwrap());
+                    let mut authorization = reqwest::Url::parse("https://identity.example/authorize").unwrap();
+                    authorization.query_pairs_mut()
+                        .append_pair("redirect_uri", &format!("http://{}/callback", callback_listener.local_addr().unwrap()))
+                        .append_pair("state", "synthetic");
+                    let url_question = CreateElicitationRequest::new(
+                        agent_client_protocol::v1::schema::ElicitationUrlMode::new(
+                            agent_client_protocol::v1::schema::ElicitationSessionScope::new("elicitation-native"),
+                            "synthetic-sign-in", authorization.as_str(),
+                        ), "Sign in");
                     for (request_id, method, params) in [
                         ("pending-permission", "session/request_permission", json!({
                             "sessionId": "elicitation-native",
@@ -633,6 +646,7 @@ mod permission_handlers {
                             "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}]
                         })),
                         ("pending-question", "elicitation/create", serde_json::to_value(&question).unwrap()),
+                        ("pending-url", "elicitation/create", serde_json::to_value(&url_question).unwrap()),
                     ] {
                         native
                             .send(json!({
@@ -649,7 +663,7 @@ mod permission_handlers {
                                         break approval.nonce;
                                     }
                                     Event::ElicitationRequested { elicitation } => {
-                                        assert_eq!(request_id, "pending-question");
+                                        assert!(matches!(request_id, "pending-question" | "pending-url"));
                                         break elicitation.nonce;
                                     }
                                     Event::AcpConnectionUnavailable { .. } => panic!("original Native must remain connected"),
@@ -666,6 +680,29 @@ mod permission_handlers {
                         assert_eq!(reduced.original_decision_nonces.as_slice(), std::slice::from_ref(&nonce));
                         if request_id == "pending-permission" {
                             client.actual().resolve_permission(nonce, ApprovalDecision::Allow, None).await.unwrap();
+                        } else if request_id == "pending-url" {
+                            // This HTTP path must use the Original responder: no Current
+                            // session exists, and the worker is still constructing it.
+                            let delivery = crate::server::api::resolve_elicitation(
+                                State(state.clone()), Path((client.id.clone(), nonce.0.clone())), None, None,
+                                Ok(Json(serde_json::from_value(json!({"action":"open_callback", "callback_url":callback_url})).unwrap())),
+                            );
+                            let listener = async {
+                                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                                let (stream, _) = callback_listener.accept().await.unwrap();
+                                let mut stream = BufReader::new(stream);
+                                let mut request = String::new();
+                                stream.read_line(&mut request).await.unwrap();
+                                assert!(request.starts_with("GET /callback?state=synthetic&code=synthetic HTTP/1.1"));
+                                loop {
+                                    request.clear();
+                                    assert_ne!(stream.read_line(&mut request).await.unwrap(), 0);
+                                    if request == "\r\n" { break; }
+                                }
+                                stream.get_mut().write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                            };
+                            let (response, ()) = tokio::join!(delivery, listener);
+                            assert_eq!(response.into_response().status(), StatusCode::NO_CONTENT);
                         } else {
                             client.actual().resolve_elicitation(nonce, serde_json::from_value(json!({
                                 "action": "accept", "answers": {"name": "Original"}
@@ -675,6 +712,9 @@ mod permission_handlers {
                         assert_eq!(answered["id"], request_id);
                         assert!(answered.get("error").is_none(), "{answered}");
                         assert!(answered.get("result").is_some(), "{answered}");
+                        if request_id == "pending-url" {
+                            assert_eq!(answered["result"]["action"], "accept");
+                        }
                     }
                     // Answering Original requests never establishes Current readiness.
                     assert!(client.actual().test_pending_responders().lock().await.is_empty());
@@ -733,13 +773,15 @@ mod permission_handlers {
                     assert_eq!(reduced.pending_elicitations[0], elicitation);
                     assert_eq!(elicitation.message, "Please enter your name");
                     stage = "HTTP resolution";
-                    let resolution: ElicitationResolution = serde_json::from_value(json!({
+                    let resolution = serde_json::from_value(json!({
                         "action": "accept", "answers": {"name": "Ada"}
                     }))
                     .unwrap();
                     let response = crate::server::api::resolve_elicitation(
                         State(state.clone()),
                         Path((client.id.clone(), elicitation.nonce.0.clone())),
+                        None,
+                        None,
                         Ok(Json(resolution)),
                     )
                     .await
@@ -3781,8 +3823,10 @@ mod test_helpers {
                 crate::server::api::resolve_elicitation(
                     State(state),
                     Path((id.to_owned(), nonce.0.clone())),
+                    None,
+                    None,
                     Ok(axum::Json(
-                        crate::acp::elicitations::ElicitationResolution::Decline,
+                        serde_json::from_value(serde_json::json!({"action":"decline"})).unwrap(),
                     )),
                 )
                 .await
@@ -3791,6 +3835,312 @@ mod test_helpers {
         })
         .await
         .expect("answering an Original nonce must not await worker readiness or its Native result")
+    }
+
+    #[cfg(unix)]
+    fn make_worker_record_unreadable(id: &str) -> impl Drop {
+        use crate::process::worker_registry;
+        use std::{fs, path::PathBuf};
+
+        struct RestoreRecord {
+            path: PathBuf,
+            backup: PathBuf,
+        }
+
+        impl Drop for RestoreRecord {
+            fn drop(&mut self) {
+                let result = fs::remove_dir(&self.path);
+                let restored = fs::rename(&self.backup, &self.path);
+                if !std::thread::panicking() {
+                    result.expect("remove the unreadable registry fixture");
+                    restored.expect("restore the live registry record");
+                }
+            }
+        }
+
+        let _registry = worker_registry::acquire_registry_lock(id).unwrap();
+        let path = worker_registry::record_path(id).unwrap();
+        let backup = path.with_extension("callback-test-backup");
+        assert!(!backup.exists());
+        fs::rename(&path, &backup).unwrap();
+        let restore = RestoreRecord { path, backup };
+        fs::create_dir(&restore.path).unwrap();
+        restore
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn original_url_callback_revalidates_lock_waits_and_presend_retirement() {
+        use crate::acp::acp_client::pending::forward_elicitation_callback;
+        use crate::acp::acp_client::{AcpError, ElicitationCallbackError};
+        use crate::acp::approvals::Nonce;
+        use crate::acp::state::Event;
+        use std::time::Duration;
+
+        crate::server::managed::with_managed(|scope| {
+            Box::pin(async move {
+                for case in [
+                    "sandbox", "lifecycle-release", "registry-release", "publication-replaced",
+                    "lock-revoked", "presend-remove", "presend-revoke", "presend-registry-io",
+                    "postdelivery-registry-release", "postdelivery-registry-revoke", "postdelivery-registry-io",
+                    "postdelivery-publication-replaced", "postdelivery-map-remove",
+                ] {
+                    let _diag = crate::test_diag::on_panic("managed Original URL callback", || {
+                        format!("case: {case}")
+                    });
+                    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                    probe.set_nonblocking(true).unwrap();
+                    let listener = tokio::net::TcpListener::from_std(probe.try_clone().unwrap()).unwrap();
+                    let assert_no_connection = || match probe.accept() {
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
+                        other => panic!("{case}: expected no connection, got {other:?}"),
+                    };
+                    let redirect = format!("http://{}/callback", listener.local_addr().unwrap());
+                    let mut authorization = reqwest::Url::parse("https://identity.example/authorize").unwrap();
+                    authorization.query_pairs_mut()
+                        .append_pair("redirect_uri", &redirect)
+                        .append_pair("state", "synthetic");
+                    let callback_url = format!("{redirect}?state=synthetic&code=synthetic");
+                    let directory = scope.tempdir();
+                    let (entered, mut lifecycle_requests) = tokio::sync::mpsc::unbounded_channel();
+                    let (config, mut peer) = scope.native_peer(
+                        directory.path().into(), "gemini", "gemini", move |request| {
+                            let id = request.get("id")?;
+                            match request["method"].as_str()? {
+                                "initialize" => Some(serde_json::json!({
+                                    "jsonrpc":"2.0","id":id,"result":{"protocolVersion":1}
+                                })),
+                                "session/new" => { entered.send(request.clone()).unwrap(); None },
+                                "session/cancel" => None,
+                                method => panic!("unexpected callback Native request: {method}"),
+                            }
+                        },
+                    );
+                    let mut client = Box::pin(scope.spawn(config, "original-url-callback")).await.unwrap();
+                    let actual = client.actual();
+                    let lifecycle_request = tokio::time::timeout(Duration::from_secs(10), lifecycle_requests.recv())
+                        .await.unwrap().unwrap();
+                    let native_sid = uuid::Uuid::new_v4().to_string();
+                    let send_url_request = |id: &'static str| {
+                        use agent_client_protocol::v1::schema::{CreateElicitationRequest, ElicitationSessionScope, ElicitationUrlMode};
+                        serde_json::json!({
+                            "jsonrpc":"2.0","id":id,"method":"elicitation/create",
+                            "params": CreateElicitationRequest::new(
+                                ElicitationUrlMode::new(ElicitationSessionScope::new(native_sid.clone()), id, authorization.as_str()),
+                                "Sign in",
+                            ),
+                        })
+                    };
+                    if case == "sandbox" {
+                        actual.test_control().ingress.test_capture_sandbox_destination();
+                    }
+                    peer.send(send_url_request("original-url")).await;
+                    let nonce: Nonce = tokio::time::timeout(Duration::from_secs(10), async {
+                        loop {
+                            match client.next_event().await.unwrap() {
+                                Event::ElicitationRequested { elicitation } => break elicitation.nonce,
+                                Event::AgentStartupError { message, .. } => panic!("{message}"),
+                                _ => {},
+                            }
+                        }
+                    }).await.unwrap();
+                    let responders = actual.test_pending_responders();
+                    let (publication, responder_identity) = {
+                        let pending = responders.lock().await;
+                        let responder = pending.get(&nonce).unwrap();
+                        assert!(responder.is_live());
+                        (responder.publication.clone().unwrap(), responder.test_elicitation_identity())
+                    };
+                    assert!(publication.is_original());
+                    assert!(publication.published_at(u64::MAX));
+                    assert_eq!(publication.metadata().scope, crate::acp::event_sender::EventScope::HistoryOnly);
+                    let assert_parked = || async {
+                        let pending = responders.lock().await;
+                        let responder = pending.get(&nonce).expect("the Original responder must remain parked");
+                        assert!(responder.is_live(), "{case}: the Native request must still be awaiting a reply");
+                        assert!(std::sync::Arc::ptr_eq(&publication, responder.publication.as_ref().unwrap()));
+                        assert!(std::sync::Arc::ptr_eq(&responder_identity, &responder.test_elicitation_identity()));
+                    };
+                    let mut replacement = if case.ends_with("publication-replaced") {
+                        peer.send(send_url_request("replacement-url")).await;
+                        let replacement_nonce = tokio::time::timeout(Duration::from_secs(10), async {
+                            loop {
+                                if let Event::ElicitationRequested { elicitation } = client.next_event().await.unwrap() {
+                                    break elicitation.nonce;
+                                }
+                            }
+                        }).await.unwrap();
+                        Some(responders.lock().await.get(&replacement_nonce).unwrap().publication.clone().unwrap())
+                    } else { None };
+                    let attempt = actual.establishment_projection().unwrap().attempt().unwrap();
+                    let storage = crate::session::Storage::open_reference(&attempt.profile).unwrap();
+                    let lifecycle_lock = if matches!(case, "lifecycle-release" | "publication-replaced" | "lock-revoked") {
+                        Some(storage.acquire_instance_lifecycle_lock(&client.id).unwrap())
+                    } else { None };
+                    let registry_lock = if case == "registry-release" {
+                        Some(crate::process::worker_registry::acquire_registry_lock(&client.id).unwrap())
+                    } else { None };
+                    let (gate_entered_tx, gate_entered) = tokio::sync::oneshot::channel();
+                    let (release, released) = tokio::sync::oneshot::channel();
+                    let (after_delivery, resolution_gate) = if case.starts_with("postdelivery-") {
+                        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+                        let (resume, resumed) = tokio::sync::oneshot::channel();
+                        (Some((entered_tx, resumed)), Some((entered, resume)))
+                    } else { (None, None) };
+                    let delivery = actual.test_forward_elicitation_callback(
+                        nonce.clone(), &callback_url, (gate_entered_tx, released), after_delivery,
+                    );
+                    tokio::pin!(delivery);
+                    if lifecycle_lock.is_some() || registry_lock.is_some() {
+                        assert!(futures_util::poll!(delivery.as_mut()).is_pending(),
+                            "Original callback admission must wait for {case}");
+                        let mut pending = responders.try_lock().expect("lock waits release the global responder map");
+                        assert!(std::sync::Arc::ptr_eq(&publication, pending.get(&nonce).unwrap().publication.as_ref().unwrap()));
+                        if let Some(replacement) = replacement.take() {
+                            pending.get_mut(&nonce).unwrap().publication = Some(replacement);
+                        }
+                        drop(pending);
+                        if case == "lock-revoked" {
+                            actual.test_control().ingress.revoke_requests();
+                        }
+                    }
+                    drop(lifecycle_lock);
+                    drop(registry_lock);
+                    if case == "sandbox" {
+                        assert!(actual.establishment_projection().unwrap().applied().is_none());
+                        release.send(()).unwrap();
+                        let result = tokio::time::timeout(Duration::from_secs(10), delivery).await.unwrap();
+                        assert!(matches!(result, Err(AcpError::ElicitationCallback(ElicitationCallbackError::Sandbox))), "{case}: {result:?}");
+                        assert_parked().await;
+                        assert_no_connection();
+                    } else if matches!(case, "publication-replaced" | "lock-revoked") {
+                        let result = tokio::time::timeout(Duration::from_secs(10), delivery).await.unwrap();
+                        assert!(matches!(result, Err(AcpError::UnknownNonce)), "{case}: {result:?}");
+                        assert!(futures_util::poll!(Box::pin(listener.accept())).is_pending(), "{case} transmitted a stale callback");
+                        drop(release);
+                    } else {
+                        tokio::time::timeout(Duration::from_secs(10), async {
+                            tokio::select! {
+                                result = &mut delivery => panic!("{case} bypassed admission: {result:?}"),
+                                result = gate_entered => result.unwrap(),
+                            }
+                        }).await.unwrap();
+                        assert!(actual.establishment_projection().unwrap().applied().is_none(),
+                            "Original callback admission must not grant Current");
+                        assert!(client.send_prompt("Original is not Current", &[]).await.is_err());
+                        if case == "presend-remove" {
+                            drop(responders.lock().await.remove(&nonce).unwrap());
+                        } else if case == "presend-revoke" {
+                            actual.test_control().ingress.revoke_requests();
+                        }
+                        let presend_fault = (case == "presend-registry-io")
+                            .then(|| make_worker_record_unreadable(&client.id));
+                        release.send(()).unwrap();
+                        if matches!(case, "presend-remove" | "presend-revoke") {
+                            let result = tokio::time::timeout(Duration::from_secs(10), delivery).await.unwrap();
+                            assert!(matches!(result, Err(AcpError::UnknownNonce)), "{case}: {result:?}");
+                            assert!(futures_util::poll!(Box::pin(listener.accept())).is_pending(),
+                                "{case} must prevent even a TCP connection after admission");
+                        } else {
+                            let serve = async {
+                                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                                let (mut socket, _) = listener.accept().await.unwrap();
+                                let mut request = Vec::new();
+                                while !request.ends_with(b"\r\n\r\n") {
+                                    request.push(socket.read_u8().await.unwrap());
+                                    assert!(request.len() < 8192);
+                                }
+                                assert!(request.starts_with(b"GET /callback?state=synthetic&code=synthetic HTTP/1.1\r\n"));
+                                socket.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.unwrap();
+                            };
+                            let result = if let Some(fault) = presend_fault {
+                                let result = tokio::time::timeout(Duration::from_secs(10), delivery).await.unwrap();
+                                assert!(matches!(result, Err(AcpError::ElicitationCallback(ElicitationCallbackError::Failed))), "{case}: {result:?}");
+                                assert_parked().await;
+                                assert_no_connection();
+                                drop(fault);
+                                let retry = forward_elicitation_callback(&responders, nonce.clone(), &callback_url, &[]);
+                                let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                                    tokio::join!(retry, serve)
+                                }).await.unwrap();
+                                result
+                            } else if let Some((entered, resume)) = resolution_gate {
+                                tokio::time::timeout(Duration::from_secs(10), async {
+                                    tokio::select! {
+                                        result = &mut delivery => panic!("{case} bypassed the post-delivery gate: {result:?}"),
+                                        ((), entered) = async { tokio::join!(serve, entered) } => entered.unwrap(),
+                                    }
+                                }).await.unwrap();
+                                if let Some(replacement) = replacement.take() {
+                                    responders.lock().await.get_mut(&nonce).unwrap().publication = Some(replacement);
+                                    resume.send(()).unwrap();
+                                    tokio::time::timeout(Duration::from_secs(10), delivery).await.unwrap()
+                                } else if case == "postdelivery-registry-io" {
+                                    let fault = make_worker_record_unreadable(&client.id);
+                                    resume.send(()).unwrap();
+                                    let result = tokio::time::timeout(Duration::from_secs(10), delivery).await.unwrap();
+                                    drop(fault);
+                                    result
+                                } else if case == "postdelivery-map-remove" {
+                                    let mut pending = responders.lock().await;
+                                    resume.send(()).unwrap();
+                                    assert!(futures_util::poll!(delivery.as_mut()).is_pending());
+                                    drop(pending.remove(&nonce).unwrap());
+                                    let std::task::Poll::Ready(result) = futures_util::poll!(delivery.as_mut()) else {
+                                        panic!("removal must cancel settlement before the responder map is unlocked");
+                                    };
+                                    result
+                                } else {
+                                    let registry = crate::process::worker_registry::try_registry_lock(&client.id)
+                                        .unwrap().expect("HTTP delivery must not hold Native registry custody");
+                                    resume.send(()).unwrap();
+                                    // The HTTP response has been read and the gate released. This
+                                    // poll reaches real final registry contention before revocation.
+                                    assert!(futures_util::poll!(delivery.as_mut()).is_pending(),
+                                        "{case}: successful HTTP must still wait for final custody");
+                                    assert!(responders.try_lock().expect("final registry wait must release the responder map").contains_key(&nonce));
+                                    if case == "postdelivery-registry-revoke" {
+                                        actual.test_control().ingress.revoke_requests();
+                                        let result = tokio::time::timeout(Duration::from_secs(10), delivery)
+                                            .await.expect("revocation must stop final resolution without unlocking the registry");
+                                        drop(registry);
+                                        result
+                                    } else {
+                                        drop(registry);
+                                        tokio::time::timeout(Duration::from_secs(10), delivery).await.unwrap()
+                                    }
+                                }
+                            } else {
+                                let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                                    tokio::join!(delivery, serve)
+                                }).await.unwrap();
+                                result
+                            };
+                            if case == "postdelivery-registry-io" {
+                                assert!(matches!(result, Err(AcpError::ElicitationCallback(ElicitationCallbackError::Failed))), "{case}: {result:?}");
+                                assert_parked().await;
+                            } else if matches!(case, "postdelivery-registry-revoke" | "postdelivery-publication-replaced" | "postdelivery-map-remove") {
+                                assert!(matches!(result, Err(AcpError::UnknownNonce)), "{case}: {result:?}");
+                                assert_eq!(responders.lock().await.contains_key(&nonce), case != "postdelivery-map-remove",
+                                    "{case}: only explicit removal may consume the responder");
+                            } else {
+                                result.unwrap();
+                                let reply = tokio::time::timeout(Duration::from_secs(10), peer.reply()).await.unwrap();
+                                assert_eq!(reply["id"], "original-url");
+                                assert_eq!(reply["result"]["action"], "accept");
+                            }
+                            assert_no_connection();
+                            assert!(actual.establishment_projection().unwrap().applied().is_none());
+                        }
+                    }
+                    peer.send(serde_json::json!({
+                        "jsonrpc":"2.0","id":lifecycle_request["id"],"result":{"sessionId":native_sid}
+                    })).await;
+                    Box::pin(client.stop_and_forget()).await;
+                    Box::pin(scope.finish_conversation_case()).await;
+                }
+            })
+        }).await;
     }
 
     /// Original decisions belong to their captured constructor, not to a future
@@ -3891,12 +4241,27 @@ mod test_helpers {
                         let (mut socket, _) = tokio_tungstenite::connect_async(
                             format!("ws://{address}/{}?frames=0&protocol={}", client.id, crate::daemon::RUNTIME_PROTOCOL_VERSION),
                         ).await.expect("the real canonical websocket connects before the Original callback");
+                        let revoked_listener = if retire_pending && !permission {
+                            Some(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap())
+                        } else { None };
+                        let revoked_callback = revoked_listener.as_ref().map(|listener|
+                            format!("http://{}/callback?state=synthetic&code=synthetic", listener.local_addr().unwrap()));
                         let (method, params) = if permission {
                             ("session/request_permission", serde_json::json!({
                                 "sessionId":native_sid,
                                 "toolCall":{"toolCallId":"original-human-tool","title":"Original needs a human"},
                                 "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]
                             }))
+                        } else if let Some(listener) = &revoked_listener {
+                            use agent_client_protocol::v1::schema::{CreateElicitationRequest, ElicitationUrlMode, ElicitationSessionScope};
+                            let mut authorization = reqwest::Url::parse("https://identity.example/authorize").unwrap();
+                            authorization.query_pairs_mut()
+                                .append_pair("redirect_uri", &format!("http://{}/callback", listener.local_addr().unwrap()))
+                                .append_pair("state", "synthetic");
+                            ("elicitation/create", serde_json::to_value(CreateElicitationRequest::new(
+                                ElicitationUrlMode::new(ElicitationSessionScope::new(native_sid.clone()), "revoked-sign-in", authorization.as_str()),
+                                "Sign in",
+                            )).unwrap())
                         } else {
                             ("elicitation/create", serde_json::json!({
                                 "mode":"form","sessionId":native_sid,"message":"Original needs a form",
@@ -3974,6 +4339,17 @@ mod test_helpers {
                         if retire_pending {
                             assert!(result_before_decision);
                             Box::pin(client.stop_session()).await;
+                            if let Some(callback_url) = revoked_callback {
+                                let denied = crate::server::api::resolve_elicitation(
+                                    State(scope.state.clone()), Path((client.id.clone(), nonce.0.clone())), None, None,
+                                    Ok(axum::Json(serde_json::from_value(serde_json::json!({
+                                        "action":"open_callback", "callback_url":callback_url,
+                                    })).unwrap())),
+                                ).await.into_response();
+                                assert!(matches!(denied.status(), axum::http::StatusCode::NOT_FOUND | axum::http::StatusCode::CONFLICT));
+                                assert!(futures_util::poll!(Box::pin(revoked_listener.as_ref().unwrap().accept())).is_pending(),
+                                    "a revoked Original URL request must not reach its sign-in listener");
+                            }
                             let denied = resolve_original_decision_http(
                                 scope.state.clone(), &client.id, &nonce, permission,
                             ).await;
@@ -4032,11 +4408,10 @@ mod test_helpers {
                             let invalid = tokio::time::timeout(Duration::from_secs(10),
                                 crate::server::api::resolve_elicitation(
                                     State(scope.state.clone()), Path((client.id.clone(), nonce.0.clone())),
-                                    Ok(axum::Json(crate::acp::elicitations::ElicitationResolution::Accept {
-                                        answers: [("not_declared".into(),
-                                            crate::acp::elicitations::AnswerValue::Text("invalid".into()))]
-                                            .into_iter().collect(),
-                                    })),
+                                    None, None,
+                                    Ok(axum::Json(serde_json::from_value(serde_json::json!({
+                                        "action":"accept", "answers":{"not_declared":"invalid"}
+                                    })).unwrap())),
                                 ),
                             ).await.expect("invalid Original form validation must not await Native readiness")
                                 .into_response();

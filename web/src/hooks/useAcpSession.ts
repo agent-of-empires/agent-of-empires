@@ -19,6 +19,7 @@ import {
   canSubmitPromptIntent,
   PROMPT_ORIGIN_HEADERS,
   SANDBOX_LOGIN_REQUIRED_CODE,
+  ElicitationBusyError,
   type AcpAttachment,
   type AcpState,
   type ApprovalDecision,
@@ -241,6 +242,8 @@ interface QueuePosts {
 }
 const queuePosts = new Map<string, QueuePosts>();
 const DELIVERY_UNKNOWN_MESSAGE = "The Daemon could not confirm delivery of this prompt.";
+const CALLBACK_DELIVERY_UNCONFIRMED =
+  "Delivery of the sign-in address was not confirmed. Check whether sign-in completed before sending the address again.";
 const QUEUE_POST_FAILED = "Couldn't queue your message on the server; it may not send. Remove it and try again.";
 const QUEUE_EDIT_FAILED = "The Daemon could not save the queued prompt edit.";
 const QUEUE_REMOVE_FAILED = "Could not remove the queued message. It may still be sent.";
@@ -1075,10 +1078,18 @@ export function useAcpSession(
     async (nonce: string, resolution: ElicitationResolution) => {
       if (!sessionId) return;
       if (!requireNativeInput({ kind: "elicitation", nonce }, "decision")) throw new Error(NATIVE_INPUT_UNCONFIRMED);
+      const callback = resolution.action === "open_callback";
+      if (callback) dispatch({ kind: "clear_error", target: { kind: "elicitation", nonce } });
       let res: Response;
       try {
-        res = await fetch(acpUrl(sessionId, `elicitations/${encodeURIComponent(nonce)}`), jsonPost(resolution));
+        const request = jsonPost(resolution);
+        res = await fetch(
+          acpUrl(sessionId, `elicitations/${encodeURIComponent(nonce)}`),
+          callback ? { ...request, redirect: "error" } : request,
+        );
       } catch (e) {
+        // The URL card reports callback errors without implying the action did not complete.
+        if (callback) throw new Error(CALLBACK_DELIVERY_UNCONFIRMED, { cause: e });
         dispatch({
           kind: "error",
           message: `Network error resolving question: ${describeError(e)}`,
@@ -1087,13 +1098,41 @@ export function useAcpSession(
         throw e;
       }
       const detail = res.ok ? "" : await safeText(res);
-      const outcome = classifyResolveResponse("elicitation", res.ok, res.status, detail, nonce);
+      const confirmed = callback ? res.status === 204 && !res.redirected : res.ok;
+      const code = res.redirected ? "" : (res.headers.get("AoE-Error-Code") ?? "");
+      const callbackGone = res.status === 404 && code === "pending_target_gone";
+      const outcome =
+        callback && !confirmed && !callbackGone
+          ? { kind: "error" as const, message: CALLBACK_DELIVERY_UNCONFIRMED }
+          : classifyResolveResponse("elicitation", confirmed || (callback && callbackGone), res.status, detail, nonce);
+      const callbackBusy = res.status === 409 && code === "elicitation_callback_busy";
+      if (outcome.kind === "error" && callbackBusy) {
+        outcome.message = "The sign-in address is being sent. Wait for it to finish before trying again.";
+      } else if (outcome.kind === "error" && callback) {
+        if (res.status === 403 && code === "elevation_required") {
+          outcome.message = "Confirm your passphrase, then send the address again.";
+        } else if (res.status === 403 && (code === "cityhall_mode" || code === "read_only")) {
+          outcome.message =
+            "This dashboard cannot forward sign-in addresses. Open the link on the agent's machine instead.";
+        } else if (
+          (res.status === 422 && code === "elicitation_callback_invalid") ||
+          (res.status === 403 && code === "elicitation_callback_refused")
+        ) {
+          outcome.message = "The server refused the sign-in address and did not send it.";
+          try {
+            const body = JSON.parse(detail) as { message?: unknown };
+            if (typeof body.message === "string" && body.message.trim()) outcome.message = body.message;
+          } catch {
+            // A proxy may replace the body while preserving the Daemon's refusal code.
+          }
+        }
+      }
       if (outcome.kind === "resolved") {
         dispatch({ kind: "elicitation_resolved_locally", nonce, resolution });
         return;
       }
-      dispatch({ kind: "error", message: outcome.message, target: { kind: "elicitation", nonce } });
-      throw new Error(outcome.message);
+      if (!callback) dispatch({ kind: "error", message: outcome.message, target: { kind: "elicitation", nonce } });
+      throw callbackBusy ? new ElicitationBusyError(outcome.message) : new Error(outcome.message);
     },
     [sessionId, requireNativeInput],
   );

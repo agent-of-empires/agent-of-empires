@@ -11,6 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use tokio::sync::{oneshot, Mutex};
 
+pub use super::elicitation_callback::forward_elicitation_callback;
+use super::elicitation_callback::CallbackRequest;
+
 /// Resolution channel for a parked agent->client request awaiting a user
 /// decision. Stored in the pending-responders map keyed by the structured
 /// view's server-generated nonce. One map carries both permission
@@ -43,7 +46,22 @@ pub(super) enum PendingResolver {
     Elicitation {
         elicitation: Box<Elicitation>,
         resolver: oneshot::Sender<ElicitationResolutionMessage>,
+        callback_in_flight: PendingCallback,
     },
+}
+
+/// The responder owns cancellation; an admitted delivery retains only its signal.
+/// Removing or replacing the responder must stop delivery even while HTTP waits.
+#[derive(Default)]
+pub(super) struct PendingCallback {
+    pub(super) in_flight: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) removed: tokio_util::sync::CancellationToken,
+}
+
+impl Drop for PendingCallback {
+    fn drop(&mut self) {
+        self.removed.cancel();
+    }
 }
 
 /// Message sent over the resolver oneshot to unblock the parked
@@ -96,6 +114,20 @@ impl PendingRequestPublication {
             responders: Arc::downgrade(responders),
             seq: AtomicU64::new(0),
         }
+    }
+
+    pub(super) fn check_callback_target(&self) -> Result<(), super::AcpError> {
+        if !self.published_at(u64::MAX) {
+            return Err(super::AcpError::UnknownNonce);
+        }
+        if self.callback.is_sandboxed() {
+            return Err(super::ElicitationCallbackError::Sandbox.into());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn callback_invalid(&self) {
+        self.callback.invalidated().await;
     }
 
     pub fn event(&self) -> &Arc<crate::acp::state::Event> {
@@ -256,7 +288,7 @@ impl PendingRequestPublication {
     }
 }
 
-fn decision_refusal(error: anyhow::Error) -> super::AcpError {
+pub(super) fn decision_refusal(error: anyhow::Error) -> super::AcpError {
     if error.is::<crate::process::worker_registry::RegistryBusy>() {
         super::AcpError::RegistryBusy
     } else {
@@ -322,19 +354,52 @@ pub async fn resolve_approval(
         .map_err(|_| super::AcpError::AgentExited)
 }
 
+fn check_callback(
+    current: &Arc<std::sync::atomic::AtomicBool>,
+    forwarding: Option<&Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<(), super::AcpError> {
+    if let Some(expected) = forwarding {
+        if !Arc::ptr_eq(current, expected) {
+            return Err(super::AcpError::UnknownNonce);
+        }
+    } else if current.load(Ordering::Acquire) {
+        return Err(super::ElicitationCallbackError::Busy.into());
+    }
+    Ok(())
+}
+
 pub async fn resolve_elicitation(
     pending: &PendingResponders,
     nonce: &Nonce,
     resolution: ElicitationResolution,
 ) -> Result<(), super::AcpError> {
+    resolve_elicitation_with_callback(pending, nonce, resolution, None).await
+}
+
+pub(super) async fn resolve_elicitation_with_callback(
+    pending: &PendingResponders,
+    nonce: &Nonce,
+    resolution: ElicitationResolution,
+    callback: Option<&CallbackRequest>,
+) -> Result<(), super::AcpError> {
     let mut map = pending.lock().await;
     let responder = map.get(nonce).ok_or(super::AcpError::UnknownNonce)?;
-    if !responder.is_live() {
+    if !responder.is_live()
+        || callback
+            .is_some_and(|request| !request.matches_publication(responder.publication.as_ref()))
+    {
         return Err(super::AcpError::UnknownNonce);
     }
-    let PendingResolver::Elicitation { elicitation, .. } = &responder.resolver else {
+    let forwarding = callback.map(|request| &request.in_flight);
+    let PendingResolver::Elicitation {
+        elicitation,
+        callback_in_flight,
+        ..
+    } = &responder.resolver
+    else {
         return Err(super::AcpError::UnknownNonce);
     };
+    check_callback(&callback_in_flight.in_flight, forwarding)?;
     let outcome = resolution.outcome();
     let answers = match &resolution {
         ElicitationResolution::Accept { answers } => summarize_answers(elicitation, answers),
@@ -351,6 +416,11 @@ pub async fn resolve_elicitation(
     {
         return Err(super::AcpError::UnknownNonce);
     }
+    let guard_refusal = if callback.is_some() {
+        CallbackRequest::guard_refusal
+    } else {
+        decision_refusal
+    };
     let _guard = match publication
         .as_ref()
         .map(|publication| publication.try_publication_guard())
@@ -365,7 +435,7 @@ pub async fn resolve_elicitation(
             let (responders, native, registry) = publication
                 .lock_responders_for_publication(pending)
                 .await
-                .map_err(decision_refusal)?;
+                .map_err(guard_refusal)?;
             map = responders;
             if !map.get(nonce).is_some_and(|responder| {
                 responder.is_live()
@@ -379,8 +449,15 @@ pub async fn resolve_elicitation(
             }
             Some((native, registry))
         }
-        Err(error) => return Err(decision_refusal(error)),
+        Err(error) => return Err(guard_refusal(error)),
     };
+    let PendingResolver::Elicitation {
+        callback_in_flight, ..
+    } = &map.get(nonce).unwrap().resolver
+    else {
+        unreachable!("checked above");
+    };
+    check_callback(&callback_in_flight.in_flight, forwarding)?;
     let PendingResolver::Elicitation { resolver, .. } = map.remove(nonce).unwrap().resolver else {
         unreachable!("checked above");
     };

@@ -82,6 +82,8 @@ pub enum AcpError {
     /// resubmit rather than the question aborting (#2100).
     #[error("submitted answer is invalid: {0}")]
     InvalidAnswer(String),
+    #[error("{0}")]
+    ElicitationCallback(#[from] super::elicitation_callback::ElicitationCallbackError),
     /// The reset did not establish a durably confirmed replacement.
     #[error("conversation reset failed: {0}")]
     ResetFailed(String),

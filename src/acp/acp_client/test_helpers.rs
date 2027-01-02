@@ -185,6 +185,25 @@ impl super::AcpClient {
         TestCommandSender(self.clone())
     }
 
+    pub async fn test_forward_elicitation_callback(
+        &self,
+        nonce: crate::acp::approvals::Nonce,
+        callback_url: &str,
+        before_send: SdkTestGate,
+        after_delivery: Option<SdkTestGate>,
+    ) -> Result<(), super::AcpError> {
+        super::elicitation_callback::forward_callback_with_timeout(
+            &self.pending_responders,
+            nonce,
+            callback_url,
+            &[],
+            std::time::Duration::from_secs(5),
+            Some(before_send),
+            after_delivery,
+        )
+        .await
+    }
+
     pub fn test_pending_responders(&self) -> super::pending::PendingResponders {
         self.pending_responders.clone()
     }
@@ -307,6 +326,16 @@ impl super::connection::ConnectionState {
 }
 
 impl super::pending::PendingResponder {
+    pub fn test_elicitation_identity(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        let super::pending::PendingResolver::Elicitation {
+            callback_in_flight, ..
+        } = &self.resolver
+        else {
+            panic!("expected a parked elicitation");
+        };
+        callback_in_flight.in_flight.clone()
+    }
+
     pub fn test_is_approval(&self) -> bool {
         matches!(self.resolver, super::pending::PendingResolver::Approval(_))
     }

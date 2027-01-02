@@ -1473,8 +1473,10 @@ async fn resolve_registered_interaction(fake: &FakeConnection, nonce: &Nonce) {
         crate::server::api::resolve_elicitation(
             state,
             path,
+            None,
+            None,
             Ok(axum::Json(
-                crate::acp::elicitations::ElicitationResolution::Decline,
+                serde_json::from_value(serde_json::json!({"action":"decline"})).unwrap(),
             )),
         )
         .await
