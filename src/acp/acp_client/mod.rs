@@ -2550,6 +2550,7 @@ impl AcpClient {
             .is_some_and(|spec| launch_profile(&spec.agent_key, spec.degraded).supports_subagents)
     }
 
+    /// Parks an approval. Only explicit cancellation yields `None`; dropping the resolver closes the receiver.
     #[cfg(any(test, debug_assertions))]
     pub async fn test_park_approval(
         &self,
@@ -2570,9 +2571,36 @@ impl AcpClient {
                     decision,
                     option_id,
                 }) => Some((decision, option_id)),
-                _ => None,
+                Ok(ApprovalResolutionMessage::Cancelled) => None,
+                Err(_) => return,
             };
             _ = answer_tx.send(answer);
+        });
+        answer_rx
+    }
+
+    /// Parks a form on the worker and yields the validated response sent to the agent.
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) async fn test_park_elicitation(
+        &self,
+        elicitation: crate::acp::elicitations::Elicitation,
+    ) -> oneshot::Receiver<agent_client_protocol::v1::schema::CreateElicitationResponse> {
+        let (resolve_tx, resolve_rx) = oneshot::channel();
+        self.pending_responders.lock().await.insert(
+            elicitation.nonce.clone(),
+            pending::PendingResponder {
+                resolver: pending::PendingResolver::Elicitation {
+                    elicitation: Box::new(elicitation),
+                    resolver: resolve_tx,
+                },
+                publication: None,
+            },
+        );
+        let (answer_tx, answer_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok(answer) = resolve_rx.await {
+                _ = answer_tx.send(answer.response);
+            }
         });
         answer_rx
     }
@@ -2799,6 +2827,24 @@ impl AcpClient {
 
     pub fn take_inbound(&mut self) -> Option<mpsc::Receiver<SdkEvent>> {
         self.inbound.take()
+    }
+}
+
+#[cfg(test)]
+mod responder_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_dropped_approval_resolver_closes_the_test_receiver() {
+        let (client, _) = AcpClient::fake_for_test(AcpSessionId("approval".into()));
+        let answer = client.test_park_approval(Nonce("unanswered".into())).await;
+        drop(client);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), answer)
+                .await
+                .expect("the parked receiver closes")
+                .is_err()
+        );
     }
 }
 

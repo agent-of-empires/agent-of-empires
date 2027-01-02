@@ -141,11 +141,43 @@ async fn show_profile_value(profile: &str, status_map: Option<&str>, json: bool)
     let map = crate::agents::effective_status_map(&config, agent)?;
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&map)?);
+        println!("{}", status_map_json(&map)?);
     } else {
         for (event, status) in map {
             println!("{} = {}", event, status.as_str());
         }
     }
     Ok(())
+}
+
+fn status_map_json(
+    map: &std::collections::BTreeMap<String, crate::agents::HookStatus>,
+) -> Result<String> {
+    Ok(serde_json::to_string_pretty(map)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::status_map_json;
+    use crate::agents::HookStatus;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn status_map_json_contract() {
+        let map = BTreeMap::from([
+            ("TaskStarted".into(), HookStatus::Running),
+            ("TaskFailed".into(), HookStatus::Error),
+            ("InputNeeded".into(), HookStatus::Waiting),
+        ]);
+        let value: serde_json::Value =
+            serde_json::from_str(&status_map_json(&map).unwrap()).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "TaskStarted": "running",
+                "TaskFailed": "error",
+                "InputNeeded": "waiting",
+            })
+        );
+    }
 }

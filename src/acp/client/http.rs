@@ -2263,6 +2263,50 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
+    async fn resolve_approval_distinguishes_a_gone_nonce_from_an_unrelated_404() {
+        use crate::session::test_support::{isolate_app_dir, EnvGuard};
+        use axum::{extract::Path, response::IntoResponse, routing::post, Router};
+
+        let _app_dir = isolate_app_dir();
+        let _env = EnvGuard::unset(&["AOE_DAEMON_PASSPHRASE"]);
+        let app = Router::new().route(
+            "/api/sessions/{id}/acp/approvals/{nonce}",
+            post(|Path((_, nonce)): Path<(String, String)>| async move {
+                let mut response =
+                    (StatusCode::NOT_FOUND, "no pending approval with nonce gone").into_response();
+                if nonce == "gone" {
+                    response
+                        .headers_mut()
+                        .insert("aoe-error-code", "pending_target_gone".parse().unwrap());
+                }
+                response
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = HttpClient::new(endpoint(&base, Some("approval-token"))).unwrap();
+
+        for nonce in ["gone", "unrelated"] {
+            let error = client
+                .resolve_approval("session", nonce, ApprovalDecisionWire::Allow, None)
+                .await
+                .unwrap_err();
+            if nonce == "gone" {
+                assert!(matches!(error, HttpError::ApprovalGone));
+            } else {
+                assert!(
+                    matches!(error, HttpError::Server { status: StatusCode::NOT_FOUND, body }
+                    if body == "no pending approval with nonce gone")
+                );
+            }
+        }
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
     async fn retained_client_rejects_two_successful_pages_with_distinct_identities() {
         use axum::{routing::get, Router};
         use std::sync::{

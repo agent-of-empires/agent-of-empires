@@ -32,6 +32,613 @@ async fn serve(state: std::sync::Arc<AppState>) -> (HttpClient, tokio::task::Joi
     (HttpClient::new(endpoint(&base, None)).unwrap(), server)
 }
 
+#[derive(Debug)]
+struct RouterReply {
+    method: reqwest::Method,
+    route: Option<axum::extract::MatchedPath>,
+    status: StatusCode,
+    body: axum::body::Bytes,
+}
+
+impl RouterReply {
+    #[track_caller]
+    fn assert_next(
+        replies: &mut tokio::sync::mpsc::UnboundedReceiver<Self>,
+        call: &str,
+        expected_route: &str,
+        refusal: Option<(StatusCode, &str)>,
+    ) -> reqwest::Method {
+        // The middleware records the reply before returning it to the client.
+        let reply = replies.try_recv().unwrap_or_else(|error| {
+            panic!("{call}: no router reply for {expected_route}: {error}")
+        });
+        let route = reply.route.as_ref().map(axum::extract::MatchedPath::as_str);
+        let status = reply.status;
+        let body = String::from_utf8_lossy(&reply.body);
+        assert_eq!(
+            route,
+            Some(expected_route),
+            "{call}: wrong matched path; HTTP {status}: {body}"
+        );
+        if let Some((expected_status, marker)) = refusal {
+            assert_eq!(status, expected_status, "{call} ({expected_route}): {body}");
+            assert!(
+                !marker.is_empty() && body.contains(marker),
+                "{call} ({expected_route}): expected domain error {marker:?}; got {body}"
+            );
+        } else {
+            assert!(
+                status.is_success(),
+                "{call} ({expected_route}): HTTP {status}: {body}"
+            );
+        }
+        Self::assert_no_reply(replies, call);
+        reply.method
+    }
+
+    #[track_caller]
+    fn assert_no_reply(replies: &mut tokio::sync::mpsc::UnboundedReceiver<Self>, call: &str) {
+        if let Ok(reply) = replies.try_recv() {
+            panic!("{call}: unexpected additional router reply: {reply:?}");
+        }
+    }
+}
+
+async fn serve_observed_client_router(
+    state: std::sync::Arc<AppState>,
+    token: &str,
+) -> (
+    HttpClient,
+    tokio::sync::mpsc::UnboundedReceiver<RouterReply>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    // Observe the production router without replacing handlers or bypassing middleware.
+    let app = test_support::build_router_for_test(state.clone()).layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let tx = tx.clone();
+            async move {
+                let method = request.method().clone();
+                let route = request
+                    .extensions()
+                    .get::<axum::extract::MatchedPath>()
+                    .cloned();
+                let (parts, body) = next.run(request).await.into_parts();
+                let body = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+                tx.send(RouterReply {
+                    method,
+                    route,
+                    status: parts.status,
+                    body: body.clone(),
+                })
+                .unwrap();
+                axum::response::Response::from_parts(parts, axum::body::Body::from(body))
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = HttpClient::new(endpoint(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        Some(token),
+    ))
+    .unwrap();
+    let shutdown = state.shutdown.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown.cancelled_owned())
+        .await
+        .unwrap();
+    });
+    (client, rx, server)
+}
+
+/// The broad table shares a real authenticated router and stored sessions. Refusals happen
+/// after extraction, not at an auth/read-only gate; matched routes distinguish domain 404s.
+#[tokio::test]
+#[serial_test::serial]
+async fn every_http_client_method_reaches_the_real_router() {
+    use crate::acp::elicitations::ElicitationResolution;
+    use crate::acp::protocol::{ApprovalDecisionWire, StopAcpWorkerBody};
+    use crate::daemon::{ApplyUpdateBody, InstallPreviewBody, StartInstallBody};
+    use reqwest::Method;
+    use serde_json::json;
+
+    // Keep the app dir isolated through the registry reload (locals drop in reverse order).
+    let _app = crate::session::test_support::isolate_app_dir();
+    let _registry = crate::plugin::ReloadRegistryOnDrop;
+    let project = tempfile::tempdir().unwrap();
+    let _env = crate::session::test_support::EnvGuard::set(&[("PATH", project.path())])
+        .and_unset(&["AOE_DAEMON_PASSPHRASE"]);
+    crate::session::update_config(|config| {
+        config.updates.update_check_mode = crate::session::config::UpdateCheckMode::Off;
+        config.sandbox.allow_image_pull = true;
+    })
+    .unwrap();
+    let mut terminal = crate::session::Instance::new("terminal", project.path().to_str().unwrap());
+    terminal.source_profile = "default".into();
+    let terminal_id = terminal.id.clone();
+    let mut structured =
+        crate::session::Instance::new("structured", project.path().to_str().unwrap());
+    structured.source_profile = "default".into();
+    structured.runtime = crate::session::View::Structured;
+    structured.status = crate::session::Status::Stopped;
+    structured.acp_session_id = Some("contract-conversation".into());
+    let id = structured.id.clone();
+    const TOKEN: &str = "http-client-contract-token";
+    let state = test_support::build_test_app_state_with_policy(
+        vec![terminal, structured],
+        vec!["127.0.0.1".into()],
+        Vec::new(),
+        Some(TOKEN.into()),
+    );
+    test_support::seed_native_rows_for_test(&state).await;
+    let (client, mut replies, server) = serve_observed_client_router(state.clone(), TOKEN).await;
+    macro_rules! observed {
+        ($call:expr, $route:expr, $refusal:expr) => {{
+            let result = $call.await;
+            RouterReply::assert_next(&mut replies, stringify!($call), $route, $refusal);
+            result
+        }};
+    }
+    macro_rules! routed {
+        ($call:expr, $route:expr $(,)?) => {
+            observed!($call, $route, None)
+                .unwrap_or_else(|error| panic!("{}: {error:?}", stringify!($call)))
+        };
+        ($call:expr, $route:expr, $status:ident, $marker:expr $(,)?) => {
+            observed!($call, $route, Some((StatusCode::$status, $marker)))
+                .err()
+                .unwrap_or_else(|| panic!("{}: expected a client error", stringify!($call)))
+        };
+    }
+
+    const SESSIONS: &str = "/api/sessions";
+    routed!(client.health_check(), SESSIONS);
+    assert!(routed!(client.list_sessions(None), SESSIONS)
+        .sessions
+        .iter()
+        .any(|row| row.id == id));
+    assert_eq!(
+        routed!(client.session_view_info(&id), SESSIONS).paths.id,
+        id
+    );
+    assert_eq!(
+        routed!(client.session_surfaces(&id), "/api/sessions/{id}/surfaces")
+            .structured
+            .prompt,
+        "worker"
+    );
+    // With bearer-only auth the constructors are local; each returned client lists sessions.
+    let daemon = client.daemon_client().await.unwrap();
+    RouterReply::assert_no_reply(&mut replies, "daemon_client");
+    let single_attempt = client.single_attempt_daemon_client().await.unwrap();
+    RouterReply::assert_no_reply(&mut replies, "single_attempt_daemon_client");
+    for daemon in [daemon, single_attempt] {
+        routed!(daemon.list_sessions(None), SESSIONS);
+    }
+    routed!(client.runtime_mutation_client(), "/api/runtime");
+    client.forget_passphrase_session().await;
+    RouterReply::assert_no_reply(&mut replies, "forget_passphrase_session");
+    const ABOUT: &str = "/api/about";
+    routed!(client.compaction_reminder(), ABOUT);
+    routed!(client.show_message_times(), ABOUT);
+    routed!(client.notice_policy(), ABOUT);
+    routed!(client.acp_launches(), "/api/acp/launches");
+    // The empty history makes each paged wrapper issue just one request.
+    const REPLAY: &str = "/api/sessions/{id}/acp/replay";
+    routed!(client.replay(&id, 0), REPLAY);
+    routed!(client.replay_page(&id, 0, 10), REPLAY);
+    routed!(client.replay_retained_page(&id, 0, 10, None), REPLAY);
+    routed!(client.replay_paged(&id, 0, 10), REPLAY);
+    assert!(
+        routed!(client.replay_rows_before(&id, u64::MAX, 10), REPLAY)
+            .rows
+            .expect("rows replay must select the row response shape")
+            .is_empty()
+    );
+    routed!(client.replay_retained_paged(&id, 10), REPLAY);
+    routed!(client.replay_retained_snapshot_since(&id, 0, 10), REPLAY);
+    assert!(routed!(client.files(&id), "/api/sessions/{id}/acp/files")
+        .files
+        .is_empty());
+    assert!(matches!(
+        routed!(
+            client.prompt(
+                &id,
+                "hello",
+                Some("contract-prompt"),
+                true,
+                crate::daemon::PromptOrigin::Tui
+            ),
+            "/api/sessions/{id}/acp/prompt",
+            CONFLICT,
+            "no_revive"
+        ),
+        HttpError::RevivalRequired
+    ));
+    routed!(
+        client.send_message(&terminal_id, "", true),
+        "/api/sessions/{id}/send",
+        BAD_REQUEST,
+        "message_empty"
+    );
+    const NO_WORKER: &str = "session has no running structured view";
+    routed!(
+        client.cancel(&id, None),
+        "/api/sessions/{id}/acp/cancel",
+        NOT_FOUND,
+        NO_WORKER
+    );
+    routed!(
+        client.cancel_host_prompt(&id, Some(uuid::Uuid::new_v4())),
+        "/api/sessions/{id}/acp/cancel",
+        CONFLICT,
+        "worker changed before the stop claimed it"
+    );
+    assert!(matches!(
+        routed!(
+            client.cancel(&id, Some(1)),
+            "/api/sessions/{id}/acp/cancel/{if_turn_seq}",
+            CONFLICT,
+            "stale_target"
+        ),
+        HttpError::StaleTarget { .. }
+    ));
+    for body in [StopAcpWorkerBody::stop(0), StopAcpWorkerBody::kill()] {
+        assert_eq!(
+            routed!(
+                client.stop_acp_worker(&id, body),
+                "/api/sessions/{id}/acp/stop-worker"
+            ),
+            None
+        );
+    }
+    routed!(
+        client.restart_acp(&terminal_id),
+        "/api/sessions/{id}/acp/restart",
+        CONFLICT,
+        "not_structured"
+    );
+    routed!(
+        client.cancel_subagent(&id, "child:with space"),
+        "/api/sessions/{id}/acp/subagents/{child_id}/cancel",
+        NOT_FOUND,
+        NO_WORKER
+    );
+    routed!(
+        client.set_mode(&id, "plan"),
+        "/api/sessions/{id}/acp/mode",
+        NOT_FOUND,
+        NO_WORKER
+    );
+    routed!(
+        client.set_config_option(&id, "model", "contract-model"),
+        "/api/sessions/{id}/acp/config-option",
+        NOT_FOUND,
+        NO_WORKER
+    );
+    routed!(
+        client.switch_agent(
+            &id,
+            "contract-missing-agent",
+            Some("model"),
+            Some("handoff")
+        ),
+        "/api/sessions/{id}/acp/switch-agent",
+        BAD_REQUEST,
+        "unknown structured view agent"
+    );
+    routed!(
+        client.switch_provider(&terminal_id, "api"),
+        "/api/sessions/{id}/acp/switch-provider",
+        CONFLICT,
+        "not_structured"
+    );
+    // Already in the requested view: no worker, shell or adapter is started.
+    routed!(client.acp_enable(&id), "/api/sessions/{id}/acp/enable");
+    routed!(
+        client.acp_disable(&terminal_id),
+        "/api/sessions/{id}/acp/disable"
+    );
+
+    for prompt in ["edit:with space", "keep"] {
+        state
+            .session_service
+            .enqueue_prompt(
+                &id,
+                prompt.into(),
+                "original".into(),
+                Vec::new(),
+                None,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+    }
+    const QUEUE: &str = "/api/sessions/{id}/queue";
+    assert_eq!(routed!(client.queue_list(&id), QUEUE).len(), 2);
+    routed!(
+        client.queue_edit(&id, "edit:with space", "edited"),
+        "/api/sessions/{id}/queue/{promptId}"
+    );
+    assert_eq!(
+        routed!(client.queue_list(&id), QUEUE)[0].entry.text,
+        "edited"
+    );
+    routed!(client.queue_clear(&id, &["edit:with space"]), QUEUE);
+    let remaining = routed!(client.queue_list(&id), QUEUE);
+    assert_eq!(
+        remaining
+            .iter()
+            .map(|row| row.entry.id.as_str())
+            .collect::<Vec<_>>(),
+        ["keep"]
+    );
+
+    routed!(client.plugin_ui_state(), "/api/plugins/ui-state");
+    routed!(client.plugin_commands(), "/api/plugins/commands");
+    const PLUGIN: &str = "contract.missing";
+    assert!(matches!(
+        routed!(
+            client.invoke_plugin_command("plugin.contract.missing.command", &id),
+            "/api/plugins/commands/{fqid}/invoke",
+            NOT_FOUND,
+            "unknown_command"
+        ),
+        HttpError::PluginCommandNotFound
+    ));
+    routed!(
+        client.set_plugin_enabled(PLUGIN, false),
+        "/api/plugins/{id}/enabled",
+        BAD_REQUEST,
+        "plugin_error"
+    );
+    routed!(
+        client.call_plugin_provider(PLUGIN, "example", &json!({"session_id": id})),
+        "/api/plugins/{id}/provider-calls/{name}",
+        SERVICE_UNAVAILABLE,
+        "no_host"
+    );
+    routed!(
+        client.restart_plugin_worker(PLUGIN),
+        "/api/plugins/{id}/worker/restart"
+    );
+    routed!(
+        client.push_suggestion(&json!({"title": "Contract", "prompt": "Do not launch"})),
+        "/api/suggestions/push",
+        SERVICE_UNAVAILABLE,
+        "unavailable"
+    );
+    let source = "gh:missing-slash";
+    routed!(
+        client.preview_plugin_install(&InstallPreviewBody {
+            source: source.into(),
+            dev: false
+        }),
+        "/api/plugins/install/preview",
+        BAD_REQUEST,
+        "invalid_source"
+    );
+    routed!(
+        client.install_plugin(&StartInstallBody {
+            source: source.into(),
+            dev: false,
+            expected_fingerprint: "contract".into()
+        }),
+        "/api/plugins/install",
+        BAD_REQUEST,
+        "invalid_source"
+    );
+    routed!(
+        client.preview_plugin_update(PLUGIN),
+        "/api/plugins/{id}/update/preview",
+        BAD_GATEWAY,
+        "preview_failed"
+    );
+    // Unknown plugins fail locally before fetching or executing anything. Drain each real job
+    // before submitting the next, rather than racing the registry's single-job admission.
+    const PLUGIN_JOB: &str = "/api/plugins/jobs/{job_id}";
+    let job = routed!(
+        client.update_plugin(
+            PLUGIN,
+            &ApplyUpdateBody {
+                expected_fingerprint: None
+            }
+        ),
+        "/api/plugins/{id}/update/apply"
+    );
+    test_support::drain_runtime_work_for_test(&state).await;
+    assert!(matches!(
+        routed!(client.plugin_job(&job.job_id), PLUGIN_JOB)
+            .job
+            .status,
+        crate::daemon::PluginJobStatus::Failed { .. }
+    ));
+    let job = routed!(
+        client.uninstall_plugin(PLUGIN),
+        "/api/plugins/{id}/uninstall"
+    );
+    test_support::drain_runtime_work_for_test(&state).await;
+    assert!(matches!(
+        routed!(client.plugin_job(&job.job_id), PLUGIN_JOB)
+            .job
+            .status,
+        crate::daemon::PluginJobStatus::Failed { .. }
+    ));
+    routed!(
+        client.plugin_job("missing:with space"),
+        PLUGIN_JOB,
+        NOT_FOUND,
+        "job_not_found"
+    );
+
+    routed!(
+        client.sandbox_image_status(false, ""),
+        "/api/sandbox/image-status"
+    );
+    const IMAGE: &str = "contract/not-configured:latest";
+    routed!(
+        client.sandbox_image_pull(IMAGE),
+        "/api/sandbox/image-pull",
+        BAD_REQUEST,
+        "unknown_image"
+    );
+    routed!(
+        client.sandbox_image_cancel(IMAGE, Some(1)),
+        "/api/sandbox/image-pull/cancel",
+        BAD_REQUEST,
+        "unknown_image"
+    );
+    routed!(
+        client.sandbox_image_dismiss(&format!("sha256:{}", "a".repeat(64))),
+        "/api/sandbox/image-dismiss"
+    );
+    const LOG_LEVEL: &str = "/api/log-level";
+    routed!(client.log_level(None), LOG_LEVEL);
+    // Valid extractor payload, invalid semantic value: never change the process-global filter.
+    let patch = json!({"level": "contract-invalid-level"});
+    routed!(
+        client.log_level(Some(&patch)),
+        LOG_LEVEL,
+        BAD_REQUEST,
+        "unknown level"
+    );
+    routed!(
+        client.mutate(Method::PATCH, "/api/log-level", Some(patch.clone())),
+        LOG_LEVEL,
+        BAD_REQUEST,
+        "unknown level"
+    );
+    routed!(
+        client.mutate_with(Method::PATCH, "/api/log-level", |request| request
+            .json(&patch)),
+        LOG_LEVEL,
+        BAD_REQUEST,
+        "unknown level"
+    );
+    routed!(
+        client.mutate_coded(Method::PATCH, "/api/log-level", Some(patch.clone())),
+        LOG_LEVEL,
+        BAD_REQUEST,
+        "unknown level"
+    );
+    routed!(
+        client.mutate_coded_within(
+            Method::PATCH,
+            "/api/log-level",
+            Some(patch),
+            Duration::from_secs(10)
+        ),
+        LOG_LEVEL,
+        BAD_REQUEST,
+        "unknown level"
+    );
+    // Install only after the workerless contracts above have been exercised.
+    state.acp_supervisor.test_insert_worker(&id).await;
+    let lease = state.acp_supervisor.running_lease(&id).unwrap();
+    {
+        let instances = state.instances.read().await;
+        let row = instances.iter().find(|row| row.id == id).unwrap();
+        state.acp_supervisor.test_bind_native_scope(&lease, row);
+    }
+    use crate::acp::approvals::ApprovalDecision;
+    for (decision, option_id, expected) in [
+        (
+            ApprovalDecisionWire::Allow,
+            Some("reject-once".to_string()),
+            Some((ApprovalDecision::Allow, Some("reject-once".to_string()))),
+        ),
+        (
+            ApprovalDecisionWire::Deny,
+            None,
+            Some((ApprovalDecision::Deny, None)),
+        ),
+        (ApprovalDecisionWire::Cancelled, None, None),
+    ] {
+        let answered = state
+            .acp_supervisor
+            .test_park_approval(&id, "nonce:with space")
+            .await;
+        routed!(
+            client.resolve_approval(&id, "nonce:with space", decision, option_id),
+            "/api/sessions/{id}/acp/approvals/{nonce}"
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), answered)
+                .await
+                .expect("HTTP approval must release the parked responder")
+                .expect("the worker must receive the explicit decision"),
+            expected
+        );
+    }
+    use crate::acp::elicitations::{parse_elicitation, AnswerValue, ElicitationRequest};
+    let elicitation = parse_elicitation(
+        crate::acp::approvals::Nonce("nonce:with space".into()),
+        &ElicitationRequest {
+            request: serde_json::from_value(json!({
+                "mode": "form", "sessionId": id, "message": "Your name?",
+                "requestedSchema": {
+                    "type": "object", "required": ["name"],
+                    "properties": {"name": {"type": "string"}}
+                }
+            }))
+            .unwrap(),
+            field_order: vec!["name".into()],
+        },
+        crate::time::Timestamp::now(),
+    )
+    .unwrap();
+    let answered = state
+        .acp_supervisor
+        .test_park_elicitation(&id, elicitation)
+        .await;
+    routed!(
+        client.resolve_elicitation(
+            &id,
+            "nonce:with space",
+            &ElicitationResolution::Accept {
+                answers: [("name".into(), AnswerValue::Text("Ada".into()))].into(),
+            }
+        ),
+        "/api/sessions/{id}/acp/elicitations/{nonce}"
+    );
+    let answer = tokio::time::timeout(Duration::from_secs(5), answered)
+        .await
+        .expect("HTTP elicitation must release the parked responder")
+        .expect("the worker must receive the answer payload");
+    assert_eq!(
+        serde_json::to_value(answer).unwrap(),
+        json!({"action": "accept", "content": {"name": "Ada"}})
+    );
+    state.shutdown.cancel();
+    server.await.unwrap();
+
+    // This GET has no request payload. Refuse terminal access rather than consulting tmux;
+    // the matched-path observation still rejects its legacy None-on-404/SPA fallback.
+    let state = test_support::build_test_app_state_with_policy_configured(
+        Vec::new(),
+        vec!["127.0.0.1".into()],
+        Vec::new(),
+        Some(TOKEN.into()),
+        |state| state.read_only = true,
+    );
+    let (client, mut replies, server) = serve_observed_client_router(state.clone(), TOKEN).await;
+    let home = client.home_terminal_page().await;
+    let method = RouterReply::assert_next(
+        &mut replies,
+        "client.home_terminal_page()",
+        "/api/home-terminal",
+        Some((StatusCode::FORBIDDEN, "read_only")),
+    );
+    assert_eq!(method, Method::GET);
+    assert!(home.unwrap().is_none());
+    state.shutdown.cancel();
+    server.await.unwrap();
+}
+
 #[tokio::test]
 async fn replay_streams_large_pages_and_individual_tool_rows() {
     use crate::acp::state::{Event, ToolOutputBlock};
