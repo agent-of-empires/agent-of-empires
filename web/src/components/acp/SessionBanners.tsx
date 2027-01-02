@@ -29,6 +29,7 @@ export function SessionBanners({
   sessionRuntimeEpoch,
   trashedAt,
   archivedAt,
+  onUnarchive,
   snoozedUntil,
   onRestore,
   onSwitchToTerminal,
@@ -59,6 +60,7 @@ export function SessionBanners({
   sessionRuntimeEpoch?: string | null;
   trashedAt: string | null;
   archivedAt: string | null;
+  onUnarchive?: () => Promise<void>;
   snoozedUntil: string | null;
   onRestore?: () => Promise<boolean> | void;
   onSwitchToTerminal?: () => void;
@@ -226,7 +228,7 @@ export function SessionBanners({
         )}
       {reason && <IntegrationLostBanner reason={reason} />}
       {variant === "trashed" && <TrashedWorkerStoppedBanner sessionId={sessionId} onRestore={onRestore} />}
-      {variant === "archived" && <ArchivedWorkerStoppedBanner sessionId={sessionId} />}
+      {variant === "archived" && <ArchivedWorkerStoppedBanner sessionId={sessionId} onUnarchive={onUnarchive} />}
       {variant === "snoozed" && snoozedUntil && (
         <SnoozedWorkerStoppedBanner sessionId={sessionId} snoozedUntil={snoozedUntil} />
       )}
@@ -1051,11 +1053,41 @@ export function TrashedWorkerStoppedBanner({
   );
 }
 
-export function ArchivedWorkerStoppedBanner({ sessionId }: { sessionId: string }) {
+function ArchivedWorkerStoppedBanner({
+  sessionId,
+  onUnarchive,
+}: {
+  sessionId: string;
+  onUnarchive?: () => Promise<void>;
+}) {
+  const [unarchiving, setUnarchiving] = useState(false);
+  const handleUnarchive = async () => {
+    if (!onUnarchive || unarchiving) return;
+    setUnarchiving(true);
+    try {
+      await onUnarchive();
+    } finally {
+      setUnarchiving(false);
+    }
+  };
   return (
-    <StoppedPanel testId={`acp-archived-banner-${sessionId}`} title="Session archived">
-      This session is parked. The structured view worker was shut down and the reconciler will not respawn it. Unarchive
-      from the sidebar (right-click the row, then Unarchive) to bring it back.
+    <StoppedPanel
+      testId={`acp-archived-banner-${sessionId}`}
+      title="Session archived"
+      action={
+        onUnarchive && (
+          <button
+            type="button"
+            onClick={() => void handleUnarchive()}
+            disabled={unarchiving}
+            className={WARNING_BUTTON}
+          >
+            {unarchiving ? "Unarchiving…" : "Unarchive"}
+          </button>
+        )
+      }
+    >
+      You can still read the transcript.
     </StoppedPanel>
   );
 }
