@@ -1262,6 +1262,8 @@ export interface PluginUpdateConsent {
   build_steps: string[];
   /** Container path a sandboxed provider's integration reports are read from. */
   sandbox_report_dir: string;
+  /** Tools whose declared sandbox launches receive the writable report directory. */
+  sandbox_report_tools?: string[];
   runtime_change: string | null;
   trust_downgrade: boolean;
   /** Files the plugin runs that were edited since the last approval; the update discards the edits. */
@@ -1343,6 +1345,8 @@ export interface PluginInstallConsent {
   build_steps: string[];
   /** Container path a sandboxed provider's integration reports are read from. */
   sandbox_report_dir: string;
+  /** Tools whose declared sandbox launches receive the writable report directory. */
+  sandbox_report_tools?: string[];
   fingerprint: string;
 }
 
