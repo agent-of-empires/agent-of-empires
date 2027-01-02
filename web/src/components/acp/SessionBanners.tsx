@@ -649,10 +649,10 @@ function PulseBanner({ tone = "warning", children }: { tone?: keyof typeof PULSE
 }
 
 const CHIP_TONES = {
-  sky: [`border-sky-900/60 bg-sky-950/40 text-sky-200 ${LIGHT_TINT.sky}`, "text-sky-300/70 light-theme:text-sky-800"],
+  sky: [`border-sky-900/60 bg-sky-950/40 text-sky-200 ${LIGHT_TINT.sky}`, "text-sky-300/70 light-ground:text-sky-800"],
   violet: [
     `border-violet-900/60 bg-violet-950/40 text-violet-200 ${LIGHT_TINT.violet}`,
-    "text-violet-300/70 light-theme:text-violet-800",
+    "text-violet-300/70 light-ground:text-violet-800",
   ],
 } as const;
 

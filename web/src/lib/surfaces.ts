@@ -168,8 +168,13 @@ export const PHONE_BANNER_CARD =
 /** Fixed light text on a dark tint only reads in dark themes. Append the hue's entry for light ones. */
 export const LIGHT_TINT = {
   error: "light-theme:bg-status-error/10 light-theme:text-status-error-text",
-  warning: "light-theme:bg-status-warning/10 light-theme:text-status-warning-text",
-  sky: "light-theme:bg-sky-500/10 light-theme:text-sky-800",
-  violet: "light-theme:bg-violet-500/10 light-theme:text-violet-800",
-  cyan: "light-theme:bg-cyan-500/10 light-theme:text-cyan-800",
+  // Guarded too: on the message box, resolved.rs does not step the warning text for this tint.
+  warning: "light-ground:bg-status-warning/10 light-ground:text-status-warning-text",
+  sky: "light-ground:bg-sky-500/10 light-ground:text-sky-800",
+  violet: "light-ground:bg-violet-500/10 light-ground:text-violet-800",
+  cyan: "light-ground:bg-cyan-500/10 light-ground:text-cyan-800",
 };
+
+/** The hover of a button that stops an agent. */
+export const STOP_HOVER =
+  "hover:border-rose-700/60 hover:bg-rose-950/30 hover:text-rose-300 light-theme:hover:bg-status-error/10 light-theme:hover:text-status-error-text";

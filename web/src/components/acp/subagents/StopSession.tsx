@@ -4,6 +4,7 @@ import { Square } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
 import { getLiveAcpActions, NATIVE_INPUT_UNCONFIRMED } from "../../../hooks/acpSession/stateCache";
+import { STOP_HOVER } from "../../../lib/surfaces";
 import { reportError } from "../../../lib/toastBus";
 
 /** Interrupts the main agent, which stops every sub-agent with it. */
@@ -79,7 +80,7 @@ function ConfirmStop({
         className={[
           "inline-flex items-center gap-1 rounded-md border border-surface-600 bg-surface-800 px-2 py-0.5",
           "text-[11px] md:text-meta text-text-secondary transition-colors",
-          "hover:border-rose-700/60 hover:bg-rose-950/30 hover:text-rose-300 light-theme:hover:bg-status-error/10 light-theme:hover:text-status-error-text",
+          STOP_HOVER,
         ].join(" ")}
       >
         <Square className="h-3 w-3 fill-current" strokeWidth={0} />

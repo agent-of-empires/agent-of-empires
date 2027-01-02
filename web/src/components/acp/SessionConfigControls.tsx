@@ -349,7 +349,7 @@ function ModelDropdown({ option, pending, onSelect, lockedReason, modelDefault }
                     {opt.description && <span className="block text-meta text-text-secondary">{opt.description}</span>}
                   </span>
                   {isCurrent && !isPending && (
-                    <span className="shrink-0 text-[11px] md:text-meta text-brand-500 light-theme:text-brand-300">
+                    <span className="shrink-0 text-[11px] md:text-meta text-brand-500 light-ground:text-brand-300">
                       Active
                     </span>
                   )}

@@ -3,6 +3,7 @@
 
 import type { ReactNode } from "react";
 
+import { LIGHT_TINT } from "../../lib/surfaces";
 import { describeToolErrorTag, parseToolError } from "../../lib/toolErrorParse";
 import { CopyMarkdownButton } from "./CopyMarkdownButton";
 
@@ -21,7 +22,9 @@ export function ToolErrorBody({ status, errorText, children }: Props) {
   const label = describeToolErrorTag(tag);
   return (
     <>
-      <div className="border-t border-rose-900/40 bg-rose-950/30 px-3 py-2 text-xs md:text-meta text-rose-200 light-theme:bg-status-error/10 light-theme:text-status-error-text">
+      <div
+        className={`border-t border-rose-900/40 bg-rose-950/30 px-3 py-2 text-xs md:text-meta text-rose-200 ${LIGHT_TINT.error}`}
+      >
         <div className="mb-1 flex items-center gap-2 text-[10px] md:text-meta uppercase tracking-wider text-rose-300/80 light-theme:text-status-error-text">
           <span>tool failed</span>
           {label && (

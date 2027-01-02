@@ -157,7 +157,7 @@ function ModeSheet({
                 {opt.description && <span className="block text-meta text-text-secondary">{opt.description}</span>}
               </span>
               {isActive && !isPending && (
-                <span className="shrink-0 text-[12px] text-brand-500 light-theme:text-brand-300">Active</span>
+                <span className="shrink-0 text-[12px] text-brand-500 light-ground:text-brand-300">Active</span>
               )}
               {isPending && <span className="shrink-0 text-[12px] text-text-dim">…</span>}
             </button>
@@ -312,7 +312,7 @@ function RunOptionsSheet({
                             )}
                           </span>
                           {isCurrent && !isPending && (
-                            <span className="shrink-0 text-[11px] text-brand-500 light-theme:text-brand-300">
+                            <span className="shrink-0 text-[11px] text-brand-500 light-ground:text-brand-300">
                               Active
                             </span>
                           )}

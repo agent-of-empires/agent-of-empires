@@ -803,7 +803,7 @@ function QueuedPromptEditor({
         onClick={save}
         aria-label="Save"
         title={held ? "Delivery unconfirmed" : "Save (Enter)"}
-        className={`${ROW_CONTROL} text-text-dim hover:bg-surface-800 hover:text-emerald-300 light-theme:hover:text-emerald-800`}
+        className={`${ROW_CONTROL} text-text-dim hover:bg-surface-800 hover:text-emerald-300 light-ground:hover:text-emerald-800`}
       >
         <Check className="h-3.5 w-3.5" />
       </button>

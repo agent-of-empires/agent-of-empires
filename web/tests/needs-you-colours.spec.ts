@@ -258,7 +258,7 @@ const WARNINGS: Record<string, (page: Page) => Promise<Locator[]>> = {
   },
 };
 
-const MODE_TOOLS_ROW = "the mode, an approval's numbers, tool results and a row's labels";
+const MODE_TOOLS_ROW = "the mode, an approval's numbers, tool results, a row's labels and a full context";
 
 // Texts whose fixed colour only reads in dark themes, so a light one needs its own.
 const LIGHT_TEXTS: Record<string, (page: Page) => Promise<Locator[]>> = {
@@ -305,6 +305,7 @@ const LIGHT_TEXTS: Record<string, (page: Page) => Promise<Locator[]>> = {
         ...tool("edit", "Edit", "edit", { file_path: "/a.md", old_string: "a", new_string: "b" }),
         ...tool("todo", "TodoWrite", "other", { todos: [{ content: "read the data", status: "completed" }] }),
         ...tool("bash", "Bash", "execute", { command: "make" }, "no rule to make"),
+        usageUpdated({ used: 95, size: 100, cost: null }),
       ],
     });
     await openStructuredSession(page, session);
@@ -318,6 +319,7 @@ const LIGHT_TEXTS: Record<string, (page: Page) => Promise<Locator[]>> = {
       page.locator("pre", { hasText: "no rule to make" }),
       page.getByLabel("Monitoring", { exact: true }),
       page.getByLabel("Rate-limited", { exact: true }),
+      page.getByTestId("composer-usage"),
     ];
   },
   "the active choice in a model menu": async (page) => {
@@ -355,13 +357,17 @@ for (const [what, open] of Object.entries({ ...WARNINGS, ...LIGHT_TEXTS })) {
 }
 
 // `aoe theme export light` writes `appearance = "light"`, which stays when only the background is made dark.
-test("a dark background declared light keeps the light text", async ({ page }) => {
-  await serveTheme("night", "light", { "--color-surface-900": "#14181f" })(page);
+test("text reads on a dark background declared light", async ({ page }) => {
+  await serveTheme("night", "light", {
+    "--color-surface-900": "#14181f",
+    "--color-surface-850": "#66696d",
+    "--color-status-warning-text": "#f1e6e2",
+  })(page);
   await page.setViewportSize({ width: 1280, height: 800 });
-  const [monitoring, limited] = (await LIGHT_TEXTS[MODE_TOOLS_ROW]!(page)).slice(-2);
+  const texts = (await LIGHT_TEXTS[MODE_TOOLS_ROW]!(page)).slice(-3);
   await expect(page.locator("html")).toHaveAttribute("data-theme-appearance", "light");
   await page.addStyleTag({ content: "* { transition: none !important; }" });
-  for (const text of [monitoring, limited]) expect((await ink(text!)).contrast).toBeGreaterThanOrEqual(4.5);
+  for (const text of texts) expect((await ink(text)).contrast).toBeGreaterThanOrEqual(4.5);
 });
 
 // A user palette whose unread text stays white because no step reads on both its grey page and darker sidebar: at

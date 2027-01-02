@@ -119,7 +119,7 @@ export function withCountFallbacks(vars: Record<string, string>): Record<string,
   return out;
 }
 
-/** Marks a background white reads on: `light-theme:` utilities (index.css) hold dark text, whatever the theme declares. */
+/** Marks a background white reads on: `light-ground:` utilities (index.css) hold dark text, whatever the theme declares. */
 function markGround(vars: Record<string, string>): void {
   document.documentElement.toggleAttribute("data-dark-ground", blackReads(vars["--color-surface-900"]) === false);
 }

@@ -8,7 +8,7 @@ import type { AcpState, PromptAttachmentInput } from "../../lib/acpTypes";
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import { resolveModeChannel } from "../../lib/modeChannel";
 import { badgeLabel, badgeTone, resolveSkillSource, type SkillIndex } from "../../lib/skillProvenance";
-import { MENU, MENU_HEADING, MENU_OPTION_ROW } from "../../lib/surfaces";
+import { MENU, MENU_HEADING, MENU_OPTION_ROW, STOP_HOVER } from "../../lib/surfaces";
 import { ProvenanceBadge } from "../ProvenanceBadge";
 import { Tooltip } from "../Tooltip";
 import { authStatusExplanation, modeTone, postLegacyMode } from "./composerControlUtils";
@@ -361,9 +361,7 @@ export function StopButton({
         "px-2.5 py-1.5 text-[12px] md:text-meta font-medium text-text-secondary",
         "pointer-coarse:min-h-11",
         "disabled:cursor-not-allowed disabled:opacity-40",
-        disabled
-          ? ""
-          : "hover:border-rose-700/60 hover:bg-rose-950/30 hover:text-rose-300 light-theme:hover:bg-status-error/10 light-theme:hover:text-status-error-text active:scale-[0.98]",
+        disabled ? "" : `${STOP_HOVER} active:scale-[0.98]`,
         "transition-colors duration-100",
       ].join(" ")}
     >
