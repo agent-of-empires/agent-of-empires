@@ -10,8 +10,10 @@ bin_dir="$(swift build --package-path "$here" -c "$configuration" --show-bin-pat
 
 app="$here/build/Agent of Empires.app"
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$here/Supporting/Info.plist" "$app/Contents/Info.plist"
+cp "$here/Supporting/AppIcons/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
+cp "$here/Supporting/AppIcons/AppIcon-dark.icns" "$app/Contents/Resources/AppIcon-dark.icns"
 cp "$bin_dir/AoEMac" "$app/Contents/MacOS/AoEMac"
 
 if [[ -n "${AOE_BINARY:-}" ]]; then
