@@ -387,6 +387,33 @@ pub struct ConfigOptionSwitchFailure {
     pub config_id: String,
     pub value: String,
     pub reason: String,
+    /// The event that reported it: the same refusal can come again. Zero in an older checkpoint.
+    #[serde(default)]
+    pub seq: u64,
+    /// Earlier failures of other options, still open, newest first. They have none of their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<Self>,
+}
+
+/// Names the effort in a failure when no option for it was offered, so its id isn't known.
+pub const UNKNOWN_EFFORT_ID: &str = "effort";
+
+impl ConfigOptionSwitchFailure {
+    /// Every failure still open, newest first.
+    pub fn open(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(&self.earlier)
+    }
+
+    fn into_open(mut self) -> impl Iterator<Item = Self> {
+        let earlier = std::mem::take(&mut self.earlier);
+        std::iter::once(self).chain(earlier)
+    }
+
+    fn is_about(&self, option: &ConfigOptionDescriptor) -> bool {
+        option.id == self.config_id
+            || self.config_id == UNKNOWN_EFFORT_ID
+                && option.category == ConfigOptionCategory::ThoughtLevel
+    }
 }
 
 /// A startup failure aoe has diagnosed; clients branch on it instead of the message.
@@ -1877,6 +1904,7 @@ pub struct AcpState {
 /// semantics or `AcpState`'s fields change: a checkpoint from another version
 /// is discarded and the log replayed from the start. Bump it too when
 /// `AcpState::sidebar_status` changes, since boot trusts the stored status.
+/// A field that an older checkpoint can lack without folding differently needs no bump.
 pub const FOLD_VERSION: u32 = 9;
 
 /// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
@@ -2211,6 +2239,9 @@ pub enum Event {
     },
     ConfigOptionsUpdated {
         options: Vec<ConfigOptionDescriptor>,
+        /// The daemon set only this option, for the next worker. No agent confirmed any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        staged: Option<String>,
     },
     ConfigOptionSwitchFailed {
         config_id: String,
@@ -2719,7 +2750,10 @@ impl AcpState {
             self.updated_at = Timestamp::now();
             return Ok(seq);
         }
-        if effect.applies_state() {
+        // The daemon repeats the option list to show a pick that no worker is there to confirm.
+        let shows_pick =
+            metadata.host_action && matches!(event, Event::ConfigOptionsUpdated { .. });
+        if effect.applies_state() || shows_pick {
             if kind == ControlKind::TurnStart && metadata.observes_native_idle_boundary() {
                 // Publish busy state without admitting a prompt or clearing a park.
                 self.turn_active = true;
@@ -3110,17 +3144,22 @@ impl AcpState {
             Event::AvailableCommandsUpdated { commands } => {
                 self.available_commands = commands.clone()
             }
-            Event::ConfigOptionsUpdated { options } => {
-                // The failed value is now current, so the notice is moot.
-                let confirmed = self.config_option_switch_failed.as_ref().is_some_and(|f| {
-                    options
+            Event::ConfigOptionsUpdated { options, staged } => {
+                // A failed value that is now current closes its own failure only.
+                let set = |opt: &ConfigOptionDescriptor| {
+                    staged.as_ref().is_none_or(|staged| *staged == opt.id)
+                };
+                let open = |f: &ConfigOptionSwitchFailure| {
+                    !options
                         .iter()
-                        .find(|opt| opt.id == f.config_id)
-                        .is_some_and(|opt| opt.current_value == f.value)
+                        .any(|opt| set(opt) && f.is_about(opt) && opt.current_value == f.value)
+                };
+                let failed = self.config_option_switch_failed.take();
+                let mut left = failed.into_iter().flat_map(|f| f.into_open()).filter(open);
+                self.config_option_switch_failed = left.next().map(|mut newest| {
+                    newest.earlier = left.collect();
+                    newest
                 });
-                if confirmed {
-                    self.config_option_switch_failed = None;
-                }
                 self.config_options = options.clone();
             }
             Event::ConfigOptionSwitchFailed {
@@ -3128,10 +3167,20 @@ impl AcpState {
                 value,
                 reason,
             } => {
+                let options = &self.config_options;
+                let option = options.iter().find(|opt| opt.id == *config_id);
+                let other = |f: &ConfigOptionSwitchFailure| {
+                    f.config_id != *config_id && !option.is_some_and(|opt| f.is_about(opt))
+                };
+                let failed = self.config_option_switch_failed.take();
+                let earlier = failed.into_iter().flat_map(|f| f.into_open());
+                let earlier = earlier.filter(other).collect();
                 self.config_option_switch_failed = Some(ConfigOptionSwitchFailure {
                     config_id: config_id.clone(),
                     value: value.clone(),
                     reason: reason.clone(),
+                    seq,
+                    earlier,
                 });
             }
             Event::PromptRuntimeError {
@@ -5978,6 +6027,10 @@ mod tests {
     }
 
     fn config_options(model: &str) -> Event {
+        options_staging(model, None)
+    }
+
+    fn options_staging(model: &str, staged: Option<&str>) -> Event {
         let choice = |value: &str| ConfigOptionChoice {
             value: value.into(),
             name: value.to_uppercase(),
@@ -6002,6 +6055,7 @@ mod tests {
                     options: vec![choice("default"), choice("high")],
                 },
             ],
+            staged: staged.map(Into::into),
         }
     }
 
@@ -6020,6 +6074,8 @@ mod tests {
                 config_id: "model".into(),
                 value: "claude-sonnet-4-6".into(),
                 reason: "rate limited".into(),
+                seq: 2,
+                earlier: Vec::new(),
             })
         );
         assert_eq!(s.config_options[0].current_value, "claude-opus-4-7");
@@ -6040,6 +6096,35 @@ mod tests {
         ]);
         assert!(s.config_option_switch_failed.is_none());
         assert_eq!(s.config_options[0].current_value, "claude-sonnet-4-6");
+
+        // Each of two failures waits for its own value.
+        let effort_failed = Event::ConfigOptionSwitchFailed {
+            config_id: "effort".into(),
+            value: "default".into(),
+            reason: "not offered".into(),
+        };
+        // A model with no effort setting had no id for it to report.
+        let renamed = |model| {
+            let mut renamed = config_options(model);
+            let Event::ConfigOptionsUpdated { options, .. } = &mut renamed else {
+                unreachable!()
+            };
+            options[1].id = "reasoning_effort".into();
+            renamed
+        };
+        // A pick while stopped repeats the other option, which no agent took.
+        let staged = |id| options_staging("claude-sonnet-4-6", Some(id));
+        for (options, open) in [
+            (config_options("claude-opus-4-7"), Some("model")),
+            (renamed("claude-opus-4-7"), Some("model")),
+            (config_options("claude-sonnet-4-6"), None),
+            (staged("effort"), Some("model")),
+            (staged("model"), Some("effort")),
+        ] {
+            let s = applied([failed(), effort_failed.clone(), options]);
+            let shown = s.config_option_switch_failed.map(|f| f.config_id);
+            assert_eq!(shown.as_deref(), open);
+        }
     }
 
     #[test]

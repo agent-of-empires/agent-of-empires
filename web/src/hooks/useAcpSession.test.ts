@@ -5183,7 +5183,7 @@ describe("setConfigOption", () => {
     });
     expect(result.current.state.configOptionSwitchFailed?.reason).toBe("rate limited");
     act(() => result.current.dismissConfigOptionSwitchFailed());
-    expect(result.current.state.configOptionSwitchFailed).toBeNull();
+    expect(result.current.state.configOptionSwitchFailed?.dismissed).toBe(true);
   });
 });
 

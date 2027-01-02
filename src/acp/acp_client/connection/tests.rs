@@ -207,6 +207,7 @@ async fn spawn_direct_connection(
         proxy,
         source_profile: None,
         default_effort: None,
+        default_effort_explicit: false,
         default_model_config: Default::default(),
         default_mode: None,
         default_model: None,

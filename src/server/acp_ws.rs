@@ -6498,7 +6498,14 @@ mod tests {
             )
             .unwrap();
         state
-            .apply_scoped_event(next(), &Event::ConfigOptionsUpdated { options }, &metadata)
+            .apply_scoped_event(
+                next(),
+                &Event::ConfigOptionsUpdated {
+                    options,
+                    staged: None,
+                },
+                &metadata,
+            )
             .unwrap();
         for i in 0..20 {
             let diff = DiffPreview {

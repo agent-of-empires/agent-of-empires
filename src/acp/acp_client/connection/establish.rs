@@ -3,8 +3,9 @@
 
 use crate::acp::agent_compat::{self, DeclaredCompat, ExpectedAgent};
 use crate::acp::aoe_meta;
+use crate::acp::establishment::NativeRequestContext;
 use crate::acp::mcp_config;
-use crate::acp::state::{Event, StartupErrorDetail};
+use crate::acp::state::{Event, StartupErrorDetail, UNKNOWN_EFFORT_ID};
 use agent_client_protocol::v1::schema::{
     ForkSessionRequest, ForkSessionResponse, InitializeResponse, LoadSessionRequest,
     LoadSessionResponse, McpServer, NewSessionRequest, NewSessionResponse, SessionConfigId,
@@ -75,6 +76,7 @@ pub(super) struct EstablishCtx {
     pub(super) adapter_compat: Option<DeclaredCompat>,
     pub(super) mcp_servers: Vec<McpServer>,
     pub(super) default_effort: Option<String>,
+    pub(super) default_effort_explicit: bool,
     pub(super) default_model_config: BTreeMap<String, String>,
     pub(super) default_mode: Option<String>,
     pub(super) default_model: Option<String>,
@@ -390,8 +392,12 @@ pub(super) async fn establish(
             steering: steering_capable,
         })
         .await;
+    // A model without efforts drops the option, and a refused pick needs its id.
+    let effort_id = session.channels.thought_level_config_option_id.clone();
+    let effort_id = effort_id.unwrap_or_else(|| UNKNOWN_EFFORT_ID.into());
+    let picked = ctx.default_effort_explicit.then_some(effort_id);
     session.apply_default_model().await;
-    session.apply_default_effort().await;
+    session.apply_default_effort(picked).await;
     session.apply_default_model_config().await;
     shared.connection_state.finish_bootstrap();
     if session.control.is_none()
@@ -512,6 +518,8 @@ impl Session {
             Ordering::Relaxed,
         );
         let mut failure = None;
+        let mut offered = false;
+        self.shared.keep_notified_options();
         let constructor = self.shared.ingress.constructor_scope();
         let response = match &attempt.target {
             EstablishmentTarget::Fork { .. } if !fork_capable => {
@@ -603,6 +611,7 @@ impl Session {
             Ok((id, modes, options)) => match self.shared.activate_session(id.clone()).await {
                 Ok(()) => {
                     self.channels = SessionChannels::new(modes.as_ref(), options.as_deref());
+                    offered = options.is_some();
                     if let Some(modes) = modes.as_ref() {
                         self.shared
                             .emit_with_constructor(
@@ -611,10 +620,15 @@ impl Session {
                             )
                             .await;
                     }
-                    if let Some(event) = config_options_event(options) {
-                        self.shared
-                            .emit_with_constructor(event, constructor.clone())
-                            .await;
+                    if let Some(options) = options {
+                        // An update that is already out is newer, and no other lands in between.
+                        let _fence = self.shared.ingress.fence.write().await;
+                        let newest = self.shared.current_options(&id).unwrap_or(options);
+                        if let Some(event) = config_options_event(Some(newest)) {
+                            self.shared
+                                .emit_with_constructor(event, constructor.clone())
+                                .await;
+                        }
                     }
                     Ok(id)
                 }
@@ -630,6 +644,19 @@ impl Session {
             Err(error) => Err(error),
         };
         let id = self.finish_establishment(result, failure).await?;
+        // A current update is newer than the reply. One before it only says which options exist,
+        // and only where the reply doesn't.
+        let notified = self.shared.take_notified_options(&id);
+        if let Some(notified) = notified.filter(|update| update.current || !offered) {
+            let mut channels = SessionChannels::new(None, Some(&notified.options));
+            if !notified.current {
+                channels.forget_values();
+            }
+            // The reply decides about the mode.
+            channels.available_mode_ids = self.channels.available_mode_ids.take();
+            channels.mode_config_option_id = self.channels.mode_config_option_id.take();
+            self.channels = channels;
+        }
         if matches!(attempt.target, EstablishmentTarget::New) {
             if let (Some(mode), Some(option)) = (
                 self.default_mode.as_deref(),
@@ -840,33 +867,54 @@ impl Session {
                     thought_level_config_id(&options).map(|id| id.0.to_string());
                 self.channels.model_config = model_config_values(&options);
             }
-            Err(reason) if self.shared.connection_state.loss().is_none() => {
-                let event = config_option_failure_event(
-                    option.id.clone(),
-                    model.to_string(),
-                    reason,
-                    ConfigOptionDispatchPurpose::Generic,
-                );
-                let sender = if self.control.is_some() {
-                    self.shared.event_tx.with_context(scope.map(Arc::new))
-                } else {
-                    self.shared.event_tx.clone()
-                };
-                _ = sender.send(event).await;
+            Err(reason) => {
+                let id = option.id.clone();
+                self.report_refused(id, model, reason, scope).await;
             }
-            Err(_) => {}
         }
+    }
+
+    /// Say that a saved pick did not take, unless the connection was lost.
+    async fn report_refused(
+        &self,
+        config_id: String,
+        value: &str,
+        reason: String,
+        scope: Option<NativeRequestContext>,
+    ) {
+        if self.shared.connection_state.loss().is_some() {
+            return;
+        }
+        let event = config_option_failure_event(
+            config_id,
+            value.to_string(),
+            reason,
+            ConfigOptionDispatchPurpose::Generic,
+        );
+        let sender = if self.control.is_some() {
+            self.shared.event_tx.with_context(scope.map(Arc::new))
+        } else {
+            self.shared.event_tx.clone()
+        };
+        _ = sender.send(event).await;
     }
 
     /// Effort is a pin carried across respawns, which resume via load or fork,
     /// so it applies after any establish path. Resume captures no option id.
-    async fn apply_default_effort(&mut self) {
+    /// `picked` is set for the user's own pick, whose refusal is reported under
+    /// that id if the model offers no effort.
+    async fn apply_default_effort(&mut self, picked: Option<String>) {
         let Some(effort) = self.default_effort.as_deref() else {
             return;
         };
-        match self.channels.thought_level_config_option_id.as_deref() {
+        let scope = self
+            .control
+            .as_ref()
+            .and_then(|control| control.original_request_context());
+        let current_id = self.channels.thought_level_config_option_id.clone();
+        let result = match current_id.as_deref() {
             Some(config_id) => {
-                let result = apply_config_default(
+                apply_config_default(
                     &self.connection,
                     &self.shared.connection_state,
                     &self.shared.event_tx,
@@ -876,20 +924,30 @@ impl Session {
                         agent_client_protocol::v1::schema::SessionConfigValueId::new(effort),
                     ),
                     &self.shared.session_label,
-                    self.control
-                        .as_ref()
-                        .and_then(|control| control.original_request_context()),
+                    scope.clone(),
                 )
-                .await;
-                if let Ok(options) = result {
-                    self.channels.model_config = model_config_values(&options);
-                }
+                .await
             }
-            None => debug!(
-                target: "acp.protocol",
-                session = %self.shared.session_label,
-                "structured view effort skipped; no thought_level option"
-            ),
+            None => {
+                debug!(
+                    target: "acp.protocol",
+                    session = %self.shared.session_label,
+                    "structured view effort skipped; no thought_level option"
+                );
+                // Such a model does what "default" asks for.
+                if effort == "default" {
+                    return;
+                }
+                Err("This model has no effort setting".into())
+            }
+        };
+        match (result, picked) {
+            (Ok(options), _) => self.channels.model_config = model_config_values(&options),
+            (Err(reason), Some(id)) => {
+                let id = current_id.unwrap_or(id);
+                self.report_refused(id, effort, reason, scope).await;
+            }
+            (Err(_), None) => {}
         }
     }
 }

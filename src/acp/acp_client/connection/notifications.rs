@@ -51,8 +51,8 @@ use crate::acp::state::{
 use crate::acp::task_transcript::{spawn_task_tailer, ActiveTasks};
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema::{
-    ContentBlock, PromptResponse, SessionId, SessionNotification, SessionUpdate, StopReason,
-    ToolCallStatus,
+    ContentBlock, PromptResponse, SessionConfigOption, SessionId, SessionNotification,
+    SessionUpdate, StopReason, ToolCallStatus,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -100,6 +100,13 @@ const UNOWNED_WINDOW_MS: i64 = 60_000;
 
 /// Windows whose receipt time is remembered, as their names are agent text.
 const MAX_WINDOW_TIMES: usize = 64;
+
+/// What a `config_option_update` during a start had.
+pub(super) struct NotifiedOptions {
+    /// It was published as current, not as history only.
+    pub(super) current: bool,
+    pub(super) options: Vec<SessionConfigOption>,
+}
 
 pub(super) struct Shared {
     pub(super) event_tx: EventSender,
@@ -162,6 +169,8 @@ pub(super) struct Shared {
     /// Native runtime uses only current-qualified updates; original history folds separately.
     compaction: std::sync::Mutex<CompactionTracker>,
     pub(super) tool_context_cache: ToolContextCache,
+    /// Each session's latest `config_option_update`, for a session response without options.
+    notified_options: std::sync::Mutex<Option<HashMap<SessionId, NotifiedOptions>>>,
     /// Card headers for calls whose envelope carries none.
     pub(super) tool_presentations: Arc<crate::acp::agent_profiles::ToolPresentations>,
     /// Merged snapshot per subagent session; see `subagents.rs`.
@@ -259,6 +268,7 @@ impl Shared {
             agent_turn_text: Default::default(),
             compaction: Default::default(),
             tool_context_cache: Arc::new(std::sync::Mutex::new(ToolCallContextCache::default())),
+            notified_options: Default::default(),
             tool_presentations: state
                 .tool_presentations
                 .get()
@@ -927,6 +937,24 @@ impl Shared {
         *ended_ms != 0 && now_ms() - ended_ms < LATE_ECHO_GRACE_MS && text.text.trim() == prompt
     }
 
+    /// Keep the options that updates bring, until they are taken.
+    pub(super) fn keep_notified_options(&self) {
+        *self.notified_options.lock().expect("notified options") = Some(HashMap::new());
+    }
+
+    /// The options of the last update for `id`, if it was current.
+    pub(super) fn current_options(&self, id: &SessionId) -> Option<Vec<SessionConfigOption>> {
+        let notified = self.notified_options.lock().expect("notified options");
+        let last = notified.as_ref()?.get(id)?;
+        last.current.then(|| last.options.clone())
+    }
+
+    /// The options that the last update had for `id`. No more are kept after this.
+    pub(super) fn take_notified_options(&self, id: &SessionId) -> Option<NotifiedOptions> {
+        let mut notified = self.notified_options.lock().expect("notified options");
+        notified.take()?.remove(id)
+    }
+
     pub(super) fn reset_message_dedup(&self) {
         if self.control.is_some() {
             return;
@@ -956,6 +984,17 @@ impl Shared {
             }
             let local_prompt_signals =
                 local_prompt_signals && update.evidence.physical_source.is_some();
+            // Child updates were taken out above.
+            if let SessionUpdate::ConfigOptionUpdate(change) = &update.notification.update {
+                let mut notified = self.notified_options.lock().expect("notified options");
+                if let Some(notified) = notified.as_mut() {
+                    let options = NotifiedOptions {
+                        current: update.current_scope.is_some() || update.metadata_scope.is_some(),
+                        options: change.config_options.clone(),
+                    };
+                    notified.insert(update.notification.session_id.clone(), options);
+                }
+            }
             (update, local_prompt_signals)
         } else {
             (update, local_prompt_signals)

@@ -486,6 +486,17 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Publish any event conditionally, reporting success only after it is stored.
     pub fn publish_if_seq(&self, session_id: &str, event: &Event, expected_seq: u64) -> bool {
+        self.try_publish_if_seq(session_id, event, expected_seq)
+            .unwrap_or(false)
+    }
+
+    /// Whether the event was stored; `None` if a newer event came first.
+    pub fn try_publish_if_seq(
+        &self,
+        session_id: &str,
+        event: &Event,
+        expected_seq: u64,
+    ) -> Option<bool> {
         self.sink
             .queue_persisted(
                 session_id,
@@ -494,7 +505,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 Some(expected_seq),
             )
             .wait()
-            .is_some_and(|(_, stored)| stored)
+            .map(|(_, stored)| stored)
     }
 
     pub async fn publish_repaired_stop_if_seq(

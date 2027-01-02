@@ -74,9 +74,11 @@ function snapshot() {
 async function openPhoneComposer(
   page: Page,
   authStatus: Record<string, unknown> = { kind: "account", label: "Claude Max", account: { plan: "max" } },
+  worker: Pick<Parameters<typeof mockAcpSession>[1], "workerState" | "nativeAvailable" | "promptWakeEligible"> = {},
 ) {
   Object.assign(values, { mode: "code", model: "claude-opus-4-7", effort: "low", fast: "off" });
   const mock = await mockAcpSession(page, {
+    ...worker,
     title: "phone-composer-options",
     sessionFields: { acp_agent: "claude" },
     initialEvents: [
@@ -267,6 +269,23 @@ test("an open phone sheet loses native controls until the current receipt return
   await expect(page.getByTestId("mobile-option-row-aoe-provider")).toBeEnabled();
   mock.setNativeState({ ready: true });
   await expect(choice).toBeEnabled();
+});
+
+test("a sleeping agent takes a model or effort for its next start, and nothing else", async ({ page }) => {
+  const asleep = { workerState: "absent", nativeAvailable: false, promptWakeEligible: true } as const;
+  const mock = await openPhoneComposer(page, undefined, asleep);
+  await expect(page.getByTestId("composer-mode-chip")).toBeDisabled();
+  await page.getByTestId("composer-options-chip").tap();
+  await expect(page.getByTestId("mobile-option-toggle-fast")).toBeDisabled();
+  for (const [id, value] of [
+    ["model", "claude-sonnet-4-6"],
+    ["effort", "high"],
+  ]) {
+    await page.getByTestId(`mobile-option-row-${id}`).tap();
+    await page.getByTestId(`mobile-option-${id}-value-${value}`).tap();
+    await expect.poll(() => mock.configOptionBodies).toContainEqual({ config_id: id, value });
+  }
+  await expect(page.getByTestId("mobile-option-row-effort")).toContainText("High");
 });
 
 test("a logged-out phone reaches the sign-in steps from the Options sheet in one tap", async ({ page }) => {

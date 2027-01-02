@@ -2,7 +2,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
-import { SessionConfigControls, type ModelDefaultTarget } from "./SessionConfigControls";
+import {
+  ConfigOptionSwitchFailedNotice,
+  SessionConfigControls,
+  type ModelDefaultTarget,
+} from "./SessionConfigControls";
 import type { AcpState, ConfigOptionDescriptor } from "../../lib/acpTypes";
 import { toastBus, type ToastApi } from "../../lib/toastBus";
 
@@ -143,7 +147,23 @@ describe("SessionConfigControls", () => {
     fireEvent.click(byId("aoe-provider")!);
     fireEvent.click(byId("aoe-provider-value-vertex")!);
     expect(onSetProvider).toHaveBeenCalledWith("vertex");
+    // A sleeping agent takes a model or effort for its next start, and nothing else.
+    rerender(<SessionConfigControls {...props} nativeAvailable={false} asleep />);
+    expect(byId("model")!.hasAttribute("disabled")).toBe(false);
+    expect(byId("fast")!.hasAttribute("disabled")).toBe(true);
+    fireEvent.click(byId("effort-value-high")!);
+    expect(onSetConfigOption).toHaveBeenCalledExactlyOnceWith("effort", "high");
   });
+});
+
+it("names every refused option in one notice, except a dismissed one", () => {
+  const refused = (configId: string, value: string) => ({ configId, value, reason: "not offered", at: "" });
+  const dismissed = { ...refused("mode", "plan"), dismissed: true };
+  const failure = { ...refused("effort", "high"), earlier: [refused("model", "claude-sonnet-4-6"), dismissed] };
+  render(<ConfigOptionSwitchFailedNotice failure={failure} configOptions={[MODEL]} onDismiss={vi.fn()} />);
+  screen.getByText("effort could not switch to high");
+  screen.getByText("Model could not switch to Claude Sonnet 4.6");
+  expect(screen.queryByText(/^mode could not/)).toBeNull();
 });
 
 describe("provider picker", () => {

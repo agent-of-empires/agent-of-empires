@@ -43,6 +43,7 @@ import {
   type RuntimeCursor,
   type ServerQueuedPrompt,
 } from "../lib/api";
+import { keptForNextStart } from "../lib/acpConfigOptions";
 import { classifyResolveResponse, reducer, type Action } from "./acpSession/reducer";
 import { ACP_MAX_RETRIES, useAcpConnection } from "./acpSession/useAcpConnection";
 import { useRetryStop } from "./acpSession/useRetryStop";
@@ -1788,7 +1789,8 @@ export function useAcpSession(
   const setConfigOption = useCallback(
     async (configId: string, value: string) => {
       if (!sessionId) return;
-      if (!requireNativeInput()) return;
+      const kept = workerState === "absent" && keptForNextStart(inputStateRef.current.configOptions, configId);
+      if (!requireNativeInput(undefined, kept ? "prompt_intent" : "native")) return;
       dispatch({ kind: "set_pending_config_option", configId, value });
       const message = await postErrorMessage(
         acpUrl(sessionId, "config-option"),
@@ -1798,7 +1800,7 @@ export function useAcpSession(
       );
       if (message) dispatch({ kind: "error", message });
     },
-    [sessionId, requireNativeInput],
+    [sessionId, workerState, inputStateRef, requireNativeInput],
   );
 
   // The server publishes the resulting Stopped event; no client-side Stopped is fabricated.

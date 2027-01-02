@@ -123,6 +123,8 @@ interface Props {
   availableCommands: AcpState["availableCommands"];
   /** Current live daemon snapshot permits native input; a socket alone is insufficient. */
   connected: boolean;
+  /** No agent runs, but a message starts one, with the model and effort picked until then. */
+  asleep?: boolean;
   /** Exact current host intent may be stopped without granting any Native action. */
   canCancelHostIntent: boolean;
   canForceEndTurn: boolean;
@@ -855,6 +857,7 @@ export function Composer(props: Props) {
                   <>
                     <MobileComposerControls
                       nativeAvailable={connected}
+                      asleep={props.asleep}
                       focusAfterModeWithdrawal={() => taRef.current?.focus({ preventScroll: true })}
                       sessionId={sessionId}
                       availableModes={props.availableModes}
@@ -892,6 +895,7 @@ export function Composer(props: Props) {
                     </fieldset>
                     <SessionConfigControls
                       nativeAvailable={connected}
+                      asleep={props.asleep}
                       configOptions={props.configOptions}
                       pendingConfigOption={props.pendingConfigOption}
                       onSetConfigOption={props.setConfigOption}

@@ -27,6 +27,8 @@ import {
 
 interface Props {
   nativeAvailable: boolean;
+  /** No agent runs, but a message starts one, with the model and effort picked until then. */
+  asleep?: boolean;
   focusAfterModeWithdrawal: () => void;
   sessionId: string;
   availableModes: AcpState["availableModes"];
@@ -185,6 +187,7 @@ function ChangedLine() {
 
 function RunOptionsSheet({
   nativeAvailable,
+  asleep,
   rows,
   baseline,
   pendingConfigOption,
@@ -198,6 +201,7 @@ function RunOptionsSheet({
   onClose,
 }: {
   nativeAvailable: boolean;
+  asleep?: boolean;
   rows: readonly MobileOptionRow[];
   baseline: MobileOptionsBaseline;
   pendingConfigOption: Props["pendingConfigOption"];
@@ -246,7 +250,7 @@ function RunOptionsSheet({
               </button>
             );
           }
-          const locked = !!row.lockedReason || (!nativeAvailable && row.configId !== null);
+          const locked = !!row.lockedReason || (!nativeAvailable && !asleep && row.configId !== null);
           const isExpanded = expanded === row.id;
           const listId = `mobile-option-list-${row.id}`;
           return (
@@ -392,6 +396,7 @@ function RunOptionsSheet({
 
 export function MobileComposerControls({
   nativeAvailable,
+  asleep,
   focusAfterModeWithdrawal,
   sessionId,
   availableModes,
@@ -500,6 +505,7 @@ export function MobileComposerControls({
       {sheet === "options" && showOptions && (
         <RunOptionsSheet
           nativeAvailable={nativeAvailable}
+          asleep={asleep}
           rows={rows}
           baseline={baseline}
           pendingConfigOption={pendingConfigOption}

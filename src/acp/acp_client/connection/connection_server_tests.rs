@@ -637,7 +637,7 @@ async fn correlated_config_result_survives_eof_while_public_queue_is_full() {
             let config = events
     .iter()
     .position(
-        |event| matches!(event, Event::ConfigOptionsUpdated { options } if options.is_empty()),
+        |event| matches!(event, Event::ConfigOptionsUpdated { options, .. } if options.is_empty()),
     )
     .expect("completed native configuration outcome survives SDK closure");
             let unavailable = events
@@ -2005,6 +2005,199 @@ async fn a_confirmed_mode_is_applied_only_when_the_adapter_accepts_it() {
     }).await;
 }
 
+/// An effort picked while the agent was stopped can be one the agent refuses,
+/// or its new model may have none. A default stays quiet.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
+    let (new, high, refused) = (Some("new"), Some("high"), "not offered");
+    // (options in the reply, or when their update comes, refuses, model, picked, effort notice,
+    // model notice)
+    let cases = [
+        ("reply", true, None, high, Some(refused), None),
+        ("reply", true, new, high, Some(refused), Some(refused)),
+        ("early", true, new, high, Some(refused), Some(refused)),
+        ("late", true, new, high, Some(refused), Some(refused)),
+        ("late, none", true, new, high, Some(refused), Some(refused)),
+        ("stale", true, new, high, Some(refused), Some(refused)),
+        // The update says that the picked model is current.
+        ("racing", true, new, high, Some(refused), None),
+        ("reply", false, new, high, Some("no effort setting"), None),
+        ("reply", false, new, Some("default"), None, None),
+        ("reply", false, None, high, None, None),
+        ("reply", true, None, None, None, None),
+    ];
+    crate::server::managed::with_managed(|scope| {
+        Box::pin(async move {
+            for (place, refuse, model, picked, effort_notice, model_notice) in cases {
+                let (in_update, late) = (place != "reply", place.starts_with("late"));
+                let racing = place == "racing";
+                let directory = scope.tempdir();
+                let (opened, mut open) = mpsc::unbounded_channel();
+                let (mut config, peer) = scope.native_peer(
+                    directory.path().into(),
+                    "gemini",
+                    "gemini",
+                    move |request| {
+                        let id = request.get("id")?;
+                        let result = match request["method"].as_str()? {
+                            "initialize" => serde_json::json!({"protocolVersion":1}),
+                            "session/new" if in_update => {
+                                opened.send(id.clone()).unwrap();
+                                return None;
+                            }
+                            "session/new" => serde_json::json!({
+                                "sessionId":"s-effort","configOptions":start_options()
+                            }),
+                            "session/set_config_option" if refuse => {
+                                return Some(serde_json::json!({"jsonrpc":"2.0","id":id,
+                                    "error":{"code":-32602,"message":refused}}))
+                            }
+                            // No options are left after a change.
+                            "session/set_config_option" => serde_json::json!({"configOptions":[]}),
+                            _ => serde_json::json!({"stopReason":"end_turn"}),
+                        };
+                        Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}))
+                    },
+                );
+                config.default_model = model.map(Into::into);
+                config.default_effort = picked.or(high).map(Into::into);
+                config.default_effort_explicit = picked.is_some();
+                config.default_mode = Some("plan".into());
+                let (gate, release, reached) = scope.gate();
+                if late {
+                    scope.configure_sdk(SdkTestOptions {
+                        establishment_usable: Some(gate),
+                        ..Default::default()
+                    });
+                } else if racing {
+                    scope.configure_sdk(SdkTestOptions {
+                        fresh_response_application: Some(gate),
+                        ..Default::default()
+                    });
+                }
+                let notify = async || {
+                    let mut options = start_options();
+                    if !late {
+                        // Read before the reply this is history, and the agent runs with another.
+                        options[0]["currentValue"] = "new".into();
+                    }
+                    let mut mode = options[0].clone();
+                    mode["id"] = "mode".into();
+                    mode["category"] = "mode".into();
+                    options.as_array_mut().unwrap().push(mode);
+                    for (session, options) in
+                        [("s-effort", options), ("s-other", serde_json::json!([]))]
+                    {
+                        peer.send(
+                            serde_json::json!({"jsonrpc":"2.0","method":"session/update",
+                            "params":{"sessionId":session,"update":{
+                                "sessionUpdate":"config_option_update",
+                                "configOptions":options}}}),
+                        )
+                        .await;
+                    }
+                };
+                let (client, ()) = tokio::join!(scope.spawn(config, "s-effort"), async {
+                    if in_update {
+                        let id = open.recv().await.unwrap();
+                        if !late && !racing {
+                            notify().await;
+                        }
+                        let mut result = serde_json::json!({"sessionId":"s-effort"});
+                        match place {
+                            "late, none" => result["configOptions"] = serde_json::json!([]),
+                            "stale" | "racing" => result["configOptions"] = start_options(),
+                            _ => {}
+                        }
+                        peer.send(serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}))
+                            .await;
+                    }
+                });
+                let mut client = client.unwrap();
+                if late || racing {
+                    let arrived = async {
+                        reached.await.unwrap();
+                        notify().await;
+                        if racing {
+                            // Both updates wait for the reply.
+                            let ingress = Arc::clone(&client.actual().test_control().ingress);
+                            while ingress
+                                .test_pending_footprint(false)
+                                .is_none_or(|(_, updates, ..)| updates < 2)
+                            {
+                                tokio::task::yield_now().await;
+                            }
+                            return;
+                        }
+                        while !matches!(
+                            client.next_event().await.expect("the update"),
+                            Event::ConfigOptionsUpdated { options, .. } if !options.is_empty()
+                        ) {}
+                    };
+                    let waited = tokio::time::timeout(Duration::from_secs(10), arrived).await;
+                    waited.expect("the updates arrive");
+                    assert!(release.release());
+                }
+                client.ready().await;
+                client.actual().send_prompt("hello", &[]).await.unwrap();
+                let mut notices = std::collections::BTreeMap::new();
+                let mut published = None;
+                loop {
+                    match client.next_event().await.expect("the turn ends") {
+                        Event::ConfigOptionSwitchFailed {
+                            config_id, reason, ..
+                        } => _ = notices.insert(config_id, reason),
+                        Event::ConfigOptionsUpdated { options, .. } => published = Some(options),
+                        Event::Stopped { .. } => break,
+                        _ => {}
+                    }
+                }
+                for (option, expected) in [("effort", effort_notice), ("model", model_notice)] {
+                    let shown = notices.get(option);
+                    let as_expected = shown.is_some() == expected.is_some()
+                        && shown.is_none_or(|reason| reason.contains(expected.unwrap()));
+                    assert!(as_expected, "{place} {option}: {expected:?}, got {shown:?}");
+                }
+                if in_update {
+                    // Only what the agent said with the reply or later is shown as current.
+                    let service = &client.app_state().session_service;
+                    let fold = service.fold_control_state(&client.id).await.unwrap();
+                    let shown = fold.config_options.iter().map(|o| o.current_value.as_str());
+                    let expected: &[&str] = match place {
+                        "early" => &[],
+                        "stale" => &["old", "low"],
+                        "racing" => &["new", "low", "new"],
+                        _ => &["old", "low", "old"],
+                    };
+                    assert_eq!(shown.collect::<Vec<_>>(), expected, "{place}");
+                    if racing {
+                        // The dashboard takes the last list as it comes, also another session's.
+                        assert_eq!(published.as_ref(), Some(&fold.config_options));
+                    }
+                    let methods = peer.requests();
+                    let sets = methods.iter().filter(|m| m.contains("set_config_option"));
+                    assert_eq!(sets.count(), if racing { 1 } else { 2 }, "{place}");
+                }
+                client.shutdown().await.unwrap();
+            }
+        })
+    })
+    .await;
+}
+
+fn start_options() -> serde_json::Value {
+    let option = |id: &str, category: &str, values: [&str; 2]| {
+        let options = values.map(|value| serde_json::json!({"value":value,"name":value}));
+        serde_json::json!({"id":id,"name":id,"category":category,"type":"select",
+            "currentValue":values[0],"options":options})
+    };
+    serde_json::json!([
+        option("model", "model", ["old", "new"]),
+        option("effort", "thought_level", ["low", "high"]),
+    ])
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn default_mode_reaches_the_live_mode_option_only_when_configured() {
@@ -2044,7 +2237,7 @@ async fn default_mode_reaches_the_live_mode_option_only_when_configured() {
                     .expect("fake agent must receive the prompt");
                 let mut last_mode = None;
                 while let Ok(event) = fake.event_rx.try_recv() {
-                    if let Event::ConfigOptionsUpdated { options } = event {
+                    if let Event::ConfigOptionsUpdated { options, .. } = event {
                         last_mode = options
                             .iter()
                             .find(|o| o.id == "mode")

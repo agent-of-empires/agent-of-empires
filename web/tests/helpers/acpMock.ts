@@ -469,7 +469,7 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
       value: string;
     };
     handle.configOptionBodies.push(body);
-    if (!nativeReceipt.ready || nativeReceipt.unavailable) {
+    if (nativeReceipt.unavailable || !(nativeReceipt.ready || nativeReceipt.wakeEligible)) {
       await r.fulfill({ status: 409, json: { error: "native input is unavailable" } });
       return;
     }

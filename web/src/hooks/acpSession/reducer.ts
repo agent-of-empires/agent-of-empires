@@ -6,6 +6,7 @@ import {
   applyReducedState,
   deriveTurnActive,
   emptyAcpState,
+  failureKey,
   nativeInputAvailable,
   revokeNativeAuthority,
   mergePrependedActivity,
@@ -13,9 +14,11 @@ import {
   mergeSnapshotRows,
   handoffKey,
   isLabelled,
+  joinFailures,
   putBackKey,
   labelFailedHandoff,
   landedNotSent,
+  openFailures,
   patchServerRow,
   reduceFrames,
   summarizeAnswers,
@@ -402,6 +405,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
         ...emptyAcpState(),
         optimisticRows: state.optimisticRows.filter((r) => r.notSent || r.unconfirmed),
         dismissedLabels: state.dismissedLabels,
+        dismissedFailures: state.dismissedFailures,
         queuedPrompts: state.queuedPrompts.filter((q) => q.pending),
         // Their DELETEs are still in flight, and edits stay refused until each settles.
         unresolvedRemovals: state.unresolvedRemovals,
@@ -769,8 +773,15 @@ export function reducer(state: AcpState, action: Action): AcpState {
       const matches = pending?.configId === action.configId && pending?.value === action.value;
       return matches ? { ...state, pendingConfigOption: null } : state;
     }
-    case "dismiss_config_option_switch_failed":
-      return { ...state, configOptionSwitchFailed: null };
+    case "dismiss_config_option_switch_failed": {
+      // Kept, since the daemon's next snapshot reports it again.
+      const open = openFailures(state.configOptionSwitchFailed);
+      return {
+        ...state,
+        configOptionSwitchFailed: joinFailures(open.map((failure) => ({ ...failure, dismissed: true }))),
+        dismissedFailures: [...new Set([...state.dismissedFailures, ...open.map(failureKey)])],
+      };
+    }
     default:
       return emptyAcpState();
   }

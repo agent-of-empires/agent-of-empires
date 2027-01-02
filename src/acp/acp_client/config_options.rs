@@ -31,6 +31,7 @@ use std::sync::Arc;
 pub(super) fn config_options_event(raw: Option<Vec<SessionConfigOption>>) -> Option<Event> {
     raw.map(|raw| Event::ConfigOptionsUpdated {
         options: raw.into_iter().filter_map(map_acp_config_option).collect(),
+        staged: None,
     })
 }
 
@@ -79,6 +80,16 @@ impl SessionChannels {
             model_option: options.and_then(model_option),
             model_config: options.map(model_config_values).unwrap_or_default(),
         }
+    }
+
+    /// Values from before the reply don't say what the agent runs with now, so no pick
+    /// counts as current.
+    pub(super) fn forget_values(&mut self) {
+        if let Some(option) = &mut self.model_option {
+            option.current_value.clear();
+            option.current_name = None;
+        }
+        self.model_config.values_mut().for_each(String::clear);
     }
 }
 

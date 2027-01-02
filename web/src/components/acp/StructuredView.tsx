@@ -955,6 +955,7 @@ function ComposerDock({
           }}
           availableCommands={state.availableCommands}
           connected={status === "open" && nativeInputAvailable(state)}
+          asleep={acpWorkerState === "absent" && canSubmit}
           canCancelHostIntent={
             status === "open" &&
             state.nativeSnapshotSeq != null &&

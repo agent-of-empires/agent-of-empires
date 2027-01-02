@@ -2272,24 +2272,41 @@ fn toast_new_switch_failure(
     deadline: &mut Option<Instant>,
     prior: Option<ConfigOptionSwitchFailure>,
 ) {
-    let Some(failure) = state
-        .transcript
-        .config_option_switch_failed
-        .clone()
-        .filter(|f| prior.as_ref() != Some(f))
-    else {
+    let Some(newest) = &state.transcript.config_option_switch_failed else {
         return;
     };
-    let option = state
-        .transcript
-        .config_options
-        .iter()
-        .find(|o| o.id == failure.config_id);
-    let name = option.map_or(failure.config_id.as_str(), |o| o.name.as_str());
-    let value = option
-        .and_then(|o| o.options.iter().find(|c| c.value == failure.value))
-        .map_or(failure.value.as_str(), |c| c.name.as_str());
-    let text = format!("{name} could not switch to {value}: {}", failure.reason);
+    // Older failures that a reconnect brings are new here too, and so is one that came again.
+    let shown = |f: &ConfigOptionSwitchFailure| {
+        let same = |p: &ConfigOptionSwitchFailure| {
+            (&p.config_id, &p.value, p.seq) == (&f.config_id, &f.value, f.seq)
+        };
+        prior.iter().flat_map(|p| p.open()).any(same)
+    };
+    if newest.open().all(shown) {
+        return;
+    }
+    let labels = |failure: &ConfigOptionSwitchFailure| {
+        let option = state
+            .transcript
+            .config_options
+            .iter()
+            .find(|o| o.id == failure.config_id);
+        let name = option.map_or(failure.config_id.as_str(), |o| o.name.as_str());
+        let value = option
+            .and_then(|o| o.options.iter().find(|c| c.value == failure.value))
+            .map_or(failure.value.as_str(), |c| c.name.as_str());
+        (name.to_string(), value.to_string())
+    };
+    // This toast replaces an earlier one, and a narrow terminal cuts its end,
+    // so every option's name comes first.
+    let (names, values): (Vec<_>, Vec<_>) = newest.open().map(labels).unzip();
+    let reasons: Vec<_> = newest.open().map(|f| f.reason.as_str()).collect();
+    let text = format!(
+        "{} could not switch to {}: {}",
+        names.join(", "),
+        values.join(", "),
+        reasons.join(". ")
+    );
     set_toast(state, deadline, text, ToastKind::Error);
 }
 
@@ -3836,10 +3853,12 @@ mod tests {
         apply_ws_message(&mut state, &mut deadline, frame(&acp, 1)).await;
         assert!(state.toast.is_none());
 
-        acp.config_option_switch_failed = Some(crate::acp::state::ConfigOptionSwitchFailure {
+        acp.config_option_switch_failed = Some(ConfigOptionSwitchFailure {
             config_id: "ultracode".into(),
             value: "on".into(),
             reason: "not on this model".into(),
+            seq: 2,
+            earlier: Vec::new(),
         });
         apply_ws_message(&mut state, &mut deadline, frame(&acp, 2)).await;
         let toast = state.toast.take().expect("rejection toasted");
@@ -3852,6 +3871,28 @@ mod tests {
 
         apply_ws_message(&mut state, &mut deadline, frame(&acp, 3)).await;
         assert!(state.toast.is_none(), "the same failure is not re-toasted");
+
+        // One that came before it while disconnected is still new.
+        let missed = ConfigOptionSwitchFailure {
+            config_id: "model".into(),
+            value: "new".into(),
+            reason: "not offered".into(),
+            seq: 1,
+            earlier: Vec::new(),
+        };
+        acp.config_option_switch_failed.as_mut().unwrap().earlier = vec![missed];
+        apply_ws_message(&mut state, &mut deadline, frame(&acp, 4)).await;
+        let text = state.toast.take().expect("rejections toasted").text;
+        let (names, _) = text.split_once(" could").unwrap();
+        assert!(
+            names.contains("model") && names.contains("Ultracode"),
+            "{text}"
+        );
+
+        // So is the same refusal after another try.
+        acp.config_option_switch_failed.as_mut().unwrap().seq = 5;
+        apply_ws_message(&mut state, &mut deadline, frame(&acp, 5)).await;
+        assert!(state.toast.is_some());
     }
 
     fn select_question(
