@@ -176,6 +176,7 @@ impl HomeView {
             no_agents_dialog: None,
             changelog_dialog: None,
             info_dialog: None,
+            shown_autostart_notice: None,
             pending_indeterminate_resolution: None,
             pending_indeterminate_queue: Vec::new(),
             snooze_duration_dialog: None,

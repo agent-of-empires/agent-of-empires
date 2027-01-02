@@ -42,7 +42,7 @@ use crate::acp::elicitations::ElicitationResolution;
 use crate::acp::protocol::ApprovalDecisionWire;
 use crate::acp::state::ConfigOptionSwitchFailure;
 use crate::acp::transcript::TranscriptRow;
-use crate::cli::daemon_start::ensure_daemon;
+use crate::cli::daemon_start::ensure_daemon_with_notice;
 use crate::daemon::{DaemonClientError, DaemonEndpoint, QueuedPromptView, WsError};
 use crate::plugin::ui_state::{Tone, UiSnapshot};
 use crate::session::config::{resolve_theme_name, resolve_theme_palette_mode};
@@ -146,8 +146,8 @@ pub async fn run(
     theme: &Theme,
     session_id: &str,
 ) -> Result<()> {
-    let endpoint = match ensure_daemon().await {
-        Ok((e, _)) => e,
+    let (endpoint, autostart_notice) = match ensure_daemon_with_notice().await {
+        Ok((e, notice)) => (e, notice),
         Err(ManagerError::EnvOverrideUnreachable) => {
             render_error_screen(
                 terminal,
@@ -176,6 +176,11 @@ pub async fn run(
             return Ok(());
         }
     };
+    if let Some(notice) = autostart_notice {
+        if !show_notice(terminal, event_stream, theme, &notice).await? {
+            return Ok(());
+        }
+    }
     run_for_endpoint(terminal, event_stream, theme, endpoint, session_id).await
 }
 
@@ -2684,6 +2689,73 @@ fn render_error_screen(
     Ok(())
 }
 
+/// Shows the autostart notice until the user dismisses it, redrawing on resize.
+/// A pane too short for all of it keeps it open until every row was shown.
+/// `false` when the user quits with Ctrl+Q instead, which opens no session.
+async fn show_notice(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    event_stream: &mut EventStream,
+    theme: &Theme,
+    notice: &str,
+) -> Result<bool> {
+    let mut dialog = notice_dialog(notice);
+    loop {
+        terminal.draw(|f| dialog.render(f, f.area(), theme))?;
+        match event_stream.next().await {
+            Some(Ok(event)) => match notice_step(&mut dialog, &event) {
+                NoticeStep::Stay => {}
+                NoticeStep::Open => return Ok(true),
+                NoticeStep::Quit => return Ok(false),
+            },
+            Some(Err(error)) => return Err(error.into()),
+            None => return Ok(false),
+        }
+    }
+}
+
+fn notice_dialog(notice: &str) -> crate::tui::dialogs::InfoDialog {
+    use crate::tui::dialogs::{InfoDialog, ScrollMode};
+    let message = format!("{notice}\n\nPress Enter to open the session.");
+    InfoDialog::sized_to_fit("Notice", &message)
+        .with_scroll_mode(ScrollMode::Top)
+        .requiring_read()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum NoticeStep {
+    Stay,
+    Open,
+    Quit,
+}
+
+fn notice_step(dialog: &mut crate::tui::dialogs::InfoDialog, event: &CrosstermEvent) -> NoticeStep {
+    use crate::tui::dialogs::DialogResult;
+    let acknowledged = match event {
+        CrosstermEvent::Key(key)
+            if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+        {
+            // Quitting needs no reading, or a pane with no room would trap the user.
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && key.code == crossterm::event::KeyCode::Char('q')
+            {
+                return NoticeStep::Quit;
+            }
+            dialog.handle_key(*key)
+        }
+        CrosstermEvent::Mouse(mouse)
+            if mouse.kind == MouseEventKind::Down(crossterm::event::MouseButton::Left)
+                && dialog.handle_click(mouse.column, mouse.row).is_some() =>
+        {
+            dialog.acknowledge()
+        }
+        _ => DialogResult::Continue,
+    };
+    match acknowledged {
+        DialogResult::Continue => NoticeStep::Stay,
+        _ => NoticeStep::Open,
+    }
+}
+
 async fn wait_for_dismiss(event_stream: &mut EventStream) -> Result<()> {
     while let Some(evt) = event_stream.next().await {
         if let Ok(CrosstermEvent::Key(_)) = evt {
@@ -2702,6 +2774,30 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use futures_util::FutureExt;
     use state::ScrollAnchor;
+
+    /// Ctrl+Q leaves attach from a notice that cannot be read yet; Enter opens
+    /// the session only once it has been.
+    #[test]
+    fn the_attach_notice_quits_on_ctrl_q_and_opens_only_once_read() {
+        let theme = crate::tui::styles::load_theme("empire");
+        let mut dialog =
+            notice_dialog("Run `aoe serve --rollback` to restore the previous launch.");
+        let draw = |dialog: &mut crate::tui::dialogs::InfoDialog, width, height| {
+            let backend = ratatui::backend::TestBackend::new(width, height);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|f| dialog.render(f, f.area(), &theme))
+                .unwrap();
+        };
+        let key = |code, modifiers| CrosstermEvent::Key(KeyEvent::new(code, modifiers));
+        draw(&mut dialog, 4, 24);
+        let enter = key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(notice_step(&mut dialog, &enter), NoticeStep::Stay);
+        let quit = key(KeyCode::Char('q'), KeyModifiers::CONTROL);
+        assert_eq!(notice_step(&mut dialog, &quit), NoticeStep::Quit);
+        draw(&mut dialog, 120, 30);
+        assert_eq!(notice_step(&mut dialog, &enter), NoticeStep::Open);
+    }
 
     struct NativeInputFixture {
         view: StructuredViewState,

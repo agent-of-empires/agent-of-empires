@@ -288,14 +288,20 @@ pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
         anyhow::bail!("stdin is not a terminal; aoe requires an interactive TTY");
     }
 
-    let startup_runtime = match crate::cli::daemon_start::ensure_native_daemon(profile).await {
-        Ok(endpoint) => Ok(session_feed::prepare(endpoint, profile).await.ok()),
-        Err(error) if error.is::<crate::cli::serve::LocalAutostartDisabled>() => {
-            Err(crate::cli::serve::LocalAutostartDisabled)
-        }
-        Err(error) if retries_failed_startup(&error) => Ok(None),
-        Err(error) => return Err(error.context("aoe needs its Daemon and could not reach one")),
-    };
+    let (startup_runtime, autostart_notice) =
+        match crate::cli::daemon_start::ensure_native_daemon_with_notice(profile).await {
+            Ok((endpoint, notice)) => (
+                Ok(session_feed::prepare(endpoint, profile).await.ok()),
+                notice,
+            ),
+            Err(error) if error.is::<crate::cli::serve::LocalAutostartDisabled>() => {
+                (Err(crate::cli::serve::LocalAutostartDisabled), None)
+            }
+            Err(error) if retries_failed_startup(&error) => (Ok(None), None),
+            Err(error) => {
+                return Err(error.context("aoe needs its Daemon and could not reach one"));
+            }
+        };
 
     // Mosh mangles mouse-tracking escapes, so capture stays off under it.
     // `App` re-resolves the config so a mid-session toggle still applies.
@@ -340,6 +346,10 @@ pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
     )?;
     if let Some(warning) = combined_warning {
         app.show_startup_warning(&warning);
+    }
+    // Not a startup warning: it waits for the Daemon's list and leaves onboarding alone.
+    if let Some(notice) = autostart_notice {
+        app.queue_autostart_notice(notice);
     }
     // Shares the hyperlink map the renderer fills.
     let backend = crate::tui::hyperlink::HyperlinkBackend::new(io::stdout(), app.hyperlink_cells());

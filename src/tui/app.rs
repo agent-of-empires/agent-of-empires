@@ -797,6 +797,10 @@ impl App {
         self.home.take_browser_handoff()
     }
 
+    pub(crate) fn queue_autostart_notice(&mut self, notice: String) {
+        self.home.session_feed.queue_autostart_notice(notice);
+    }
+
     pub fn show_startup_warning(&mut self, message: &str) {
         // Warnings preempt onboarding dialogs.
         self.home.welcome_dialog = None;
@@ -6978,6 +6982,44 @@ mod tests {
         let mut relaunched = start_app_with_claude();
         assert!(relaunched.home.changelog_dialog.is_none());
         assert!(!draw_wide(&mut relaunched).contains("a click outside leaves"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn startup_onboarding_follows_the_autostart_notice_once_it_is_dismissed() {
+        let _home = seed_pending_notice("0.0.1");
+        let mut app = App::new(
+            "test",
+            AvailableTools::with_tools(&["claude"]),
+            false,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        app.queue_autostart_notice(
+            "Started the local Daemon from saved settings; remote access is off. Run `aoe serve --rollback` to restore the previous launch.".into(),
+        );
+        app.home.sidebar_source = crate::tui::session_feed::SidebarSource::Daemon;
+        assert!(app.home.apply_session_feed());
+        assert!(app.home.info_dialog.is_some());
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.available_tools_rx = Some(rx);
+        tx.send(DetectedTools {
+            tools: AvailableTools::with_tools(&["claude"]),
+        })
+        .unwrap();
+        app.poll_tool_detection();
+        assert!(
+            app.home.changelog_dialog.is_none(),
+            "waits behind the notice"
+        );
+
+        assert!(draw(&mut app).contains("--rollback"));
+        app.home.handle_key(KeyEvent::from(KeyCode::Enter), None);
+        assert!(app.home.info_dialog.is_none());
+        assert!(app.poll_tool_detection());
+        assert!(app.home.changelog_dialog.is_some(), "onboarding resumes");
     }
 
     /// Read a signal's disposition; `sigaction` sets while reading, so restore it.

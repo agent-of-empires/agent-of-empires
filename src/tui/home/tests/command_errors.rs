@@ -779,3 +779,50 @@ fn reopen_resolution(env: &mut TestEnv, expected: &str) {
         Some(expected)
     );
 }
+
+/// A refusal that arrives in the pre-input pass, while the autostart notice is
+/// still unread, waits behind the notice. The key that pages the notice cannot
+/// dismiss the refusal unseen, and both reach a drawn frame.
+#[test]
+#[serial]
+fn a_refusal_before_input_waits_behind_the_unread_autostart_notice() {
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.instance_at(0).id.clone();
+    let mut driver = env.view.session_feed.capture_request_driver_for_test();
+    let snapshot = super::session_feed_tests::daemon_snapshot(&env.view, &id, "Idle");
+    env.view.session_feed.publish_for_test(snapshot);
+    env.view.apply_session_feed();
+    env.view.select_session_by_id(&id);
+    env.view.session_feed.queue_autostart_notice(
+        "Started the local Daemon from saved settings; remote access is off. Run `aoe serve --rollback` to restore the previous launch.".into(),
+    );
+    assert!(env.view.apply_session_feed());
+    assert_eq!(env.view.info_dialog.as_ref().unwrap().title(), "Warning");
+    render_home_to_string(&mut env.view, 100, 6);
+
+    env.view
+        .session_feed
+        .submit(id.clone(), SessionMutation::Stop)
+        .unwrap();
+    driver()
+        .unwrap()
+        .fail_client(crate::daemon::DaemonClientError::Status {
+            status: reqwest::StatusCode::CONFLICT,
+            code: Some(crate::daemon::ApiErrorCode::LifecycleLocked),
+            body: "private diagnostic".into(),
+            truncated: false,
+        });
+    env.view.apply_session_feed_before_input();
+    env.view.handle_key(key(KeyCode::Enter), None);
+    assert_eq!(env.view.info_dialog.as_ref().unwrap().title(), "Warning");
+
+    env.view.apply_session_feed();
+    assert!(render_home_to_string(&mut env.view, 120, 40).contains("--rollback"));
+    env.view.handle_key(key(KeyCode::Enter), None);
+    env.view.apply_session_feed();
+    assert_eq!(
+        env.view.info_dialog.as_ref().unwrap().title(),
+        "Runtime change"
+    );
+    assert!(render_home_to_string(&mut env.view, 120, 40).contains("Stop did not complete"));
+}

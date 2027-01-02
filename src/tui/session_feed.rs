@@ -1200,6 +1200,7 @@ pub struct SessionFeed {
     /// Whether the attached Daemon serves read-only, also a handshake property.
     read_only: Arc<AtomicBool>,
     version_mismatch: Arc<std::sync::Mutex<Option<VersionMismatch>>>,
+    autostart_notice: Arc<std::sync::Mutex<Option<String>>>,
     commands: Option<tokio::sync::mpsc::Sender<SessionCommand>>,
     pending: HashMap<String, PendingCommand>,
     pending_creations: HashMap<String, PendingCreation>,
@@ -1243,6 +1244,7 @@ impl SessionFeed {
             cityhall: Arc::new(AtomicBool::new(false)),
             read_only: Arc::new(AtomicBool::new(false)),
             version_mismatch: Arc::default(),
+            autostart_notice: Arc::default(),
             commands: None,
             pending: HashMap::new(),
             pending_creations: HashMap::new(),
@@ -1291,6 +1293,8 @@ impl SessionFeed {
         self.read_only = read_only.clone();
         let mismatch_cell = Arc::new(std::sync::Mutex::new(None));
         self.version_mismatch = mismatch_cell.clone();
+        // Kept across reconnects, so a notice not yet shown is not lost.
+        let notice_cell = self.autostart_notice.clone();
         let (commands, requests) = tokio::sync::mpsc::channel::<SessionCommand>(COMMAND_CAPACITY);
         self.commands = Some(commands);
         let (progress, progress_receiver) = tokio::sync::watch::channel(None);
@@ -1306,8 +1310,12 @@ impl SessionFeed {
                 let (mut connection, client) = match prepared {
                     Some(prepared) => prepared,
                     None => {
-                        let endpoint =
-                            crate::cli::daemon_start::ensure_native_daemon(&profile).await?;
+                        let (endpoint, notice) =
+                            crate::cli::daemon_start::ensure_native_daemon_with_notice(&profile)
+                                .await?;
+                        if let Some(notice) = notice {
+                            *notice_cell.lock().unwrap() = Some(notice);
+                        }
                         prepare(endpoint, &profile).await?
                     }
                 };
@@ -1476,6 +1484,15 @@ impl SessionFeed {
 
     pub(crate) fn version_mismatch(&self) -> Option<VersionMismatch> {
         self.version_mismatch.lock().unwrap().clone()
+    }
+
+    /// Held until Home can draw it over the Daemon's list.
+    pub(crate) fn queue_autostart_notice(&self, notice: String) {
+        *self.autostart_notice.lock().unwrap() = Some(notice);
+    }
+
+    pub(crate) fn take_autostart_notice(&mut self) -> Option<String> {
+        self.autostart_notice.lock().unwrap().take()
     }
 
     pub(crate) fn native_interaction_available(&self) -> bool {
