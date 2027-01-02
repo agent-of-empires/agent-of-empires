@@ -1809,7 +1809,7 @@ impl AcpClient {
             if nonempty(&relative) {
                 return Some(true);
             }
-            let (matches, _) = store::transcripts_by_id(layout, &dir, sid).ok()?;
+            let matches = store::transcripts_by_id(layout, &dir, sid).ok()?;
             Some(matches.into_iter().any(|(path, lookup)| {
                 path != relative && matches!(lookup, Ok(Some(true))) && nonempty(&path)
             }))

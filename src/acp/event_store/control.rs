@@ -884,6 +884,57 @@ impl super::EventStore {
         Ok(())
     }
 
+    /// Whether the conversation has prompts after its last qualified reset. Missing history
+    /// or an unreadable log cannot prove absence.
+    pub fn has_prompt_since_reset(&self, session_id: &str) -> Option<bool> {
+        let read = || -> Result<Option<bool>> {
+            let conn = self.reader();
+            let tx = conn.unchecked_transaction()?;
+            let count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM acp_events WHERE session_id = ?1",
+                [session_id],
+                |row| row.get(0),
+            )?;
+            if u64::try_from(count)? != Self::highest_seq_in_snapshot(&tx, session_id)? {
+                return Ok(None);
+            }
+            let mut prompted = false;
+            scan_controls(
+                &tx,
+                session_id,
+                0,
+                &mut OperationEffects::default(),
+                |row, metadata| {
+                    match row.kind {
+                        ControlKind::Prompt | ControlKind::DiffPrompt => prompted = true,
+                        ControlKind::Switched
+                        | ControlKind::Cleared
+                        | ControlKind::ContextReset
+                            if metadata.host_action
+                                || matches!(
+                                    metadata.scope,
+                                    EventScope::SessionCurrent | EventScope::OperationCurrent
+                                ) =>
+                        {
+                            prompted = false;
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                },
+            )?;
+            tx.commit()?;
+            Ok(Some(prompted))
+        };
+        match read() {
+            Ok(prompted) => prompted,
+            Err(error) => {
+                tracing::warn!(target: "acp.event_store", %session_id, %error, "read prompt history");
+                None
+            }
+        }
+    }
+
     pub(super) fn with_control_snapshot<T>(
         &self,
         session_id: &str,
@@ -1049,6 +1100,44 @@ mod tests {
     use crate::acp::event_store::{test_support::open_store, EventStore};
     use crate::acp::state::Event;
     use ControlKnowledge::{Indeterminate, Known};
+
+    #[test]
+    fn unwritten_carry_requires_complete_prompt_history_and_a_qualified_reset() {
+        use crate::acp::event_store::test_support::{record_projection, stopped, user_prompt};
+        let (_tmp, store) = open_store(1000);
+        assert_eq!(store.has_prompt_since_reset("s"), Some(false));
+        record_projection(
+            &store,
+            "s",
+            1,
+            [user_prompt("keep"), stopped("prompt_complete")],
+        );
+        assert_eq!(store.has_prompt_since_reset("s"), Some(true));
+        store
+            .record("s", 3, &Event::SessionCleared, &EventMetadata::history())
+            .unwrap();
+        assert_eq!(store.has_prompt_since_reset("s"), Some(true));
+        store
+            .record(
+                "s",
+                4,
+                &Event::SessionCleared,
+                &EventMetadata::host(&Event::SessionCleared),
+            )
+            .unwrap();
+        assert_eq!(store.has_prompt_since_reset("s"), Some(false));
+        store
+            .record(
+                "s",
+                6,
+                &Event::SessionCleared,
+                &EventMetadata::host(&Event::SessionCleared),
+            )
+            .unwrap();
+        assert_eq!(store.has_prompt_since_reset("s"), None);
+        store.test_set_unavailable(true);
+        assert_eq!(store.has_prompt_since_reset("s"), None);
+    }
 
     fn budget(store: &EventStore) -> Option<(i64, i64, i64)> {
         use rusqlite::OptionalExtension;

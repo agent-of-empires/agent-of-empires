@@ -16544,7 +16544,7 @@ async fn retired_failover_fixture(
     pool: bool,
 ) -> FailoverFixture {
     Box::pin(retired_account_fixture(
-        scope, tool, launcher, transcript, pool, true,
+        scope, tool, launcher, transcript, pool, true, true,
     ))
     .await
 }
@@ -16556,6 +16556,7 @@ async fn retired_account_fixture(
     transcript: bool,
     pool: bool,
     park: bool,
+    prompted: bool,
 ) -> FailoverFixture {
     use crate::acp::event_store::ControlKnowledge::Known;
     let registry = crate::tmux::status_rules::ProfileRegistryGuard::take("test");
@@ -16608,7 +16609,7 @@ async fn retired_account_fixture(
             crate::time::Timestamp::now() + crate::time::Duration::days(2),
         )
         .await;
-    } else {
+    } else if prompted {
         let prompt = live
             .start_prompt("establish the existing account conversation")
             .await;
@@ -17061,6 +17062,7 @@ async fn check_repaired_idle_quota_continues_once_after_an_account_switch() {
                     true,
                     true,
                     false,
+                    true,
                 ))
                 .await;
                 let (state, row, id) = (&fixture.state, &fixture.row, &fixture.row.id);
@@ -17583,6 +17585,7 @@ async fn preferring_pool_fixture_with(
         true,
         true,
         false,
+        true,
     ))
     .await;
     crate::session::config::update_config(|c| c.acp.rate_limit_prefer_first_account = true)
@@ -17761,6 +17764,183 @@ async fn check_sleeping_pooled_session_wakes_on_free_account() {
             })
         })
         .await;
+    }
+}
+
+/// Missing reserved transcripts are safe only before any turn; known conversations stay strict.
+#[test]
+#[serial_test::serial]
+fn a_required_restart_or_prompt_wake_only_moves_a_proven_unwritten_conversation() {
+    run_with_large_stack(check_required_restart_or_prompt_wake_only_moves_unwritten_conversation);
+}
+
+async fn check_required_restart_or_prompt_wake_only_moves_unwritten_conversation() {
+    use crate::acp::Event;
+    use crate::session::ConversationProvenance;
+
+    for restart in [true, false] {
+        for case in [
+            "known-empty",
+            "reserved-empty",
+            "reserved-prompted",
+            "reserved-log-gap",
+            "mixed-missing",
+            "mixed-present",
+        ] {
+            crate::server::managed::with_managed(move |scope| {
+                Box::pin(async move {
+                    let (launcher, _, agent) = rate_limited_then_working_launcher(0);
+                    // A real original Native creates and commits the selection, without a
+                    // first prompt. Retirement preserves that Applied choice and its seal.
+                    let fixture = Box::pin(retired_account_fixture(
+                        scope,
+                        "a",
+                        Some(launcher),
+                        false,
+                        true,
+                        false,
+                        false,
+                    ))
+                    .await;
+                    let state = &fixture.state;
+                    crate::session::config::update_config(|config| {
+                        config.acp.rate_limit_prefer_first_account = true;
+                    })
+                    .unwrap();
+                    let now = crate::time::Timestamp::now().as_millis();
+                    state.acp_event_store.record_account_limit(
+                        &fixture.home.join("a").to_string_lossy(),
+                        now + 24 * 3_600_000,
+                        "weekly",
+                        now,
+                        false,
+                    );
+                    let reserved = case.starts_with("reserved-");
+                    let mixed = case.starts_with("mixed-");
+                    another_operation_completes(state, &fixture.row, move |row| {
+                        if reserved {
+                            // Terminal preallocation can survive switching to Structured view
+                            // with the same ACP id. Keep the recorded store and binding.
+                            let binding = row.agent_session_binding.as_mut().unwrap();
+                            assert_eq!(Some(&binding.session_id), row.acp_session_id.as_ref());
+                            binding.provenance = ConversationProvenance::Preallocated;
+                        } else if mixed {
+                            // A legacy row can retain terminal T beside the proven ACP S.
+                            row.agent_session_id = Some("old-terminal".into());
+                        }
+                        row.mark_idle_dormant();
+                    })
+                    .await;
+                    let row = state.instances.read().await[0].clone();
+                    let project = std::path::PathBuf::from("projects").join(
+                        crate::session::capture::encode_claude_project_path(&row.project_path),
+                    );
+                    if mixed {
+                        let path = fixture.home.join("a").join(&project);
+                        std::fs::create_dir_all(&path).unwrap();
+                        std::fs::write(
+                            path.join(format!("{}.jsonl", row.acp_session_id.as_deref().unwrap())),
+                            "structured conversation\n",
+                        )
+                        .unwrap();
+                        if case == "mixed-present" {
+                            std::fs::write(
+                                path.join("old-terminal.jsonl"),
+                                "terminal conversation\n",
+                            )
+                            .unwrap();
+                        }
+                    }
+                    let head = state.acp_event_store.highest_seq(&row.id).unwrap();
+                    if case == "reserved-prompted" || mixed {
+                        // Deliberately leave the accepted prompt in the writer queue: the
+                        // carry's single flush must observe it before granting an exemption.
+                        assert!(state.acp_supervisor.publish_if_seq(
+                            &row.id,
+                            &crate::acp::state::test_support::prompt("keep this conversation"),
+                            head,
+                        ));
+                    } else if case == "reserved-log-gap" {
+                        crate::acp::event_store::test_support::record_projection(
+                            &state.acp_event_store,
+                            &row.id,
+                            head + 2,
+                            [Event::ThinkingStarted],
+                        );
+                        state
+                            .acp_supervisor
+                            .hydrate_seqs([(row.id.clone(), head + 2)]);
+                    }
+
+                    let allowed = case == "reserved-empty" || mixed;
+                    if restart {
+                        let (status, response) =
+                            restart_with(state, &row.id, account_swap_body(Some("b"))).await;
+                        assert_eq!(status.is_success(), allowed, "{case}: {status}: {response}");
+                    } else {
+                        let touch = Box::pin(
+                            state
+                                .session_service
+                                .touch_and_wake_on_prompt(&row.id, false),
+                        )
+                        .await;
+                        assert!(
+                            matches!(
+                                touch,
+                                crate::server::session_service::PromptTouch::Touched {
+                                    resume_reservation: Some(_),
+                                    ..
+                                }
+                            ),
+                            "{case}: the source account must remain wakeable"
+                        );
+                    }
+
+                    let stored = Storage::open_unwatched(&row.source_profile)
+                        .unwrap()
+                        .load()
+                        .unwrap()
+                        .remove(0);
+                    for current in [state.instances.read().await[0].clone(), stored] {
+                        assert_eq!(
+                            current.tool,
+                            if allowed { "b" } else { "a" },
+                            "restart={restart}, {case}"
+                        );
+                        assert_eq!(current.acp_session_id, row.acp_session_id);
+                        if !allowed {
+                            assert_eq!(current.agent_session_binding, row.agent_session_binding);
+                            assert_eq!(current.resume_binding, row.resume_binding);
+                        }
+                    }
+                    if mixed {
+                        let destination = fixture.home.join("b").join(&project);
+                        assert_eq!(
+                            std::fs::read(
+                                destination.join(format!(
+                                    "{}.jsonl",
+                                    row.acp_session_id.as_deref().unwrap()
+                                ))
+                            )
+                            .unwrap(),
+                            b"structured conversation\n"
+                        );
+                        if case == "mixed-present" {
+                            assert_eq!(
+                                std::fs::read(destination.join("old-terminal.jsonl")).unwrap(),
+                                b"terminal conversation\n"
+                            );
+                        } else {
+                            assert!(!destination.join("old-terminal.jsonl").exists());
+                        }
+                    }
+                    if restart && allowed {
+                        settle_successful_failover(scope, &fixture, &agent).await;
+                    }
+                })
+            })
+            .await;
+        }
     }
 }
 

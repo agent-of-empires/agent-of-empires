@@ -2972,6 +2972,7 @@ preassign = true
     }
 
     fn swap_forked_account(
+        required: bool,
         prepare: impl FnOnce(&mut Instance),
     ) -> (Instance, String, Result<PreparedLaunch>) {
         use crate::session::conversation_carry::{classify, ToolSwap};
@@ -2993,11 +2994,14 @@ preassign = true
             ConversationProvenance::Observed;
         prepare(&mut stopped);
 
-        let ToolSwap::KeepConversation(Some(carry)) =
+        let ToolSwap::KeepConversation(Some(mut carry)) =
             classify(&stopped, &stopped.source_profile, "other")
         else {
             panic!("the other account has its own store");
         };
+        if required {
+            carry.require(None, true);
+        }
         stopped.swap_account_from("other", false);
         carry.run_for(&mut stopped).unwrap();
         let other = directory.path().canonicalize().unwrap();
@@ -3016,9 +3020,54 @@ preassign = true
 
     #[test]
     #[serial_test::serial]
+    fn a_required_account_swap_carries_a_fork_before_its_first_launch() {
+        use crate::session::conversation_carry::{classify, ToolSwap};
+        let directory = tempfile::tempdir().unwrap();
+        let (mut row, _env) = claude_row_in(directory.path());
+        row.command = "claude".into();
+        std::fs::write(
+            crate::session::get_app_dir().unwrap().join("config.toml"),
+            "[session.agent_detect_as]\nother = \"claude\"\n\
+             [session.agent_config_dir]\nother = \"~/other-account\"\n",
+        )
+        .unwrap();
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(&row.source_profile);
+        crate::session::config::profile_config::resolve_config_or_warn(&row.source_profile);
+        super::super::test_helpers::seed_claude_transcript(&mut row, FORK_PARENT);
+        seed_pending_fork(&mut row);
+        assert!(row.agent_session_binding.is_none());
+        let ToolSwap::KeepConversation(Some(mut carry)) =
+            classify(&row, &row.source_profile, "other")
+        else {
+            panic!("the other account has its own store");
+        };
+        carry.require(None, true);
+        row.swap_account_from("other", false);
+        carry.run_for(&mut row).unwrap();
+        let launch = row
+            .prepare_launch_command(row.conversation_state())
+            .unwrap();
+        assert_forks_parent(&launch.command.unwrap());
+        let execution = row
+            .resume_binding
+            .as_ref()
+            .unwrap()
+            .execution
+            .as_ref()
+            .unwrap();
+        let folder = crate::session::capture::encode_claude_project_path(&row.project_path);
+        let copied = execution.stores[0]
+            .join("projects")
+            .join(folder)
+            .join(format!("{FORK_PARENT}.jsonl"));
+        assert_eq!(std::fs::read_to_string(copied).unwrap(), "seed\n");
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn an_account_swap_carries_the_conversation_a_fork_continues() {
         use crate::session::instance::test_helpers::write_reserved_claude_transcript;
-        let (unwritten, carried, launch) = swap_forked_account(|_| {});
+        let (unwritten, carried, launch) = swap_forked_account(true, |_| {});
         let launch = launch.unwrap();
         assert_forks_parent(&launch.command.unwrap());
         assert!(launch.execution.unwrap().binding.stores[0].ends_with("other-account"));
@@ -3026,7 +3075,7 @@ preassign = true
         let parent = unwritten.resume_binding.unwrap().execution.unwrap();
         assert!(parent.stores[0].ends_with("other-account"));
 
-        let (_, carried, launch) = swap_forked_account(|row| {
+        let (_, carried, launch) = swap_forked_account(false, |row| {
             let parent = row.resume_binding.as_mut().unwrap();
             parent.execution = None;
             parent.provenance = ConversationProvenance::Unknown;
@@ -3037,7 +3086,7 @@ preassign = true
         assert_eq!(carried, FORK_PARENT);
         assert_forks_parent(&launch.unwrap().command.unwrap());
 
-        let (written, carried, launch) = swap_forked_account(|row| {
+        let (written, carried, launch) = swap_forked_account(false, |row| {
             write_reserved_claude_transcript(row, FORK_CHILD);
             let parent = row.resume_binding.as_ref().unwrap().execution.as_ref();
             let projects = parent.unwrap().stores[0].join("projects");
@@ -3055,7 +3104,7 @@ preassign = true
         );
 
         let structured = "33333333-4444-4555-8666-777777777777";
-        let (row, carried, _) = swap_forked_account(|row| {
+        let (row, carried, _) = swap_forked_account(false, |row| {
             write_reserved_claude_transcript(row, structured);
             row.agent_session_binding.as_mut().unwrap().session_id = structured.into();
             row.acp_session_id = Some(structured.into());
@@ -3065,7 +3114,7 @@ preassign = true
         assert!(live.stores[0].ends_with("other-account"));
 
         // A child that may exist in an unreadable store stays there, and the launch refuses.
-        let (row, _, launch) = swap_forked_account(|row| {
+        let (row, _, launch) = swap_forked_account(false, |row| {
             let child = row.agent_session_binding.as_mut().unwrap();
             child.provenance = ConversationProvenance::Preallocated;
             let execution = child.execution.as_mut().unwrap();
@@ -3321,7 +3370,16 @@ preassign = true
         }
         launch_in(&mut row, recorded.as_deref());
         let sid = row.agent_session_id.clone().unwrap();
-        let unwritten = ["unwritten", "late", "observed", "link loop"];
+        let unwritten = [
+            "unwritten",
+            "unwritten required",
+            "structured unwritten required",
+            "unbound required",
+            "observed required",
+            "late",
+            "observed",
+            "link loop",
+        ];
         if !unwritten.contains(&state) && !state.ends_with("unreadable") {
             super::super::test_helpers::write_reserved_claude_transcript(&row, &sid);
         }
@@ -3346,14 +3404,24 @@ preassign = true
             let file = std::fs::File::options().write(true).open(path).unwrap();
             file.set_len(3 << 30).unwrap();
         }
-        // Exactly the scan cap, so another segment could lie beyond it.
+        // More project directories than the old scan limit.
         if state.starts_with("capped") {
             let projects = recorded.as_ref().unwrap().join("projects");
-            for folder in 1..4096 {
+            for folder in 1..4098 {
                 std::fs::create_dir(projects.join(folder.to_string())).unwrap();
             }
         }
         match state {
+            "structured unwritten required" => row.runtime = crate::session::View::Structured,
+            "linked project required" => {
+                let project = recorded
+                    .as_ref()
+                    .unwrap()
+                    .join(transcript.parent().unwrap());
+                let saved = directory.path().join("linked-transcript");
+                std::fs::rename(&project, &saved).unwrap();
+                std::os::unix::fs::symlink(saved, project).unwrap();
+            }
             "link loop" => {
                 let recorded = recorded.as_ref().unwrap();
                 std::fs::remove_dir_all(recorded).unwrap();
@@ -3394,10 +3462,11 @@ preassign = true
         match state {
             "late" => super::super::test_helpers::write_reserved_claude_transcript(&row, &sid),
             // Its sidecar names the id before anything is written.
-            "observed" => {
+            "observed" | "observed required" => {
                 let binding = row.agent_session_binding.as_mut().unwrap();
                 binding.provenance = ConversationProvenance::Observed;
             }
+            "unbound required" => row.agent_session_binding = None,
             "two stores" => {
                 let binding = row.agent_session_binding.as_mut().unwrap();
                 binding.provenance = ConversationProvenance::Observed;
@@ -3414,13 +3483,13 @@ preassign = true
         let recorded_binding = row.agent_session_binding.clone();
         let moved = carry.and_then(|mut carry| {
             if state.contains("required") {
-                carry.require();
+                carry.require(None, true);
             }
             carry.run_for(&mut row).map_err(|_| refused = true).ok()
         });
-        if state == "capped required" {
+        if state.starts_with("capped") {
             let incoming = directory.path().join("other-account").join(&transcript);
-            assert!(!incoming.exists(), "{state}: copied from a capped scan");
+            assert!(incoming.exists(), "{state}: transcript was not copied");
         }
         if state.starts_with("unattested") {
             row.command = "claude".into();
@@ -3560,12 +3629,17 @@ preassign = true
             (away, None, "new profile", Some(true), true, "incoming-account"),
             (None, other, "renamed", Some(true), true, "other-account"),
             (away, other, "unwritten", Some(false), false, "other-account"),
+            (away, other, "unwritten required", Some(false), false, "other-account"),
+            (away, other, "structured unwritten required", Some(false), false, "other-account"),
+            (away, other, "linked project required", None, true, "elsewhere refused"),
+            (away, other, "unbound required", None, false, "other-account refused"),
+            (away, other, "observed required", None, false, "elsewhere refused"),
             (away, other, "unreadable", Some(true), false, "other-account"),
-            // Copying nothing is a failed copy too.
+            // An unreadable source cannot prove the reserved id is empty.
             (away, other, "required unreadable", None, true, "elsewhere refused"),
             (away, other, "link loop", Some(false), false, "other-account"),
             (away, other, "capped", Some(true), true, "other-account"),
-            (away, other, "capped required", None, true, "elsewhere refused"),
+            (away, other, "capped required", Some(true), true, "other-account"),
             (away, None, "late", Some(true), true, ".claude"),
             (away, None, "unwritten", Some(false), false, ".claude"),
             (away, None, "observed", Some(true), false, ".claude"),

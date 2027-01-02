@@ -3517,15 +3517,16 @@ async fn prepare_wake_account_move(
     else {
         return Ok((expected, None));
     };
+    let state = Arc::clone(state);
     tokio::task::spawn_blocking(move || {
-        let moved = wake_account_move(&expected, &tool);
+        let moved = wake_account_move(&state, &expected, &tool);
         (expected, moved)
     })
     .await
 }
 
 /// Carry only the metadata needed to commit the chosen account with the retained Load.
-fn wake_account_move(row: &Instance, tool: &str) -> Option<WakeAccountMove> {
+fn wake_account_move(state: &AppState, row: &Instance, tool: &str) -> Option<WakeAccountMove> {
     use crate::session::conversation_carry;
     let body = crate::daemon::RestartSessionBody {
         tool: Some(tool.to_owned()),
@@ -3544,7 +3545,7 @@ fn wake_account_move(row: &Instance, tool: &str) -> Option<WakeAccountMove> {
     let mut moved = row.clone();
     moved.swap_account_from(tool, conversation_carry::launched_account(row).is_some());
     if let Some(mut carry) = carry {
-        carry.require();
+        require_conversation_carry(state, row, &mut carry);
         if let Err(error) = carry.run_for(&mut moved) {
             tracing::warn!(target: "http.api.sessions", session = %row.id, to = %tool, error = %format_args!("{error:#}"), "could not move a waking session to its preferred account");
             return None;
@@ -3555,6 +3556,67 @@ fn wake_account_move(row: &Instance, tool: &str) -> Option<WakeAccountMove> {
         agent_session_binding: moved.agent_session_binding,
         resume_binding: moved.resume_binding,
     })
+}
+
+/// Flush queued turns before proving which reserved conversations are still unwritten.
+fn require_conversation_carry(
+    state: &AppState,
+    row: &Instance,
+    carry: &mut crate::session::conversation_carry::ConversationCarry,
+) {
+    state.acp_supervisor.flush_events();
+    let unprompted = state.acp_event_store.has_prompt_since_reset(&row.id) == Some(false);
+    let sid = (row.is_structured() && unprompted)
+        .then(|| {
+            use crate::acp::establishment::EstablishmentTarget;
+            use futures_util::FutureExt;
+
+            let sid = row.acp_session_id.as_ref()?;
+            if [
+                row.agent_session_binding.as_ref(),
+                row.resume_binding.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|binding| binding.is_known() && binding.session_id == *sid)
+            {
+                return None;
+            }
+            // Retained history cannot attest a Native identity. Only the current original
+            // actor's sealed New receipt can prove an unbound ACP id began empty.
+            let mut current = state
+                .acp_supervisor
+                .current_native_availability(&row.id)
+                .now_or_never()??;
+            let selected = current
+                .scope
+                .choice
+                .as_ref()
+                .is_some_and(|choice| choice.matches(row));
+            if !current.refresh(&row.id, selected).ok()?
+                || !current.ready
+                || !current.qualify_owner(&row.id).ok()?
+            {
+                return None;
+            }
+            let receipt = current
+                .client
+                .establishment_projection()?
+                .receipt_snapshot()?;
+            if receipt.attempt.target != EstablishmentTarget::New
+                || receipt.session_id() != row.acp_session_id.as_deref()
+            {
+                return None;
+            }
+            let storage = Storage::open_reference(&row.source_profile).ok()?;
+            state.acp_event_store.establishment_seal(&receipt).ok()?;
+            receipt
+                .current_applied_postimage(row, &storage, &current.owner?)
+                .ok()?;
+            Some(sid.clone())
+        })
+        .flatten();
+    carry.require(sid, unprompted);
 }
 
 /// Apply the prepared carry to the validated source row before arming Load.
@@ -6565,7 +6627,7 @@ async fn prepare_agent_session_inner(
                 .into());
             }
             if let Some(carry) = conversation_carry.as_mut() {
-                carry.require();
+                require_conversation_carry(&worker_state, &outgoing, carry);
             }
         }
         let parks_conversation = explicit_restart
