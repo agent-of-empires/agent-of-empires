@@ -12,7 +12,8 @@ mod file_watch_tests;
 mod hover_preview;
 pub(crate) use icons::get_indent;
 pub(in crate::tui) use input::{
-    choice_answer_hint_for, dashboard_available, terminal_switch_plan, WorkerOpen,
+    choice_answer_hint_for, dashboard_available, pending_link_hint_for, pending_question_hint_for,
+    terminal_switch_plan, WorkerOpen,
 };
 
 /// The open Switch view dialog: the Session, its intended direction and, for a

@@ -208,7 +208,38 @@ pub(in crate::tui) fn choice_answer_hint_for(
     if dashboard_available {
         "Answer in the Web dashboard".to_string()
     } else {
-        format!("Run `aoe acp attach {session_id}` to answer")
+        format!("`aoe acp attach {session_id}` to answer")
+    }
+}
+
+/// How a preview names the way to answer a pending URL request. The command
+/// leads so a narrow pane keeps the full Session ID.
+pub(in crate::tui) fn pending_link_hint_for(session_id: &str, dashboard_available: bool) -> String {
+    if dashboard_available {
+        "link request pending · answer in the Web dashboard".to_string()
+    } else {
+        format!("`aoe acp attach {session_id}` · link request pending")
+    }
+}
+
+/// How the Home preview names a pending question. URL requests and
+/// single-select forms can be answered in the standalone client; a richer form
+/// needs the Web dashboard.
+pub(in crate::tui) fn pending_question_hint_for(
+    session_id: &str,
+    dashboard_available: bool,
+    answerable_standalone: bool,
+) -> String {
+    if dashboard_available {
+        if answerable_standalone {
+            "The agent has a question. Answer it in the Web dashboard.".to_string()
+        } else {
+            "The agent has a question. This form needs the Web dashboard.".to_string()
+        }
+    } else if answerable_standalone {
+        format!("`aoe acp attach {session_id}` to answer the agent's question")
+    } else {
+        "This form needs the Web dashboard. It is unavailable here.".to_string()
     }
 }
 
@@ -8800,10 +8831,12 @@ impl HomeView {
                 .and_then(|approvals| approvals.first())
                 .cloned()
             else {
-                self.info_dialog = Some(InfoDialog::new(
-                    "No Pending Approval",
-                    "The daemon has no pending approval for this session. If it is waiting on a question, open this Session in the Web dashboard to answer it.",
-                ));
+                let body = if dashboard_available() {
+                    "The daemon has no pending approval for this session. If it is waiting on a question, open this Session in the Web dashboard to answer it.".to_string()
+                } else {
+                    format!("The daemon has no pending approval for this session. If it is waiting on a question, run `aoe acp attach {id}` to answer it.")
+                };
+                self.info_dialog = Some(InfoDialog::new("No Pending Approval", &body));
                 return;
             };
             // A choice list is answers, not allow/deny: the generic dialog has no labels
@@ -9712,7 +9745,15 @@ mod tests {
         );
         assert_eq!(
             choice_answer_hint_for("abc123", false),
-            "Run `aoe acp attach abc123` to answer"
+            "`aoe acp attach abc123` to answer"
+        );
+        assert_eq!(
+            pending_link_hint_for("abc123", false),
+            "`aoe acp attach abc123` · link request pending"
+        );
+        assert_eq!(
+            pending_question_hint_for("abc123", false, false),
+            "This form needs the Web dashboard. It is unavailable here."
         );
 
         let (title, body) = choice_request_dialog_for("abc123", false);

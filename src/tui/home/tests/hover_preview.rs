@@ -234,5 +234,16 @@ fn a_row_without_a_pane_says_so_and_offers_no_key() {
             !preview.contains("Press"),
             "keys act on the selected row: {shown}"
         );
+        if heading == "Structured view" {
+            if crate::tui::home::dashboard_available() {
+                assert!(preview.contains("Web dashboard"), "{shown}");
+            } else {
+                assert!(
+                    preview.contains(&format!("`aoe acp attach {}`", ids[1])),
+                    "{shown}"
+                );
+                assert!(!preview.contains("Web dashboard"), "{shown}");
+            }
+        }
     }
 }

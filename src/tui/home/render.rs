@@ -4865,12 +4865,17 @@ impl HomeView {
             } else {
                 format!("\"{title}\"")
             };
+            let open = self
+                .selected_session
+                .as_deref()
+                .map(|id| self.structured_open_hint(id))
+                .unwrap_or_default();
             match agent {
                 Some(agent) => format!(
-                    "{name} runs {agent} as a structured transcript, not a terminal pane. Open it in the Web dashboard."
+                    "{name} runs {agent} as a structured transcript, not a terminal pane. {open}"
                 ),
                 None => format!(
-                    "{name} renders as a structured transcript, not a terminal pane. Open it in the Web dashboard."
+                    "{name} renders as a structured transcript, not a terminal pane. {open}"
                 ),
             }
         };

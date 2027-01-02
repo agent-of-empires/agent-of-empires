@@ -300,6 +300,7 @@ impl RetainedView {
                     width,
                     render::ToolOutputMode::Retained(&self.unfinished_outputs),
                     false,
+                    crate::tui::home::dashboard_available(),
                 )
             });
         self.text_cache = Some(RetainedTextCache {
@@ -742,6 +743,7 @@ impl EmbeddedView {
             width,
             render::ToolOutputMode::Compact,
             self.active,
+            crate::tui::home::dashboard_available(),
         )
     }
 

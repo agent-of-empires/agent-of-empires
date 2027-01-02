@@ -243,6 +243,26 @@ fn stopped_worker_preview_names_the_available_destination() {
     }
 }
 
+/// The structured preview placeholder names the available destination with
+/// Web enabled or disabled.
+#[test]
+#[serial]
+fn structured_preview_placeholder_names_the_available_destination() {
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.selected_session.clone().unwrap();
+    env.view.mutate_instance(&id, |inst| {
+        inst.runtime = crate::session::View::Structured;
+    });
+    let shown = render_home_to_string(&mut env.view, 160, 24);
+    assert!(shown.contains("Structured view"), "{shown}");
+    if crate::tui::home::dashboard_available() {
+        assert!(shown.contains("the Web dashboard"), "{shown}");
+    } else {
+        assert!(shown.contains(&format!("`aoe acp attach {id}`")), "{shown}");
+        assert!(!shown.contains("the Web dashboard"), "{shown}");
+    }
+}
+
 /// A paired Tool view has no compose target for a worker Session, so the
 /// stored paste is informational and `m` is unbound.
 #[test]

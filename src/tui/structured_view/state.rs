@@ -197,6 +197,8 @@ pub struct TranscriptTextCache {
     pub full_thinking: bool,
     /// Whether the projection showed interactive key hints or preview wording.
     pub active: bool,
+    /// Whether preview hints name the Web dashboard or the standalone client.
+    pub dashboard_available: bool,
     /// The zone and day message times were labelled in; `None` while they are off.
     pub message_day: Option<(jiff::tz::TimeZone, jiff::civil::Date)>,
     pub text: ratatui::text::Text<'static>,

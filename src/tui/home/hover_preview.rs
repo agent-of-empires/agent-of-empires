@@ -28,7 +28,7 @@ pub(super) struct HoverPreview {
 /// What the hovered row has to show: a pane, or why there is none.
 pub(super) enum HoverBody {
     Pane(String),
-    Note(&'static str, &'static str),
+    Note(&'static str, String),
 }
 
 impl HomeView {
@@ -138,17 +138,28 @@ impl HomeView {
     pub(super) fn hover_preview_body(&self, inst: &Instance) -> HoverBody {
         use HoverBody::{Note, Pane};
         if inst.is_trashed() {
-            return Note("Trash", "This session is in the Trash.");
+            return Note("Trash", "This session is in the Trash.".to_string());
         }
         if inst.is_archived() {
-            return Note("Archived", "This session is parked. Its agent was stopped.");
+            return Note(
+                "Archived",
+                "This session is parked. Its agent was stopped.".to_string(),
+            );
         }
         if inst.status == Status::Creating {
-            return Note("Creating", "This session is being created.");
+            return Note("Creating", "This session is being created.".to_string());
         }
         let running = match self.view_mode {
             ViewMode::Structured if inst.is_structured() => {
-                return Note("Structured view", "This session runs in the Web dashboard.");
+                let body = if super::dashboard_available() {
+                    "This session runs in the Web dashboard.".to_string()
+                } else {
+                    format!(
+                        "This session runs in a Structured view. Run `aoe acp attach {}` to open it.",
+                        inst.id
+                    )
+                };
+                return Note("Structured view", body);
             }
             ViewMode::Structured => inst.status != Status::Stopped,
             ViewMode::Terminal | ViewMode::Tool(_) => matches!(
@@ -158,7 +169,7 @@ impl HomeView {
         };
         match self.pane_tmux_name(&inst.id) {
             Some(name) if running => Pane(name),
-            _ => Note("Stopped", "Nothing is running here."),
+            _ => Note("Stopped", "Nothing is running here.".to_string()),
         }
     }
 
