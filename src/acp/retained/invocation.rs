@@ -78,7 +78,18 @@ impl Invocations {
             .floor_record::<u64>(self.removed, index)?
             .is_none_or(|(position, _)| position != index))
     }
-    pub fn reading_order(&self) -> io::Result<Vec<u64>> {
+    pub fn reading_order(&self) -> io::Result<Option<Vec<u64>>> {
+        let mut has_boundary = false;
+        for index in 0..self.rows.len() {
+            let row = self.rows.read(index)?;
+            if row.kind == Kind::SessionCleared && row.clear_after_seq.is_some() {
+                has_boundary = true;
+                break;
+            }
+        }
+        if !has_boundary {
+            return Ok(None);
+        }
         let mut order: Vec<u64> = (0..self.rows.len()).collect();
         for position in 0..order.len() {
             let row = self.rows.read(order[position])?;
@@ -98,7 +109,7 @@ impl Invocations {
             }
             order[start..=position].rotate_right(1);
         }
-        Ok(order)
+        Ok(Some(order))
     }
     pub fn completion(&self, start: u64) -> io::Result<Option<super::records::Owned<RowOf<Disk>>>> {
         match self

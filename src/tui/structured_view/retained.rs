@@ -51,10 +51,18 @@ pub(super) fn document<'a>(
     let mut times = super::render::TurnTimes::new();
     let now = crate::time::Timestamp::now();
     let order = invocations.reading_order()?;
+    let row_at = |position: u64| {
+        order
+            .as_ref()
+            .map_or(position, |order| order[position as usize])
+    };
+    let row_count = order
+        .as_ref()
+        .map_or(rows.len(), |order| order.len() as u64);
     let mut index = 0;
-    while index < order.len() {
+    while index < row_count {
         check(&current)?;
-        let row_index = order[index];
+        let row_index = row_at(index);
         if !invocations.visible(row_index)? {
             index += 1;
             continue;
@@ -73,8 +81,8 @@ pub(super) fn document<'a>(
         match row.kind {
             Kind::Message | Kind::Thinking => {
                 let mut end = index + 1;
-                while end < order.len() {
-                    let next_index = order[end];
+                while end < row_count {
+                    let next_index = row_at(end);
                     if !invocations.visible(next_index)? {
                         break;
                     }
@@ -88,10 +96,10 @@ pub(super) fn document<'a>(
                     row.text
                 } else {
                     let mut writer = context.spool.writer();
-                    for &row_position in &order[index..end] {
+                    for position in index..end {
                         context
                             .spool
-                            .copy_to(rows.read(row_position)?.text, &mut writer)?;
+                            .copy_to(rows.read(row_at(position))?.text, &mut writer)?;
                     }
                     writer.finish()?
                 };

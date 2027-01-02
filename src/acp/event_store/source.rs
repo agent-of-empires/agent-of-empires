@@ -176,7 +176,11 @@ struct Page {
 
 #[derive(serde::Deserialize)]
 enum SessionAssignedRecord {
-    AcpSessionAssigned { acp_session_id: String },
+    AcpSessionAssigned {
+        acp_session_id: String,
+        #[serde(default)]
+        connection_ready: Option<bool>,
+    },
 }
 
 #[derive(serde::Deserialize)]
@@ -205,7 +209,11 @@ fn valid_session_assigned(source: &BlobSource<'_, '_>) -> io::Result<bool> {
     let reader = BlobReader { source, offset: 0 };
     Ok(
         serde_json::from_reader::<_, SessionAssignedRecord>(reader).is_ok_and(
-            |SessionAssignedRecord::AcpSessionAssigned { acp_session_id }| {
+            |SessionAssignedRecord::AcpSessionAssigned {
+                 acp_session_id,
+                 connection_ready,
+             }| {
+                let _ready = connection_ready;
                 !acp_session_id.is_empty()
             },
         ),
