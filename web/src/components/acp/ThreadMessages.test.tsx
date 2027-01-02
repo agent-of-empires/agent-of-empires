@@ -59,6 +59,106 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("AssistantMessage images", () => {
+  const at = "2026-10-06T00:00:00Z";
+  // The file-level URL stub has no constructor, which link-scheme checks need.
+  beforeEach(() => vi.unstubAllGlobals());
+  const image = (id: string, fields: { data?: string; uri?: string }): ActivityRow => ({
+    id,
+    kind: "message",
+    text: "",
+    at,
+    output: [{ kind: "image", mime_type: "image/png", ...fields }],
+  });
+
+  it("draws an image between the texts around it, and a placeholder for one with no bytes or safe link", () => {
+    const rows: ActivityRow[] = [
+      { id: "m1", kind: "message", text: "Before", at },
+      image("m2", { data: "aGk=" }),
+      { id: "m3", kind: "message", text: "After", at },
+      image("m4", { uri: "file:///tmp/a.png" }),
+    ];
+    const { container } = render(<Harness messages={activityToThreadMessages(rows, false)} />);
+
+    const images = container.querySelectorAll("img");
+    expect(Array.from(images, (img) => img.getAttribute("src"))).toEqual(["data:image/png;base64,aGk="]);
+    expect(container.textContent).toMatch(/Before.*After.*image \(image\/png\)/s);
+    expect(screen.queryByRole("link", { name: "image (image/png)" })).toBeNull();
+    const before = images[0]!.compareDocumentPosition(screen.getByText("Before"));
+    const after = images[0]!.compareDocumentPosition(screen.getByText("After"));
+    expect(before & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+    expect(after & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("links an image the browser could not load, and copies a message that is only that image", () => {
+    const uri = "https://example.com/a.png";
+    const { container, getByRole } = render(
+      <Harness messages={activityToThreadMessages([image("m1", { uri })], false)} />,
+    );
+    fireEvent.error(getByRole("img", { name: "image (image/png)" }));
+    expect(container.querySelector("img")).toBeNull();
+    expect(getByRole("link", { name: "image (image/png)" }).getAttribute("href")).toBe(uri);
+    fireEvent.click(getByRole("button", { name: "Copy message as markdown" }));
+    expect(writeClipboard).toHaveBeenLastCalledWith(`![](${uri})`);
+  });
+});
+
+describe("AssistantMessage nonterminal native tool output", () => {
+  it("renders streamed output after a correlated local failure without inventing a terminal", async () => {
+    const at = "2026-05-12T00:00:00Z";
+    const rows: ActivityRow[] = [
+      { id: "prompt", kind: "user_prompt", text: "run", at },
+      {
+        id: "start-native-tool",
+        kind: "tool_start",
+        text: "Bash",
+        at,
+        toolCallId: "native-tool",
+        tool: {
+          id: "native-tool",
+          name: "Bash",
+          kind: "execute",
+          args_preview: JSON.stringify({ command: "printf streaming" }),
+          started_at: at,
+        },
+        output: [{ kind: "text", text: "partial native output" }],
+      },
+    ];
+    const messages = activityToThreadMessages(rows, false);
+    const parts = messages.flatMap((message) => (typeof message.content === "string" ? [] : message.content));
+    const tool = parts.find((part) => part.type === "tool-call");
+    expect(tool).toBeDefined();
+    expect(tool && "result" in tool ? tool.result : undefined).toBeUndefined();
+    const { container, rerender } = render(<Harness messages={messages} />);
+    fireEvent.click(screen.getByRole("button", { name: /printf streaming/ }));
+    expect(screen.getByText("partial native output")).toBeTruthy();
+    expect(container.textContent).toContain("running");
+    expect(screen.queryByText("done")).toBeNull();
+    expect(screen.queryByText("stopped")).toBeNull();
+    expect(screen.queryByText("failed")).toBeNull();
+    rerender(
+      <Harness
+        messages={activityToThreadMessages(
+          [
+            ...rows,
+            {
+              id: "done-native-tool",
+              kind: "tool_complete",
+              text: "native final output",
+              at,
+              toolCallId: "native-tool",
+            },
+          ],
+          false,
+        )}
+      />,
+    );
+    await waitFor(() => expect(container.textContent).toContain("native final output"));
+    expect(screen.queryByText("partial native output")).toBeNull();
+    expect(screen.getByText("done")).toBeTruthy();
+  });
+});
+
 describe("UserMessage attachment bubble", () => {
   it("renders the image with its name and sizes, and the text, in one bubble, image first", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["x"]) }));
@@ -433,6 +533,50 @@ describe("AssistantMessage group parts", () => {
     start(id, { name: "TodoWrite", kind: "think", args_preview: JSON.stringify({ todos: [] }) });
   const task = start("task-1", { name: "Task", kind: "think", args_preview: '{"description":"go"}' });
   const child = (id: string) => start(id, { parent_tool_call_id: "task-1" });
+
+  const note = "The agent did not share this reply.";
+  const done = (id: string, fields: Partial<ActivityRow> = {}): ActivityRow => ({
+    id: `done-${id}`,
+    kind: "tool_complete",
+    text: "ok",
+    at,
+    toolCallId: id,
+    ...fields,
+  });
+  const show = (rows: ActivityRow[]) =>
+    render(
+      <Harness
+        messages={activityToThreadMessages([...rows, { id: "m1", kind: "message", text: "Done.", at }], false)}
+      />,
+    );
+
+  it("counts withheld replies on a folded todo group and marks the one snapshot when expanded", () => {
+    const { container } = show([
+      ...["td1", "td2", "td3"].map((id) =>
+        start(id, { kind: "other", args_preview: '{"todos":[]}', tool_presentation: { role: "todo_list" } }),
+      ),
+      done("td1"),
+      done("td2", { text: note, outputRedacted: true }),
+      done("td3"),
+    ]);
+    expect(container.textContent).toContain("1 reply withheld");
+    expect(screen.queryByText(note)).toBeNull();
+    fireEvent.click(screen.getByText("updated 3 times"));
+    expect(container.textContent).not.toContain("1 reply withheld");
+    const cards = [...container.querySelectorAll('[data-tool-id="td1"], [data-tool-id="td2"], [data-tool-id="td3"]')];
+    const [first, second, third] = cards as [Element, Element, Element];
+    expect(cards).toHaveLength(3);
+    const shown = screen.getByText(note);
+    expect(first.contains(shown)).toBe(false);
+    expect(second.compareDocumentPosition(shown) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(third.compareDocumentPosition(shown) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+  });
+
+  it.each([true, false])("an async launch shows a withheld reply (%s) and still runs", (outputRedacted) => {
+    const { container } = show([task, done("task-1", { text: note, asyncSubagent: true, outputRedacted })]);
+    expect(screen.queryAllByText(note)).toHaveLength(outputRedacted ? 1 : 0);
+    expect(container.textContent).toMatch(/running/i);
+  });
 
   it.each<[string, string, ActivityRow[]]>([
     ["tool group", TOOL_GROUP_NAME, [start("t1"), start("t2"), start("t3")]],

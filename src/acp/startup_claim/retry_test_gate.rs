@@ -52,7 +52,7 @@ impl RevertGate {
 
     pub fn release(mut self) {
         if let Some(release) = self.release.take() {
-            let _ = release.send(());
+            _ = release.send(());
         }
     }
 
@@ -66,10 +66,10 @@ impl RevertGate {
         };
         if let Some((entered, Some(release))) = gate {
             if let Some(entered) = entered {
-                let _ = entered.send(());
+                _ = entered.send(());
             }
             // A dropped gate closes the channel, which releases the rollback too.
-            let _ = release.await;
+            _ = release.await;
         }
     }
 }
@@ -77,7 +77,7 @@ impl RevertGate {
 impl Drop for RevertGate {
     fn drop(&mut self) {
         if let Some(release) = self.release.take() {
-            let _ = release.send(());
+            _ = release.send(());
         }
         GATES
             .lock()
@@ -121,7 +121,7 @@ impl BlockingGate {
 
     pub fn release(mut self) {
         if let Some(release) = self.release.take() {
-            let _ = release.send(());
+            _ = release.send(());
         }
     }
 
@@ -135,10 +135,10 @@ impl BlockingGate {
         };
         if let Some((entered, Some(release))) = gate {
             if let Some(entered) = entered {
-                let _ = entered.send(());
+                _ = entered.send(());
             }
             // A dropped gate disconnects the channel, which releases the thread too.
-            let _ = release.recv_timeout(std::time::Duration::from_secs(30));
+            _ = release.recv_timeout(std::time::Duration::from_secs(30));
         }
     }
 }
@@ -146,7 +146,7 @@ impl BlockingGate {
 impl Drop for BlockingGate {
     fn drop(&mut self) {
         if let Some(release) = self.release.take() {
-            let _ = release.send(());
+            _ = release.send(());
         }
         BLOCKING_GATES
             .lock()

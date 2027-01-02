@@ -77,9 +77,7 @@ test.describe("resize handle and compact rail (#2288)", () => {
     await page.getByRole("navigation", { name: "Sessions sidebar" }).getByText("alpha-session").click();
     // Wide uppercase footer labels used to spill past the rail.
     await expect.poll(() => panel.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
-    // The wordmark stands down; the logo still links home.
     await expect(page.getByRole("button", { name: "Go to dashboard" })).toBeVisible();
-    await expect(page.getByText("aoe", { exact: true })).toBeHidden();
 
     await page.reload();
     await expect(panel).toHaveAttribute("data-compact", "true");

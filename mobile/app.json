@@ -2,6 +2,7 @@
   "expo": {
     "name": "aoe",
     "slug": "aoe-mobile",
+    "scheme": "aoe",
     "version": "0.1",
     "platforms": ["ios"],
     "orientation": "default",
@@ -12,6 +13,8 @@
       "bundleIdentifier": "com.example.aoe",
       "infoPlist": {
         "NSMicrophoneUsageDescription": "Dictate messages to your agents.",
+        "NSCameraUseContinuityCameraDeviceType": true,
+        "NSCameraUseExternalDeviceType": true,
         "NSCameraUsageDescription": "Scan the code of a server to add it, or attach a photo to a message.",
         "NSPhotoLibraryUsageDescription": "Attach a picture to a message.",
         "NSPhotoLibraryAddUsageDescription": "Save a picture from one of your servers."

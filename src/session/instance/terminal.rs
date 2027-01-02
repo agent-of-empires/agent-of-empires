@@ -379,7 +379,7 @@ impl Instance {
     pub fn kill_terminal_if_dead_indexed(&self, index: u32) -> Result<bool> {
         let session = self.terminal_tmux_session_indexed(index)?;
         if session.exists() && session.is_pane_dead() {
-            let _ = session.kill();
+            session.kill()?;
             return Ok(true);
         }
         Ok(false)
@@ -535,7 +535,7 @@ impl Instance {
                 true
             };
             if is_new {
-                let session = tmux::Session::from_name(session.name());
+                let session = tmux::Session::for_container_terminal(&session);
                 session.create_with_size_env_and_container_env(
                     &self.project_path,
                     Some(&cmd),

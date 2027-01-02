@@ -48,14 +48,15 @@ export function isLoginAttemptPath(path: string): boolean {
   );
 }
 
-/** GETs whose failure Home, /suggestions, the plugin views, the server settings banner and Speech show themselves; the
- *  sidebar group just hides. */
+/** GETs whose failure Home, /suggestions, the plugin views, the server settings banner, Notifications and Speech show
+ *  themselves; the sidebar group just hides. */
 // `/api/sessions` is the poll that raises the Daemon unreachable banner, so its own failure is that banner.
 const SELF_REPORTED = new Set([
   "/api/sessions",
   "/api/about",
   "/api/suggestions",
   "/api/plugins/discover",
+  "/api/push/vapid-public-key",
   "/api/speech/models",
   "/api/speech/words",
   "/api/speech/suggestions",
@@ -67,7 +68,7 @@ const PAGE_SEARCH = /^\/api\/plugins\/[^/]+\/pages\/[^/]+\/search$/;
 /** Actions whose every caller says itself what failed, so the general message would be a second one. A restart
  *  that stops the Daemon fails its own request, and the banner shows a refusal. */
 const SELF_REPORTED_ACTIONS =
-  /^\/api\/(sessions\/[^/]+\/(pin|snooze|stop|ignored|hidden|reclaim-ownership|acp\/prompt|acp\/approvals\/[^/]+|queue\/[^/]+(\/keep)?)|groups\/hide|daemon\/restart|speech(\/(transcriptions|words|suggestions))?)$/;
+  /^\/api\/(sessions\/[^/]+\/(pin|snooze|stop|ignored|hidden|reclaim-ownership|acp\/prompt|acp\/approvals\/[^/]+|queue\/[^/]+(\/keep)?)|groups\/hide|daemon\/restart|push\/(subscribe|unsubscribe|test)|speech(\/(transcriptions|words|suggestions))?)$/;
 
 /** Install a global fetch wrapper (idempotent) that attaches same-origin auth headers (iOS PWA relaunch drops `?token=`), adopts rotated `X-Aoe-Token`, routes 401/403 auth failures, and toasts 5xx and network failures. 4xx stays silent since many endpoints use it for validation. */
 export function installFetchErrorToasts(): void {
@@ -81,16 +82,15 @@ export function installFetchErrorToasts(): void {
 
   window.fetch = async (input, init) => {
     const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-    const path = toPath(rawUrl);
+    const path = toPath(rawUrl).split("?")[0]!;
     const isApi = path.startsWith("/api/");
     const sameOrigin = isSameOrigin(rawUrl);
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
     const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
     const login = signIns;
-    const route = path.split("?")[0]!;
-    const isPageSearch = method === "GET" && PAGE_SEARCH.test(route);
+    const isPageSearch = method === "GET" && PAGE_SEARCH.test(path);
     const isSelfReported =
-      isPageSearch || (method === "GET" ? SELF_REPORTED.has(route) : SELF_REPORTED_ACTIONS.test(path));
+      isPageSearch || (method === "GET" ? SELF_REPORTED.has(path) : SELF_REPORTED_ACTIONS.test(path));
     const toastFailures = isApi && !isSelfReported;
 
     // `init.headers` replaces a Request's own headers, as in fetch.

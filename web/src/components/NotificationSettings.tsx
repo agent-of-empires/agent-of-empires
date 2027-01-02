@@ -3,6 +3,7 @@ import { CARD } from "../lib/surfaces";
 import { SettingsGroup } from "./settings/SettingsGroup";
 
 import { installHint, isNativeApp } from "../lib/platform";
+import { inPhoneApp } from "../lib/pushDevice";
 import { deniedGuidance, type PushHealth } from "../lib/pushHealth";
 import { INSTALL_STEPS } from "../lib/installSteps";
 
@@ -11,6 +12,10 @@ import { INSTALL_STEPS } from "../lib/installSteps";
 export function NotificationSettings() {
   const { state, health, enable, disable, sendTest } = usePushSubscription();
   const hint = installHint();
+  const browser = isNativeApp() ? undefined : "Push notifications in this browser.";
+  const description = inPhoneApp()
+    ? "Push notifications on this device. Expo and Apple deliver them. They can see that your device gets a notification, but not what it says."
+    : browser;
 
   const isBusy =
     state.kind === "asking" ||
@@ -20,7 +25,7 @@ export function NotificationSettings() {
     state.kind === "loading";
 
   return (
-    <SettingsGroup title="This device" description={isNativeApp() ? undefined : "Push notifications in this browser."}>
+    <SettingsGroup title="This device" description={description}>
       <div className={`${CARD} py-4`}>
         <StatusRow state={state} />
         <HealthRow health={health} />
@@ -74,14 +79,28 @@ function StatusRow({ state }: { state: ReturnType<typeof usePushSubscription>["s
     case "off":
       return (
         <p className="text-sm text-text-secondary">
-          Off. Enable to receive a browser notification when an agent is waiting for your input.
+          Off. Enable to receive a {inPhoneApp() ? "" : "browser "}notification when an agent is waiting for your input.
         </p>
       );
     case "asking":
-      return <p className="text-sm text-text-secondary">Asking your browser for permission...</p>;
+      return (
+        <p className="text-sm text-text-secondary">
+          Asking your {inPhoneApp() ? "device" : "browser"} for permission...
+        </p>
+      );
     case "subscribing":
       return <p className="text-sm text-text-secondary">Registering device...</p>;
     case "enabled":
+      if (state.problem !== undefined) {
+        return (
+          <div className="text-sm text-status-error">
+            <p>
+              Notifications could not be turned off, so this device may still get them. Press Turn off to try again.
+            </p>
+            {state.problem && <p className="mt-1 text-text-dim">{state.problem}</p>}
+          </div>
+        );
+      }
       return (
         <p className="text-sm text-status-running">
           Enabled. This device will get a lock-screen notification when an agent is waiting.
@@ -91,6 +110,7 @@ function StatusRow({ state }: { state: ReturnType<typeof usePushSubscription>["s
       return (
         <p className="text-sm text-text-secondary">
           Sending test notification in a few seconds. On a phone, lock the screen now to see it land on the Lock Screen.
+          {inPhoneApp() && " The app can't tell whether your device shows it."}
         </p>
       );
     case "disabling":
@@ -98,7 +118,9 @@ function StatusRow({ state }: { state: ReturnType<typeof usePushSubscription>["s
     case "denied":
       return (
         <p className="text-sm text-status-error">
-          Permission was denied. Re-enable in your browser's site settings before turning this back on.
+          {inPhoneApp()
+            ? "Permission was denied. Allow notifications for aoe in your device's settings, then enable them here."
+            : "Permission was denied. Re-enable in your browser's site settings before turning this back on."}
         </p>
       );
     case "disabled-by-server":
@@ -110,7 +132,11 @@ function StatusRow({ state }: { state: ReturnType<typeof usePushSubscription>["s
       );
     case "unsupported":
       if (state.reason === "native-app") {
-        return <p className="text-sm text-text-secondary">The app can't send notifications yet.</p>;
+        return (
+          <p className="text-sm text-text-secondary">
+            This version of the app has no notifications. Update the app to get them.
+          </p>
+        );
       }
       if (state.reason === "insecure-origin") {
         return (
@@ -138,7 +164,7 @@ function StatusRow({ state }: { state: ReturnType<typeof usePushSubscription>["s
       }
       return <p className="text-sm text-text-secondary">Your browser does not support Web Push.</p>;
     case "error":
-      return <p className="text-sm text-status-error">Error: {state.message}</p>;
+      return <p className="text-sm text-status-error">{state.message}</p>;
   }
 }
 
@@ -154,7 +180,7 @@ function HealthRow({ health }: { health: PushHealth }) {
     "permission-denied": deniedGuidance(),
   }[health as string];
   if (!message) return null;
-  return <p className="mt-2 text-sm text-status-warning">{message}</p>;
+  return <p className="mt-2 text-sm text-status-warning-text">{message}</p>;
 }
 
 function InstallHelp({ hint }: { hint: "ios" | "other" }) {

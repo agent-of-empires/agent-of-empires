@@ -12,7 +12,8 @@ import {
   type NewDeviceCode,
 } from "../lib/api";
 import { ELEVATION_CONFIRMED_EVENT } from "../lib/fetchInterceptor";
-import { NOTE_TEXT } from "../lib/surfaces";
+import { writeClipboard } from "../lib/clipboard";
+import { BUTTON_SECONDARY, NOTE_TEXT } from "../lib/surfaces";
 import { parseUserAgent } from "../lib/userAgent";
 import { CancelButton, CloseButton, ConfirmButton, Dialog, Spinner } from "./Dialog";
 
@@ -275,6 +276,7 @@ function Body({ phase }: { phase: Phase }) {
             it and type
           </p>
           <p className="mt-1 font-mono text-[22px] tracking-[0.12em] text-text-primary">{made.code}</p>
+          <CopyLink key={made.link} link={made.link} />
           <p className={`${NOTE_TEXT} mt-4`}>
             Works once{" "}
             <span aria-live="off">
@@ -339,6 +341,25 @@ function Body({ phase }: { phase: Phase }) {
         </p>
       );
   }
+}
+
+/** For a new device without a camera: the app and a browser take the link in place of the QR code. */
+function CopyLink({ link }: { link: string }) {
+  const [copied, setCopied] = useState<boolean | null>(null);
+  return (
+    <>
+      <button
+        type="button"
+        className={`${BUTTON_SECONDARY} mt-4 w-full`}
+        onClick={() => void writeClipboard(link).then(setCopied)}
+      >
+        {copied ? "Copied" : "Copy link"}
+      </button>
+      {copied === false && (
+        <p className={`${NOTE_TEXT} mt-2`}>Couldn't copy the link. Type the address and the code instead.</p>
+      )}
+    </>
+  );
 }
 
 function Unreachable() {

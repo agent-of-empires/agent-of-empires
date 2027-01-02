@@ -278,7 +278,7 @@ const RECLAIM_LOCK: &str = ".sandbox-reclaim.lock";
 
 /// Live and retained purge owners across every profile and namespace.
 /// Incomplete registries or journals cannot establish that a store is unowned.
-fn owned_ids(app_dir: &Path, also: &[PathBuf]) -> Result<BTreeSet<String>> {
+pub(crate) fn owned_ids(app_dir: &Path, also: &[PathBuf]) -> Result<BTreeSet<String>> {
     let mut paths = registry_paths(app_dir)?;
     if paths.is_empty() {
         bail!(

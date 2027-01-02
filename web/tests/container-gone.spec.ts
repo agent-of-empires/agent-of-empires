@@ -3,7 +3,7 @@
 import type { Page } from "@playwright/test";
 
 import { test, expect } from "./helpers/mockedTest";
-import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
+import { mockAcpSession, openStructuredSession, waitForComposerConnected } from "./helpers/acpMock";
 import { showMoreOptions, wizard } from "./helpers/wizard";
 
 const TITLE = "story-container-gone";
@@ -11,25 +11,20 @@ const MESSAGE = "This Session's sandbox container is gone. Recreate it or start 
 
 const RECREATE_LINE = "This Session's sandbox container is gone. Recreate it to use this Session again.";
 
-async function openGoneSession(page: Page, { readOnly = false, line = RECREATE_LINE } = {}) {
+async function openGoneSession(page: Page, { readOnly = false, line = RECREATE_LINE, previouslyReady = false } = {}) {
+  const failure = { AgentStartupError: { message: MESSAGE, cause: { kind: "container_missing" } } };
   const mock = await mockAcpSession(page, {
     title: TITLE,
     about: readOnly ? { read_only: true } : {},
-    workerState: "absent",
+    workerState: previouslyReady ? "running" : "absent",
+    nativeAvailable: previouslyReady,
     acpSessionId: "acp-1",
     sessionFields: {
       is_sandboxed: true,
       group_path: "infra",
       acp_agent: "fake-agent",
     },
-    initialEvents: [
-      {
-        AgentStartupError: {
-          message: MESSAGE,
-          cause: { kind: "container_missing" },
-        },
-      },
-    ],
+    initialEvents: previouslyReady ? [] : [failure],
   });
   const recreates: string[] = [];
   await page.route("**/api/sessions/*/recreate-container", (r) => {
@@ -48,6 +43,12 @@ async function openGoneSession(page: Page, { readOnly = false, line = RECREATE_L
   // The profile defaults to Terminal view, so a Structured view prefill has to survive it.
   await page.route(/\/api\/settings(\?.*)?$/, (r) => r.fulfill({ json: { acp: { structured_view: "terminal" } } }));
   await openStructuredSession(page, mock);
+  if (previouslyReady) {
+    await waitForComposerConnected(page);
+    mock.setSessionFields({ acp_worker_state: "absent" });
+    mock.setNativeState({ ready: false });
+    mock.pushEvents([failure]);
+  }
   // At the end of the transcript, not above it.
   const card = page.getByTestId("acp-viewport").locator('[data-testid="state-card"][data-state="container-gone"]');
   await expect(
@@ -68,7 +69,7 @@ test.describe("at 375px", () => {
   test.use({ viewport: { width: 375, height: 812 } });
 
   test("Recreate container confirms, then hands over to the startup line", async ({ page }) => {
-    const { card, recreates } = await openGoneSession(page);
+    const { card, recreates } = await openGoneSession(page, { previouslyReady: true });
     await expect(card.getByRole("button")).toHaveText([
       "Recreate container",
       "New Session in story-container-gone",

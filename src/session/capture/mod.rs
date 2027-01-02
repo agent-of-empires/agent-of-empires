@@ -20,6 +20,7 @@ mod omp;
 mod opencode;
 mod pi;
 mod prime;
+mod startup_turns;
 pub mod store;
 
 pub use store::encode_claude_project_path;
@@ -51,6 +52,13 @@ pub(crate) use prime::{
     hand_off_root_transcript as hand_off_prime_root_transcript, prime_agent_poll_fn_sandboxed,
     root_session_header, validate_root_transcript as validate_prime_root_transcript,
     PrimeRootPublication, PRIME_AGENT_HEADER_SCAN_BYTES, PRIME_AGENT_MAX_SESSION_FILES,
+};
+pub use startup_turns::{
+    delivered_startup_turns, launched_startup_turns, replaces_startup_turn, strip_startup_messages,
+    strip_startup_prompt, LaunchedTurns, PreviousLaunch, StartupTurnOptions,
+};
+pub(crate) use startup_turns::{
+    expansion_cannot_produce_flag, flag_takes_value, inspect_shell_syntax,
 };
 
 pub(crate) fn canonicalize_allowing_missing_leaf(path: &Path) -> Option<PathBuf> {
@@ -281,7 +289,7 @@ pub(crate) fn run_with_timeout_limit(
                 .ok();
             buf
         });
-        let _ = stdout_tx.send(buf);
+        _ = stdout_tx.send(buf);
     });
 
     let deadline = std::time::Instant::now() + timeout;
@@ -290,8 +298,8 @@ pub(crate) fn run_with_timeout_limit(
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    _ = child.kill();
+                    _ = child.wait();
                     return Err(anyhow::anyhow!("{} timed out", label));
                 }
                 std::thread::sleep(Duration::from_millis(50));

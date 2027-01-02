@@ -8,8 +8,9 @@ use tui_input::Input;
 use super::bindings::{self, ActionId};
 use super::plugin_pages::{PageIntent, PageKey};
 use super::{
-    live_send, DragKind, HomeView, NamespaceIntent, PendingExtensionDecision,
-    PendingExtensionOffer, PermissionResponseTarget, PreviewSelection, TerminalMode, ViewMode,
+    live_send, DragKind, HomeView, MessageIntent, NamespaceIntent, PendingExtensionDecision,
+    PendingExtensionOffer, PermissionResponseTarget, PreviewSelection, StopIntent, TerminalMode,
+    ViewMode,
 };
 use crate::plugin::ui_state::TerminalPageState;
 use crate::session::config::repo_config;
@@ -650,7 +651,7 @@ impl HomeView {
         self.mouse_forward_btn = None;
         self.hover_forward_cell = None;
         self.send_message_dialog = None;
-        self.pending_send_session = None;
+        self.pending_message = None;
         self.permission_response_dialog = None;
         self.pending_permission_response = None;
         self.restart_dialog = None;
@@ -1502,6 +1503,30 @@ impl HomeView {
                 self.save_unused_setting(crate::session::config::UnusedSessions::Off);
                 None
             }
+            "stop_session" => match self.pending_stop_session.take() {
+                Some(StopIntent::Ordinary(id)) => Some(Action::StopSession(id)),
+                Some(StopIntent::Recovery { id, expected }) => {
+                    let admitted = self.session_feed.current_observation_applied()
+                        && self.session_feed.can_submit(&id)
+                        && self
+                            .session_feed
+                            .applied_session(&id)
+                            .and_then(|row| row.recovery.as_ref())
+                            .is_some_and(|current| {
+                                current.expected == expected && current.actions.stop
+                            });
+                    if admitted {
+                        Some(Action::StopSession(id))
+                    } else {
+                        self.info_dialog = Some(InfoDialog::new(
+                            "Recovery Selection Changed",
+                            "Stop was not submitted. Reopen the current diagnostic before choosing another action.",
+                        ));
+                        None
+                    }
+                }
+                None => None,
+            },
             "approve_suggestion_hooks" => {
                 self.suggestions_feed.approve_held_trust();
                 None
@@ -1526,7 +1551,6 @@ impl HomeView {
                 }
                 None
             }
-            "stop_session" => self.pending_stop_session.take().map(Action::StopSession),
             "copy_undelivered_prompt" => {
                 if let Some(text) = self.undelivered_prompt.take() {
                     crate::tui::clipboard::copy_to_clipboard(&text);
@@ -3170,6 +3194,17 @@ impl HomeView {
         }
 
         if let Some(dialog) = &mut self.restart_dialog {
+            let transport_available = self
+                .selected_session
+                .as_deref()
+                .is_some_and(|id| self.session_feed.can_submit(id));
+            let current_recovery = self
+                .selected_session
+                .as_deref()
+                .and_then(|id| self.session_feed.applied_session(id))
+                .and_then(|row| row.recovery.as_ref())
+                .filter(|_| self.session_feed.current_observation_applied());
+            dialog.set_current_recovery(current_recovery, transport_available);
             match dialog.handle_key(key) {
                 DialogResult::Continue => {}
                 DialogResult::Cancel => {
@@ -3181,12 +3216,13 @@ impl HomeView {
                     let tool = data.tool.as_deref();
                     let extra_args = data.extra_args.as_deref();
                     let command_override = data.command_override.as_deref();
-                    if let Err(e) =
+                    let result = if let Some(recovery) = data.recovery {
+                        self.restart_selected_recovery(recovery)
+                    } else {
                         self.restart_selected_session(profile, tool, extra_args, command_override)
-                    {
-                        // Surface the restart error in an InfoDialog, not just the log:
-                        // the user initiated this and needs to know it failed.
-                        tracing::warn!("restart_selected_session failed: {}", e);
+                    };
+                    if let Err(e) = result {
+                        tracing::warn!("Session restart refused: {e}");
                         self.info_dialog = Some(InfoDialog::new(
                             "Restart Failed",
                             &format!("Could not restart session: {e}"),
@@ -3372,16 +3408,30 @@ impl HomeView {
                 DialogResult::Continue => {}
                 DialogResult::Cancel => {
                     self.send_message_dialog = None;
-                    self.pending_send_session = None;
+                    self.pending_message = None;
                     self.pending_send_target = live_send::LiveSendTarget::Agent;
                 }
                 DialogResult::Submit(message) => {
                     self.send_message_dialog = None;
-                    if let Some(session_id) = self.pending_send_session.take() {
-                        // Defer the work to execute_action so the loop can render a
-                        // status indicator first: the send path may start a container or
-                        // wait out an agent splash, which inline would freeze the TUI.
-                        return Some(Action::SendMessage(session_id, message));
+                    if let Some(intent) = self.pending_message.take() {
+                        return Some(match intent {
+                            MessageIntent::Send(id) => Action::SendMessage(id, message),
+                            MessageIntent::RetryExisting { id, expected } => {
+                                if self.operation_retry_expected(&id) != Some(expected.as_str()) {
+                                    self.keep_operation_retry_draft(
+                                        id,
+                                        message,
+                                        "The recovery selection changed.",
+                                    );
+                                    return None;
+                                }
+                                Action::RetryOperation(crate::tui::app::OperationRetryIntent {
+                                    session_id: id,
+                                    text: message,
+                                    expected,
+                                })
+                            }
+                        });
                     }
                 }
             }
@@ -4569,15 +4619,37 @@ impl HomeView {
             ViewMode::Structured => {}
         }
         if let Some(session_id) = &self.selected_session {
+            let recovery = self
+                .session_feed
+                .applied_session(session_id)
+                .and_then(|row| row.recovery.as_ref());
+            if let Some(recovery) = recovery {
+                if !self.session_feed.current_observation_applied()
+                    || !self.session_feed.can_submit(session_id)
+                    || !recovery.actions.stop
+                {
+                    self.info_dialog =
+                        Some(InfoDialog::new("Stop Unavailable", &recovery.guidance));
+                    return;
+                }
+            }
             if let Some(inst) = self.get_instance(session_id) {
-                if matches!(
-                    inst.status,
-                    Status::Stopped | Status::Deleting | Status::Creating
-                ) {
+                if recovery.is_none()
+                    && matches!(
+                        inst.status,
+                        Status::Stopped | Status::Deleting | Status::Creating
+                    )
+                {
                     return;
                 }
                 let message = format!("Are you sure you want to stop '{}'?", inst.title);
-                self.pending_stop_session = Some(session_id.clone());
+                self.pending_stop_session = Some(match recovery {
+                    Some(current) => StopIntent::Recovery {
+                        id: session_id.clone(),
+                        expected: current.expected.clone(),
+                    },
+                    None => StopIntent::Ordinary(session_id.clone()),
+                });
                 self.confirm_dialog = Some(
                     self.confirm_by_repeating(
                         ActionId::Stop,
@@ -5635,7 +5707,8 @@ impl HomeView {
             self.sort_changes += 1;
         }
         self.show_sidebar_view(self.group_by, new_order);
-        let _ = self.save_sidebar_view(crate::daemon::SidebarViewPatch {
+        // The helper already reports refusal and restores the Daemon view when needed.
+        _ = self.save_sidebar_view(crate::daemon::SidebarViewPatch {
             sort: Some(new_order),
             ..Default::default()
         });
@@ -5644,7 +5717,7 @@ impl HomeView {
     pub(super) fn apply_group_by(&mut self, new_mode: GroupByMode) {
         crate::tui::telemetry::report_feature_use(new_mode.into());
         self.show_sidebar_view(new_mode, self.sort_order);
-        let _ = self.save_sidebar_view(crate::daemon::SidebarViewPatch {
+        _ = self.save_sidebar_view(crate::daemon::SidebarViewPatch {
             group_by: Some(new_mode),
             ..Default::default()
         });
@@ -5885,16 +5958,37 @@ impl HomeView {
     /// capture-window scroll, which reaches real scrollback there. In live-send the key
     /// rides the ordered `LiveSendWorker` to stay in sequence with typed keystrokes; in
     /// passive preview it goes out as a one-shot fork. True when forwarded.
-    fn forward_wheel_to_preview(&self, up: bool, col: u16, row: u16) -> bool {
+    fn forward_wheel_to_preview(&self, up: bool, col: u16, row: u16, count: usize) -> bool {
         if self.selected_is_trashed() {
             return false;
         }
         let cursor = self.active_preview_cursor();
         let Some(cursor) = cursor else { return false };
-        let Some(key) = wheel_forward_key(&cursor, up, self.preview_text_view, col, row) else {
+        let Some(single) = wheel_forward_key(&cursor, up, self.preview_text_view, col, row) else {
             return false;
         };
-        self.send_to_preview_pane(key)
+        let batched = if count == 1 {
+            single
+        } else {
+            match single {
+                live_send::TmuxKey::HexBytes(bytes) => {
+                    let mut out = Vec::with_capacity(bytes.len() * count);
+                    for _ in 0..count {
+                        out.extend_from_slice(&bytes);
+                    }
+                    live_send::TmuxKey::HexBytes(out)
+                }
+                live_send::TmuxKey::NamedRepeat { name, count: per } => {
+                    live_send::TmuxKey::NamedRepeat {
+                        name,
+                        count: per.saturating_mul(count),
+                    }
+                }
+                live_send::TmuxKey::Named(name) => live_send::TmuxKey::NamedRepeat { name, count },
+                other => other,
+            }
+        };
+        self.send_to_preview_pane(batched)
     }
 
     /// During an edge-held selection over a full-screen agent the capture-window scroll
@@ -6074,20 +6168,36 @@ impl HomeView {
         true
     }
 
+    pub(in crate::tui) fn can_coalesce_preview_wheel(&self, col: u16, row: u16) -> bool {
+        self.hit_preview(col, row) && !self.suggestions_pane_shown()
+    }
+
     pub fn handle_scroll_up(&mut self, col: u16, row: u16) -> bool {
-        const STEP: u16 = 3;
+        self.handle_scroll_up_n(col, row, 1)
+    }
+
+    pub fn handle_scroll_up_n(&mut self, col: u16, row: u16, count: usize) -> bool {
+        if count == 0 {
+            return false;
+        }
+        let count = count.clamp(1, super::PREVIEW_WHEEL_MAX_BATCH);
+        let step: u16 = 3u16.saturating_mul(count as u16);
         // Settings is a full-screen takeover with its own scrollable fields panel, so the
         // wheel drives it wherever the now-hidden list/preview rects were. Checked before
         // the routing below, which would swallow the wheel via `has_dialog()`.
         if let Some(view) = &mut self.settings_view {
-            return view.handle_wheel_scroll(true);
+            let mut changed = false;
+            for _ in 0..count {
+                changed |= view.handle_wheel_scroll(true);
+            }
+            return changed;
         }
         if self.show_help {
-            self.help_scroll = self.help_scroll.saturating_sub(STEP);
+            self.help_scroll = self.help_scroll.saturating_sub(step);
             return true;
         }
         if self.system_health_open && self.hit_preview(col, row) {
-            self.system_health_scroll = self.system_health_scroll.saturating_sub(3);
+            self.system_health_scroll = self.system_health_scroll.saturating_sub(usize::from(step));
             return true;
         }
         // A preview selection is anchored to absolute scrollback lines, not screen cells,
@@ -6096,7 +6206,7 @@ impl HomeView {
             if diff.has_modal() {
                 return false;
             }
-            diff.scroll_up(STEP);
+            diff.scroll_up(step);
             return true;
         }
         // Live-send lets the user scroll the preview to read agent history without
@@ -6112,7 +6222,7 @@ impl HomeView {
                 return false;
             }
             if self.hit_list(col, row) {
-                self.move_cursor(-1);
+                self.move_cursor(-(count as i32));
                 return true;
             }
             if !self.hit_preview(col, row) {
@@ -6129,11 +6239,11 @@ impl HomeView {
             return false;
         }
         if self.selected_is_trashed() {
-            return self.scroll_preview_offset(i32::from(STEP));
+            return self.scroll_preview_offset(i32::from(step));
         }
         // Full-screen app: send the wheel to it rather than scrolling the irrelevant
         // normal-buffer capture. Fires in live-send and passive preview.
-        if self.forward_wheel_to_preview(true, col, row) {
+        if self.forward_wheel_to_preview(true, col, row, count) {
             self.preview_scroll_offset = 0;
             return true;
         }
@@ -6144,7 +6254,7 @@ impl HomeView {
         self.seed_preview_scroll_from_view();
         self.preview_click_seed = None;
 
-        let new_offset = self.preview_scroll_offset.saturating_add(STEP);
+        let new_offset = self.preview_scroll_offset.saturating_add(step);
         let clamped = new_offset.min(real_max);
         if clamped == self.preview_scroll_offset {
             return false;
@@ -6353,6 +6463,16 @@ impl HomeView {
                     unread,
                     can_fork,
                     switch_view,
+                )
+                .with_recovery(
+                    self.selected_session
+                        .as_deref()
+                        .and_then(|id| self.session_feed.applied_session(id))
+                        .and_then(|row| row.recovery.as_ref()),
+                    self.session_feed.current_observation_applied(),
+                    self.selected_session
+                        .as_deref()
+                        .is_some_and(|id| self.session_feed.can_submit(id)),
                 );
                 match &self.flat_items[idx] {
                     super::Item::Session { id, .. } => match self.get_instance(id) {
@@ -6489,6 +6609,55 @@ impl HomeView {
             crate::tui::telemetry::report_feature_use(feature);
         }
         match action {
+            ContextMenuAction::Recovery => {
+                let has_recovery = self
+                    .selected_session
+                    .as_deref()
+                    .and_then(|id| self.session_feed.applied_session(id))
+                    .is_some_and(|row| row.recovery.is_some());
+                if has_recovery {
+                    self.open_restart_dialog();
+                } else {
+                    self.flash_status("Recovery selection is unavailable; no restart submitted");
+                }
+            }
+            ContextMenuAction::ObserveExisting => {
+                let allowed = self.selected_session.as_deref().is_some_and(|id| {
+                    self.session_feed.current_observation_applied()
+                        && self
+                            .session_feed
+                            .applied_session(id)
+                            .and_then(|row| row.recovery.as_ref())
+                            .is_some_and(|recovery| recovery.actions.attach)
+                });
+                if allowed {
+                    self.exit_live_send_if_active();
+                    self.view_mode = ViewMode::Structured;
+                    if !self.sidebar_collapsed {
+                        self.toggle_sidebar_collapsed();
+                    }
+                    self.flash_status(
+                        "Observing existing output only; no Agent started or replaced",
+                    );
+                }
+            }
+            ContextMenuAction::RetryOperation => self.open_operation_retry_dialog(),
+            ContextMenuAction::StopExisting => {
+                let allowed = self.selected_session.as_deref().is_some_and(|id| {
+                    self.session_feed.can_submit(id)
+                        && self
+                            .session_feed
+                            .applied_session(id)
+                            .and_then(|row| row.recovery.as_ref())
+                            .is_some_and(|recovery| recovery.actions.stop)
+                });
+                if allowed {
+                    self.view_mode = ViewMode::Structured;
+                    self.stop_selected();
+                } else {
+                    self.flash_status("Current recovery does not offer Stop");
+                }
+            }
             ContextMenuAction::Rename => self.open_rename_for_selected(),
             ContextMenuAction::Delete => self.open_delete_for_selected(),
             ContextMenuAction::ToggleArchive => {
@@ -7561,14 +7730,26 @@ impl HomeView {
 
     /// Route a mouse-wheel-down at (col, row); see handle_scroll_up.
     pub fn handle_scroll_down(&mut self, col: u16, row: u16) -> bool {
-        const STEP: u16 = 3;
+        self.handle_scroll_down_n(col, row, 1)
+    }
+
+    pub fn handle_scroll_down_n(&mut self, col: u16, row: u16, count: usize) -> bool {
+        if count == 0 {
+            return false;
+        }
+        let count = count.clamp(1, super::PREVIEW_WHEEL_MAX_BATCH);
+        let step: u16 = 3u16.saturating_mul(count as u16);
         // Settings takeover owns the wheel; see handle_scroll_up.
         if let Some(view) = &mut self.settings_view {
-            return view.handle_wheel_scroll(false);
+            let mut changed = false;
+            for _ in 0..count {
+                changed |= view.handle_wheel_scroll(false);
+            }
+            return changed;
         }
         if self.show_help {
             // HelpOverlay::render clamps this to the real max scroll.
-            self.help_scroll = self.help_scroll.saturating_add(STEP);
+            self.help_scroll = self.help_scroll.saturating_add(step);
             return true;
         }
         if self.system_health_open && self.hit_preview(col, row) {
@@ -7576,7 +7757,10 @@ impl HomeView {
                 self.preview_area.height,
             );
             let max = self.metrics.agents.len().saturating_sub(visible_rows);
-            self.system_health_scroll = self.system_health_scroll.saturating_add(3).min(max);
+            self.system_health_scroll = self
+                .system_health_scroll
+                .saturating_add(usize::from(step))
+                .min(max);
             return true;
         }
         // Mirror handle_scroll_up: the selection is anchored to scrollback
@@ -7585,7 +7769,7 @@ impl HomeView {
             if diff.has_modal() {
                 return false;
             }
-            diff.scroll_down(STEP);
+            diff.scroll_down(step);
             return true;
         }
         // See handle_scroll_up for the live-send / has_dialog reasoning.
@@ -7598,7 +7782,7 @@ impl HomeView {
                 return false;
             }
             if self.hit_list(col, row) {
-                self.move_cursor(1);
+                self.move_cursor(count as i32);
                 return true;
             }
             if !self.hit_preview(col, row) {
@@ -7615,11 +7799,11 @@ impl HomeView {
             return false;
         }
         if self.selected_is_trashed() {
-            return self.scroll_preview_offset(-i32::from(STEP));
+            return self.scroll_preview_offset(-i32::from(step));
         }
         // Mirror handle_scroll_up: a full-screen app gets the wheel
         // forwarded rather than moving the preview's capture window.
-        if self.forward_wheel_to_preview(false, col, row) {
+        if self.forward_wheel_to_preview(false, col, row, count) {
             self.preview_scroll_offset = 0;
             return true;
         }
@@ -7633,7 +7817,7 @@ impl HomeView {
             }
             return false;
         }
-        self.preview_scroll_offset = self.preview_scroll_offset.saturating_sub(STEP);
+        self.preview_scroll_offset = self.preview_scroll_offset.saturating_sub(step);
         self.preview_explicit_tail = self.preview_scroll_offset == 0;
         true
     }
@@ -7753,12 +7937,6 @@ impl HomeView {
     /// AI engine; submit restarts it, optionally migrating profile and/or swapping the
     /// engine. No-op with no selection or a mid-transition session.
     fn open_restart_dialog(&mut self) {
-        // Match the new-session paths: bail with the no-agents modal when no tool is
-        // installed, rather than opening a picker with an empty tool list.
-        if !self.available_tools.any_in_profiles() {
-            self.show_no_agents();
-            return;
-        }
         let Some(id) = self.selected_session.clone() else {
             return;
         };
@@ -7768,6 +7946,16 @@ impl HomeView {
         if matches!(inst.status, Status::Deleting | Status::Creating) {
             return;
         }
+        let recovery = self
+            .session_feed
+            .applied_session(&id)
+            .and_then(|row| row.recovery.clone());
+        if recovery.is_none() && !self.available_tools.any_in_profiles() {
+            self.show_no_agents();
+            return;
+        }
+        let controls_available =
+            self.session_feed.current_observation_applied() && self.session_feed.can_submit(&id);
         let current_title = inst.title.clone();
         let current_profile = if inst.source_profile.is_empty() {
             self.active_profile
@@ -7782,15 +7970,18 @@ impl HomeView {
         let profiles =
             list_profiles_for_display().unwrap_or_else(|_| vec![current_profile.clone()]);
         self.session_dialog_target = self.selected_dialog_target();
-        self.restart_dialog = Some(RestartDialog::new(
-            &current_title,
-            &current_profile,
-            &current_tool,
-            &current_command,
-            &current_extra_args,
-            profiles,
-            self.available_tools.clone(),
-        ));
+        self.restart_dialog = Some(
+            RestartDialog::new(
+                &current_title,
+                &current_profile,
+                &current_tool,
+                &current_command,
+                &current_extra_args,
+                profiles,
+                self.available_tools.clone(),
+            )
+            .with_recovery(recovery, controls_available),
+        );
     }
 
     /// Try to enter live-send against the selected session. Unlike `resolve_send_target`
@@ -8480,6 +8671,27 @@ impl HomeView {
         };
         let paste = self.pending_paste.take();
         self.open_send_dialog_for(id, &title, target, paste.as_deref());
+    }
+
+    fn open_operation_retry_dialog(&mut self) {
+        let Some(id) = self.selected_session.as_deref() else {
+            return;
+        };
+        let Some(expected) = self.operation_retry_expected(id).map(str::to_owned) else {
+            self.flash_status("Current recovery does not offer an operation retry");
+            return;
+        };
+        let Some(inst) = self.get_instance(id) else {
+            return;
+        };
+        let mut dialog = crate::tui::dialogs::SendMessageDialog::new(&inst.title);
+        let id = id.to_owned();
+        if let Some(draft) = self.operation_retry_drafts.remove(&id) {
+            dialog.handle_paste(&draft);
+        }
+        self.pending_message = Some(MessageIntent::RetryExisting { id, expected });
+        self.pending_send_target = live_send::LiveSendTarget::Agent;
+        self.send_message_dialog = Some(dialog);
     }
 
     /// Compose target for the current view: agent in Structured view, the paired

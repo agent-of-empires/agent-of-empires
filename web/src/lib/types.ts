@@ -1,9 +1,10 @@
-import type { OperationErrorEvidence, RateLimitInfo } from "./acpTypes";
+import type { OperationErrorEvidence, RateLimitInfo, SessionRecovery } from "./acpTypes";
 import type { AgentProfile } from "./agentProfile";
 import type { SchemaSettings } from "./generated/settingsKeys";
 
 /** No other failover pool account is free. `next_free` is absent when no reset is known. */
 export interface PoolExhausted {
+  no_other_account?: true;
   next_free?: { account: string; free_at: string };
 }
 
@@ -81,6 +82,7 @@ export interface SessionResponse {
   last_idle_at?: string | null;
   last_error: string | null;
   last_error_evidence?: OperationErrorEvidence | null;
+  recovery?: SessionRecovery | null;
   /** Why the initial prompt was not typed into this terminal session. */
   initial_prompt_error?: string | null;
   /** `agent_folder_not_trusted`, `agent_folder_trust_refused`, `agent_bypass_not_accepted`, or absent for other
@@ -142,6 +144,7 @@ export interface SessionResponse {
   /** Renaming also moves the worktree directory. */
   tie_workdir_to_name?: boolean;
   has_terminal: boolean;
+  agent_launch_at?: string;
   /** The Daemon's latest look at the Session's paired shells and tool panes. */
   auxiliary?: AuxiliaryObservation[];
   profile: string;

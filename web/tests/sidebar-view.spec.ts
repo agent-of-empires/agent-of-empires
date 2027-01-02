@@ -235,3 +235,30 @@ test.describe("shared sidebar view (#5896)", () => {
     await expect(page.getByTestId("sidebar-group-header").filter({ hasText: "ops" })).toBeVisible({ timeout: 8_000 });
   });
 });
+
+test("the first Project is added from List options, which gets focus back", async ({ page }) => {
+  const project = { path: "/tmp/repo", name: "repo", scope: "global" };
+  let registered = false;
+  await page.route(/\/api\/projects(?:\?.*)?$/, (route) => {
+    if (route.request().method() === "GET") return route.fulfill({ json: registered ? [project] : [] });
+    registered = true;
+    return route.fulfill({ status: 201, json: project });
+  });
+  const registry = page.waitForResponse(
+    (response) => new URL(response.url()).pathname === "/api/projects" && response.ok(),
+  );
+  await open(page, { sessions: [] });
+  await (await registry).finished();
+  const section = page.getByTestId("sidebar-projects-section");
+  await expect(section).toHaveCount(0);
+
+  const toggle = page.locator(TOGGLE);
+  await toggle.click();
+  await page.getByRole("menuitem", { name: "+ Add project…" }).click();
+  const dialog = page.getByRole("dialog", { name: "Add project" });
+  await dialog.getByRole("textbox", { name: "Path" }).fill(project.path);
+  await dialog.getByRole("button", { name: "Add", exact: true }).click();
+  await expect(toggle).toBeFocused();
+  await section.getByTestId("sidebar-projects-toggle").click();
+  await expect(section.getByTestId("sidebar-project-row")).toContainText(project.name);
+});

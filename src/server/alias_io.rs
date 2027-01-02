@@ -101,7 +101,7 @@ where
                 }
                 // Idle before any caller can observe the result.
                 drop(finish);
-                let _ = tx.send(value);
+                _ = tx.send(value);
             });
         if spawned.is_err() {
             slot.in_flight.remove(&target);
@@ -159,7 +159,7 @@ pub(crate) mod held {
         if taken.swap(true, Ordering::SeqCst) {
             return;
         }
-        let _ = entered.send(());
+        _ = entered.send(());
         let (open, signal) = &*gate;
         let mut open = open.lock().unwrap_or_else(PoisonError::into_inner);
         while !*open {

@@ -55,7 +55,7 @@ export const speechScript = `
     // Beside the other server's name, "Remove" would remove this server's own setup.
     var named = method === "PUT" && String(init && init.body).indexOf('"aoe-app-') !== -1;
     if (path === "/api/speech" && ((method === "DELETE" && lent) || named)) {
-      return Promise.resolve(refuse("own", "This is set in the app: open the list of servers, then Settings."));
+      return Promise.resolve(refuse("own", "This is set in the app: This app, in Settings or in the list of servers."));
     }
     return null;
   }

@@ -32,7 +32,7 @@ export function AgentPickerEssentials({ data, onChange, agents }: Props) {
       {/* No agents installed */}
       {selectableAgents.length === 0 && agents.length > 0 && (
         <div className="mb-5 p-4 rounded-xl border border-status-warning/30 bg-status-warning/5">
-          <p className="text-sm font-semibold text-status-warning mb-2">No agents installed</p>
+          <p className="text-sm font-semibold text-status-warning-text mb-2">No agents installed</p>
           <p className="text-sm text-text-muted mb-3">Install at least one AI coding agent to create a session.</p>
           <div className="space-y-1.5">
             {agents
@@ -64,7 +64,7 @@ export function AgentPickerEssentials({ data, onChange, agents }: Props) {
               )}
               {agent.lifecycle?.state === "deprecated" && (
                 <span
-                  className="rounded-full px-1.5 py-px text-[10px] md:text-meta uppercase tracking-wide bg-status-warning/15 text-status-warning"
+                  className="rounded-full px-1.5 py-px text-[10px] md:text-meta uppercase tracking-wide bg-status-warning/15 text-status-warning-text"
                   data-testid={`wizard-agent-deprecated-badge-${agent.name}`}
                 >
                   Deprecated
@@ -93,7 +93,7 @@ export function AgentPickerEssentials({ data, onChange, agents }: Props) {
 
       {/* Selected agent is deprecated: non-blocking notice under the grid. */}
       {selectedDeprecated && (
-        <p className="mt-2 text-xs md:text-meta text-status-warning" data-testid="wizard-agent-deprecated-warning">
+        <p className="mt-2 text-xs md:text-meta text-status-warning-text" data-testid="wizard-agent-deprecated-warning">
           {selectedDeprecated}
         </p>
       )}

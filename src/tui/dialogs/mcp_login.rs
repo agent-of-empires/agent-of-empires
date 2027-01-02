@@ -251,9 +251,10 @@ fn attempt_path(attempt_id: &str) -> String {
 fn withdraw(attempt_id: String) {
     let path = attempt_path(&attempt_id);
     drop(spawn(async move {
-        let _ = tokio::time::timeout(POLL_TIMEOUT, async {
+        // A withdrawal should not keep the closed dialog alive or block its replacement.
+        _ = tokio::time::timeout(POLL_TIMEOUT, async {
             if let Ok(client) = client().await {
-                let _ = client.mutate_coded(Method::DELETE, &path, None).await;
+                _ = client.mutate_coded(Method::DELETE, &path, None).await;
             }
         })
         .await;
@@ -300,14 +301,14 @@ fn spawn(
             Ok(runtime) => runtime.block_on(work),
             Err(_) => McpLoginEvent::Listed(Err("could not start the login worker".to_string())),
         };
-        let _ = tx.send(event);
+        _ = tx.send(event);
     };
     if std::thread::Builder::new()
         .name("aoe-mcp-login".to_string())
         .spawn(run)
         .is_err()
     {
-        let _ = failed.send(McpLoginEvent::Listed(Err(
+        _ = failed.send(McpLoginEvent::Listed(Err(
             "could not start the login worker".to_string(),
         )));
     }
@@ -395,13 +396,16 @@ impl McpLoginDialog {
             withdraw(attempt_id);
         }
         if let Some(starting) = self.starting.take() {
-            let _ = std::thread::Builder::new()
+            if let Err(error) = std::thread::Builder::new()
                 .name("aoe-mcp-login-withdraw".to_string())
                 .spawn(move || {
                     if let Ok(McpLoginEvent::Started(Ok(started))) = starting.recv() {
                         withdraw(started.attempt_id);
                     }
-                });
+                })
+            {
+                tracing::warn!(target: "tui.mcp_login", %error, "could not start login withdrawal");
+            }
         }
     }
 

@@ -10,7 +10,7 @@ import { formatBytes, formatPercent, useSystemHealthEnabled } from "../lib/syste
  *  waiting amber, critical as the error red. */
 const STATUS_COLOR: Record<SystemHealth["status"], string> = {
   ok: "text-status-running",
-  warn: "text-status-warning",
+  warn: "text-status-warning-text",
   critical: "text-status-error",
 };
 

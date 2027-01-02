@@ -1,0 +1,89 @@
+---
+import Base from '../../layouts/Base.astro';
+import Nav from '../../components/Nav.astro';
+import Footer from '../../components/Footer.astro';
+import AppPublisher from '../../components/AppPublisher.astro';
+---
+
+<Base
+  title="aoe app support - Agent of Empires"
+  description="Help with the aoe app: add your computer, fix a connection, manage servers, and reach us."
+>
+  <Nav />
+
+  <main class="max-w-3xl mx-auto pt-28 pb-16 px-6">
+    <h1 class="text-4xl md:text-5xl font-semibold tracking-hero font-display text-white mb-6">Help with the aoe app</h1>
+    <p class="text-lg md:text-xl text-gray-300 leading-relaxed">
+      The app shows the aoe sessions that run on your own computer. You need aoe on a Mac or Linux computer first; see{' '}
+      <a href="/docs/installation/" class="text-brand-400 hover:text-brand-300 underline">Installation</a>.
+    </p>
+
+    <div class="prose-content">
+      <h2>Contact</h2>
+      <AppPublisher />
+      <p>
+        Tell us your device, its system version and what you saw. Leave out passphrases, sign-in codes and links that
+        contain a token. We never need them.
+      </p>
+
+      <h2>Add your computer</h2>
+      <ol>
+        <li>On the computer, open the aoe dashboard, then the menu at the top right, and choose <strong>Add a device</strong>. It shows a code.</li>
+        <li>In the app, choose <strong>Scan a code</strong> and point the camera at it.</li>
+        <li>The app shows a number. If the computer shows the same one, allow it there.</li>
+      </ol>
+      <p>
+        <strong>Add a device</strong> needs a server with a passphrase. You can also type the server's address in the app. It
+        has to use https; <a href="/guides/web-dashboard/#remote-access">Remote access</a> explains
+        how to get one.
+      </p>
+
+      <h2>The app can't reach a server</h2>
+      <p>
+        Check that the computer is on and awake, and that <code>aoe serve</code> is running. If you use a private network such
+        as Tailscale, your device has to be connected to it too. Then tap <strong>Try again</strong>.
+      </p>
+
+      <h2 id="remove">Switch, rename or remove a server</h2>
+      <p>
+        To open the list, tap the name of the server at the bottom left. On a phone, open the menu at the top left first. If
+        the server can't be reached or asks you to sign in, its name is at the top. <strong>Manage servers</strong> lets you
+        rename and remove them.
+      </p>
+      <p>
+        If a server sends you notifications, turn them off in its dashboard before you remove it, while it can be reached.
+        Otherwise alerts without their text can still arrive.
+      </p>
+      <p>
+        From version 6.0 on, removing a server also clears its sign-in to aoe on this device, and messages you have not sent
+        there are lost. Test versions before 6.0 can keep both on the device.
+      </p>
+      <p>
+        Clearing can fail. If the app warns you, after a test version, or to be sure, end the sign-in on the server too. With
+        a passphrase, open its dashboard in a browser and revoke the device under Settings, Devices &amp; passkeys. That also
+        ends its notifications. With only a token, give the server a new one. On its computer:
+      </p>
+      <ol>
+        <li>Run <code>aoe url</code> and note the token, the part after <code>token=</code>.</li>
+        <li>Run <code>aoe theme dir</code>. It shows a path that ends in <code>themes</code>. The file <code>serve.token</code> is in the folder just above that.</li>
+        <li>Run <code>aoe serve --stop</code>, delete <code>serve.token</code>, and start aoe again as before.</li>
+        <li>Run <code>aoe url</code> again. It shows the new address, which every device needs now. If the token is still the one you noted, it was the wrong file.</li>
+      </ol>
+
+      <h2>Your sessions and your passphrase</h2>
+      <p>
+        The app needs no account with us. Your sessions are on your own server. We cannot see them, and we cannot reset your
+        passphrase. You set it on your computer. The <a href="/app/privacy/">privacy policy</a> says what goes where.
+      </p>
+
+      <h2>Report a fault or an idea</h2>
+      <p>
+        You can also open an issue <a href="https://github.com/agent-of-empires/agent-of-empires/issues">on GitHub</a>.
+        Everyone can read issues, so leave out private details. Report a security problem{' '}
+        <a href="https://github.com/agent-of-empires/agent-of-empires/security/advisories/new">privately</a> instead.
+      </p>
+    </div>
+  </main>
+
+  <Footer />
+</Base>

@@ -7,7 +7,7 @@ use serde::Serialize;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::Semaphore;
 
-use super::push::{build_push_url, deliver, live_subscriptions, PushState, Subscription};
+use super::push::{build_push_url, deliver_while, live_subscriptions, PushState, Subscription};
 use super::push_send::{build_client, PushPayload, PUSH_TTL_SECS};
 use super::state::WebWatch;
 use super::AppState;
@@ -130,7 +130,9 @@ pub(crate) fn spawn_consumer(state: Arc<AppState>) {
                 return;
             }
         };
-        let limit = Arc::new(Semaphore::new(SEND_CONCURRENCY));
+        let browsers = Arc::new(Semaphore::new(SEND_CONCURRENCY));
+        // The phone app's second try waits a few seconds, which must not hold up the browsers.
+        let phones = Arc::new(Semaphore::new(SEND_CONCURRENCY));
         let mut seq = 0;
         loop {
             let request = tokio::select! {
@@ -148,7 +150,9 @@ pub(crate) fn spawn_consumer(state: Arc<AppState>) {
             };
             seq = next_seq(seq);
             for message in messages(&state, &push, &request, seq).await {
-                let (push, client, limit) = (push.clone(), client.clone(), limit.clone());
+                let to_app = super::push_expo::token(&message.0.endpoint).is_some();
+                let limit = if to_app { &phones } else { &browsers }.clone();
+                let (push, client) = (push.clone(), client.clone());
                 let (app, request) = (state.clone(), request.clone());
                 state.runtime.work.spawn("server.plugin_push", async move {
                     send(&app, &push, &client, &limit, &request, &message).await;
@@ -175,13 +179,14 @@ async fn send(
         return;
     }
     let body = body(sub, message);
-    let outcome = deliver(
+    let outcome = deliver_while(
         push,
         &state.login_manager,
         client,
         sub,
         &body,
         PUSH_TTL_SECS,
+        async { held_back(state, request).await.is_none() },
     )
     .await;
     if request.clear && outcome == crate::server::push_send::SendOutcome::Delivered {
@@ -209,6 +214,8 @@ async fn clear_messages(
     request: &PhonePush,
     seq: i64,
 ) -> Vec<(Subscription, Message)> {
+    // For a message to the phone app that waits for its second try.
+    push.take_shown(&request.tag, seq);
     let session_id = request.session_id.clone().unwrap_or_default();
     let subs = live_subscriptions(push, &state.login_manager, push.store.snapshot().await).await;
     subs.into_iter()

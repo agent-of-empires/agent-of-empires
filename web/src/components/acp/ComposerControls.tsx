@@ -1,7 +1,7 @@
 // Composer footer controls: toolbar, mode picker, usage hint, attachments, send/stop, popover list.
 
 import { useEffect, useRef, useState } from "react";
-import { ComposerPrimitive, useAui } from "@assistant-ui/react";
+import { ComposerPrimitive } from "@assistant-ui/react";
 import { ChevronUp, Paperclip, ShieldCheck, Square, X } from "lucide-react";
 
 import type { AcpState, PromptAttachmentInput } from "../../lib/acpTypes";
@@ -308,7 +308,10 @@ export function AuthStatusHint({
 export function UsageHint({ usage }: { usage: AcpState["sessionUsage"] }) {
   if (!usage || usage.size <= 0) return null;
   const pct = Math.min(100, Math.round((usage.used / usage.size) * 100));
-  const tone = pct >= 90 ? "text-rose-400" : pct >= 75 ? "text-amber-400" : "text-text-subtle";
+  const tone =
+    pct >= 75
+      ? `${pct >= 90 ? "text-rose-400" : "text-amber-400"} light-theme:text-status-warning-text`
+      : "text-text-subtle";
   const cost = usage.cost ? formatCost(usage.cost.amount, usage.cost.currency) : null;
   const explanation =
     `Context window: ${usage.used.toLocaleString()} of ${usage.size.toLocaleString()} tokens used (${pct}%). ` +
@@ -336,21 +339,30 @@ export function UsageHint({ usage }: { usage: AcpState["sessionUsage"] }) {
   );
 }
 
-export function StopButton() {
-  const aui = useAui();
+export function StopButton({
+  disabled,
+  onCancel,
+  title = "Stop the agent",
+}: {
+  disabled: boolean;
+  onCancel: () => void;
+  title?: string;
+}) {
   return (
     <button
       type="button"
       aria-label="Stop"
-      title="Stop the agent"
-      onClick={() => aui.thread.cancelRun()}
+      title={title}
+      disabled={disabled}
+      onClick={onCancel}
       className={[
         "inline-flex items-center justify-center gap-1.5",
         "rounded-lg border border-surface-600 bg-surface-800",
         "px-2.5 py-1.5 text-[12px] md:text-meta font-medium text-text-secondary",
         "pointer-coarse:min-h-11",
-        "hover:border-rose-700/60 hover:bg-rose-950/30 hover:text-rose-300",
-        "active:scale-[0.98] transition-all duration-100",
+        "disabled:cursor-not-allowed disabled:opacity-40",
+        disabled ? "" : "hover:border-rose-700/60 hover:bg-rose-950/30 hover:text-rose-300 active:scale-[0.98]",
+        "transition-colors duration-100",
       ].join(" ")}
     >
       <Square className="h-3.5 w-3.5 fill-current" strokeWidth={0} />

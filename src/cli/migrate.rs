@@ -213,8 +213,8 @@ pub fn stderr_reporter() -> Reporter {
             return;
         }
         let mut err = std::io::stderr().lock();
-        let _ = err.write_all(out.as_bytes());
-        let _ = err.flush();
+        _ = err.write_all(out.as_bytes());
+        _ = err.flush();
     })
 }
 

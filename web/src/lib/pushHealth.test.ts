@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   classifyPushHealth,
-  hasFreshGoneFailure,
+  isRetired,
   type PushHealth,
   type PushHealthInput,
   type ServerSubscriptionStatus,
@@ -69,9 +69,10 @@ describe("classifyPushHealth", () => {
   });
 });
 
-describe("hasFreshGoneFailure", () => {
+describe("isRetired", () => {
   it.each([
     ["a current gone failure", server({ last_failure: "gone", last_failure_at: T2 }), true],
+    ["a refused key", server({ last_failure: "key-mismatch", last_failure_at: T2 }), true],
     [
       "a gone failure superseded by success",
       server({ last_failure: "gone", last_failure_at: T1, last_success_at: T2 }),
@@ -80,6 +81,6 @@ describe("hasFreshGoneFailure", () => {
     ["a transient failure", server({ last_failure: "failed", last_failure_at: T2 }), false],
     ["missing status", null, false],
   ])("recognizes %s", (_label, status, expected) => {
-    expect(hasFreshGoneFailure(status)).toBe(expected);
+    expect(isRetired(status)).toBe(expected);
   });
 });

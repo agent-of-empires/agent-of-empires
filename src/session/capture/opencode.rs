@@ -37,7 +37,7 @@ impl ServeGuard {
 impl Drop for ServeGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = crate::process::terminate_and_reap_process_group(&mut child, self.grace);
+            _ = crate::process::terminate_and_reap_process_group(&mut child, self.grace);
         }
     }
 }
@@ -188,7 +188,7 @@ fn with_serve<T: Send + 'static>(
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
             if let Some(port) = announced_port(&line) {
-                let _ = sender.send(port);
+                _ = sender.send(port);
             }
         }
     });
@@ -439,9 +439,12 @@ mod tests {
                 Err(error) => panic!("proxy accept failed: {error}"),
             };
             stream.set_nonblocking(false).unwrap();
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            stream
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .expect("bound the proxy request read");
             let mut request = Vec::new();
-            let _ = stream.read_to_end(&mut request);
+            // The timeout can leave a partial request; check the bytes already read.
+            _ = stream.read_to_end(&mut request);
             assert!(
                 !String::from_utf8_lossy(&request).contains(&credentials),
                 "loopback credentials were routed through a proxy"
@@ -571,7 +574,7 @@ while True:
                             }
                         })
                     });
-                    let _ = sender.send(result);
+                    _ = sender.send(result);
                 });
                 // Each wait below ends on its event; the deadline only bounds a real failure.
                 let deadline = Instant::now() + Duration::from_secs(60);

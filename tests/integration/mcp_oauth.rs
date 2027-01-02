@@ -2344,6 +2344,45 @@ async fn project_local_logins_are_per_project_root() {
             listed.body
         );
     }
+
+    // Adding a static Authorization header in one project's .mcp.json marks only that login unused.
+    std::fs::write(
+        roots[0].join(".mcp.json"),
+        serde_json::json!({
+            "mcpServers": {
+                "docs": {
+                    "type": "http",
+                    "url": fake.resource(),
+                    "headers": { "Authorization": "Bearer static" }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let after = call(
+        &app,
+        axum::http::Method::GET,
+        "/api/mcp/auth?check_usage=true",
+        None,
+    )
+    .await;
+    let by_id: std::collections::HashMap<_, _> = after.json()["logins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["id"].as_str().unwrap().to_string(), row.clone()))
+        .collect();
+    assert_eq!(
+        by_id[keys[0].id().as_str()]["unused_reason"],
+        "authorization_header"
+    );
+    assert!(by_id[keys[1].id().as_str()].get("unused_reason").is_none());
+    assert!(
+        !after.body.contains(roots[0].to_string_lossy().as_ref()),
+        "{}",
+        after.body
+    );
 }
 
 #[tokio::test]
@@ -2613,7 +2652,7 @@ async fn serve_cli_daemon_configured(read_profiles: bool, callback: bool) -> std
     }
     let app = build_router_for_test(state);
     tokio::spawn(async move {
-        let _ = axum::serve(
+        _ = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
@@ -4166,8 +4205,8 @@ impl ScriptedMcp {
                             "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{payload}",
                             payload.len()
                         );
-                        let _ = stream.write_all(response.as_bytes()).await;
-                        let _ = stream.shutdown().await;
+                        _ = stream.write_all(response.as_bytes()).await;
+                        _ = stream.shutdown().await;
                     });
                 }
             })
@@ -5563,4 +5602,47 @@ async fn behind_a_proxy_only_a_direct_loopback_agent_reaches_the_proxy() {
             assert_eq!(fake.mcp_requests().len(), before, "{case}");
         }
     }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn cli_login_refusal_and_auth_status_expose_unused_login_and_source() {
+    let home = crate::common::setup_temp_home();
+    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
+    serve_docs(&fake);
+    let address = serve_cli_daemon().await;
+    let login = cli_login_docs(&home, address).await;
+    assert_eq!(login.output.exit, 0, "{}", login.output.stderr);
+
+    write_global_servers(serde_json::json!({
+        "docs": {
+            "type": "http",
+            "url": fake.resource(),
+            "headers": { "Authorization": "Bearer static-secret" }
+        }
+    }));
+
+    let table = run_cli(&home, address, &["mcp", "auth"]).await;
+    assert_eq!(table.exit, 0, "{}", table.stderr);
+    assert!(
+        table.stdout.contains("unused (Authorization header)"),
+        "{}",
+        table.stdout
+    );
+    assert!(!table.stdout.contains("  ok  "), "{}", table.stdout);
+
+    let refusal = run_cli(&home, address, &["mcp", "login", "docs"]).await;
+    assert_ne!(refusal.exit, 0);
+    for want in [
+        "the global mcp.json",
+        "Authorization",
+        "aoe mcp edit docs --unset-header Authorization",
+    ] {
+        assert!(refusal.stderr.contains(want), "{}", refusal.stderr);
+    }
+    assert!(
+        !refusal.stderr.contains("static-secret"),
+        "{}",
+        refusal.stderr
+    );
 }

@@ -7,6 +7,7 @@ const ready: SessionStateInput = {
   incompatible: null,
   containerGone: null,
   readOnly: false,
+  conversationUnresolved: false,
   serverDown: false,
   offline: false,
   waitingFor: null,
@@ -25,6 +26,13 @@ const blocking = (text: string) => ({ text, blocking: true });
 const delayed = (text: string) => ({ text, blocking: false });
 
 describe("sessionState", () => {
+  it("blocks Send rather than promising to wake a stopped worker with an unresolved conversation", () => {
+    expect(sessionState({ ...ready, conversationUnresolved: true, stopped: true, workerDown: true })).toMatchObject({
+      card: null,
+      reason: blocking("Messages can't be sent until the conversation is ready."),
+    });
+  });
+
   it("picks one card and the line under the composer from one precedence, so they never disagree", () => {
     const rows: Array<[string, Partial<SessionStateInput>, Pick<SessionState, "card" | "reason">]> = [
       ["ready", {}, { card: null, reason: null }],

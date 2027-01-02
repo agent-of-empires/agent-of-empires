@@ -1,7 +1,8 @@
 // A Session paused by the Agent's usage limit: switching its account from the banner.
 
+import type { Locator } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
-import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
+import { mockAcpSession, openStructuredSession, waitForComposerConnected } from "./helpers/acpMock";
 
 const agent = (name: string) => ({
   name,
@@ -63,4 +64,39 @@ test("a limited Session switches account in the background and reports a refusal
   await expect(page.getByTestId("usage-limit-failover")).toBeHidden();
   await expect(page.getByTestId("usage-limit-switch-account")).toBeVisible();
   expect(restarts).toEqual([{ tool: "claude-b", require_account_carry: true }]);
+});
+
+test("a wide window keeps 12px between a notice and the message box, and none for a dialog", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const mock = await mockAcpSession(page, { agent: "claude", title: "story-notice-gap" });
+  await page.route("**/api/agents", (r) => r.fulfill({ json: [agent("claude")] }));
+  await page.route("**/api/sessions/*/account-targets", (r) => r.fulfill({ json: { targets: ["claude-b"] } }));
+  await openStructuredSession(page, mock);
+  await waitForComposerConnected(page);
+  const composer = page.locator("[id^='conversation-composer-']");
+  const gapBelow = async (above: Locator) => {
+    const [a, b] = [(await above.boundingBox())!, (await composer.boundingBox())!];
+    return Math.round(b.y - a.y - a.height);
+  };
+  const conversation = page.getByTestId("acp-viewport");
+  expect(await gapBelow(conversation)).toBe(0);
+
+  await page.getByTestId("sidebar-session-row").first().click({ button: "right" });
+  await page.getByTestId("sidebar-context-menu-more").click();
+  await page.getByTestId("sidebar-context-menu-switch-account").click();
+  const dialog = page.getByTestId("switch-account-modal");
+  await expect(dialog).toBeVisible();
+  expect(await gapBelow(conversation)).toBe(0);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toBeHidden();
+
+  mock.setRateLimit({ status: "limited", resets_at: null, kind: "usage" });
+  const notice = page.getByTestId("usage-limit-banner");
+  await expect(notice).toBeVisible();
+  await expect.poll(() => gapBelow(notice)).toBe(12);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await waitForComposerConnected(page);
+  await expect(notice).toBeVisible();
+  await expect.poll(() => gapBelow(notice)).toBe(0);
 });

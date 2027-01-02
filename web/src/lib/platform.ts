@@ -1,5 +1,7 @@
 // Shared side-effect-free platform probes.
 
+import { inPhoneApp } from "./pushDevice";
+
 /** iPhone, iPod or iPad, including iPadOS in desktop mode: a Mac userAgent with touch points, which a real Mac lacks. */
 export const isIOS = (): boolean =>
   typeof navigator !== "undefined" &&
@@ -35,12 +37,13 @@ export const supportsPush = (): boolean =>
 export type InstallHint = "ios" | "push" | "other";
 
 /**
- * What a phone or tablet browser tab needs for notifications; null for an installed or native app, a desktop,
- * or an insecure origin. iOS comes first because its Safari exposes push only to Home Screen apps.
- * Android is a touch device whatever its pointer; anything else needs touch points and no fine
- * pointer. Whether the tab can push is feature-detected, not read from the userAgent.
+ * What a phone or tablet browser tab needs for notifications; null for an installed web app, a phone app
+ * without push, a desktop, or an insecure origin. iOS comes first because its Safari exposes push only to
+ * Home Screen apps. Android is a touch device whatever its pointer; anything else needs touch points and no
+ * fine pointer. Whether the tab can push is feature-detected, not read from the userAgent.
  */
 export function installHint(): InstallHint | null {
+  if (inPhoneApp()) return "push";
   if (isNativeApp() || isStandalone() || !isSecureOrigin()) return null;
   if (isIOS()) return "ios";
   const touchDevice = /Android/.test(navigator.userAgent) || (!hasFinePointer() && navigator.maxTouchPoints > 0);

@@ -416,9 +416,40 @@ impl DaemonClient {
         &self,
         state: Option<SessionScope>,
     ) -> Result<SessionsEnvelope, DaemonClientError> {
-        let query = ListSessionsQuery { state };
+        let query = ListSessionsQuery {
+            state,
+            profile: None,
+        };
         self.request_json(self.http.get(self.sessions_url.clone()).query(&query))
             .await
+    }
+
+    /// Resolve profile aliases on the daemon's physical namespace, never the client's filesystem.
+    pub async fn list_sessions_for_profile(
+        &self,
+        profile: &str,
+        state: Option<SessionScope>,
+    ) -> Result<SessionsEnvelope, DaemonClientError> {
+        let query = ListSessionsQuery {
+            state,
+            profile: Some(profile.to_owned()),
+        };
+        self.request_json(self.http.get(self.sessions_url.clone()).query(&query))
+            .await
+    }
+
+    /// `GET /api/sessions/{id}/surfaces`: what this Session's runtime can serve a Client,
+    /// instead of implying a surface from the Session's runtime.
+    pub async fn session_surfaces(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionSurfaces, DaemonClientError> {
+        let url = format!(
+            "{}/{}/surfaces",
+            self.sessions_url,
+            transport::path_segment(session_id)?
+        );
+        self.request_json(self.http.get(url)).await
     }
 
     pub async fn runtime_info(&self) -> Result<RuntimeInfo, DaemonClientError> {
@@ -1484,6 +1515,38 @@ impl DaemonClient {
         let url = format!("{}/worktree-cleanup/apply", self.sessions_url);
         let request = self.http.post(url).json(body).timeout(EMPTY_TRASH_TIMEOUT);
         self.request_committed_outcome(request, epoch).await
+    }
+
+    pub async fn plan_prune_history(
+        &self,
+        body: &PruneHistoryBody,
+        epoch: &str,
+    ) -> Result<PruneHistoryPlan, DaemonClientError> {
+        let request = self
+            .http
+            .post(self.prune_history_url("plan")?)
+            .json(body)
+            .timeout(MAINTENANCE_PREVIEW_TIMEOUT);
+        self.request_committed_outcome(request, epoch).await
+    }
+
+    pub async fn apply_prune_history(
+        &self,
+        body: &PruneHistoryBody,
+        epoch: &str,
+    ) -> Result<PruneHistoryOutcome, DaemonClientError> {
+        let request = self
+            .http
+            .post(self.prune_history_url("apply")?)
+            .json(body)
+            .timeout(EMPTY_TRASH_TIMEOUT);
+        self.request_committed_outcome(request, epoch).await
+    }
+
+    fn prune_history_url(&self, step: &str) -> Result<Url, DaemonClientError> {
+        self.sessions_url
+            .join(&format!("acp/prune/{step}"))
+            .map_err(|_| DaemonClientError::Transport)
     }
 
     pub async fn plan_orphan_sessions(

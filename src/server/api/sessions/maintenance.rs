@@ -6,7 +6,7 @@ use crate::daemon::{ApiErrorCode, RuntimeHealth};
 use crate::server::{api::api_error_with_code_header, AppState};
 use crate::session::Storage;
 
-pub(super) fn local_caller(
+pub(in crate::server::api) fn local_caller(
     headers: &axum::http::HeaderMap,
     principal: Option<axum::Extension<crate::server::principal::Principal>>,
 ) -> Result<crate::server::orphan_session_cleanup::Caller, Response> {
@@ -240,6 +240,7 @@ mod tests {
                 plan_id: uuid::Uuid::new_v4().to_string(),
             })
         };
+        let prune = || Json(crate::daemon::PruneHistoryBody { before_ms: 0 });
         let result = [
             super::super::plan_session_import(
                 state.clone(),
@@ -282,7 +283,11 @@ mod tests {
                 }),
             )
             .await,
-            super::super::apply_worktree_cleanup(state, headers, peer(), apply()).await,
+            super::super::apply_worktree_cleanup(state.clone(), headers.clone(), peer(), apply())
+                .await,
+            crate::server::api::plan_acp_prune(state.clone(), headers.clone(), peer(), prune())
+                .await,
+            crate::server::api::apply_acp_prune(state, headers, peer(), prune()).await,
         ];
         for response in result {
             assert_eq!(
@@ -290,5 +295,27 @@ mod tests {
                 Some(ApiErrorCode::LocalOwnerRequired)
             );
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_prune_date_in_the_future_is_refused() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        Storage::new_unwatched("default").unwrap();
+        let state =
+            State(crate::server::test_support::build_native_test_app_state(Vec::new()).await);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(RUNTIME_EPOCH_HEADER, "test".parse().unwrap());
+        let before_ms = jiff::Timestamp::now().as_millisecond() + 60_000;
+        let response = crate::server::api::apply_acp_prune(
+            state,
+            headers,
+            Some(Extension(Principal::LocalPeer {
+                uid: nix::unistd::geteuid().as_raw(),
+            })),
+            Json(crate::daemon::PruneHistoryBody { before_ms }),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
     }
 }

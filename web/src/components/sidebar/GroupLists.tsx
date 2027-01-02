@@ -16,6 +16,7 @@ import { isSyntheticGroup, SCRATCH_GROUP_ID } from "../../hooks/useRepoGroups";
 import { dragEnded, dragStarted, typedClosestCenter, useReleaseDragOnUnmount, type DragClickGuard } from "./dnd";
 import { dropTargetAmongSiblings, type ListRow } from "../../lib/sidebarReorder";
 import { reportInfo } from "../../lib/toastBus";
+import { closeOtherContextMenus } from "../../lib/menuBus";
 import { SessionRow } from "./SessionRow";
 import { SidebarGroupHeader } from "./SidebarGroupHeader";
 import type { SessionTest } from "./filterGroups";
@@ -197,7 +198,11 @@ function SidebarDnd({ drag, children }: { drag: DragOptions; children: ReactNode
     <DndContext
       sensors={sensors}
       collisionDetection={typedClosestCenter}
-      onDragStart={() => dragStarted(drag.dragClickGuard.current)}
+      onDragStart={() => {
+        // An open menu would take the Escape that cancels the drag.
+        closeOtherContextMenus();
+        dragStarted(drag.dragClickGuard.current);
+      }}
       onDragEnd={(event) => {
         dragEnded(drag.dragClickGuard.current);
         handleDragEnd(event);

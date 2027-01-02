@@ -62,6 +62,8 @@ pub enum ApiErrorCode {
     LifecycleSuperseded,
     /// A conditional mutation no longer identifies its selected target.
     StaleTarget,
+    /// Recovery admission refused Retry before sending input.
+    RecoveryRetryRefused,
     /// A Group move's Sessions are not the ones the client named, or changed before it committed.
     GroupMembershipChanged,
     /// An exact ACP stop committed but the Worker retirement is not yet proven.
@@ -80,11 +82,19 @@ pub enum ApiErrorCode {
     /// A native client did not name the Daemon's runtime protocol version.
     ProtocolMismatch,
     RuntimeEpochMismatch,
+    /// A stop or superseding launch cancelled a structured worker start.
+    SpawnCancelled,
+    /// Another caller already owns this structured worker restart.
+    RestartInProgress,
     ResumeFailed,
     ResumeTargetRefused,
     ImportRefused,
     /// A structured session's worker did not come up, or was lost.
     WorkerNotReady,
+    /// The agent connection could not accept an ACP request.
+    AcpConnectionUnavailable,
+    /// The Daemon could not read the current control state safely.
+    AcpControlStateUnavailable,
     LaunchIndeterminate,
     RestoredShellCollision,
     ManagedResumeRefused(ManagedResumeCause),
@@ -147,6 +157,8 @@ pub enum ApiErrorCode {
     RenameBranchNotTied,
     /// A person's unsent text is in the terminal agent's input box.
     InputLineBusy,
+    /// A declared input-line rule could not read the terminal agent's input box.
+    InputLineUnreadable,
     /// The terminal agent is showing a dialog of its own instead of accepting input.
     AgentBlocked,
     /// Claude Code is asking whether to trust the Session's folder.
@@ -227,6 +239,32 @@ pub enum ApiErrorCode {
     /// The connection was replaced or forgotten while a new one was being tested.
     SpeechChanged,
     SpeechBusy,
+    /// Voice sessions are off by default; user must enable them first.
+    VoiceDisabled,
+    /// No API key configured for the voice provider.
+    VoiceNotConfigured,
+    /// A voice session already exists for this profile.
+    VoiceBusy,
+    /// No voice session with this id for this profile.
+    VoiceSessionNotFound,
+    /// The provider rejected the API key.
+    VoiceSignInRefused,
+    /// The provider is unreachable.
+    VoiceUnreachable,
+    /// The provider answered, but not in the expected shape.
+    VoiceFailed,
+    /// The stored voice connection was replaced meanwhile.
+    VoiceChanged,
+    /// SDP exchange with the provider failed.
+    VoiceSdpExchangeFailed,
+    /// Tool calls are not enabled yet.
+    VoiceToolDenied,
+    /// Tool call timed out.
+    VoiceToolTimeout,
+    /// Tool call requires user confirmation before proceeding.
+    VoiceToolConfirmationRequired,
+    /// Tool call exceeded rate limits.
+    VoiceToolRateLimited,
     /// Adding a device needs a passphrase, so each one has its own sign-in.
     DeviceCodeNeedsPassphrase,
     /// No address another device can open.
@@ -274,6 +312,7 @@ impl ApiErrorCode {
             Self::TrashIncomplete => "trash_incomplete",
             Self::LifecycleSuperseded => "lifecycle_superseded",
             Self::StaleTarget => "stale_target",
+            Self::RecoveryRetryRefused => "recovery_retry_refused",
             Self::GroupMembershipChanged => "group_membership_changed",
             Self::AcpWorkerRetirementPending => "acp_worker_retirement_pending",
             Self::ProfileMismatch => "profile_mismatch",
@@ -288,10 +327,14 @@ impl ApiErrorCode {
             Self::TlsRequired => "tls_required",
             Self::ProtocolMismatch => "protocol_mismatch",
             Self::RuntimeEpochMismatch => "runtime_epoch_mismatch",
+            Self::SpawnCancelled => "spawn_cancelled",
+            Self::RestartInProgress => "restart_in_progress",
             Self::ResumeFailed => "resume_failed",
             Self::ResumeTargetRefused => "resume_target_refused",
             Self::ImportRefused => "import_refused",
             Self::WorkerNotReady => "worker_not_ready",
+            Self::AcpConnectionUnavailable => "acp_connection_unavailable",
+            Self::AcpControlStateUnavailable => "control_state_unavailable",
             Self::LaunchIndeterminate => "launch_indeterminate",
             Self::RestoredShellCollision => "restored_shell_collision",
             Self::ManagedResumeRefused(_) => "managed_resume_refused",
@@ -341,6 +384,7 @@ impl ApiErrorCode {
             Self::RenameBranchNotManaged => "rename_branch_not_managed",
             Self::RenameBranchNotTied => "rename_branch_not_tied",
             Self::InputLineBusy => "input_line_busy",
+            Self::InputLineUnreadable => "input_line_unreadable",
             Self::AgentBlocked => "agent_blocked",
             Self::AgentFolderNotTrusted => "agent_folder_not_trusted",
             Self::AgentFolderTrustRefused => "agent_folder_trust_refused",
@@ -402,6 +446,19 @@ impl ApiErrorCode {
             Self::SpeechFailed => "speech_failed",
             Self::SpeechChanged => "speech_changed",
             Self::SpeechBusy => "speech_busy",
+            Self::VoiceDisabled => "voice_disabled",
+            Self::VoiceNotConfigured => "voice_not_configured",
+            Self::VoiceBusy => "voice_busy",
+            Self::VoiceSessionNotFound => "voice_session_not_found",
+            Self::VoiceSignInRefused => "voice_sign_in_refused",
+            Self::VoiceUnreachable => "voice_unreachable",
+            Self::VoiceFailed => "voice_failed",
+            Self::VoiceChanged => "voice_changed",
+            Self::VoiceSdpExchangeFailed => "voice_sdp_exchange_failed",
+            Self::VoiceToolDenied => "voice_tool_denied",
+            Self::VoiceToolTimeout => "voice_tool_timeout",
+            Self::VoiceToolConfirmationRequired => "voice_tool_confirmation_required",
+            Self::VoiceToolRateLimited => "voice_tool_rate_limited",
             Self::DeviceCodeNeedsPassphrase => "device_code_needs_passphrase",
             Self::DeviceCodeUnreachable => "device_code_unreachable",
             Self::DeviceCodeEnded => "device_code_ended",
@@ -423,12 +480,16 @@ impl ApiErrorCode {
             | Self::TrashIncomplete
             | Self::LifecycleSuperseded
             | Self::StaleTarget
+            | Self::RecoveryRetryRefused
             | Self::GroupMembershipChanged
             | Self::AcpWorkerRetirementPending
             | Self::ProfileMismatch
             | Self::RuntimeEpochMismatch
             | Self::PinNamespaceBusy
+            | Self::SpawnCancelled
+            | Self::RestartInProgress
             | Self::ResumeFailed
+            | Self::AcpConnectionUnavailable
             | Self::LaunchIndeterminate
             | Self::RestoredShellCollision
             | Self::ManagedResumeRefused(_)
@@ -455,6 +516,7 @@ impl ApiErrorCode {
             | Self::RenameBranchShared
             | Self::RenameBranchProtected
             | Self::InputLineBusy
+            | Self::InputLineUnreadable
             | Self::AgentBlocked
             | Self::AgentFolderNotTrusted
             | Self::AgentFolderTrustRefused
@@ -531,9 +593,14 @@ impl ApiErrorCode {
             | Self::McpLoginInvalid
             | Self::PluginLinkInvalid
             | Self::SpeechAddressRefused
+            | Self::VoiceDisabled
+            | Self::VoiceNotConfigured
+            | Self::VoiceToolDenied
+            | Self::VoiceToolConfirmationRequired
             | Self::AmbiguousSession
             | Self::SurfaceUnavailable => StatusCode::BAD_REQUEST,
             Self::SessionNotFound
+            | Self::VoiceSessionNotFound
             | Self::ProjectNotFound
             | Self::ProfileNotFound
             | Self::McpServerNotFound
@@ -544,12 +611,15 @@ impl ApiErrorCode {
             | Self::UnknownCommand
             | Self::UnknownSession => StatusCode::NOT_FOUND,
             Self::McpLoginExpired => StatusCode::GONE,
-            Self::McpLoginRateLimited | Self::SpeechBusy | Self::CleanupPlanCapacity => {
-                StatusCode::TOO_MANY_REQUESTS
-            }
-            Self::SmartRenameSkipped | Self::McpServerNoLoginNeeded | Self::McpServerExists => {
-                StatusCode::CONFLICT
-            }
+            Self::McpLoginRateLimited
+            | Self::SpeechBusy
+            | Self::CleanupPlanCapacity
+            | Self::VoiceBusy
+            | Self::VoiceToolRateLimited => StatusCode::TOO_MANY_REQUESTS,
+            Self::SmartRenameSkipped
+            | Self::McpServerNoLoginNeeded
+            | Self::McpServerExists
+            | Self::VoiceChanged => StatusCode::CONFLICT,
             Self::SmartRenameFailed
             | Self::PluginPreviewFailed
             | Self::PluginReservedNamespace
@@ -560,8 +630,12 @@ impl ApiErrorCode {
             | Self::McpAuthFailed
             | Self::SpeechSignInRefused
             | Self::SpeechUnreachable
-            | Self::SpeechFailed => StatusCode::BAD_GATEWAY,
-            Self::SmartRenameTimeout => StatusCode::GATEWAY_TIMEOUT,
+            | Self::SpeechFailed
+            | Self::VoiceSignInRefused
+            | Self::VoiceUnreachable
+            | Self::VoiceFailed
+            | Self::VoiceSdpExchangeFailed => StatusCode::BAD_GATEWAY,
+            Self::SmartRenameTimeout | Self::VoiceToolTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::StartFailed
             | Self::SandboxMigrationFailed
             | Self::QueueClearNotSaved
@@ -574,7 +648,8 @@ impl ApiErrorCode {
             | Self::CleanupInventoryUnavailable
             | Self::MaintenanceUnavailable
             | Self::RenameNotApplied
-            | Self::WorkerNotReady => StatusCode::SERVICE_UNAVAILABLE,
+            | Self::WorkerNotReady
+            | Self::AcpControlStateUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::TerminalSwitchRefused(
                 TerminalSwitchReason::HandoffPending | TerminalSwitchReason::ContextUnconfirmed,
             ) => StatusCode::SERVICE_UNAVAILABLE,
@@ -645,6 +720,7 @@ impl ApiErrorCode {
             b"trash_incomplete" => Self::TrashIncomplete,
             b"lifecycle_superseded" => Self::LifecycleSuperseded,
             b"stale_target" => Self::StaleTarget,
+            b"recovery_retry_refused" => Self::RecoveryRetryRefused,
             b"group_membership_changed" => Self::GroupMembershipChanged,
             b"acp_worker_retirement_pending" => Self::AcpWorkerRetirementPending,
             b"profile_mismatch" => Self::ProfileMismatch,
@@ -666,10 +742,14 @@ impl ApiErrorCode {
             b"queue_clear_not_saved" => Self::QueueClearNotSaved,
             b"queue_removal_withdrawn" => Self::QueueRemovalWithdrawn,
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
+            b"spawn_cancelled" => Self::SpawnCancelled,
+            b"restart_in_progress" => Self::RestartInProgress,
             b"resume_failed" => Self::ResumeFailed,
             b"resume_target_refused" => Self::ResumeTargetRefused,
             b"import_refused" => Self::ImportRefused,
             b"worker_not_ready" => Self::WorkerNotReady,
+            b"acp_connection_unavailable" => Self::AcpConnectionUnavailable,
+            b"control_state_unavailable" => Self::AcpControlStateUnavailable,
             b"launch_indeterminate" => Self::LaunchIndeterminate,
             b"restored_shell_collision" => Self::RestoredShellCollision,
             b"managed_resume_refused" => Self::ManagedResumeRefused(managed_resume_cause(headers)),
@@ -712,6 +792,7 @@ impl ApiErrorCode {
             b"rename_branch_not_managed" => Self::RenameBranchNotManaged,
             b"rename_branch_not_tied" => Self::RenameBranchNotTied,
             b"input_line_busy" => Self::InputLineBusy,
+            b"input_line_unreadable" => Self::InputLineUnreadable,
             b"agent_blocked" => Self::AgentBlocked,
             b"agent_folder_not_trusted" => Self::AgentFolderNotTrusted,
             b"agent_folder_trust_refused" => Self::AgentFolderTrustRefused,
@@ -773,6 +854,19 @@ impl ApiErrorCode {
             b"speech_failed" => Self::SpeechFailed,
             b"speech_changed" => Self::SpeechChanged,
             b"speech_busy" => Self::SpeechBusy,
+            b"voice_disabled" => Self::VoiceDisabled,
+            b"voice_not_configured" => Self::VoiceNotConfigured,
+            b"voice_busy" => Self::VoiceBusy,
+            b"voice_session_not_found" => Self::VoiceSessionNotFound,
+            b"voice_sign_in_refused" => Self::VoiceSignInRefused,
+            b"voice_unreachable" => Self::VoiceUnreachable,
+            b"voice_failed" => Self::VoiceFailed,
+            b"voice_changed" => Self::VoiceChanged,
+            b"voice_sdp_exchange_failed" => Self::VoiceSdpExchangeFailed,
+            b"voice_tool_denied" => Self::VoiceToolDenied,
+            b"voice_tool_timeout" => Self::VoiceToolTimeout,
+            b"voice_tool_confirmation_required" => Self::VoiceToolConfirmationRequired,
+            b"voice_tool_rate_limited" => Self::VoiceToolRateLimited,
             b"device_code_needs_passphrase" => Self::DeviceCodeNeedsPassphrase,
             b"device_code_unreachable" => Self::DeviceCodeUnreachable,
             b"device_code_ended" => Self::DeviceCodeEnded,
@@ -800,6 +894,11 @@ fn managed_resume_cause(headers: &HeaderMap) -> ManagedResumeCause {
             b"omp_transcript_binding_required" => ManagedResumeCause::OmpTranscriptBindingRequired,
             b"codex_conversation_unverified" => ManagedResumeCause::CodexConversationUnverified,
             b"fork_parent_missing" => ManagedResumeCause::ForkParentMissing,
+            b"previous_probe_failed" => ManagedResumeCause::PreviousProbeFailed,
+            b"previous_probe_failed_in_sandbox_transcript" => {
+                ManagedResumeCause::PreviousProbeFailedInSandboxTranscript
+            }
+            b"automatic_resume_disabled" => ManagedResumeCause::AutomaticResumeDisabled,
             _ => ManagedResumeCause::ExecutionContextUnattested,
         },
         _ => ManagedResumeCause::ExecutionContextUnattested,
@@ -926,6 +1025,12 @@ pub enum ManagedResumeCause {
     CodexConversationUnverified,
     #[error("the parent of a fork with no conversation of its own is missing")]
     ForkParentMissing,
+    #[error("the previous resume probe failed")]
+    PreviousProbeFailed,
+    #[error("the previous resume probe failed and the sandbox transcript cannot be rebound")]
+    PreviousProbeFailedInSandboxTranscript,
+    #[error("automatic resume is disabled")]
+    AutomaticResumeDisabled,
     #[error("native execution context cannot be attested")]
     ExecutionContextUnattested,
 }
@@ -941,6 +1046,11 @@ impl ManagedResumeCause {
             Self::OmpTranscriptBindingRequired => "omp_transcript_binding_required",
             Self::CodexConversationUnverified => "codex_conversation_unverified",
             Self::ForkParentMissing => "fork_parent_missing",
+            Self::PreviousProbeFailed => "previous_probe_failed",
+            Self::PreviousProbeFailedInSandboxTranscript => {
+                "previous_probe_failed_in_sandbox_transcript"
+            }
+            Self::AutomaticResumeDisabled => "automatic_resume_disabled",
             Self::ExecutionContextUnattested => "execution_context_unattested",
         }
     }
@@ -951,7 +1061,10 @@ impl ManagedResumeCause {
                 "Managed resume refused: wrapper contract missing.\n\
                  Restore truthful session.agent_execution_as and\n\
                  session.agent_config_dir in trusted global/profile config.\n\
-                 Both must match the original agent and store."
+                 Both must match the original agent and store.\n\
+                 Keep the Native conversation ID while repairing this configuration.\n\
+                 Fresh abandons pending AoE input without replay and omits AoE restore flags.\n\
+                 An undeclared wrapper may still restore its own history; Fresh does not promise a new native conversation."
             ),
             Self::UnsupportedManagedArguments(selector) => {
                 Self::unsupported_arguments_message(selector)
@@ -980,6 +1093,20 @@ impl ManagedResumeCause {
                 "Managed resume refused: this fork has no conversation of its own and\n",
                 "its parent conversation is gone. Restore the parent, then retry.\n",
                 fresh_recovery_footer!()
+            ),
+            Self::PreviousProbeFailed => recovery_message!(
+                "Managed resume refused: the previous resume probe failed.\n\
+                 A qualified persistent pin can be retried manually."
+            ),
+            Self::PreviousProbeFailedInSandboxTranscript => concat!(
+                "Managed resume refused: the previous resume probe failed.\n",
+                "AoE cannot rebind this sandbox transcript. The conversation was preserved.\n",
+                fresh_recovery_footer!()
+            ),
+            Self::AutomaticResumeDisabled => concat!(
+                "Managed resume refused: automatic resume is disabled by\n",
+                "session.auto_resume_on_restart. Enable it to allow automatic resume,\n",
+                "or start or restart the session manually."
             ),
             Self::ExecutionContextUnattested => recovery_message!(
                 "Managed resume refused: execution context cannot be attested.\n\
@@ -1089,6 +1216,12 @@ mod tests {
             ("pi_pinned_fork_unsupported", PiPinnedForkUnsupported),
             ("codex_conversation_unverified", CodexConversationUnverified),
             ("fork_parent_missing", ForkParentMissing),
+            (PreviousProbeFailed.as_str(), PreviousProbeFailed),
+            (
+                PreviousProbeFailedInSandboxTranscript.as_str(),
+                PreviousProbeFailedInSandboxTranscript,
+            ),
+            (AutomaticResumeDisabled.as_str(), AutomaticResumeDisabled),
             ("execution_context_unattested", ExecutionContextUnattested),
             ("secret-token", ExecutionContextUnattested),
             (
@@ -1217,6 +1350,7 @@ mod tests {
             TrashIncomplete,
             LifecycleSuperseded,
             StaleTarget,
+            RecoveryRetryRefused,
             GroupMembershipChanged,
             ProfileMismatch,
             PendingTargetGone,
@@ -1233,10 +1367,14 @@ mod tests {
             TlsRequired,
             ProtocolMismatch,
             RuntimeEpochMismatch,
+            SpawnCancelled,
+            RestartInProgress,
             ResumeFailed,
             ResumeTargetRefused,
             ImportRefused,
             WorkerNotReady,
+            AcpConnectionUnavailable,
+            AcpControlStateUnavailable,
             ManagedResumeRefused(ManagedResumeCause::ExecutionContextUnattested),
             LaunchIndeterminate,
             RestoredShellCollision,
@@ -1270,6 +1408,7 @@ mod tests {
             GroupSessionsRequired,
             SessionNotRunning,
             InputLineBusy,
+            InputLineUnreadable,
             AgentBlocked,
             AgentFolderNotTrusted,
             AgentFolderTrustRefused,
@@ -1345,6 +1484,19 @@ mod tests {
             SpeechFailed,
             SpeechChanged,
             SpeechBusy,
+            VoiceBusy,
+            VoiceChanged,
+            VoiceDisabled,
+            VoiceFailed,
+            VoiceNotConfigured,
+            VoiceSdpExchangeFailed,
+            VoiceSessionNotFound,
+            VoiceSignInRefused,
+            VoiceToolConfirmationRequired,
+            VoiceToolDenied,
+            VoiceToolRateLimited,
+            VoiceToolTimeout,
+            VoiceUnreachable,
             DeviceCodeNeedsPassphrase,
             DeviceCodeUnreachable,
             DeviceCodeEnded,

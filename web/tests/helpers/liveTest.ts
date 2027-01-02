@@ -199,5 +199,7 @@ export const test = base.extend<LiveFixtures>({
   },
 });
 
+export const recordedTest = test.extend({ video: "on" as const });
+
 export { expect };
 export type { ServeHandle };

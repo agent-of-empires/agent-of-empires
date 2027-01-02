@@ -92,7 +92,7 @@ describe("agentIntegrationDetails", () => {
       "Session selectors, which pick the conversation instead of AoE: --continue",
       "Disables AoE session hooks: --bare, --setting-sources without user",
       "resume: flags --continue / --new",
-      "capture: omp (host pane_scoped, sandbox unsupported)",
+      "capture: omp (deprecated) (host pane_scoped, sandbox unsupported)",
       "host only",
       "install: install \\u{202e}now",
       "detection: native_only",
@@ -101,6 +101,27 @@ describe("agentIntegrationDetails", () => {
       'reply fallback: allow ["y"], deny [Escape], allow always [Enter]',
     ]);
     expect(displayAgentText("a\u202eb\u001b")).toBe("a\\u{202e}b\\u{1b}");
+  });
+
+  it("discloses declared startup-turn tables", () => {
+    expect(
+      agentIntegrationDetails({
+        tool: "agent",
+        launch: {
+          startup_turns: {
+            value_options: ["--model"],
+            optional_value_options: ["--plan"],
+            switches: ["--yolo"],
+          },
+        },
+      }),
+    ).toEqual([
+      "startup turns: value options: --model; optional value options: --plan; switches: --yolo",
+      "native replies: no",
+    ]);
+    expect(agentIntegrationDetails({ tool: "agent", launch: { startup_turns: {} } })[0]).toBe(
+      "startup turns: positional words are turns",
+    );
   });
 
   it("keeps one launch environment entry from reading as two", () => {
@@ -174,7 +195,7 @@ describe("agentIntegrationDetails", () => {
     ).toEqual([
       "launch flags: yolo --yes",
       "resume: flag --resume",
-      "sandbox reports: /tmp/aoe-hooks/<session id>",
+      "sandbox report mount eligibility unavailable",
       "native replies: no",
     ]);
     expect(
@@ -189,8 +210,27 @@ describe("agentIntegrationDetails", () => {
     ).toEqual([
       "launch flags: yolo always",
       "resume: subcommand resume",
-      "sandbox reports: /tmp/aoe-hooks/<session id>",
+      "sandbox report mount eligibility unavailable",
       "native replies: yes",
+    ]);
+    expect(
+      agentIntegrationDetails(
+        {
+          tool: "agent",
+          launch: {
+            yolo: {
+              kind: "either_generation",
+              legacy: { kind: "env", key: "OPENCODE_PERMISSION", value: '{"*":"allow"}' },
+              current: { kind: "flag", flag: "--auto" },
+            },
+          },
+        },
+        "/tmp/aoe-hooks",
+      ),
+    ).toEqual([
+      'launch flags: yolo OPENCODE_PERMISSION={"*":"allow"} (old) / --auto (new)',
+      "sandbox report mount eligibility unavailable",
+      "native replies: no",
     ]);
   });
   it("discloses the ACP declaration with host-only keys marked and text escaped", () => {

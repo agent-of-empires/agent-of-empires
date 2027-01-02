@@ -74,6 +74,28 @@ describe("useHistoryWindow", () => {
     expect(result.current.canLoadEarlier).toBe(canLoadEarlier);
   });
 
+  it("keeps a long retained turn together when a certified clear moves across the window boundary", () => {
+    const [prompt, ...answer] = longTurn(1);
+    const activity: ActivityRow[] = [
+      { id: "earlier-prompt", kind: "user_prompt", text: "earlier", seq: 2 },
+      { ...prompt!, id: "retained-prompt", seq: 3 },
+      { id: "clear", kind: "session_cleared", text: "", seq: 4, clearAfterSeq: 2 },
+      ...answer,
+    ];
+    const { result } = render(activity);
+
+    expect(result.current.windowedActivity[0]?.id).toBe("retained-prompt");
+    expect(result.current.windowedActivity.at(-1)?.id).toBe(answer.at(-1)?.id);
+    expect(result.current.canLoadEarlier).toBe(true);
+
+    act(() => result.current.loadEarlier());
+    expect(result.current.windowedActivity.slice(0, 3).map((row) => row.id)).toEqual([
+      "earlier-prompt",
+      "clear",
+      "retained-prompt",
+    ]);
+  });
+
   it("never snaps a long last turn forward when the next prompt lands (#3707)", () => {
     const long = longTurn(10);
     const { result, rerender } = render(long);

@@ -498,7 +498,8 @@ pub async fn sandbox_image_pull(
         waiters.insert(key.clone(), id);
         tokio::task::spawn_blocking(move || {
             // A pull the dashboard asked for is never cancelled by a create that joined it.
-            let _ = waiter.wait(&tokio_util::sync::CancellationToken::new());
+            // The status endpoint queries the completed pull; invalidate this cache either way.
+            _ = waiter.wait(&tokio_util::sync::CancellationToken::new());
             STATUS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

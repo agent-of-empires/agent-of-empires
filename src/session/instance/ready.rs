@@ -151,9 +151,7 @@ impl Instance {
                 StartOutcome::Indeterminate { cause } => {
                     return Ok(EnsureReadyOutcome::Indeterminate { cause });
                 }
-                StartOutcome::Resumed
-                | StartOutcome::Fresh
-                | StartOutcome::FreshAfterFailedResume { .. } => {}
+                StartOutcome::Resumed | StartOutcome::Fresh => {}
             }
             return Ok(match self.wait_for_pane_ready() {
                 Ok(()) => EnsureReadyOutcome::Started,
@@ -170,9 +168,7 @@ impl Instance {
                 StartOutcome::Indeterminate { cause } => {
                     return Ok(EnsureReadyOutcome::Indeterminate { cause });
                 }
-                StartOutcome::Resumed
-                | StartOutcome::Fresh
-                | StartOutcome::FreshAfterFailedResume { .. } => {}
+                StartOutcome::Resumed | StartOutcome::Fresh => {}
             }
             return Ok(match self.wait_for_pane_ready() {
                 Ok(()) => EnsureReadyOutcome::Respawned,
@@ -383,7 +379,7 @@ mod tests {
     #[test]
     fn test_ensure_pane_ready_bails_on_structured() {
         let mut inst = Instance::new("test", "/tmp/test");
-        inst.view = View::Structured;
+        inst.runtime = View::Structured;
         match inst.ensure_pane_ready() {
             Err(EnsureReadyError::StructuredView) => {}
             other => panic!("expected StructuredView, got {other:?}"),

@@ -546,10 +546,10 @@ fn cli_add_resolves_tool_and_command_from_config() {
         if case.clear_default_tool {
             h.clear_default_tool();
             if !h.isolate_host_path() {
-                eprintln!(
-                    "skipping '{}': a required system tool is missing",
+                agent_of_empires::test_require::skip_or_fail(&format!(
+                    "'{}': a required system tool is missing",
                     case.name
-                );
+                ));
                 continue;
             }
         }
@@ -1651,7 +1651,7 @@ fn cli_scratch_session_provisions_and_purges_its_dir() {
                 .is_some_and(|rows| rows.is_empty()),
             "the session row goes even with --keep-scratch"
         );
-        let _ = std::fs::remove_dir_all(&path);
+        _ = std::fs::remove_dir_all(&path);
     }
 }
 
@@ -1902,9 +1902,9 @@ impl GatedCli {
 #[cfg(target_os = "linux")]
 impl Drop for GatedCli {
     fn drop(&mut self) {
-        let _ = std::fs::write(&self.release, "release");
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        _ = std::fs::write(&self.release, "release");
+        _ = self.child.kill();
+        _ = self.child.wait();
     }
 }
 

@@ -171,10 +171,19 @@ fn pipe_through(cmd: &mut Command, content: &str) -> Result<()> {
     use std::io::Write;
     use std::process::Stdio;
     let mut child = cmd.stdin(Stdio::piped()).spawn()?;
-    if let Some(stdin) = child.stdin.as_mut() {
-        let _ = stdin.write_all(content.as_bytes());
+    let write = child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(content.as_bytes());
+    let waited = child.wait();
+    // Quitting the pager before it consumes the entire buffer is normal.
+    if let Err(error) = write {
+        if error.kind() != std::io::ErrorKind::BrokenPipe {
+            return Err(error.into());
+        }
     }
-    let _ = child.wait()?;
+    waited?;
     Ok(())
 }
 
@@ -187,8 +196,10 @@ fn tail_pipe_into(path: &Path, lines: usize, viewer: &mut Command) -> Result<()>
         .spawn()?;
     let tail_out = tail.stdout.take().expect("piped stdout");
     let status = viewer.stdin(Stdio::from(tail_out)).status();
-    let _ = tail.kill();
-    let _ = tail.wait();
+    // The viewer may have closed the pipe and the tail may already have exited.
+    _ = tail.kill();
+    let waited = tail.wait();
     status?;
+    waited?;
     Ok(())
 }

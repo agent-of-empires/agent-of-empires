@@ -174,6 +174,30 @@ test("the Mode sheet lists the channel's modes, switches mode and returns focus 
   await expect(chip).toBeFocused();
 });
 
+test("withdrawing Native closes the Mode sheet without stealing focus when it recovers", async ({ page }) => {
+  const mock = await openPhoneComposer(page);
+  const chip = page.getByTestId("composer-mode-chip");
+  const input = page.getByRole("textbox", { name: /Send a message/ });
+  const sheet = page.getByRole("dialog", { name: "Mode" });
+  await chip.tap();
+  await expect(sheet).toBeFocused();
+
+  mock.sendReducedState({ connection_ready: false });
+  await expect(chip).toBeDisabled();
+  await expect(sheet).toHaveCount(0);
+  await expect(page.getByTestId("composer-options-chip")).toBeFocused();
+  await input.fill("keep this draft");
+
+  mock.sendReducedState({ connection_ready: true });
+  await expect(chip).toBeEnabled();
+  await expect(chip).toHaveAttribute("aria-expanded", "false");
+  await expect(sheet).toHaveCount(0);
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue("keep this draft");
+  await chip.tap();
+  await expect(sheet).toBeFocused();
+});
+
 test("the Run options sheet groups model, effort, toggles and provider, and marks changed options", async ({
   page,
 }) => {
@@ -229,6 +253,22 @@ test("the Run options sheet groups model, effort, toggles and provider, and mark
   await expect(page.getByTestId("composer-options-dot")).toHaveCount(0);
 });
 
+test("an open phone sheet loses native controls until the current receipt returns", async ({ page }) => {
+  const mock = await openPhoneComposer(page);
+  await page.getByTestId("composer-options-chip").tap();
+  const model = page.getByTestId("mobile-option-row-model");
+  await model.tap();
+  const choice = page.getByTestId("mobile-option-model-value-claude-sonnet-4-6");
+  await expect(choice).toBeEnabled();
+  mock.setNativeState({ ready: false });
+  await expect(choice).toBeDisabled();
+  await expect(page.getByTestId("mobile-option-toggle-fast")).toBeDisabled();
+  await expect(page.getByTestId("composer-mode-chip")).toBeDisabled();
+  await expect(page.getByTestId("mobile-option-row-aoe-provider")).toBeEnabled();
+  mock.setNativeState({ ready: true });
+  await expect(choice).toBeEnabled();
+});
+
 test("a logged-out phone reaches the sign-in steps from the Options sheet in one tap", async ({ page }) => {
   await openPhoneComposer(page, { kind: "none", label: "Not logged in" });
   await expect(page.getByTestId("composer-footer").getByRole("button", { name: "Not logged in" })).toBeVisible();
@@ -242,6 +282,7 @@ test("a logged-out phone reaches the sign-in steps from the Options sheet in one
 test("an auth-only phone keeps sign-in and usage in the footer with no Options chip", async ({ page }) => {
   const mock = await mockAcpSession(page, {
     title: "phone-auth-only",
+    sessionFields: { acp_agent: "codex" },
     initialEvents: [
       { AuthStatusUpdated: { status: { kind: "none", label: "Not logged in" } } },
       usageUpdated({ used: 100_000, size: 200_000, cost: null }),
@@ -251,7 +292,10 @@ test("an auth-only phone keeps sign-in and usage in the footer with no Options c
   await waitForComposerConnected(page);
   await expect(page.getByTestId("composer-options-chip")).toHaveCount(0);
   await expect(page.getByTestId("composer-usage")).toContainText("50%");
-  await page.getByRole("button", { name: "Not logged in" }).tap();
+  const signIn = page.getByTestId("composer-footer").getByRole("button", { name: "Not logged in" });
+  await expect(signIn).toBeVisible();
+  expect((await signIn.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await signIn.tap();
   await expect(page.getByRole("dialog", { name: /isn't signed in/ })).toBeVisible();
 });
 

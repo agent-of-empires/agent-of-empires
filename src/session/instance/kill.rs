@@ -866,7 +866,7 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
             }
-            let _ = std::fs::remove_file(bin.path().join("argv"));
+            crate::session::test_support::remove_fixture_file_if_present(bin.path().join("argv"));
             let container = crate::containers::launch_stop::fake_container(bin.path(), name, tail);
             (inst.active_execution, inst.sandbox_launch) = match record {
                 "execution" => (
@@ -1147,7 +1147,7 @@ mod tests {
             })
             .unwrap();
         let created_name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
-        let _ = crate::tmux::tmux_command()
+        _ = crate::tmux::tmux_command()
             .args(["kill-session", "-t", &created_name])
             .output();
         let created = crate::tmux::tmux_command()
@@ -1239,7 +1239,7 @@ mod tests {
             struct PrivateRuntimeRoot(std::path::PathBuf);
             impl Drop for PrivateRuntimeRoot {
                 fn drop(&mut self) {
-                    let _ = std::fs::remove_dir_all(&self.0);
+                    _ = std::fs::remove_dir_all(&self.0);
                 }
             }
             let _runtime_root = PrivateRuntimeRoot(runtime.directory.clone());

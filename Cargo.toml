@@ -3,9 +3,13 @@
 default-members = [".", "aoe-core"]
 members = [".", "aoe-core", "xtask", "aoe-settings-derive", "aoe-plugin-api", "aoe-daemon-client", "aoe-featured-pins"]
 
+[workspace.lints.clippy]
+allow_attributes_without_reason = "deny"
+let_underscore_must_use = "deny"
+
 [package]
 name = "agent-of-empires"
-version = "1.31.0"
+version = "1.32.0"
 edition = "2021"
 rust-version = "1.95"
 authors = ["Agent of Empires Contributors"]
@@ -19,6 +23,9 @@ keywords = ["tmux", "tui", "ai", "claude", "terminal"]
 categories = ["command-line-utilities", "development-tools"]
 # release-plz bumps the version for every packaged file; the phone app is not part of a release.
 exclude = ["/mobile/"]
+
+[lints]
+workspace = true
 
 [dependencies]
 # Everything in `src/` except `server`, `tui`, `cli` and the binary (docs/adr/0007).

@@ -84,14 +84,41 @@ describe("UrlElicitationCard", () => {
     expect(screen.queryByText(/blocked the popup/)).toBeNull();
   });
 
-  it("leaves an address of this server to the user in the phone app, which may ask first whether to leave the page", async () => {
+  it("offers manual confirmation for an address of this server in the phone app", async () => {
     uaSpy.mockReturnValue("Mozilla/5.0 (iPhone) Mobile/15E148 AoEApp/1");
-    const onResolve = renderCard(`${window.location.origin}/session/1`);
-    fireEvent.click(button("Open link"));
+    const url = `${window.location.origin}/session/1`;
+    const onResolve = renderCard(url);
+
+    expect(
+      screen.getByRole("link", {
+        name: url,
+        description: "This link opens over the dashboard in the phone app. Open it, then return here to confirm.",
+      }),
+    ).toBeTruthy();
+    expect(screen.queryByText(/blocked the popup/)).toBeNull();
     expect(openSpy).not.toHaveBeenCalled();
     expect(onResolve).not.toHaveBeenCalled();
-    expect((screen.getByRole("link") as HTMLAnchorElement).href).toBe(`${window.location.origin}/session/1`);
+
+    const link = screen.getByRole("link") as HTMLAnchorElement;
+    expect(link.href).toBe(url);
+    expect(link.target).toBe("_blank");
+    expect(link.rel).toBe("noopener noreferrer");
+
     fireEvent.click(button("I opened the link"));
+    await waitFor(() => expect(onResolve).toHaveBeenCalledWith({ action: "open" }));
+    expect(onResolve).toHaveBeenCalledTimes(1);
+    expect(openSpy).not.toHaveBeenCalled();
+  });
+
+  it("opens a same-origin link normally outside the phone app", async () => {
+    uaSpy.mockReturnValue("Mozilla/5.0");
+    const url = `${window.location.origin}/session/1`;
+    const onResolve = renderCard(url);
+
+    expect(screen.queryByText(/opens over the dashboard/)).toBeNull();
+    fireEvent.click(button("Open link"));
+
+    expect(openSpy).toHaveBeenCalledWith(url, "_blank");
     await waitFor(() => expect(onResolve).toHaveBeenCalledWith({ action: "open" }));
   });
 

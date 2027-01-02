@@ -90,13 +90,13 @@ export function PluginUpdateConsentModal({
       )}
 
       {consent?.runtime_change && (
-        <p className="mb-3 text-xs md:text-meta text-status-warning" data-testid="plugin-update-runtime-change">
+        <p className="mb-3 text-xs md:text-meta text-status-warning-text" data-testid="plugin-update-runtime-change">
           Runtime change: {consent.runtime_change}
         </p>
       )}
 
       {consent?.trust_downgrade && (
-        <p className="mb-3 text-xs md:text-meta text-status-warning" data-testid="plugin-update-trust-downgrade">
+        <p className="mb-3 text-xs md:text-meta text-status-warning-text" data-testid="plugin-update-trust-downgrade">
           This version is no longer a verified featured plugin (community trust).
         </p>
       )}
@@ -110,7 +110,11 @@ export function PluginUpdateConsentModal({
                 <div className="whitespace-pre-wrap break-words">
                   {displayAgentText(agent.tool)}: {displayAgentText(agent.command ?? "No launch command declared")}
                 </div>
-                {agentIntegrationDetails(agent, consent.sandbox_report_dir).map((detail, index) => (
+                {agentIntegrationDetails(
+                  agent,
+                  consent.sandbox_report_dir,
+                  consent.sandbox_report_tools?.includes(agent.tool),
+                ).map((detail, index) => (
                   <div key={index} className="pl-4 whitespace-pre-wrap break-words">
                     {detail}
                   </div>

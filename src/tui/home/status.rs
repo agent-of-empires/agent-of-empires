@@ -337,20 +337,8 @@ impl HomeView {
         changed || attention_changed
     }
 
-    /// Whether applying this runtime revision would outrun the local storage
-    /// mirror. Status and pane observations are safe to apply in place, but
-    /// durable identity/layout fields and removals must come from the locked
-    /// storage load before the revision is marked applied.
-    fn snapshot_requires_storage_reload(
-        &self,
-        snapshot: &crate::daemon::RuntimeSnapshot,
-        persisted_ordering: &[String],
-    ) -> bool {
-        // The daemon appends unknown workspaces; acknowledge the persisted manual order instead.
-        if persisted_ordering != self.observed_workspace_ordering.as_slice() {
-            return true;
-        }
-
+    /// Durable row metadata needs a compatible profile load before acknowledging the revision.
+    fn snapshot_requires_storage_reload(&self, snapshot: &crate::daemon::RuntimeSnapshot) -> bool {
         let row_ids: std::collections::HashSet<_> = snapshot
             .contents
             .sessions
@@ -432,7 +420,7 @@ impl HomeView {
                 || instance.group_path != row.group_path
                 || instance.source_profile != row.profile
                 || instance.tool != row.tool
-                || instance.view != row.view
+                || instance.runtime != row.view
                 || instance.base_branch_override != row.base_branch_override
                 || actual_worktree != expected_worktree
         })
@@ -673,7 +661,7 @@ impl HomeView {
             instance.tool.clone_from(&row.tool);
             instance.command.clone_from(&row.command);
             instance.extra_args.clone_from(&row.extra_args);
-            instance.view = row.view;
+            instance.runtime = row.view;
             instance
                 .base_branch_override
                 .clone_from(&row.base_branch_override);
@@ -918,11 +906,6 @@ impl HomeView {
                         false
                     } else {
                         self.bind_in_flight_creation(&snapshot.contents.sessions);
-                        let (persisted_ordering, ordering_error) =
-                            match crate::session::load_workspace_ordering() {
-                                Ok(ordering) => (ordering.order, None),
-                                Err(error) => (Vec::new(), Some(error)),
-                            };
                         let unknown_row = snapshot.contents.sessions.iter().any(|row| {
                             self.active_profile
                                 .as_ref()
@@ -937,14 +920,9 @@ impl HomeView {
                         });
                         let refresh_metadata = self.session_feed_reload_retry_at.is_some()
                             || unknown_row
-                            || self
-                                .snapshot_requires_storage_reload(&snapshot, &persisted_ordering);
+                            || self.snapshot_requires_storage_reload(&snapshot);
                         let mut metadata_changed = false;
-                        let projection = match ordering_error {
-                            Some(error) => Err(error),
-                            None => self.apply_canonical_projection(&snapshot, refresh_metadata),
-                        };
-                        match projection {
+                        match self.apply_canonical_projection(&snapshot, refresh_metadata) {
                             Err(error) => {
                                 self.record_canonical_projection_failure(&snapshot.cursor, &error);
                             }
@@ -992,7 +970,6 @@ impl HomeView {
                                 self.session_feed_failed_cursor = None;
                                 self.canonical_metadata_lag = None;
                                 self.reload_failure_state.record_canonical(&Ok(()));
-                                self.observed_workspace_ordering = persisted_ordering;
                                 self.adopt_sidebar_view(snapshot.contents.sidebar_view.clone());
                                 let profile_was_missing = self.active_profile_missing();
                                 metadata_changed |=
@@ -1533,7 +1510,8 @@ impl HomeView {
                         }
                         ReorderOutcome::AtEdge => {}
                         ReorderOutcome::Stale => {
-                            let _ = self.refresh_after_stale_move();
+                            // Refresh is local and reports the stale move itself.
+                            _ = self.refresh_after_stale_move();
                         }
                     },
                     NamespaceOutcome::ArchivedUnused(outcome) => self.unused_archived(outcome),

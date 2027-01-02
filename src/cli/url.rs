@@ -16,7 +16,7 @@ pub struct UrlArgs {
 
     /// Print only the auth token from the primary URL's `?token=` query
     /// parameter. Useful for scripted login flows or pasting into the PWA.
-    /// Exits non-zero when the URL has no token (e.g. `--no-auth` server).
+    /// Exits non-zero when the URL has no token, including with a host-supplied bearer.
     #[arg(long, conflicts_with = "all")]
     pub token_only: bool,
 }
@@ -41,7 +41,7 @@ pub fn run(args: UrlArgs) -> Result<()> {
                 println!("{}", tok);
                 Ok(())
             }
-            None => bail!("Primary URL has no `?token=` query parameter (server may be running with --no-auth)."),
+            None => bail!("The running Daemon's URL does not include a token."),
         }
     } else if args.all {
         for u in &urls {

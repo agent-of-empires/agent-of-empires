@@ -8,14 +8,53 @@ export type ParsedServer =
   | { ok: true; server: Server; /** May carry a token; load it once and never store it. */ firstUrl: string }
   | { ok: false; error: string };
 
-export function parseServer(address: string, name: string, existing: readonly Server[]): ParsedServer {
+/** An address as people type it. */
+export function withScheme(address: string): string {
   const text = address.trim();
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`;
+}
+
+/** What a text can hold without showing it. The URL parser drops most of them. */
+const HIDDEN =
+  /[\s\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffb\u{e0000}-\u{e0fff}]/u;
+
+/** A name as it shows, without what a text can hide. */
+export function cleanName(name: string): string {
+  return name
+    .replace(new RegExp(HIDDEN, "gu"), (hidden) => (/\s/.test(hidden) ? " " : ""))
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** Whether two names look the same to a person. */
+export function sameName(one: string, other: string): boolean {
+  const seen = (name: string) => cleanName(name.normalize("NFKC")).toLowerCase();
+  return seen(one) === seen(other);
+}
+
+/** Refuses an address that looks like another server's than the one it leads to. */
+export function readAddress(address: string): { ok: true; url: URL } | { ok: false; error: string } {
+  const text = withScheme(address);
+  if (HIDDEN.test(text))
+    return { ok: false, error: "This address has a space or a hidden character in it. Type it again." };
   let url: URL;
   try {
-    url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`);
+    url = new URL(text);
   } catch {
     return { ok: false, error: "That is not a web address." };
   }
+  if (url.username || url.password)
+    return {
+      ok: false,
+      error: `This address has a user name in it and leads to ${url.host}. Enter the address alone.`,
+    };
+  return { ok: true, url };
+}
+
+export function parseServer(address: string, name: string, existing: readonly Server[]): ParsedServer {
+  const read = readAddress(address);
+  if (!read.ok) return read;
+  const { url } = read;
   if (url.protocol !== "https:" && !(url.protocol === "http:" && url.hostname === "localhost")) {
     return { ok: false, error: "The address must start with https://." };
   }
@@ -27,12 +66,12 @@ export function parseServer(address: string, name: string, existing: readonly Se
   // The first part of a name says enough, that of an address of numbers does not.
   const isNumbers = /^[\d.]+$|^\[/.test(url.hostname);
   const short = isNumbers ? url.host : url.hostname.split(".")[0] || url.hostname;
-  const taken = existing.some((s) => s.name.toLowerCase() === short.toLowerCase());
+  const taken = existing.some((s) => sameName(s.name, short));
   const label = name.trim() || (taken ? url.host : short);
   return { ok: true, server: { origin: url.origin, name: label }, firstUrl: url.href };
 }
 
-function isOrigin(text: string): boolean {
+export function isOrigin(text: string): boolean {
   try {
     return new URL(text).origin === text;
   } catch {

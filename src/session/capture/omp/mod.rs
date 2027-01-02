@@ -23,11 +23,7 @@ pub(crate) use layout::{
     omp_host_routing_environment, resolve_omp_store_layout_in_container_with_environment,
     resolve_omp_store_layout_with_environment,
 };
-pub use options::{
-    delivered_startup_turns, launched_startup_turns, reject_omp_secret_args, replaces_startup_turn,
-    strip_startup_messages, strip_startup_prompt, DeclaredOptions, LaunchedTurns,
-    OmpCliCaptureOptions, PreviousLaunch, OMP_RESUME_STYLE_FLAGS,
-};
+pub use options::{reject_omp_secret_args, OmpCliCaptureOptions, OMP_RESUME_STYLE_FLAGS};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DOTENV_BYTES: usize = 1024 * 1024;

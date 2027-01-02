@@ -165,11 +165,18 @@ pub(crate) fn attest_observed_default_store(
     binding: &mut ConversationBinding,
     observed: Option<&ExecutionBinding>,
 ) -> bool {
-    let Some(observed) = observed.filter(|o| {
-        crate::session::capture::store::declared_store(&o.agent).is_some() && o.filesystem == "host"
-    }) else {
+    observed
+        .filter(|o| crate::session::capture::store::declared_store(&o.agent).is_some())
+        .is_some_and(|observed| attest_matching_observed_default_store(binding, observed))
+}
+
+fn attest_matching_observed_default_store(
+    binding: &mut ConversationBinding,
+    observed: &ExecutionBinding,
+) -> bool {
+    if observed.filesystem != "host" {
         return false;
-    };
+    }
     let Some(observed_store) = single_store(&observed.stores) else {
         return false;
     };
@@ -510,6 +517,13 @@ impl NativeAgent {
         match self {
             Self::Builtin(agent) => Some(*agent),
             Self::Declared(_) => None,
+        }
+    }
+
+    pub(super) fn with_definition<R>(&self, use_agent: impl FnOnce(&AgentDef) -> R) -> Option<R> {
+        match self {
+            Self::Builtin(agent) => Some(use_agent(agent)),
+            Self::Declared(agent) => agent.with_definition(use_agent),
         }
     }
 
@@ -2371,8 +2385,10 @@ impl Instance {
         let sidecar_backend =
             capture_backend == Some(crate::agents::SessionCaptureBackend::ExtensionSidecar);
         // The per-agent namespace dispatch below has no entry for a plugin-provided
-        // tool, so a sidecar without a store skips it.
-        let storeless_sidecar = sidecar_backend && agent.native_store.is_none();
+        // tool, so a sidecar without a store skips it. OpenCode keeps its native
+        // database and configuration routing.
+        let storeless_sidecar =
+            sidecar_backend && agent.native_store.is_none() && agent.name != "opencode";
         let mut roots = if omp_backend || storeless_sidecar {
             Vec::new()
         } else if let Some(store) = agent.native_store {
@@ -2725,7 +2741,10 @@ impl Instance {
             } else {
                 self.selected_agent_args()
             };
-            let options = super::OmpCliCaptureOptions::parse(&args, &self.declared_options())?;
+            let options = super::OmpCliCaptureOptions::parse(
+                &args,
+                &self.startup_turns().unwrap_or_default(),
+            )?;
             if let Some(declared) = &declared {
                 let directory = inputs.canonical_path(declared)?;
                 inputs.environment.insert(
@@ -3215,11 +3234,21 @@ impl Instance {
     }
 }
 
-/// Whether a managed agent reads a bare word as a turn: its argv grammar is OMP's.
-/// Session launch filtering and managed validation share this so a launch is validated under
-/// one grammar and rewritten under the same one.
-pub(super) fn follows_omp_argv_contract(agent: &AgentDef<'_>) -> bool {
-    agent.argv_grammar() == Some(crate::agents::SessionCaptureBackend::Omp)
+fn requires_resume_transcript(backend: Option<crate::agents::SessionCaptureBackend>) -> bool {
+    use crate::agents::SessionCaptureBackend::{Omp, Pi};
+    matches!(backend, Some(Pi | Omp))
+}
+
+fn resume_contract_for_agent(
+    agent: &AgentDef<'_>,
+) -> (bool, Option<crate::agents::SessionCaptureBackend>) {
+    (
+        agent.session_support.is_some(),
+        agent
+            .session_support
+            .and_then(|support| support.capture)
+            .map(|capture| capture.backend),
+    )
 }
 
 /// The resume contract a recorded binding answers to: whether its identity
@@ -3231,21 +3260,16 @@ fn resume_contract(
     own_tool: &str,
     declared: Option<crate::plugin::agent_integration::DeclaredAgent>,
 ) -> (bool, Option<crate::agents::SessionCaptureBackend>) {
-    let contract = |agent: &AgentDef<'_>| {
-        (
-            agent.session_support.is_some(),
-            agent
-                .session_support
-                .and_then(|support| support.capture)
-                .map(|capture| capture.backend),
-        )
-    };
     let builtin = crate::agents::native_definition(&execution.agent);
     // A binding without a store is always a declaration's. One with a store stays with
     // the built-in reader unless a declaration that resumes its own launches made it.
     if execution.agent == own_tool {
         if let Some(answer) = declared
-            .map(|declared| declared.with_definition(contract).unwrap_or((false, None)))
+            .map(|declared| {
+                declared
+                    .with_definition(resume_contract_for_agent)
+                    .unwrap_or((false, None))
+            })
             .filter(|(resumes, _)| {
                 builtin.is_none() || execution.stores.is_empty() || (plugin_launch && *resumes)
             })
@@ -3253,7 +3277,7 @@ fn resume_contract(
             return answer;
         }
     }
-    builtin.map_or((false, None), contract)
+    builtin.map_or((false, None), resume_contract_for_agent)
 }
 
 fn name_refused_selector(agent: &AgentDef<'_>, error: anyhow::Error, word: &str) -> anyhow::Error {
@@ -3272,6 +3296,14 @@ pub(super) fn validate_managed_arguments(
     use crate::agents::SessionCaptureBackend as Backend;
     let backend = agent.argv_grammar();
     let argv = agent.managed_argv_table();
+    let resume_subcommand =
+        agent
+            .session_support
+            .as_ref()
+            .and_then(|support| match support.resume {
+                crate::agents::ResumeStrategy::Subcommand(command) => Some(command),
+                _ => None,
+            });
     let mut index = 0;
     let mut session_dir = None;
     while index < words.len() {
@@ -3363,10 +3395,13 @@ pub(super) fn validate_managed_arguments(
             || (index == 0 && agent.launch_subcommand == Some(word.as_str()))
         {
         } else if !word.starts_with('-')
-            && index + 1 == words.len()
-            && matches!(backend, Some(Backend::Claude | Backend::Codex))
+            && (agent.startup_turns.is_some()
+                || (index + 1 == words.len()
+                    && matches!(backend, Some(Backend::Claude | Backend::Codex))))
         {
-            if argv.forbidden_subcommands.contains(&word.as_str()) {
+            if argv.forbidden_subcommands.contains(&word.as_str())
+                || resume_subcommand == Some(word.as_str())
+            {
                 return Err(name_refused_selector(
                     agent,
                     anyhow::anyhow!(
@@ -3457,6 +3492,110 @@ pub struct ConversationState {
 }
 
 impl ConversationState {
+    fn checkpoint_routes(
+        binding: &Option<ConversationBinding>,
+        resume: &Option<ConversationBinding>,
+        active: &Option<ActiveExecution>,
+    ) -> [Option<Option<bool>>; 3] {
+        let marker = |binding: &Option<ConversationBinding>| {
+            binding
+                .as_ref()
+                .and_then(|binding| binding.execution.as_ref())
+                .map(|execution| execution.exported_default_store)
+        };
+        [
+            marker(binding),
+            marker(resume),
+            active
+                .as_ref()
+                .map(|active| active.binding.exported_default_store),
+        ]
+    }
+    pub(crate) fn same_checkpoint(&self, other: &Self) -> bool {
+        self == other
+            && Self::checkpoint_routes(&self.binding, &self.resume_binding, &self.active)
+                == Self::checkpoint_routes(&other.binding, &other.resume_binding, &other.active)
+    }
+    pub fn matches_checkpoint(&self, row: &Instance) -> bool {
+        self.matches(row)
+            && Self::checkpoint_routes(&self.binding, &self.resume_binding, &self.active)
+                == Self::checkpoint_routes(
+                    &row.agent_session_binding,
+                    &row.resume_binding,
+                    &row.active_execution,
+                )
+    }
+    pub(crate) fn establish_acp_identity(
+        &mut self,
+        sid: &str,
+        observed: Option<&ExecutionBinding>,
+        sandboxed: bool,
+        retained_load: bool,
+        transcript_shared_with_cli: Option<bool>,
+    ) {
+        if !retained_load {
+            self.intent = ResumeIntent::Default;
+        }
+        // A separate adapter identity must not erase the native conversation.
+        if transcript_shared_with_cli == Some(false) {
+            return;
+        }
+        if !retained_load {
+            if self.session_id.as_deref() != Some(sid) {
+                self.session_id = None;
+            }
+            if self
+                .binding
+                .as_ref()
+                .is_some_and(|binding| binding.session_id != sid)
+            {
+                self.binding = None;
+            }
+        }
+        if self.resume_binding.as_ref().is_some_and(|binding| {
+            binding.provenance == ConversationProvenance::Asserted && binding.session_id != sid
+        }) {
+            self.resume_binding = None;
+        }
+        if sandboxed {
+            return;
+        }
+        if let Some(observed) = observed {
+            // The original runner recorded a declared store. Replaying its
+            // sealed receipt must not consult today's plugin registry.
+            for binding in [self.binding.as_mut(), self.resume_binding.as_mut()]
+                .into_iter()
+                .flatten()
+            {
+                attest_matching_observed_default_store(binding, observed);
+            }
+        }
+        let Some(observed) = observed.filter(|store| {
+            store.filesystem == "host"
+                && match transcript_shared_with_cli {
+                    Some(shared) => shared,
+                    None => store.agent == "claude",
+                }
+        }) else {
+            return;
+        };
+        self.session_id = Some(sid.to_owned());
+        if !self.binding.as_ref().is_some_and(|binding| {
+            binding.session_id == sid
+                && (binding.provenance != ConversationProvenance::Observed
+                    || binding.execution.as_ref().is_some_and(|known| {
+                        known.stores == observed.stores && known.cwd == observed.cwd
+                    }))
+        }) {
+            self.binding = Some(ConversationBinding {
+                session_id: sid.to_owned(),
+                execution: Some(observed.clone()),
+                provenance: ConversationProvenance::Observed,
+                transcript_path: None,
+            });
+        }
+    }
+
     /// A fork that has not recorded a child yet, so the intent must survive
     /// until the child is captured. Only minting forks reach this state: the
     /// launch asserts that any other fork is seeded.
@@ -3669,6 +3808,23 @@ impl Instance {
         resume_contract(execution, plugin_launch, &self.tool, self.declared_agent())
     }
 
+    pub(super) fn resume_requires_transcript(&self, binding: Option<&ConversationBinding>) -> bool {
+        // Guidance must work even when sandbox execution cannot be resolved.
+        let backend =
+            if let Some(execution) = binding.and_then(|binding| binding.execution.as_ref()) {
+                self.binding_resume_contract(execution, self.launch_declaration.is_some())
+                    .1
+            } else if let Some(declared) = self.declared_agent() {
+                declared
+                    .with_definition(resume_contract_for_agent)
+                    .and_then(|(_, backend)| backend)
+            } else {
+                self.status_agent()
+                    .and_then(|agent| resume_contract_for_agent(agent).1)
+            };
+        requires_resume_transcript(backend)
+    }
+
     pub fn asserted_resume_binding(
         &self,
         sid: &str,
@@ -3718,13 +3874,7 @@ impl Instance {
             "The plugin that launches this agent doesn't support resuming in Terminal view, so nothing was linked. To start fresh, run `aoe session set-session-id <session> \"\"`."
         );
         let mut transcript_path = None;
-        if matches!(
-            capture_backend,
-            Some(
-                crate::agents::SessionCaptureBackend::Pi
-                    | crate::agents::SessionCaptureBackend::Omp
-            )
-        ) {
+        if requires_resume_transcript(capture_backend) {
             let file = store.context("recovery requires --store with the exact transcript file")?;
             anyhow::ensure!(
                 file.is_absolute(),
@@ -5105,6 +5255,30 @@ sandbox = "unsupported"
             "{error}"
         );
 
+        use crate::session::ResumeAttemptPolicy::{
+            Allow, Automatic, ExplicitTerminalStart, HonorAutoResumeSetting,
+        };
+        crate::session::update_config(|config| config.session.auto_resume_on_restart = false)
+            .unwrap();
+        instance.agent_session_id = Some(sid.into());
+        instance.resume_probe_failed_sid = Some(sid.into());
+        for policy in [ExplicitTerminalStart, HonorAutoResumeSetting] {
+            let mut launch = instance.clone();
+            launch.apply_resume_policy(policy).unwrap();
+            assert!(launch.apply_fresh_launch_intent(), "{policy:?}");
+            assert!(launch.conversation_target().is_none());
+        }
+        for policy in [Automatic, Allow] {
+            let refusal = instance.check_resume_attempt(policy).unwrap_err();
+            assert_eq!(
+                refusal
+                    .downcast_ref::<crate::session::ManagedResumeRefused>()
+                    .unwrap()
+                    .0,
+                ManagedResumeCause::PreviousProbeFailed,
+            );
+        }
+
         // A sandboxed session has no host execution identity to bind a store to.
         instance.sandbox_info = Some(crate::session::instance::test_helpers::test_sandbox(
             "declared-recovery",
@@ -5113,6 +5287,26 @@ sandbox = "unsupported"
         assert!(instance
             .asserted_resume_binding(sid, Some(&transcript))
             .is_err());
+
+        instance.agent_session_id = Some(sid.into());
+        instance.resume_probe_failed_sid = Some(sid.into());
+        for recorded_binding in [None, Some(binding)] {
+            instance.agent_session_binding = recorded_binding;
+            let refusal = instance
+                .check_resume_attempt(crate::session::ResumeAttemptPolicy::Allow)
+                .unwrap_err();
+            let cause = refusal
+                .downcast_ref::<crate::session::ManagedResumeRefused>()
+                .unwrap()
+                .0;
+            assert_eq!(
+                cause,
+                ManagedResumeCause::PreviousProbeFailedInSandboxTranscript
+            );
+            assert!(!cause
+                .message()
+                .contains("set-session-id <session> <native-id>"));
+        }
     }
 
     #[cfg(unix)]
@@ -5212,6 +5406,16 @@ sandbox = "unsupported"
             hasher.finish()
         };
         assert_eq!(digest(&legacy), digest(&exported));
+
+        let mut row = Instance::new("route", "/tmp");
+        let mut choice = row.conversation_state();
+        choice.establish_acp_identity("sid", Some(&legacy), false, false, Some(true));
+        row.adopt_conversation_state(choice.clone());
+        assert!(choice.matches_checkpoint(&row));
+        row.agent_session_binding.as_mut().unwrap().execution = Some(exported);
+        assert!(choice.matches(&row));
+        assert!(!choice.matches_checkpoint(&row));
+        assert!(!choice.same_checkpoint(&row.conversation_state()));
     }
 
     /// #4127: a binding written before routing provenance existed adopts the
@@ -5710,6 +5914,80 @@ sandbox = "unsupported"
                 "{arguments}"
             );
         }
+    }
+
+    #[test]
+    fn a_declared_startup_turn_admits_bare_words_but_still_refuses_forbidden_subcommands() {
+        let agent = declared_fixture(
+            "example-helper",
+            r#"
+id = "acme.turns"
+name = "Turns"
+version = "1.0.0"
+api_version = 75
+[[agent_integrations]]
+tool = "example-helper"
+command = "example-helper"
+[agent_integrations.launch.startup_turns]
+switches = ["--yolo"]
+[agent_integrations.launch.managed_argv]
+value_options = ["--model"]
+forbidden_subcommands = ["resume"]
+"#,
+        );
+        agent
+            .with_definition(|agent| {
+                for (arguments, allowed) in [
+                    ("'hello' --model sonnet", true),
+                    ("--model sonnet 'hello'", true),
+                    ("resume", false),
+                ] {
+                    let words = shell_words::split(arguments).unwrap();
+                    assert_eq!(
+                        validate_managed_arguments(agent, &words).is_ok(),
+                        allowed,
+                        "{arguments}"
+                    );
+                }
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_declared_startup_turn_refuses_the_declared_resume_subcommand() {
+        let agent = declared_fixture(
+            "example-helper",
+            r#"
+id = "acme.resume"
+name = "Resume"
+version = "1.0.0"
+api_version = 75
+[[agent_integrations]]
+tool = "example-helper"
+command = "example-helper"
+[agent_integrations.launch.startup_turns]
+switches = ["--yolo"]
+[agent_integrations.launch.resume]
+kind = "subcommand"
+command = "resume"
+"#,
+        );
+        agent
+            .with_definition(|agent| {
+                for (arguments, allowed) in [
+                    ("'hello'", true),
+                    ("resume other-id", false),
+                    ("resume", false),
+                ] {
+                    let words = shell_words::split(arguments).unwrap();
+                    assert_eq!(
+                        validate_managed_arguments(agent, &words).is_ok(),
+                        allowed,
+                        "{arguments}"
+                    );
+                }
+            })
+            .unwrap();
     }
 
     #[test]

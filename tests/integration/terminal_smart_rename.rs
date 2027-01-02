@@ -1,13 +1,12 @@
 //! Terminal smart rename with deterministic tmux context and one-shot output.
 
-use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt as _;
-use std::process::Command;
-
-use agent_of_empires::session::smart_rename;
 use agent_of_empires::session::{Instance, Storage};
 use agent_of_empires::tmux;
 use serial_test::serial;
+use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::process::Command;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 use crate::common::{disable_systemd_scopes, setup_temp_home, tmux_socket};
@@ -28,7 +27,7 @@ struct TmuxCleanup(Vec<String>);
 impl Drop for TmuxCleanup {
     fn drop(&mut self) {
         for name in &self.0 {
-            let _ = Command::new("tmux")
+            _ = Command::new("tmux")
                 .arg("-S")
                 .arg(tmux_socket())
                 .args(["kill-session", "-t", name])
@@ -60,8 +59,11 @@ fn install_fake_claude(title: &str) -> FakeAgent {
     let bin = TempDir::new().unwrap();
     let shim = bin.path().join("claude");
     let mut f = std::fs::File::create(&shim).unwrap();
-    // Ignore args; emit the title and exit 0.
-    writeln!(f, "#!/bin/sh\necho '{title}'").unwrap();
+    writeln!(
+        f,
+        "#!/bin/sh\n[ \"${{1-}}\" = -p ] || exit 0\nprintf '%s\\n' '{title}'"
+    )
+    .unwrap();
     let mut perm = std::fs::metadata(&shim).unwrap().permissions();
     perm.set_mode(0o755);
     std::fs::set_permissions(&shim, perm).unwrap();
@@ -79,7 +81,6 @@ fn install_fake_claude(title: &str) -> FakeAgent {
 
 /// Seed a terminal session without depending on the host's user manager.
 fn seed_instance(title: &str) -> Instance {
-    disable_systemd_scopes(&agent_of_empires::session::get_app_dir().expect("app dir"));
     let storage = Storage::new_unwatched("default").expect("storage");
     let mut inst = Instance::new(title, "/tmp");
     inst.tool = "claude".to_string();
@@ -138,6 +139,31 @@ fn create_pane(name: &str, typed: &str) {
     tmux::refresh_session_cache();
 }
 
+fn start_daemon() {
+    disable_systemd_scopes(&agent_of_empires::session::get_app_dir().expect("app dir"));
+    let output = Command::new(env!("CARGO_BIN_EXE_aoe"))
+        .env_remove("AOE_DAEMON_URL")
+        .args(["serve", "--core-only", "--daemon"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn pane_id(name: &str) -> String {
+    let output = Command::new("tmux")
+        .arg("-S")
+        .arg(tmux_socket())
+        .args(["display-message", "-pt", &format!("={name}:"), "#{pane_id}"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "pane missing under {name}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
 fn reload_title(id: &str) -> (String, bool) {
     let (instances, _) = Storage::new_unwatched("default")
         .unwrap()
@@ -149,29 +175,54 @@ fn reload_title(id: &str) -> (String, bool) {
 
 #[tokio::test]
 #[serial]
-async fn renames_civ_named_terminal_session_from_first_turn() {
+async fn renames_civ_named_terminal_session_through_daemon() {
     if !tmux_available() {
         agent_of_empires::test_require::skip_or_fail("tmux not on PATH");
         return;
     }
     let _home = setup_temp_home();
     let _bin = install_fake_claude("Fix login redirect");
+    let inst = seed_instance("Vikings");
+    let old_name = tmux::Session::generate_name(&inst.id, &inst.title);
+    let new_name = tmux::Session::generate_name(&inst.id, "Fix login redirect");
+    let _cleanup = TmuxCleanup(vec![old_name.clone(), new_name.clone()]);
+    create_pane(&old_name, "implement the login redirect fix please");
+    let pane = pane_id(&old_name);
 
-    let inst = seed_instance("Vikings"); // civ default name
-    let name = tmux::Session::generate_name(&inst.id, &inst.title);
-    create_pane(&name, "implement the login redirect fix please");
-    // The rename rekeys the live session, so also clean up the post-rename name.
-    let renamed = tmux::Session::generate_name(&inst.id, "Fix login redirect");
-    let _cleanup = TmuxCleanup(vec![name, renamed]);
-
-    smart_rename::run_terminal_rename("default", &inst.id, false)
+    start_daemon();
+    let client = agent_of_empires::acp::client::discovery::discover_local()
+        .unwrap()
+        .daemon_client()
+        .unwrap();
+    let (_, cursor) = client.runtime_info_with_cursor().await.unwrap();
+    client
+        .smart_rename_session(&inst.id, &cursor.epoch)
         .await
-        .expect("run_terminal_rename");
+        .unwrap();
 
-    let (title, attempted) = reload_title(&inst.id);
-    assert_eq!(title, "Fix login redirect");
-    assert!(
-        attempted,
-        "a produced title must mark the session attempted"
-    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let sessions = Command::new("tmux")
+            .arg("-S")
+            .arg(tmux_socket())
+            .args(["list-sessions", "-F", "#{session_name}"])
+            .output()
+            .unwrap();
+        assert!(sessions.status.success());
+        let names = String::from_utf8_lossy(&sessions.stdout);
+        if names.lines().any(|name| name == new_name) {
+            assert!(!names.lines().any(|name| name == old_name));
+            assert_eq!(
+                reload_title(&inst.id),
+                ("Fix login redirect".to_owned(), true)
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Daemon did not rekey the tmux session"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(pane_id(&new_name), pane);
 }

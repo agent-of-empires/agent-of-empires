@@ -2,13 +2,14 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { LiveTerminalView } from "../LiveTerminalView";
 import { TerminalView } from "../TerminalView";
 import { PairedShellPane } from "../PairedTerminal";
 import { installResizeObserver } from "./liveTerminalHarness";
 import { clearMobileKeyboardProxyInput, deliverMobileKeyboardProxyInput } from "../../lib/mobileKeyboardProxy";
 import { makeSession } from "./fixtures";
 import type { SessionResponse } from "../../lib/types";
+import type { SessionRecovery } from "../../lib/acpTypes";
+import * as toastBus from "../../lib/toastBus";
 
 const { ensureSession, ensureTerminal, pasteImage, reportTelemetrySeen } = vi.hoisted(() => ({
   ensureSession: vi.fn<(...args: unknown[]) => Promise<{ ok: boolean; message?: string | null }>>(async () => ({
@@ -75,6 +76,10 @@ class FakeWS {
   close() {
     this.readyState = FakeWS.CLOSED;
   }
+  disconnect(code: number) {
+    this.close();
+    act(() => this.onclose?.(new CloseEvent("close", { code })));
+  }
 }
 
 beforeEach(() => {
@@ -95,17 +100,145 @@ afterEach(() => {
 });
 
 describe("LiveTerminalView Restart with the real hook", () => {
-  it("dials a new socket only after ensure resolves, and clears the exited strip once it opens", async () => {
-    render(<LiveTerminalView readOnly={false} session={makeSession({ id: "restart" })} />);
+  it("sends an explicit recovery draft only through the existing writer", async () => {
+    const session = makeSession({ status: "Idle", agent_launch_at: "2026-01-01T00:00:00Z" });
+    const recovery: SessionRecovery = {
+      reason: "operation_failed",
+      diagnostic: "The terminal operation failed.",
+      evidence: null,
+      runtime: "pane_alive",
+      work_in_progress: false,
+      uncertainty: null,
+      guidance: "Compose a new operation.",
+      actions: { attach: true, retry_operation: true, restart_same: false, stop: true, fresh: false },
+      expected: "exact-binding",
+      observe_expected: "exact-pane",
+    };
+    const view = render(<TerminalView session={session} readOnly={false} />);
     await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
-    const dead = FakeWS.sockets[0]!;
-    act(() => {
-      dead.readyState = FakeWS.CLOSED;
-      dead.onclose?.(new CloseEvent("close", { code: 4001 }));
-    });
+    const old = FakeWS.sockets[0]!;
+    old.open();
+    old.deliver({ type: "transport", grid: false, agent_launch_at: session.agent_launch_at });
+    old.deliver({ type: "size_owner", is_owner: true });
+    fireEvent.click(screen.getByRole("button", { name: "Compose" }));
+    fireEvent.input(screen.getByLabelText("Message"), { target: { value: "original ordinary draft" } });
+    fireEvent.click(screen.getByRole("button", { name: /Minimize/ }));
 
+    const failed = { ...session, recovery };
+    view.rerender(<TerminalView session={failed} readOnly={false} recoveryCurrent />);
+    fireEvent.click(screen.getByTestId("session-recovery-retry-operation"));
+    const draft = screen.getByLabelText<HTMLTextAreaElement>("Message");
+    expect(draft.value).toBe("");
+    fireEvent.input(draft, { target: { value: "new explicit operation" } });
+    view.rerender(<TerminalView session={failed} readOnly={false} recoveryCurrent={false} />);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(old.controls().filter(({ type }) => type === "paste")).toEqual([]);
+    const replacement = { ...failed, recovery: { ...recovery, observe_expected: "replacement-pane" } };
+    view.rerender(<TerminalView session={replacement} readOnly={false} recoveryCurrent />);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(old.controls().filter(({ type }) => type === "paste")).toEqual([]);
+    view.rerender(<TerminalView session={failed} readOnly={false} recoveryCurrent />);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(old.controls().filter(({ type }) => type === "paste")).toEqual([
+      {
+        type: "paste",
+        text: "new explicit operation",
+        submit: true,
+        recovery_expected: "exact-pane",
+        recovery_request_id: expect.any(Number),
+      },
+    ]);
+    expect(draft.value).toBe("new explicit operation");
+    old.disconnect(1006);
+    await screen.findByText(/Delivery not confirmed/);
+    expect(draft.value).toBe("new explicit operation");
+    expect(draft.readOnly).toBe(true);
+    fireEvent(window, new Event("online"));
+    expect(screen.getByTestId("session-recovery-retry-operation")).toHaveProperty("disabled", true);
+    expect(FakeWS.sockets).toHaveLength(1);
+    expect(ensureSession).toHaveBeenCalledTimes(1);
+  });
+  it("drops the outgoing socket on Error and keeps the draft until a fresh owner can send it", async () => {
+    const session = makeSession({ status: "Running", agent_launch_at: "2026-01-01T00:00:00Z" });
+    const view = render(<TerminalView session={session} readOnly={false} />);
+    await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
+    const old = FakeWS.sockets[0]!;
+    old.open();
+    old.deliver({ type: "transport", grid: false, agent_launch_at: session.agent_launch_at });
+    old.deliver({ type: "size_owner", is_owner: true });
+    fireEvent.click(screen.getByRole("button", { name: "Compose" }));
+    fireEvent.input(screen.getByLabelText("Message"), { target: { value: "unsent draft" } });
+    view.rerender(<TerminalView session={{ ...session, status: "Error" }} readOnly={false} />);
+    expect(old.readyState).toBe(FakeWS.CLOSED);
+    view.rerender(<TerminalView session={{ ...session, status: "Starting" }} readOnly={false} />);
+    expect(FakeWS.sockets).toHaveLength(1);
+    expect(screen.queryByLabelText("Live terminal input")).toBeNull();
+    view.rerender(<TerminalView session={{ ...session, status: "Error" }} readOnly={false} />);
+    view.rerender(<TerminalView session={session} readOnly={false} />);
+    const fresh = FakeWS.sockets[1]!;
+    fresh.open();
+    fresh.deliver({ type: "transport", grid: false, agent_launch_at: session.agent_launch_at });
+    old.deliver({ type: "size_owner", is_owner: true });
+    const send = () => fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    send();
+    expect(screen.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("unsent draft");
+    expect(FakeWS.sockets.flatMap((socket) => socket.controls()).some(({ type }) => type === "paste")).toBe(false);
+    fresh.deliver({ type: "size_owner", is_owner: true });
+    send();
+    expect(fresh.controls().filter(({ type }) => type === "paste")).toEqual([
+      { type: "paste", text: "unsent draft", submit: true },
+    ]);
+    expect(ensureSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the draft if a resumed socket gets its grant after the launch changed", async () => {
+    const session = makeSession({ status: "Running", agent_launch_at: "2026-01-01T00:00:00Z" });
+    const view = render(<TerminalView session={session} readOnly={false} />);
+    await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
+    FakeWS.sockets[0]!.open();
+    view.rerender(<TerminalView session={{ ...session, status: "Error" }} readOnly={false} />);
+    view.rerender(<TerminalView session={session} readOnly={false} />);
+    const resumed = FakeWS.sockets[1]!;
+    resumed.open();
+    fireEvent.click(screen.getByRole("button", { name: "Compose" }));
+    fireEvent.input(screen.getByLabelText("Message"), { target: { value: "unsent draft" } });
+    const replacement = {
+      ...session,
+      lifecycle_generation: session.lifecycle_generation + 1,
+      agent_launch_at: "2026-01-01T00:01:00Z",
+    };
+    view.rerender(<TerminalView session={replacement} readOnly={false} />);
+    resumed.deliver({ type: "size_owner", is_owner: true });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(resumed.controls().some(({ type }) => type === "paste")).toBe(false);
+    expect(screen.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("unsent draft");
+    resumed.disconnect(4001);
+    const fresh = FakeWS.sockets[2]!;
+    fresh.open();
+    expect(mutationControls(fresh)[0]).toEqual({ type: "claim_if_vacant" });
+  });
+
+  it("redials a dead paired shell on resume", async () => {
+    render(<PairedShellPane session={makeSession()} mode="host" readOnly={false} />);
+    await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
+    FakeWS.sockets[0]!.open();
+    FakeWS.sockets[0]!.disconnect(4001);
+    act(() => window.dispatchEvent(new Event("pageshow")));
+    expect(FakeWS.sockets).toHaveLength(2);
+    expect(ensureTerminal).toHaveBeenCalledTimes(1);
+  });
+
+  it("dials a new socket only after ensure resolves, and clears the exited strip once it opens", async () => {
+    render(<TerminalView readOnly={false} session={makeSession({ id: "restart" })} />);
+    await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
+    FakeWS.sockets[0]!.disconnect(4001);
+
+    const ensured = Promise.withResolvers<{ ok: boolean; message: null }>();
+    ensureSession.mockReturnValueOnce(ensured.promise);
     fireEvent.click(await screen.findByRole("button", { name: "Restart" }));
     await waitFor(() => expect(ensureSession).toHaveBeenCalledTimes(2));
+    expect(FakeWS.sockets).toHaveLength(1);
+    await act(async () => ensured.resolve({ ok: true, message: null }));
     await waitFor(() => expect(FakeWS.sockets).toHaveLength(2));
 
     const fresh = FakeWS.sockets[1]!;
@@ -116,7 +249,6 @@ describe("LiveTerminalView Restart with the real hook", () => {
     await waitFor(() => expect(screen.queryByText("Agent exited")).toBeNull());
   });
 });
-
 const frame = (content: string, seq = 1) => ({
   type: "frame",
   seq,
@@ -133,6 +265,104 @@ const mutationControls = (socket: FakeWS) =>
   socket.controls().filter(({ type }) => ["claim", "claim_if_vacant", "resize", "paste"].includes(String(type)));
 
 describe("read-only live consumers with the real socket and terminal", () => {
+  const running = makeSession({ status: "Running", lifecycle_generation: 4, agent_launch_at: "2026-01-01T00:00:00Z" });
+  const starting = makeSession({
+    ...running,
+    status: "Starting",
+    lifecycle_generation: 5,
+    lifecycle_reservation: { op: "launch", generation: 5, at: "2026-01-01T00:01:00Z" },
+  });
+  const replacement = { ...running, lifecycle_generation: 5, agent_launch_at: "2026-01-01T00:01:00Z" };
+  it.each(["Error", "Running"] as const)("keeps a new launch first seen as %s through Error", (status) => {
+    const view = render(<TerminalView session={running} readOnly />);
+    const old = FakeWS.sockets[0]!;
+    old.open();
+    old.deliver({ type: "transport", grid: false, agent_launch_at: running.agent_launch_at });
+    if (status === "Running") view.rerender(<TerminalView session={replacement} readOnly />);
+    view.rerender(<TerminalView session={{ ...replacement, status: "Error" }} readOnly />);
+    old.disconnect(4001);
+    expect(FakeWS.sockets).toHaveLength(1);
+    view.rerender(<TerminalView session={replacement} readOnly />);
+    expect(FakeWS.sockets).toHaveLength(2);
+    expect(ensureSession).not.toHaveBeenCalled();
+  });
+
+  it("redials a dead agent on resume outside Starting without asking to start it", () => {
+    const view = render(<TerminalView session={running} readOnly />);
+    FakeWS.sockets[0]!.open();
+    FakeWS.sockets[0]!.disconnect(4001);
+    view.rerender(<TerminalView session={starting} readOnly />);
+    act(() => window.dispatchEvent(new Event("online")));
+    expect(FakeWS.sockets).toHaveLength(1);
+    const refused = { ...running, lifecycle_generation: starting.lifecycle_generation };
+    view.rerender(<TerminalView session={refused} readOnly />);
+    expect(FakeWS.sockets).toHaveLength(1);
+    act(() => window.dispatchEvent(new Event("pageshow")));
+    expect(FakeWS.sockets).toHaveLength(2);
+    expect(ensureSession).not.toHaveBeenCalled();
+  });
+  it.each([
+    { close: "before launch" },
+    { close: "before launch", launched: { ...replacement, status: "Idle" as const } },
+    { close: "during launch" },
+    { close: "after launch" },
+    { close: "after launch", capture: true, launched: { ...replacement, lifecycle_generation: 6 } },
+    { close: "after launch", retry: "before launch" },
+    { close: "after launch", retry: "after launch" },
+  ])("reconnects once ($close, case %#)", async ({ close, retry, capture, launched = replacement }) => {
+    const terminal = (session: SessionResponse) => <TerminalView session={session} readOnly />;
+    const { rerender } = render(terminal(close === "during launch" ? starting : running));
+    const old = FakeWS.sockets[0]!;
+    old.open();
+    if (close === "after launch")
+      old.deliver({ type: "transport", grid: false, agent_launch_at: running.agent_launch_at });
+    else old.disconnect(4001);
+    if (close === "before launch") {
+      rerender(terminal({ ...running, status: "Error" }));
+      rerender(terminal(running));
+      expect(FakeWS.sockets).toHaveLength(1);
+    }
+    if (retry) {
+      old.disconnect(1013);
+      await waitFor(() => expect(FakeWS.sockets).toHaveLength(2));
+      if (retry === "before launch") FakeWS.sockets[1]!.open();
+    }
+    const before = FakeWS.sockets.length;
+    const reserved = { op: "capture" as const, generation: 6, at: "2026-01-01T00:01:01Z" };
+    rerender(terminal(capture ? { ...launched, lifecycle_reservation: reserved } : launched));
+    if (close === "after launch") {
+      expect(FakeWS.sockets).toHaveLength(before);
+      if (retry === "after launch") FakeWS.sockets[1]!.open();
+      FakeWS.sockets.at(-1)!.disconnect(4001);
+    }
+    if (capture) {
+      expect(FakeWS.sockets).toHaveLength(before);
+      rerender(terminal(launched));
+    }
+    expect(FakeWS.sockets).toHaveLength(before + 1);
+    const fresh = FakeWS.sockets.at(-1)!;
+    fresh.open();
+    expect(mutationControls(fresh)).toEqual([]);
+    fresh.disconnect(4001);
+    rerender(terminal({ ...launched }));
+    expect(FakeWS.sockets).toHaveLength(before + 1);
+    expect(ensureSession).not.toHaveBeenCalled();
+  });
+
+  it("does not redial a replacement the retry already attached to before the list caught up", async () => {
+    const view = render(<TerminalView session={running} readOnly />);
+    const old = FakeWS.sockets[0]!;
+    old.open();
+    old.disconnect(1013);
+    await waitFor(() => expect(FakeWS.sockets).toHaveLength(2));
+    const retry = FakeWS.sockets[1]!;
+    retry.open();
+    retry.deliver({ type: "transport", grid: false, agent_launch_at: replacement.agent_launch_at });
+    view.rerender(<TerminalView session={replacement} readOnly />);
+    retry.disconnect(4001);
+    expect(FakeWS.sockets).toHaveLength(2);
+  });
+
   it.each(["agent", "host", "container"] as const)(
     "observes %s without ensuring or exposing writes",
     async (surface) => {
@@ -376,20 +606,48 @@ describe("read-only live consumers with the real socket and terminal", () => {
     expect(FakeWS.sockets.flatMap((socket) => socket.controls()).filter(({ type }) => type === "paste")).toEqual([]);
   });
 
-  // A status change isn't a revocation. Read-only, a Session held in Error, and another Session or surface (callers
-  // key the view by both, so it unmounts) are.
-  type Change = (view: ReturnType<typeof render>, session: SessionResponse) => void;
+  type Change = (view: ReturnType<typeof render>, session: SessionResponse) => void | Promise<void>;
   const to =
     (over: Partial<SessionResponse>, readOnly = false): Change =>
     (view, session) =>
       view.rerender(<TerminalView session={{ ...session, ...over }} readOnly={readOnly} />);
-  it.each<[string, Change, boolean]>([
+  const restart = { lifecycle_generation: 1, agent_launch_at: "2026-01-01T00:01:00Z" };
+  const originalLaunch = "2026-01-01T00:00:00Z";
+  const retrySocket = async () => {
+    FakeWS.sockets[0]!.disconnect(1013);
+    await waitFor(() => expect(FakeWS.sockets).toHaveLength(2));
+    FakeWS.sockets[1]!.open();
+    FakeWS.sockets[1]!.deliver({ type: "size_owner", is_owner: true });
+  };
+  const transport = (agent_launch_at: string) =>
+    FakeWS.sockets.at(-1)!.deliver({ type: "transport", grid: false, agent_launch_at });
+  it.each<[string, Change, boolean, Change?]>([
     ["Running to Waiting", to({ status: "Waiting" }), true],
     ["Running to Idle", to({ status: "Idle" }), true],
     ["read-only", to({}, true), false],
     ["held in Error", to({ status: "Error" }), false],
+    ["agent restart", to(restart), false],
+    ["socket retry before the list catches up", retrySocket, false],
+    [
+      "list catching up to the attached agent",
+      to(restart),
+      true,
+      async () => {
+        await retrySocket();
+        transport(restart.agent_launch_at);
+      },
+    ],
+    [
+      "transport catching up after ownership",
+      () => transport(restart.agent_launch_at),
+      true,
+      async (view, session) => {
+        to(restart)(view, session);
+        await retrySocket();
+      },
+    ],
     ["unmount", (view) => view.unmount(), false],
-  ])("an image read in progress across %s", async (_name, change, uploads) => {
+  ])("an image read in progress across %s", async (_name, change, uploads, prepare) => {
     let finishDecode!: () => void;
     let decoded!: () => void;
     const decodingStarted = new Promise<void>((resolve) => {
@@ -410,45 +668,44 @@ describe("read-only live consumers with the real socket and terminal", () => {
       .fn<typeof fetch>()
       .mockResolvedValue(new Response(JSON.stringify({ path: "/wt/kept.png" }), { status: 200 }));
     vi.stubGlobal("fetch", fetchSpy);
-    const session = makeSession({ id: "status-image", status: "Running" });
+    const session = makeSession({ id: "status-image", status: "Running", agent_launch_at: originalLaunch });
     const view = render(<TerminalView session={session} readOnly={false} />);
     await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
-    const socket = FakeWS.sockets[0]!;
-    socket.open();
-    socket.deliver({ type: "size_owner", is_owner: true });
+    FakeWS.sockets[0]!.open();
+    transport(originalLaunch);
+    FakeWS.sockets[0]!.deliver({ type: "size_owner", is_owner: true });
+    await prepare?.(view, session);
     const file = new File(["hi"], "img.png", { type: "image/png" });
     fireEvent.paste(screen.getByLabelText("Live terminal input"), {
       clipboardData: { getData: () => "caption", items: [{ kind: "file", type: file.type, getAsFile: () => file }] },
     });
     await decodingStarted;
     const pendingUpload = pasteImage.mock.results.at(-1)!.value as Promise<string | null>;
-    change(view, session);
+    await change(view, session);
     await act(async () => {
       finishDecode();
       await pendingUpload;
     });
     expect(await pendingUpload).toBe(uploads ? "/wt/kept.png" : null);
     expect(fetchSpy).toHaveBeenCalledTimes(uploads ? 1 : 0);
-    expect(socket.controls().filter(({ type }) => type === "paste")).toEqual(
+    expect(FakeWS.sockets.flatMap((socket) => socket.controls()).filter(({ type }) => type === "paste")).toEqual(
       uploads ? [{ type: "paste", text: " caption /wt/kept.png ", submit: false }] : [],
     );
   });
 
-  it.each(["revoked clipboard", ""])(
-    "drops delayed clipboard result %j across a read-only round trip",
-    async (oldText) => {
+  it.each([
+    ["read-only", "revoked clipboard"],
+    ["read-only", ""],
+    ["reconnect", "old clipboard"],
+    ["Restart", "old clipboard"],
+    ["first launch", "first clipboard"],
+  ])(
+    "keeps a pending toolbar paste on its original socket across %s and never replays %j on the next gesture",
+    async (change, oldText) => {
+      using notice = vi.spyOn(toastBus, "reportInfo");
       Object.defineProperty(window, "isSecureContext", { value: true, configurable: true });
-      let finish!: (text: string) => void;
-      let started!: () => void;
-      const clipboardStarted = new Promise<void>((resolve) => {
-        started = resolve;
-      });
-      const readText = vi.fn<() => Promise<string>>().mockImplementationOnce(() => {
-        started();
-        return new Promise<string>((resolve) => {
-          finish = resolve;
-        });
-      });
+      const clipboard = Promise.withResolvers<string>();
+      const readText = vi.fn<() => Promise<string>>().mockReturnValueOnce(clipboard.promise);
       Object.defineProperty(navigator, "clipboard", { value: { readText }, configurable: true });
       const session = makeSession({ id: `revoked-clipboard-${oldText.length}` });
       const view = render(<TerminalView session={session} readOnly={false} />);
@@ -457,22 +714,33 @@ describe("read-only live consumers with the real socket and terminal", () => {
       socket.open();
       socket.deliver({ type: "size_owner", is_owner: true });
       fireEvent.click(screen.getByRole("button", { name: "Paste from clipboard" }));
-      await clipboardStarted;
-      view.rerender(<TerminalView session={session} readOnly />);
-      view.rerender(<TerminalView session={session} readOnly={false} />);
-      await act(async () => {
-        finish(oldText);
-      });
-      expect(socket.controls().filter(({ type }) => type === "paste")).toEqual([]);
+      expect(readText).toHaveBeenCalledOnce();
+      if (change === "reconnect") await retrySocket();
+      else if (change === "Restart") {
+        socket.disconnect(4001);
+        fireEvent.click(await screen.findByRole("button", { name: "Restart" }));
+        await waitFor(() => expect(FakeWS.sockets).toHaveLength(2));
+        FakeWS.sockets[1]!.open();
+        FakeWS.sockets[1]!.deliver({ type: "size_owner", is_owner: true });
+      } else if (change === "first launch") {
+        to({ agent_launch_at: originalLaunch })(view, session);
+      } else {
+        view.rerender(<TerminalView session={session} readOnly />);
+        view.rerender(<TerminalView session={session} readOnly={false} />);
+      }
+      await act(async () => clipboard.resolve(oldText));
+      const pastes = () => FakeWS.sockets.flatMap((ws) => ws.controls()).filter(({ type }) => type === "paste");
+      if (change === "first launch") {
+        expect(pastes()).toEqual([{ type: "paste", text: oldText, submit: false }]);
+        return;
+      }
+      expect(pastes()).toEqual([]);
+      expect(notice).toHaveBeenCalledTimes(1);
+      expect(FakeWS.sockets).toHaveLength(change === "read-only" ? 1 : 2);
       expect(screen.queryByRole("dialog", { name: /^Compose a message/ })).toBeNull();
-      expect(FakeWS.sockets).toHaveLength(1);
       readText.mockResolvedValueOnce("fresh clipboard");
       fireEvent.click(screen.getByRole("button", { name: "Paste from clipboard" }));
-      await waitFor(() =>
-        expect(socket.controls().filter(({ type }) => type === "paste")).toEqual([
-          { type: "paste", text: "fresh clipboard", submit: false },
-        ]),
-      );
+      await waitFor(() => expect(pastes()).toEqual([{ type: "paste", text: "fresh clipboard", submit: false }]));
     },
   );
 
@@ -512,7 +780,7 @@ describe("read-only live consumers with the real socket and terminal", () => {
       socket.onclose?.(new CloseEvent("close", { code: 4001 }));
     });
     view.rerender(<TerminalView session={{ ...stopped, status: "Running" }} readOnly />);
-    expect(await screen.findByText("Agent exited")).toBeTruthy();
+    expect(screen.getByLabelText<HTMLTextAreaElement>("Live terminal input").readOnly).toBe(true);
     expect(screen.queryByRole("button", { name: "Restart" })).toBeNull();
     expect(ensureSession).not.toHaveBeenCalled();
     expect(FakeWS.sockets).toHaveLength(1);

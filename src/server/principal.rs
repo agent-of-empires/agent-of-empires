@@ -28,7 +28,7 @@ pub enum Capability {
     LocalPluginSource,
     /// Tell the Daemon its binary was replaced by a newer one.
     ReportReplacedBinary,
-    /// Read the runtime on a CityHall Daemon.
+    /// Read the runtime, and how agents launch, on a CityHall Daemon.
     RuntimeReadInCityHall,
 }
 

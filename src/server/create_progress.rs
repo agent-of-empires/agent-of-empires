@@ -271,7 +271,7 @@ impl CreateProgressRegistry {
                 changed.await;
             }
         };
-        let _ = tokio::time::timeout(timeout, named_or_ended).await;
+        _ = tokio::time::timeout(timeout, named_or_ended).await;
         Some(progress.snapshot())
     }
 

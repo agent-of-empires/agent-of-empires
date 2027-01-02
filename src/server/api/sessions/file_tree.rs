@@ -211,7 +211,7 @@ fn open_folder(roots: &[PathBuf], path: &FsPath) -> Result<Folder, TreeError> {
             root: first.clone(),
         }
     } else {
-        confine_path(roots, Default::default, path)?
+        confine_path(roots, || Ok(Default::default()), path)?
     };
     if !confined.canonical.is_dir() {
         return Err((StatusCode::BAD_REQUEST, "Not a folder"));

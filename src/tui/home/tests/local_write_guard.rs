@@ -272,7 +272,7 @@ async fn cityhall_group_policy_rejects_nonstructured_or_cross_profile_but_allows
         row.source_profile = "test".into();
         row.status = Status::Stopped;
         if structured {
-            row.view = crate::session::View::Structured;
+            row.runtime = crate::session::View::Structured;
         }
         seed_profile("test", std::slice::from_ref(&row));
         seed_profile("target", &[]);

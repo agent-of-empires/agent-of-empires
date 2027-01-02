@@ -37,7 +37,7 @@ pub(super) struct PreparedLaunch {
     pub(super) sandbox_launch: Option<super::SandboxLaunch>,
     /// The takeover declaration the launch branch taken runs, recorded on commit.
     pub(super) launch_declaration: Option<super::LaunchDeclaration>,
-    /// Relocated and store-adopted conversations require durable confirmation.
+    /// Intentional replacement, relocation and store adoption require durable confirmation.
     pub(super) require_conversation_publication: bool,
 }
 
@@ -695,14 +695,43 @@ fn wrap_bound_opencode_command(
         argv,
         cwd,
         environment,
+        tool: None,
+        yolo: None,
     })?;
     wrap_opencode_payload(&payload, working_dir, true)
+}
+
+fn deferred_yolo_declaration(
+    agent: Option<&crate::agents::AgentDef>,
+) -> Option<aoe_plugin_api::agent_integration::AgentYoloDeclaration> {
+    use crate::agents::YoloMode;
+    use aoe_plugin_api::agent_integration::AgentYoloDeclaration as Declared;
+    fn declaration(mode: &YoloMode, legacy_help_flag: Option<&str>) -> Declared {
+        match mode {
+            YoloMode::CliFlag(flag) => Declared::Flag {
+                flag: (*flag).to_owned(),
+            },
+            YoloMode::EnvVar(key, value) => Declared::Env {
+                key: (*key).to_owned(),
+                value: (*value).to_owned(),
+            },
+            YoloMode::AlwaysYolo => Declared::Always,
+            YoloMode::EitherGeneration { legacy, current } => Declared::EitherGeneration {
+                legacy_help_flag: legacy_help_flag.map(str::to_owned),
+                legacy: Box::new(declaration(legacy, None)),
+                current: Box::new(declaration(current, None)),
+            },
+        }
+    }
+    let agent = agent?;
+    Some(declaration(agent.yolo.as_ref()?, agent.legacy_help_flag))
 }
 
 fn wrap_unbound_opencode_yolo_command(
     cmd: &str,
     working_dir: &str,
     overrides: &[(String, String)],
+    agent: Option<&crate::agents::AgentDef>,
 ) -> Result<String> {
     let payload = serde_json::to_string(&crate::process::NativeLaunchPayload {
         argv: shell_words::split(cmd)?,
@@ -711,6 +740,8 @@ fn wrap_unbound_opencode_yolo_command(
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect(),
+        tool: Some(agent.map_or("", |agent| agent.name).to_owned()),
+        yolo: deferred_yolo_declaration(agent),
     })?;
     wrap_opencode_payload(&payload, working_dir, false)
 }
@@ -834,15 +865,12 @@ fn wrap_native_container_command(
     ))
 }
 
-fn declared_options_of(
+fn startup_turns_of(
     agent: &crate::agents::AgentDef<'_>,
-) -> crate::session::capture::DeclaredOptions {
-    let owned = |list: &[&str]| list.iter().map(|flag| (*flag).to_owned()).collect();
-    let argv = agent.managed_argv_table();
-    crate::session::capture::DeclaredOptions {
-        switches: owned(argv.switches),
-        value_options: owned(argv.value_options),
-    }
+) -> Option<crate::session::capture::StartupTurnOptions> {
+    agent
+        .startup_turns
+        .map(crate::session::capture::StartupTurnOptions::from)
 }
 
 impl Instance {
@@ -947,7 +975,10 @@ impl Instance {
                     bytes.extend(output.stderr);
                 }
                 let help = String::from_utf8(bytes).context("sandbox help is not UTF-8")?;
-                Ok(crate::agents::agent_generation_from_help(&help))
+                Ok(crate::agents::agent_generation_from_help(
+                    &help,
+                    agent.legacy_help_flag(),
+                ))
             };
             match probe() {
                 Ok(generation) => generation,
@@ -1216,6 +1247,7 @@ impl Instance {
         };
         let expected_prior_omp_generation = self.omp_capture_generation.clone();
         let prior_probe_failed_sid = self.resume_probe_failed_sid.clone();
+        let selects_fresh = self.resume_intent == ResumeIntent::Cleared;
         let preparation = (|| -> Result<_> {
             if matches!(self.resume_intent, ResumeIntent::Default) {
                 if let Some(observation) = self.capture_freshest_conversation_in(stores) {
@@ -1329,11 +1361,12 @@ impl Instance {
                 &self.resolved_host_environment(),
             ));
         }
-        let require_conversation_publication = execution
-            .as_ref()
-            .is_some_and(|execution| execution.binding.agent == "opencode")
-            && !fork_mints_child
-            && self.stored_fork_child().is_some();
+        let require_conversation_publication = selects_fresh
+            || (execution
+                .as_ref()
+                .is_some_and(|execution| execution.binding.agent == "opencode")
+                && !fork_mints_child
+                && self.stored_fork_child().is_some());
         Ok(PreparedLaunch {
             command,
             is_existing,
@@ -1430,19 +1463,17 @@ impl Instance {
             .map(use_agent)
     }
 
-    /// The options this launch's agent declares, which the OMP relaunch classifier must not
-    /// guess about: a switch takes no value, a value option takes the next word.
-    pub fn declared_options(&self) -> crate::session::capture::DeclaredOptions {
-        self.effective_agent(declared_options_of)
-            .unwrap_or_default()
+    /// The options this launch's agent declares for its startup turns, which the relaunch
+    /// classifier must not guess about: a switch takes no value, a value option takes the
+    /// next word.
+    pub fn startup_turns(&self) -> Option<crate::session::capture::StartupTurnOptions> {
+        self.effective_agent(startup_turns_of).flatten()
     }
 
-    /// Whether this launch follows OMP's argv contract, keyed on its argv grammar. Only
-    /// such a launch reads a positional word as a turn, so only it strips one or owes a
-    /// replacement.
-    pub fn launches_omp_argv(&self) -> bool {
-        self.effective_agent(super::execution::follows_omp_argv_contract)
-            .unwrap_or(false)
+    /// Whether this launch's agent reads a positional word as a startup turn. Only such a
+    /// launch strips one or owes a replacement.
+    pub fn declares_startup_turns(&self) -> bool {
+        self.startup_turns().is_some()
     }
 
     /// The stored command with a positional startup prompt removed, for a relaunch that
@@ -1456,16 +1487,14 @@ impl Instance {
             return supplied;
         }
         let stripped = self.effective_agent(|agent| {
-            super::execution::follows_omp_argv_contract(agent)
-                .then(|| {
-                    crate::session::capture::strip_startup_prompt(
-                        &supplied,
-                        agent.binary,
-                        self.command_delivered_turns.as_deref(),
-                        &declared_options_of(agent),
-                    )
-                })
-                .flatten()
+            agent.startup_turns.and_then(|turns| {
+                crate::session::capture::strip_startup_prompt(
+                    &supplied,
+                    agent.binary,
+                    self.command_delivered_turns.as_deref(),
+                    &crate::session::capture::StartupTurnOptions::from(turns),
+                )
+            })
         });
         stripped.flatten().unwrap_or(supplied)
     }
@@ -1496,13 +1525,13 @@ impl Instance {
     /// conversation that already received it. With `extra_args_delivered_turns` set, only
     /// those leading words drop.
     fn launch_extra_args(&self, selected_command: Option<&str>) -> String {
-        if !self.launches_omp_argv() || !self.conversation_state().replays_startup_prompt() {
+        if !self.declares_startup_turns() || !self.conversation_state().replays_startup_prompt() {
             return self.extra_args.clone();
         }
         let Ok(command) = shell_words::split(&self.launch_command_from(selected_command)) else {
             return self.extra_args.clone();
         };
-        let declared = self.declared_options();
+        let declared = self.startup_turns().unwrap_or_default();
         let Some(stripped) = crate::session::capture::strip_startup_messages(
             &command,
             &self.extra_args,
@@ -2000,7 +2029,10 @@ impl Instance {
         Ok(prefix)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Host launch assembly uses the selected agent, execution, identity, and capture state separately"
+    )]
     fn build_host_command_with_identity_extension_in(
         &mut self,
         stores: CaptureStorage<'_>,
@@ -2158,6 +2190,7 @@ impl Instance {
                                 &command,
                                 &self.project_path,
                                 &overrides,
+                                agent,
                             )?)
                         } else {
                             Some(wrap_command_ignore_suspend(
@@ -2264,6 +2297,7 @@ impl Instance {
                         &command,
                         &self.project_path,
                         &overrides,
+                        agent,
                     )?)
                 } else {
                     Some(wrap_command_ignore_suspend(
@@ -3883,7 +3917,7 @@ command = "prime-agent"
                 "echo spawned >> '{}'; exec sleep 60",
                 dispatches.display()
             ));
-            let _ = pending
+            _ = pending
                 .spawn_prepared_launch(None, &storage, prepared)
                 .unwrap_or_else(|failure| panic!("{:#}", failure.error));
             wait_for_pane_command(&only_pane_id(&name), "sleep");

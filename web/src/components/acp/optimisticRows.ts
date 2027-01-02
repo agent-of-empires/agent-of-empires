@@ -1,6 +1,9 @@
 import { handoffKey, putBackKey, type ActivityRow } from "../../lib/acpTypes";
 
-export function withoutDismissedLabels(rows: ActivityRow[], dismissed: readonly string[]): ActivityRow[] {
+export function withoutDismissedLabels(
+  rows: readonly ActivityRow[],
+  dismissed: readonly string[],
+): readonly ActivityRow[] {
   if (dismissed.length === 0) return rows;
   return rows.map((r) => {
     if (!dismissed.includes(handoffKey(r))) return r;
@@ -11,7 +14,7 @@ export function withoutDismissedLabels(rows: ActivityRow[], dismissed: readonly 
 
 /** Drops the attempts put back into the message box. Applied after `withOptimisticRows`, so a row placed after one
  *  keeps its place. */
-export function withoutPutBack(rows: ActivityRow[], dismissed: readonly string[]): ActivityRow[] {
+export function withoutPutBack(rows: readonly ActivityRow[], dismissed: readonly string[]): readonly ActivityRow[] {
   if (dismissed.length === 0) return rows;
   const gone = new Set(dismissed);
   return rows.filter((r) => !gone.has(putBackKey(r)));
@@ -24,10 +27,10 @@ export function withoutPutBack(rows: ActivityRow[], dismissed: readonly string[]
  *  history is loaded, goes last. */
 export function withOptimisticRows(
   activity: readonly ActivityRow[],
-  windowed: ActivityRow[],
+  windowed: readonly ActivityRow[],
   optimistic: readonly ActivityRow[],
   olderUnloaded = false,
-): ActivityRow[] {
+): readonly ActivityRow[] {
   if (optimistic.length === 0) return windowed;
   const serverIds = new Set(activity.map((r) => r.id));
   const pending = optimistic.filter((o) => !serverIds.has(o.id));

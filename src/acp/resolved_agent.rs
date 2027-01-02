@@ -3,7 +3,7 @@
 use super::acp_client::{provider_env_denyreason, ProxyFailurePolicy, ProxySpec};
 use super::adapters::{AgentCli, PluginAdapter};
 use super::agent_compat::DeclaredCompat;
-use super::agent_registry::AgentSpec;
+use super::agent_registry::{AgentSpec, LEGACY_AGENT};
 use super::install_hints::env_allowlist_for;
 use aoe_plugin_api::agent_integration::{
     AcpAdapter, AcpCompat, AcpDeclaration, AcpEnv, AcpFailurePolicy, AcpMode,
@@ -282,6 +282,15 @@ impl ResolvedAcpAgent {
 
     pub fn answers_to(&self, name: &str) -> bool {
         self.id == name || self.aliases.iter().any(|alias| alias == name)
+    }
+
+    /// Every name [`super::AgentRegistry::resolved`] may find this row by.
+    pub fn launch_names(&self) -> impl Iterator<Item = &str> {
+        let tool = self.paired_tool.as_deref();
+        std::iter::once(self.id.as_str())
+            .chain(self.aliases.iter().map(String::as_str))
+            .chain(tool)
+            .chain((tool == Some(LEGACY_AGENT.1)).then_some(LEGACY_AGENT.0))
     }
 }
 

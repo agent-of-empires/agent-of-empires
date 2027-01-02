@@ -6,11 +6,15 @@ use crate::acp::state::Event;
 use agent_client_protocol::v1::schema::{
     CompactionStatus, ContentBlock, SessionUpdate, ToolCallContent, ToolCallStatus,
 };
+use std::collections::HashMap;
+use std::sync::Mutex;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tracing::trace;
 
 use super::raw_input::wakeup_event_from_raw;
 use super::update_events::{is_compact_completion, is_compact_failure, is_compact_start};
+use super::watchdog::OFF_PROTOCOL_WORK_GRACE_FLOOR;
 
 #[derive(Debug, Clone)]
 pub(crate) enum LifecycleSignal {
@@ -150,7 +154,7 @@ pub(crate) enum OffProtocolWorkKind {
 
 /// Ensures exactly one path publishes each turn's terminal event. Epochs allow
 /// a later turn to be claimed without letting an older path clear its state.
-pub(crate) struct TerminalClaim {
+pub struct TerminalClaim {
     state: std::sync::Mutex<TerminalState>,
 }
 
@@ -171,15 +175,16 @@ impl TerminalClaim {
         }
     }
 
-    pub(super) fn begin_turn(&self) {
+    pub fn begin_turn(&self) -> u64 {
         let mut state = self.state.lock().expect("terminal claim mutex poisoned");
         state.epoch += 1;
         state.claimed = false;
         state.failed = false;
+        state.epoch
     }
 
     /// Ambiguous output cannot mint another main terminal for a failed operation.
-    pub(super) fn begin_unowned_turn(&self) -> bool {
+    pub fn begin_unowned_turn(&self) -> bool {
         let mut state = self.state.lock().expect("terminal claim mutex poisoned");
         if state.failed {
             return false;
@@ -189,7 +194,7 @@ impl TerminalClaim {
         true
     }
 
-    pub(super) fn begin_remote_after_failure(&self) -> bool {
+    pub fn begin_remote_after_failure(&self) -> bool {
         let mut state = self.state.lock().expect("terminal claim mutex poisoned");
         if !state.failed {
             return false;
@@ -200,14 +205,14 @@ impl TerminalClaim {
         true
     }
 
-    pub(super) fn clear_failed_outcome(&self) {
+    pub fn clear_failed_outcome(&self) {
         self.state
             .lock()
             .expect("terminal claim mutex poisoned")
             .failed = false;
     }
 
-    pub(super) fn failed(&self) -> bool {
+    pub fn failed(&self) -> bool {
         self.state
             .lock()
             .expect("terminal claim mutex poisoned")
@@ -215,11 +220,11 @@ impl TerminalClaim {
     }
 
     /// `false` when another path already published this turn's terminal.
-    pub(super) fn claim(&self) -> bool {
+    pub fn claim(&self) -> bool {
         self.claim_outcome(false)
     }
 
-    pub(super) fn claim_failed(&self) -> bool {
+    pub fn claim_failed(&self) -> bool {
         self.claim_outcome(true)
     }
 
@@ -233,14 +238,36 @@ impl TerminalClaim {
         true
     }
 
-    pub(super) fn claimed(&self) -> bool {
+    /// Settle only the original local SDK slot, regardless of later row generation changes.
+    pub fn claim_epoch(&self, epoch: u64, failed: bool) -> bool {
+        let mut state = self.state.lock().expect("terminal claim mutex poisoned");
+        if state.epoch != epoch || state.claimed {
+            return false;
+        }
+        state.claimed = true;
+        state.failed = failed;
+        true
+    }
+
+    /// The closure must neither await nor reenter this claim.
+    pub fn with_current_epoch<T>(&self, epoch: u64, effect: impl FnOnce() -> T) -> Option<T> {
+        let state = self.state.lock().expect("terminal claim mutex poisoned");
+        (state.epoch == epoch).then(effect)
+    }
+
+    pub fn claimed(&self) -> bool {
         self.state
             .lock()
             .expect("terminal claim mutex poisoned")
             .claimed
     }
 
-    pub(super) fn current_turn(&self) -> u64 {
+    pub fn claimed_turn(&self) -> Option<u64> {
+        let state = self.state.lock().expect("terminal claim mutex poisoned");
+        state.claimed.then_some(state.epoch)
+    }
+
+    pub fn current_turn(&self) -> u64 {
         self.state
             .lock()
             .expect("terminal claim mutex poisoned")
@@ -248,7 +275,7 @@ impl TerminalClaim {
     }
 
     /// Closures only enqueue reserved events; neither closure may await or reenter this claim.
-    pub(super) fn claim_and_publish(
+    pub fn claim_and_publish(
         &self,
         epoch: u64,
         eligible: impl FnOnce() -> bool,
@@ -259,6 +286,16 @@ impl TerminalClaim {
             return false;
         }
         state.claimed = true;
+        publish();
+        true
+    }
+
+    pub fn publish_claimed(&self, epoch: u64, failed: bool, publish: impl FnOnce()) -> bool {
+        let mut state = self.state.lock().expect("terminal claim mutex poisoned");
+        if state.epoch != epoch || !state.claimed {
+            return false;
+        }
+        state.failed = failed;
         publish();
         true
     }
@@ -327,6 +364,64 @@ pub(super) fn detect_off_protocol_work_completed(
                 None
             }
         })
+}
+
+/// Tool calls whose background job has no reported end, for an agent that [reports background
+/// jobs](agent_profiles::AgentProfile::reports_background_jobs). Kept for the connection, not
+/// the turn: a job outlives a cancelled turn, and the agent holds the next one open for it
+/// without announcing it again. Keyed by tool call, since a call that spawns several jobs
+/// reports one state under a changing `jobId`.
+#[derive(Debug, Default)]
+pub(super) struct BackgroundJobs(Mutex<HashMap<String, Instant>>);
+
+impl BackgroundJobs {
+    /// `age` is how long ago the runner received the update: one queued while the daemon
+    /// was away does not start a fresh hold.
+    pub(super) fn observe(&self, update: &SessionUpdate, age: std::time::Duration) {
+        match update {
+            // omp sends usage only once a run has ended, which a running job forbids, and a
+            // job's end that fell between turns was never sent. A free model reports no cost.
+            SessionUpdate::UsageUpdate(_) => self.clear(),
+            SessionUpdate::ToolCallUpdate(u) => {
+                let Some(state) = u
+                    .fields
+                    .raw_output
+                    .as_ref()
+                    .and_then(|raw| raw.pointer("/details/async/state"))
+                else {
+                    return;
+                };
+                let mut jobs = self.0.lock().expect("background jobs mutex poisoned");
+                if state == "running" {
+                    let deadline =
+                        Instant::now() + OFF_PROTOCOL_WORK_GRACE_FLOOR.saturating_sub(age);
+                    if let Some(expires_at) = jobs.get_mut(&*u.tool_call_id.0) {
+                        *expires_at = deadline;
+                    } else {
+                        jobs.insert(u.tool_call_id.0.to_string(), deadline);
+                    }
+                } else {
+                    jobs.remove(&*u.tool_call_id.0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn running(&self) -> bool {
+        let mut jobs = self.0.lock().expect("background jobs mutex poisoned");
+        let now = Instant::now();
+        // A job can finish with no update between prompts; a new turn must not renew it.
+        jobs.retain(|_, expires_at| now < *expires_at);
+        !jobs.is_empty()
+    }
+
+    pub(super) fn clear(&self) {
+        self.0
+            .lock()
+            .expect("background jobs mutex poisoned")
+            .clear();
+    }
 }
 
 /// Wake signal from a non-failed `ScheduleWakeup` tool update. The initial
@@ -438,8 +533,8 @@ mod tests {
             || true,
             || {
                 old_permit.send(Event::Stopped {
-                    reason: "reattach_idle".into(),
                     initiator: None,
+                    reason: "reattach_idle".into(),
                 });
             }
         ));
@@ -451,8 +546,8 @@ mod tests {
             || true,
             || {
                 permit.send(Event::Stopped {
-                    reason: "prompt_failed".into(),
                     initiator: None,
+                    reason: "prompt_failed".into(),
                 });
             }
         ));

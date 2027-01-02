@@ -83,7 +83,7 @@ export function AddProjectModal({
       ) : (
         <div className="px-4 py-3 flex flex-col gap-3">
           {projectsError && (
-            <div role="alert" className="text-sm text-status-warning">
+            <div role="alert" className="text-sm text-status-warning-text">
               Projects could not be loaded. You can still enter a path.
               <button type="button" onClick={retry} className={`${BUTTON_INLINE} ml-2`}>
                 Retry
@@ -135,7 +135,10 @@ export function AddProjectModal({
             />
             Reuse a branch that already exists there
           </label>
-          <div data-testid="add-project-modal-restart-warning" className="text-[11px] md:text-meta text-status-warning">
+          <div
+            data-testid="add-project-modal-restart-warning"
+            className="text-[11px] md:text-meta text-status-warning-text"
+          >
             Attaching turns this session into a multi-repo workspace. Unless it already is one, its working directory
             moves, so the session and its agent worker are stopped for the move and started again. A conversation bound
             to the old working directory blocks the move; an eligible session is not guaranteed to resume its
@@ -197,7 +200,7 @@ function AttachResult({ result }: { result: AttachProjectResult }) {
       )}
       <div className="text-meta text-text-secondary">{workerSummary(result)}</div>
       {result.warnings?.map((w) => (
-        <div key={w} className="text-[11px] md:text-meta text-status-warning">
+        <div key={w} className="text-[11px] md:text-meta text-status-warning-text">
           {w}
         </div>
       ))}

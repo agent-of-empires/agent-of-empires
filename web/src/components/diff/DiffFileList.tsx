@@ -241,7 +241,7 @@ export function DiffFileList({
             </>
           )}
         </div>
-        {warning && <p className="text-[12px] md:text-meta text-status-warning mt-1">{warning}</p>}
+        {warning && <p className="text-[12px] md:text-meta text-status-warning-text mt-1">{warning}</p>}
       </div>
 
       <div ref={listRef} className="flex-1 overflow-y-auto" tabIndex={0} onKeyDown={handleKeyDown}>

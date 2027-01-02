@@ -108,7 +108,7 @@
             pname = "agent-of-empires-web";
             version = "0";
             src = ./web;
-            npmDepsHash = "sha256-ccEq6jOJBmCfVnTIuDM3ollNiUCnJ7VX5yvOg7gHZaM=";
+            npmDepsHash = "sha256-3bRT5xXJ5Iu21S4i1+NDjmKyf3FRVrH+QuBmr/hjMwc=";
             # tsc -b && vite build; output goes to web/dist
             installPhase = ''
               mkdir $out
@@ -164,7 +164,7 @@
             aoe-clippy = craneLib.cargoClippy (commonArgsDev // {
               cargoArtifacts = cargoArtifactsDev;
               # --all-targets skips e2e (`test = false`); ci.yml lints it.
-              cargoClippyExtraArgs = "--package agent-of-empires --package aoe-core --package aoe-daemon-client --all-targets -- --deny warnings";
+              cargoClippyExtraArgs = "--workspace --all-targets -- --deny warnings";
             });
 
             aoe-fmt = craneLib.cargoFmt {
