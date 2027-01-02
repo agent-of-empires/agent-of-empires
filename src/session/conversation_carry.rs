@@ -1531,33 +1531,42 @@ pub fn fork_source_store(source: &Instance) -> Result<PathBuf, &'static str> {
     Ok(store)
 }
 
-/// Whether `store`, which [`fork_source_store`] gave for `source`, certainly holds nothing a fork
-/// can copy of its ACP conversation: no file, or a newest one without a complete line. `false`
-/// when that can't be told.
-pub fn fork_conversation_missing(source: &Instance, store: &Path) -> bool {
+/// Why `store`, which [`fork_source_store`] gave for `source`, certainly holds nothing a fork can
+/// copy of its ACP conversation: [`ForkCopyRefusal::Missing`] or
+/// [`ForkCopyRefusal::NoCompleteLine`]. `None` when it does, or when that can't be told.
+pub fn fork_conversation_gap(source: &Instance, store: &Path) -> Option<ForkCopyRefusal> {
     let (Some(id), Some(layout)) = (
         source.acp_session_id.as_deref(),
         fork_store(source).and_then(|(agent, _)| agent.native_store?.transcript_layout()),
     ) else {
-        return false;
+        return None;
     };
     let root = match AnchoredDir::open(store) {
         Ok(root) => root,
-        Err(error) => return is_errno(&error, &[Errno::ENOENT]),
-    };
-    match transcripts_by_id(layout, &root, id) {
-        Ok((found, false)) => {
-            let (files, unknown) = regular_transcripts(found);
-            unknown.is_none() && (files.is_empty() || no_complete_line(store, layout, id))
+        Err(error) => {
+            return is_errno(&error, &[Errno::ENOENT]).then_some(ForkCopyRefusal::Missing)
         }
-        _ => false,
+    };
+    let Ok((found, false)) = transcripts_by_id(layout, &root, id) else {
+        return None;
+    };
+    let (files, unknown) = regular_transcripts(found);
+    if unknown.is_some() {
+        return None;
     }
-}
-
-fn no_complete_line(store: &Path, layout: TranscriptLayout, session_id: &str) -> bool {
-    read_directly(store, layout, session_id)
-        .and_then(|source| complete_lines(source.file, source.len))
-        .is_err_and(|error| matches!(error.downcast_ref(), Some(ForkCopyRefusal::NoCompleteLine)))
+    if files.is_empty() {
+        return Some(ForkCopyRefusal::Missing);
+    }
+    let newest = read_directly(store, layout, id).ok()?;
+    if newest.len > TRANSCRIPT_MAX_BYTES as u64 {
+        return None;
+    }
+    let refusal = complete_lines(newest.file, newest.len).err()?;
+    matches!(
+        refusal.downcast_ref(),
+        Some(ForkCopyRefusal::NoCompleteLine)
+    )
+    .then_some(ForkCopyRefusal::NoCompleteLine)
 }
 
 /// Put the newest file the agent keeps for `session_id` in `source_store` at the same path in

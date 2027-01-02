@@ -6435,22 +6435,55 @@ async fn a_sandboxed_fork_copies_a_session_that_still_has_the_conversation() {
     });
     let [own_store, full_store] = [&rows[0], &rows[1]]
         .map(|row| crate::session::conversation_carry::fork_source_store(row).unwrap());
-    let state = state_in_work(rows.into()).await;
     let project = tempfile::tempdir().unwrap();
-    let transcript = own_store.join(format!("projects/p/{FORK_PARENT_ACP_ID}.jsonl"));
-    for left in [Some(""), Some("{\"cut"), None] {
-        match left {
-            Some(body) => std::fs::write(&transcript, body).unwrap(),
-            None => std::fs::remove_dir_all(own_store.join("projects")).unwrap(),
+    let [own_file, full_file] = [&own_store, &full_store]
+        .map(|store| store.join(format!("projects/p/{FORK_PARENT_ACP_ID}.jsonl")));
+    const CUT: &str = "{\"cut";
+    for (own, full, want) in [
+        (Some(""), "{}\n", "full"),
+        (Some(CUT), "{}\n", "full"),
+        (Some(CUT), CUT, "own"),
+        (None, "{}\n", "full"),
+        (None, CUT, "full"),
+    ] {
+        match own {
+            Some(body) => std::fs::write(&own_file, body).unwrap(),
+            None => _ = std::fs::remove_file(&own_file),
         }
+        std::fs::write(&full_file, full).unwrap();
+        let state = state_in_work(rows.to_vec()).await;
         let fork = fork_into_profile(&state, project.path(), "test", StatusCode::CREATED).await;
         let fork = fork.unwrap();
-        assert!(fork.mcp_toggles.contains_key("full"), "{left:?}");
+        let store = if want == "own" {
+            &own_store
+        } else {
+            &full_store
+        };
+        assert!(fork.mcp_toggles.contains_key(want), "{own:?}, {full:?}");
         assert_eq!(
             fork.fork_source_store.as_ref(),
-            Some(&full_store),
-            "{left:?}"
+            Some(store),
+            "{own:?}, {full:?}"
         );
+        // The fork records the conversation too, so the next one could copy it.
+        state
+            .instances
+            .write()
+            .await
+            .retain(|row| row.id != fork.id);
+    }
+
+    // Not known to be empty, so still the first pick.
+    std::fs::write(&own_file, CUT).unwrap();
+    std::fs::set_permissions(
+        &own_file,
+        std::os::unix::fs::PermissionsExt::from_mode(0o000),
+    )
+    .unwrap();
+    if std::fs::File::open(&own_file).is_err() {
+        let state = state_in_work(rows.to_vec()).await;
+        let fork = fork_into_profile(&state, project.path(), "test", StatusCode::CREATED).await;
+        assert!(fork.unwrap().mcp_toggles.contains_key("own"));
     }
 }
 

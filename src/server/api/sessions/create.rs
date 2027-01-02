@@ -359,9 +359,10 @@ async fn sandboxed_fork_source(
     sort_fork_sources(&mut rows, profile);
     let tool = body.tool.clone();
     let picked = tokio::task::spawn_blocking(move || {
+        use crate::session::conversation_carry::{fork_conversation_gap, ForkCopyRefusal};
         let mut refusal = None;
-        // Ready, but its conversation is gone.
-        let mut emptied = None;
+        // Ready, but with nothing to copy: the next reply can still complete an unfinished one.
+        let (mut unfinished, mut emptied) = (None, None);
         let source = rows.into_iter().find_map(|row| {
             match crate::session::conversation_carry::fork_source_store(&row) {
                 // The fork's sandbox has the store of its own tool.
@@ -369,25 +370,30 @@ async fn sandboxed_fork_source(
                     refusal = Some(FORK_AGENT_MISMATCH);
                     None
                 }
-                Ok(store)
-                    if crate::session::conversation_carry::fork_conversation_missing(
-                        &row, &store,
-                    ) =>
-                {
-                    emptied.get_or_insert((store, row));
-                    None
-                }
-                Ok(store) => Some((store, row)),
+                Ok(store) => match fork_conversation_gap(&row, &store) {
+                    None => Some((store, row)),
+                    Some(ForkCopyRefusal::NoCompleteLine) => {
+                        unfinished.get_or_insert((store, row));
+                        None
+                    }
+                    Some(_) => {
+                        emptied.get_or_insert((store, row));
+                        None
+                    }
+                },
                 Err(reason) => {
                     refusal.get_or_insert(reason);
                     None
                 }
             }
         });
-        let source = source.or(emptied).map(|(store, row)| SandboxedForkSource {
-            sandbox: (&row).into(),
-            structured: Some((store, row)),
-        });
+        let source = source
+            .or(unfinished)
+            .or(emptied)
+            .map(|(store, row)| SandboxedForkSource {
+                sandbox: (&row).into(),
+                structured: Some((store, row)),
+            });
         match (source, refusal) {
             (None, Some(reason)) => Err(reason),
             (source, _) => Ok(source),
