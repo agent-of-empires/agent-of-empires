@@ -383,10 +383,10 @@ pub async fn create_handler(
     owner: Owner,
     headers: HeaderMap,
 ) -> Response {
-    if state.core_only {
+    if !state.browser_pairing_enabled() {
         return api_error_with_code_header(
             ApiErrorCode::DeviceCodeNeedsDashboard,
-            "This Daemon runs without the Web dashboard, so a browser pairing link would not open. Start a Daemon with the dashboard and try again.",
+            "This Daemon does not serve the Web dashboard, so a browser pairing link would not open. Start a Daemon with the dashboard and try again.",
         );
     }
     if !state.login_manager.is_enabled() {
@@ -1074,5 +1074,39 @@ mod tests {
             .await;
         assert!(status.is_client_error());
         assert_eq!(body["error"], "device_code_needs_dashboard");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_direct_endpoint_uses_the_same_browser_capability_as_runtime() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let dash = Dashboard::with_core_only(Some("pw"), ORIGIN, false, false);
+        let (session, binding) = dash.signed_in().await;
+        let session = Some((session.as_str(), &binding));
+        let (_, _, info) = dash
+            .send(
+                "GET",
+                "/api/runtime",
+                ORIGIN,
+                session,
+                serde_json::json!({}),
+            )
+            .await;
+        assert_eq!(
+            info["browser_pairing"].as_bool(),
+            Some(cfg!(feature = "web")),
+            "{info}"
+        );
+        let (status, _, body) = dash
+            .send("POST", CODES, ORIGIN, session, serde_json::json!({}))
+            .await;
+        if cfg!(feature = "web") {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body["link"].as_str().unwrap().contains("/login#code="));
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["error"], "device_code_needs_dashboard");
+        }
     }
 }
