@@ -1379,9 +1379,11 @@ mod tests {
     fn rotation_writer_keeps_line_order_when_the_lock_gets_stuck_again_during_a_replay() {
         let tmp = tempfile::tempdir().unwrap();
         let (path, mut writer, lock) = writer_with_a_full_log_and_a_stuck_lock(tmp.path());
-        let lines: String = (0..50).map(|n| format!("line {n}\n")).collect();
+        let mut lines: String = (0..50).map(|n| format!("line {n}\n")).collect();
+        lines += &"z".repeat(MAX_HELD_BYTES - lines.len() - 1);
+        lines.push('\n');
         writer.write_all(lines.as_bytes()).unwrap();
-        writer.write_all(&[b'z'; MAX_HELD_BYTES]).unwrap();
+        writer.write_all(b"dropped\n").unwrap();
 
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, "y".repeat(1000)).unwrap();
@@ -1391,12 +1393,11 @@ mod tests {
 
         lock.unlock().unwrap();
         writer.flush().unwrap();
-        let archived = std::fs::read_to_string(path_with_suffix(&path, ".1")).unwrap();
-        let written = archived + &std::fs::read_to_string(&path).unwrap();
-        assert_eq!(
-            written.trim_start_matches('y'),
-            lines + "1 log lines dropped while the log was locked\n"
-        );
+        let written: String = [".2", ".1", ""]
+            .map(|suffix| std::fs::read_to_string(path_with_suffix(&path, suffix)).unwrap())
+            .concat();
+        let expected = lines + "1 log lines dropped while the log was locked\n";
+        assert!(written.trim_start_matches('y') == expected);
     }
 
     #[cfg(unix)]
