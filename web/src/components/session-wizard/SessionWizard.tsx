@@ -887,24 +887,13 @@ export function SessionWizard({
       editsSincePick.current.add(field);
       editedRef.current.add(field);
       touchedRef.current = true;
-      // An Agent or command edit that keeps the same runtime keeps a held First message.
-      if (field === "tool" || field === "commandOverride") {
-        const current = dataRef.current;
-        const next = applyEdits(current, [[field, value]], agents);
-        const runtime = (data: WizardData) =>
-          structuredAvailable(
-            agents.find((a) => a.name === data.tool),
-            data,
-          ) && data.useStructuredView;
-        if (runtime(current) !== runtime(next)) setUnconfirmedPromptTyped(false);
-      }
       if (field === "initialPrompt" && !showPrompt) {
         if (String(value).trim() === "") setUnconfirmedPromptTyped(false);
         else if (!settingsReadNow() && !nameOnly) setUnconfirmedPromptTyped(true);
       }
       dispatch({ type: "SET_FIELD", field, value });
     },
-    [showPrompt, nameOnly, settingsReadNow, agents],
+    [showPrompt, nameOnly, settingsReadNow],
   );
 
   const adoptSavedProject = (profile: string, overrides: ProjectOverrides | null | undefined, path: string) => {

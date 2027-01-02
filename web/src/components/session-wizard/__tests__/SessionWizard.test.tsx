@@ -2584,12 +2584,15 @@ describe("SessionWizard First message", () => {
     await waitFor(() => expect(field()?.disabled).toBe(false));
     type("fix the test");
     fireEvent.click(await screen.findByRole("button", { name: "Retry defaults" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Retry defaults" })).toBeNull());
     await waitFor(() => expect(screen.getByTestId("wizard-prompt-held")).toBeTruthy());
     expect(field()?.value).toBe("fix the test");
     expect(field()?.disabled).toBe(false);
     await launch();
     await waitFor(() =>
-      expect(screen.getByTestId("session-wizard").textContent).toContain("First message will not be sent"),
+      expect(screen.getByTestId("session-wizard").textContent).toContain(
+        "Copy it and clear First message to launch without it",
+      ),
     );
     expect(createSession).not.toHaveBeenCalled();
     expect(field()?.value).toBe("fix the test");
@@ -2608,6 +2611,7 @@ describe("SessionWizard First message", () => {
     await waitFor(() => expect(field()?.disabled).toBe(false));
     type("fix the test");
     fireEvent.click(await screen.findByRole("button", { name: "Retry defaults" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Retry defaults" })).toBeNull());
     await waitFor(() => expect(screen.getByTestId("wizard-prompt-held")).toBeTruthy());
 
     pickAgent("claude");
@@ -2622,7 +2626,9 @@ describe("SessionWizard First message", () => {
 
     await launch();
     await waitFor(() =>
-      expect(screen.getByTestId("session-wizard").textContent).toContain("First message will not be sent"),
+      expect(screen.getByTestId("session-wizard").textContent).toContain(
+        "Copy it and clear First message to launch without it",
+      ),
     );
     expect(createSession).not.toHaveBeenCalled();
   });
