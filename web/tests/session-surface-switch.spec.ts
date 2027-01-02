@@ -110,7 +110,8 @@ test.describe("phone header menu", () => {
     await menu.getByRole("menuitem", { name: "Start" }).click();
     await expect.poll(() => starts).toEqual(["POST"]);
     await expect(page.getByTestId("error-line")).toContainText("The session is busy.");
-    await expect(status).toHaveText(before);
+    // Read once: the next poll of the session list would repair a wrong status.
+    expect(await status.textContent()).toBe(before);
   });
 });
 

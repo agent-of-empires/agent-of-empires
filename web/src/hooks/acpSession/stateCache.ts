@@ -57,7 +57,7 @@ export function getLiveAcpActions(sessionId: string): LiveAcpActions | undefined
   return liveActions.get(sessionId)?.actions;
 }
 
-/** Whether a connected view of the session shows a turn running. The cache alone can be stale. */
+/** Whether a mounted view of the session shows a turn running. The cache alone can be stale. */
 export function liveTurnActive(sessionId: string): boolean {
   return liveActions.has(sessionId) && stateCache.get(sessionId)?.turnActive === true;
 }
