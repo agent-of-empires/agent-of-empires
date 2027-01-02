@@ -107,8 +107,9 @@ pub(super) struct PendingApproval {
     /// The options are a list of answers, so `approve` must name one with `option`.
     choice: bool,
     options: Vec<ApprovalOption>,
-    /// Terminal session: the decision already sent while the prompt stays up. `approve`
-    /// takes only this one again, as a retry.
+    /// Terminal session: the decision AoE recorded, not confirmation of delivery.
+    /// While the prompt remains reported, `approve` can retry only that decision,
+    /// even if waking the pane failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     accepted_decision: Option<Decision>,
 }
