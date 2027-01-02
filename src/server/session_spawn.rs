@@ -201,19 +201,20 @@ fn as_fork_of(instance: &Instance, parent: &Instance, own_workspace: bool) -> In
     fork
 }
 
-/// Gives the stored `row` what `fork` inherits from its source, keeping the MCP toggles and diff
-/// bases changed since `planned`. A diff base it replaces moves the row's own generation on, and so
+/// Gives the stored `row` what `fork` inherits from its source, keeping the MCP toggles in
+/// `toggles_set` and the diff bases changed since `planned`. A diff base it replaces moves the row's own generation on, and so
 /// does a new target for a diff base update that names no repo.
-fn move_to_source(row: &mut Instance, planned: &Instance, fork: &Instance) {
+fn move_to_source(
+    row: &mut Instance,
+    planned: &Instance,
+    fork: &Instance,
+    toggles_set: &std::collections::BTreeSet<String>,
+) {
     use crate::session::diff_base::diff_base_slot;
     let (before, unnamed) = (unnamed_diff_base(planned), unnamed_diff_base(row));
     let mut toggles = fork.mcp_toggles.clone();
-    for key in row.mcp_toggles.keys().chain(planned.mcp_toggles.keys()) {
-        let current = row.mcp_toggles.get(key);
-        if current == planned.mcp_toggles.get(key) {
-            continue;
-        }
-        match current {
+    for key in toggles_set {
+        match row.mcp_toggles.get(key) {
             Some(&enabled) => toggles.insert(key.clone(), enabled),
             None => toggles.remove(key),
         };
@@ -989,7 +990,7 @@ pub(crate) async fn spawn_structured_session(
                                 .ok_or(crate::session::LifecycleReservationError::Superseded)?;
                             anyhow::ensure!(row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation),
                                 crate::session::LifecycleReservationError::Superseded);
-                            move_to_source(row, planned, &fork);
+                            move_to_source(row, planned, &fork, &creation_guard.mcp_toggles_set());
                             instance.mcp_toggles = row.mcp_toggles.clone();
                             instance.workspace_info = row.workspace_info.clone();
                             instance.base_branch_override = row.base_branch_override.clone();
@@ -1715,11 +1716,21 @@ mod tests {
             side
         };
         let planned = side(
-            &[("set", true), ("cleared", false), ("old", false)],
+            &[
+                ("set", true),
+                ("cleared", false),
+                ("old", false),
+                ("restored", false),
+            ],
             workspace("old", "old"),
         );
         let mut fork = side(
-            &[("set", true), ("cleared", false), ("new", false)],
+            &[
+                ("set", true),
+                ("cleared", false),
+                ("new", false),
+                ("restored", true),
+            ],
             workspace("new", "new"),
         );
         for repo in &mut fork.workspace_info.as_mut().unwrap().repos {
@@ -1727,14 +1738,20 @@ mod tests {
             repo.diff_base_generation = 0;
         }
         let mut row = side(
-            &[("set", false), ("added", false), ("old", false)],
+            &[
+                ("set", false),
+                ("added", false),
+                ("old", false),
+                ("restored", false),
+            ],
             workspace("old", "old"),
         );
         row.workspace_info.as_mut().unwrap().repos[1].diff_base_generation = 2;
 
-        move_to_source(&mut row, &planned, &fork);
+        let toggles_set = ["set", "cleared", "added", "restored"].map(String::from);
+        move_to_source(&mut row, &planned, &fork, &toggles_set.into());
 
-        let want = ["set", "added", "new"].map(|key| (key.to_string(), false));
+        let want = ["set", "added", "new", "restored"].map(|key| (key.to_string(), false));
         assert_eq!(row.mcp_toggles, want.into());
         let bases = row.all_repos().iter();
         let bases = bases.map(|r| (r.base_branch_override.as_deref(), r.diff_base_generation));
@@ -1770,7 +1787,12 @@ mod tests {
             };
             for (edit, generation, want) in [(Some("main"), 1, kept), (None, 0, source)] {
                 let mut row = side(old, edit, generation);
-                move_to_source(&mut row, &planned, &side(new, source, 1));
+                move_to_source(
+                    &mut row,
+                    &planned,
+                    &side(new, source, 1),
+                    &Default::default(),
+                );
 
                 let id = row.id.clone();
                 let (_, base, actual) = unnamed_diff_base(&row).unwrap();

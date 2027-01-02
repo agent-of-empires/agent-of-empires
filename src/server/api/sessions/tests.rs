@@ -5947,11 +5947,13 @@ async fn a_fork_keeps_a_toggle_set_during_its_checkout_and_can_change_source() {
     let mut rows = vec![fork_parent_in_work(), fork_parent_in_work()];
     (rows[0].id, rows[0].source_profile) = ("a-apart".into(), "apart".into());
     for row in &mut rows {
-        row.mcp_toggles = [(row.source_profile.clone(), false), ("docs".into(), true)].into();
+        let docs = row.source_profile == "apart";
+        row.mcp_toggles = [(row.source_profile.clone(), false), ("docs".into(), docs)].into();
     }
     let state = state_in_work(rows).await;
     let (_path, [reached, go]) = git_that_waits_before_a_checkout(temp.path());
     for (profile, source) in [("moves", "work"), ("apart", "apart")] {
+        let moves = profile == "moves";
         let request = serde_json::json!({
             "path": repo, "tool": "claude", "view": "structured", "profile": profile,
             "worktree_branch": profile, "create_new_branch": true,
@@ -5969,9 +5971,9 @@ async fn a_fork_keeps_a_toggle_set_during_its_checkout_and_can_change_source() {
                 .unwrap()
                 .id
                 .clone();
-            let set = update::set_session_mcp_toggle(&state, id, "docs".into(), Some(false)).await;
+            let set = update::set_session_mcp_toggle(&state, id, "docs".into(), Some(moves)).await;
             assert!(set.status().is_success());
-            if source == "work" {
+            if moves {
                 let shared = temp.path().join("repo-worktrees/shared");
                 save_claude_folder_profile(
                     profile,
@@ -5985,7 +5987,7 @@ async fn a_fork_keeps_a_toggle_set_during_its_checkout_and_can_change_source() {
         assert_eq!(status, StatusCode::CREATED, "{profile}: {body}");
         let rows = state.instances.read().await;
         let fork = rows.iter().find(|row| body["id"] == *row.id).unwrap();
-        let want = [(source.to_string(), false), ("docs".into(), false)].into();
+        let want = [(source.to_string(), false), ("docs".into(), moves)].into();
         assert_eq!(fork.mcp_toggles, want, "{profile}");
         drop(rows);
         for file in [&reached, &go] {
