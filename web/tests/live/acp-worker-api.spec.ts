@@ -44,6 +44,46 @@ async function seedNativeTranscript(serve: ServeHandle, sessionId: string) {
   return nativeSessionId;
 }
 
+test("view switch round-trips between tmux and structured view", async ({ spawnServe }) => {
+  const { serve, sessionId } = await startAcpSession(spawnServe, { title: "acp-view", tool: "claude" });
+  const nativeSessionId = await seedNativeTranscript(serve, sessionId);
+  const disable = await postAcp(serve.baseUrl, sessionId, "/disable");
+  expect(disable.ok, await disable.text()).toBeTruthy();
+  expect(await isStructured(serve.baseUrl, sessionId)).toBeFalsy();
+
+  const spawnBeforeEnable = await postAcp(serve.baseUrl, sessionId, "/spawn", {});
+  expect(spawnBeforeEnable.status).toBe(409);
+  expect(((await spawnBeforeEnable.json()) as { error?: string }).error).toBe("not_structured");
+
+  // Each switch is checked twice (idempotence); the list poll allows only cache scheduling latency.
+  for (const [path, structured] of [
+    ["/enable", true],
+    ["/disable", false],
+  ] as const) {
+    const res = await postAcp(serve.baseUrl, sessionId, path);
+    expect(res.ok, res.ok ? undefined : await res.text()).toBeTruthy();
+    const body = (await res.json()) as { session_id: string; view?: string };
+    if (structured) expect(body.session_id).toBe(sessionId);
+    expect(body.view === "structured").toBe(structured);
+    await expect
+      .poll(() => isStructured(serve.baseUrl, sessionId), { timeout: 10_000, intervals: [100, 200, 400] })
+      .toBe(structured);
+
+    const again = await postAcp(serve.baseUrl, sessionId, path);
+    expect(again.ok, again.ok ? undefined : await again.text()).toBeTruthy();
+    expect(((await again.json()) as { view?: string }).view === "structured").toBe(structured);
+    if (structured) {
+      await waitForAcpReady(serve.baseUrl, sessionId, 30_000, serve.home);
+      await expect
+        .poll(async () => (await listSessions(serve.baseUrl)).find((s) => s.id === sessionId)?.acp_session_id, {
+          timeout: 10_000,
+          intervals: [100, 200, 400],
+        })
+        .toBe(nativeSessionId);
+    }
+  }
+});
+
 test("DELETE /acp refuses terminal view and durably stops a structured worker", async ({ spawnServe }) => {
   const { serve, sessionId } = await startAcpSession(spawnServe, {
     title: "acp-shutdown",

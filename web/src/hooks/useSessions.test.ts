@@ -485,6 +485,65 @@ describe("useSessions / pushed status", () => {
     );
     expect(result.current.sessions.find((session) => session.id === "b")!.title).toBe("unrelated edit");
   });
+
+  it("applies a push to a row whose own observation is older, whatever another row's receipt advanced", async () => {
+    const { result, resolvers, row, envelope } = mountWithReads();
+    await act(async () => resolvers[0]!(envelope([row("a", "Running"), row("b", "Running")], 1n)));
+    act(() => result.current.applySessionMutation({ session: row("b", "Running", "renamed"), cursor: cursor(3n) }));
+    act(() => result.current.applyPushedStatus("a", "Waiting", cursor(2n)));
+    expect(result.current.sessions.find((s) => s.id === "a")!.status).toBe("Waiting");
+  });
+
+  it("holds a push from a new epoch until a read of that epoch installs it", async () => {
+    const { result, resolvers, row, envelope } = mountWithReads();
+    await act(async () => resolvers[0]!(envelope([row("a", "Running")], 5n)));
+    act(() => result.current.refresh());
+    act(() => result.current.applyPushedStatus("a", "Waiting", cursor(2n, "restarted"))); // before any epoch-B read
+    expect(result.current.sessions[0]!.status).toBe("Running");
+    await act(async () => resolvers[1]!(envelope([row("a", "Running")], 1n, "restarted")));
+    expect(result.current.sessions[0]!.status).toBe("Waiting");
+  });
+
+  it("withdraws recovery freshness on a newer partial push, unversioned response, or failed poll without dropping rows", async () => {
+    const { result, resolvers, row, envelope } = mountWithReads();
+    const original = row("original", "Error");
+    await act(async () => resolvers[0]!(envelope([original], 1n)));
+    expect(result.current.recoveryCurrentIds).toEqual(["original"]);
+    act(() => result.current.applyPushedStatus("original", "Running", cursor(2n)));
+    expect(result.current.recoveryCurrentIds).toEqual([]);
+    expect(result.current.sessions[0]!.id).toBe("original");
+    act(() => result.current.refresh());
+    await act(async () => resolvers[1]!(envelope([original], 2n)));
+    expect(result.current.recoveryCurrentIds).toEqual(["original"]);
+    act(() => result.current.applySession(original));
+    expect(result.current.recoveryCurrentIds).toEqual([]);
+    act(() => result.current.refresh());
+    await act(async () => resolvers[2]!(envelope([original], 3n)));
+    expect(result.current.recoveryCurrentIds).toEqual(["original"]);
+    act(() => result.current.refresh());
+    await act(async () => resolvers[3]!(null));
+    await act(async () => resolvers[4]!(null)); // The retry also fails.
+    expect(result.current.recoveryCurrentIds).toEqual([]);
+    expect(result.current.sessions).toEqual([original]);
+    act(() => result.current.refresh());
+    await act(async () => resolvers[5]!(envelope([original], 2n)));
+    expect(result.current.recoveryCurrentIds).toEqual([]);
+    expect(result.current.error).toBe(false);
+    act(() => result.current.refresh());
+    await act(async () => resolvers[6]!(envelope([original], 4n)));
+    expect(result.current.recoveryCurrentIds).toEqual(["original"]);
+    expect(result.current.error).toBe(false);
+  });
+
+  it("does not use a previous runtime namespace's recovery selection after a new-epoch push", async () => {
+    const { result, resolvers, row, envelope } = mountWithReads();
+    await act(async () => resolvers[0]!(envelope([row("original", "Error"), row("other", "Error")], 1n)));
+    act(() => result.current.applyPushedStatus("original", "Running", cursor(1n, "new-boot")));
+    expect(result.current.recoveryCurrentIds).toEqual([]);
+    act(() => result.current.refresh());
+    await act(async () => resolvers[1]!(envelope([row("original", "Running")], 1n, "new-boot")));
+    expect(result.current.recoveryCurrentIds).toEqual(["original"]);
+  });
 });
 
 describe("useSessions / on-demand trash", () => {

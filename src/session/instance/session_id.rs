@@ -791,8 +791,7 @@ impl Instance {
         })
     }
 
-    /// The cached terminal resume answer, with the profile config resolved by the caller so a
-    /// projection resolves once per profile.
+    /// Project cached resume facts with one config resolution per profile.
     pub fn terminal_context_resume_cached_with<'a>(
         &self,
         profile_config: impl FnOnce() -> &'a ResumeProfileConfig,

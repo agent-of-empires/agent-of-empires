@@ -1108,6 +1108,10 @@ impl<S: BroadcastSink> Supervisor<S> {
             .collect()
     }
 
+    pub fn restart_request_is_active(&self, session_id: &str) -> bool {
+        lock_recover(&self.restart_requests).contains_key(session_id)
+    }
+
     pub fn capture_handoff_retirement(
         &self,
         session_id: &str,
@@ -1700,14 +1704,41 @@ impl<S: BroadcastSink> Supervisor<S> {
         let Some(client) = self.leased_client(lease).await else {
             return false;
         };
+        if !client.needs_packaged_save_reply() {
+            return client.has_native_save_evidence();
+        }
         let head = self.settled_seq(lease.session_id());
         let reply = self
             .packaged_reply_at(&client, lease.session_id(), head)
             .await;
-        match reply.as_deref() {
-            Some(reply) => client.has_host_save_evidence(Some(reply)),
-            None => client.has_native_save_evidence(),
+        reply
+            .as_deref()
+            .is_some_and(|reply| client.has_host_save_evidence(Some(reply)))
+    }
+
+    /// Without evidence, asks the sandbox so that a later idle pass has an answer.
+    pub async fn begin_idle_stop(
+        &self,
+        lease: &Lease,
+        activity_seq: u64,
+        reply_id: Option<&str>,
+    ) -> bool {
+        let Some(client) = self.leased_client(lease).await else {
+            return false;
+        };
+        if client.needs_packaged_save_reply() {
+            let reply = self
+                .packaged_reply_at(&client, lease.session_id(), Some(activity_seq))
+                .await;
+            return reply
+                .as_deref()
+                .is_some_and(|reply| client.has_host_save_evidence(Some(reply)));
         }
+        let saved = client.begin_idle_stop(activity_seq);
+        if !saved {
+            client.check_sandbox_save(activity_seq, reply_id);
+        }
+        saved
     }
 
     async fn leased_client(&self, lease: &Lease) -> Option<Arc<AcpClient>> {
@@ -2530,9 +2561,15 @@ impl<S: BroadcastSink> Supervisor<S> {
                                     .is_some_and(|record| owner.owns_record(record))
                             })
                             && !handle.client.has_pending_decisions()
-                            && match reply {
-                                Some(reply) => handle.client.has_host_save_evidence(Some(reply)),
-                                None => handle.client.has_native_save_evidence(),
+                            && if handle.client.needs_packaged_save_reply() {
+                                reply.is_some_and(|reply| {
+                                    handle.client.has_host_save_evidence(Some(reply))
+                                })
+                            } else {
+                                match fence.dormancy_stamp.and(fence.activity_seq) {
+                                    Some(seq) => handle.client.has_idle_save_evidence(seq),
+                                    None => handle.client.has_native_save_evidence(),
+                                }
                             }
                     }))
                 || (requires_saved

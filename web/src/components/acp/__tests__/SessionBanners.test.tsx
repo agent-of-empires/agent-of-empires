@@ -86,6 +86,8 @@ describe("operation and interaction error banners", () => {
       trashedAt: null,
       archivedAt: null,
       snoozedUntil: null,
+      startingAgent: null,
+      recreateContainer: { block: "not_sandboxed" as const, title: "" },
       dismissError: vi.fn(),
     };
     const { rerender } = render(<SessionBanners {...props} state={state} />);
@@ -303,10 +305,60 @@ describe("TrashedWorkerStoppedBanner", () => {
     fireEvent.click(pending);
     expect(onRestore).toHaveBeenCalledTimes(1);
   });
+
+  it.each([
+    ["resolves false", () => Promise.resolve(false)],
+    ["rejects", () => Promise.reject(new Error("boom"))],
+  ])("resets the pending state when restore %s", async (_label, impl) => {
+    render(<TrashedWorkerStoppedBanner sessionId="sess-9" onRestore={vi.fn(impl)} />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Restore" }));
+    });
+    await waitFor(() =>
+      expect((screen.getByRole("button", { name: "Restore" }) as HTMLButtonElement).disabled).toBe(false),
+    );
+  });
+});
+
+describe("SessionBanners login-required startup error", () => {
+  it("logs in the tool of the session it belongs to", async () => {
+    const fetchSpy = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ login_id: "login-1", url: "https://login.example.test/authorize?code=true" }),
+    });
+    vi.stubGlobal("fetch", fetchSpy);
+    render(
+      <SessionBanners
+        sessionId="s-1"
+        tool="claude-personal"
+        state={{
+          ...emptyAcpState(),
+          startupError: "sandbox login required for claude-personal: run `aoe sandbox login --tool claude-personal`",
+          startupCause: { kind: "sandbox_login_required" },
+        }}
+        acpWorkerState="absent"
+        trashedAt={null}
+        archivedAt={null}
+        snoozedUntil={null}
+        startingAgent={null}
+        dismissError={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Log in" }));
+    await waitFor(() =>
+      expect(fetchSpy).toHaveBeenCalledWith(
+        "/api/sandbox/login",
+        expect.objectContaining({
+          body: expect.stringMatching(/^\{"force":false,"tool":"claude-personal","lease":"[0-9a-f]{32}"\}$/),
+        }),
+      ),
+    );
+  });
 });
 
 describe("SessionBanners login-required startup error command and profile", () => {
-  it("hands the command and profile of the error to the login it starts", async () => {
+  it.each([false, true])("hands session-specific details to login with recovery=%s", async (hasRecovery) => {
     const fetchSpy = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
@@ -317,20 +369,38 @@ describe("SessionBanners login-required startup error command and profile", () =
       <SessionBanners
         sessionId="s-1"
         tool="personal"
-        startingAgent={null}
         canRestart
         state={{
           ...emptyAcpState(),
           startupError: "sandbox login required for personal: run `aoe sandbox login --tool personal --command claude`",
           startupCause: { kind: "sandbox_login_required", command: "claude", profile: "work" },
+          recovery: hasRecovery
+            ? {
+                reason: "operation_failed",
+                diagnostic: "Sandbox login required.",
+                evidence: null,
+                runtime: "acp_transport_closed",
+                work_in_progress: false,
+                uncertainty: null,
+                guidance: "Log in before restarting.",
+                actions: { attach: false, retry_operation: false, restart_same: true, stop: false, fresh: false },
+                expected: "login-selection",
+                observe_expected: null,
+              }
+            : null,
         }}
         acpWorkerState="absent"
         trashedAt={null}
         archivedAt={null}
         snoozedUntil={null}
+        startingAgent={null}
         dismissError={() => {}}
       />,
     );
+    if (hasRecovery) {
+      expect(screen.getByTestId("session-recovery")).toBeTruthy();
+      expect(screen.queryByTestId("startup-error-banner-retry")).toBeNull();
+    }
     fireEvent.click(screen.getByRole("button", { name: "Log in" }));
     await waitFor(() =>
       expect(fetchSpy).toHaveBeenCalledWith(
@@ -1088,6 +1158,48 @@ describe("SessionBanners startup line", () => {
     expect(screen.queryByTestId("startup-wait-restart") !== null).toBe(canRestart);
     expect(screen.queryByTestId("startup-wait-restart-cost") !== null).toBe(canRestart);
   });
+
+  it("never offers legacy startup Restart over a canonical recovery selection", () => {
+    vi.useFakeTimers();
+    const state = emptyAcpState();
+    state.recovery = {
+      reason: "operation_failed",
+      diagnostic: "The provider could not complete this operation.",
+      evidence: {
+        source: "local_prompt_result",
+        operation: "prompt",
+        runtime: "unknown",
+        blocking_scope: "operation",
+        retryable: true,
+        reported_code: -32603,
+        observed_at_ms: 10,
+      },
+      runtime: "acp_transport_ready",
+      work_in_progress: false,
+      uncertainty: null,
+      guidance: "Repair the provider configuration before composing a new operation.",
+      actions: { attach: true, retry_operation: true, restart_same: false, stop: false, fresh: false },
+      expected: "original-selection",
+      observe_expected: null,
+    };
+    render(
+      <SessionBanners
+        sessionId="s1"
+        state={state}
+        startingAgent="Claude Code"
+        canRestart
+        recoveryCurrent
+        acpWorkerState="running"
+        trashedAt={null}
+        archivedAt={null}
+        snoozedUntil={null}
+        dismissError={vi.fn()}
+      />,
+    );
+    act(() => vi.advanceTimersByTime(31_000));
+    expect(screen.queryByTestId("startup-wait-restart")).toBeNull();
+    expect((screen.getByTestId("session-recovery-restart-same") as HTMLButtonElement).disabled).toBe(true);
+  });
 });
 
 describe("accepted integration-loss snapshot diagnostics", () => {
@@ -1430,7 +1542,7 @@ describe("host-only Stop while the same Native constructor is pending", () => {
     expect(screen.getByRole("button", { name: "Start fresh" })).toBeTruthy();
   });
 
-  it("offers explicit recovery with a current revision even after the agent stops responding", async () => {
+  it("uses queue-preserving recovery for an unresolved selection after native channel loss", async () => {
     const post = vi.fn().mockResolvedValue({ ok: true, status: 200, text: async () => "" });
     vi.stubGlobal("fetch", post);
     const snapshot = currentControlSnapshot(
@@ -1439,6 +1551,18 @@ describe("host-only Stop while the same Native constructor is pending", () => {
       2,
     );
     snapshot.state.establishment_revision = revision;
+    snapshot.state.recovery = {
+      reason: "channel_unavailable",
+      diagnostic: "The agent channel is unavailable.",
+      evidence: null,
+      runtime: "acp_transport_closed",
+      work_in_progress: false,
+      uncertainty: null,
+      guidance: "Observe the existing transcript.",
+      actions: { attach: true, retry_operation: false, restart_same: false, stop: true, fresh: true },
+      expected: "lost-channel-selection",
+      observe_expected: null,
+    };
     const state = reducer(emptyAcpState(), snapshot);
     const recovery = (canRestart: boolean) => (
       <SessionBanners {...props} state={state} startingAgent={null} acpWorkerState="absent" canRestart={canRestart} />
@@ -1446,6 +1570,7 @@ describe("host-only Stop while the same Native constructor is pending", () => {
     const view = render(recovery(false));
     expect(screen.queryByRole("button", { name: "Start fresh" })).toBeNull();
     view.rerender(recovery(true));
+    expect(screen.queryByTestId("session-recovery-fresh")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Start fresh" }));
     expect(post).not.toHaveBeenCalled();
     await act(async () => fireEvent.click(screen.getByTestId("startup-fresh-confirm")));

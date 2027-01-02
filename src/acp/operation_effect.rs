@@ -67,6 +67,7 @@ impl<'a> ControlKind<'a> {
             Event::UserPromptSent { .. } => Self::Prompt,
             Event::UserDiffCommentsPrompt { .. } => Self::DiffPrompt,
             Event::AgentMessageChunk { .. }
+            | Event::AgentMessageImage { .. }
             | Event::AgentThoughtChunk { .. }
             | Event::ToolCallStarted { .. } => Self::AgentWork,
             Event::TurnStarted { .. } => Self::TurnStart,

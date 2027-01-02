@@ -241,11 +241,13 @@ test("view switch preserves the claude conversation in both directions", async (
   ).toBe(true);
   const sessionId: string = (await createRes.json()).id;
   await expectReplay(sessionId);
-
+  // Replay can be visible before session/load is certified as the current conversation.
   await waitForAcpReady(serve.baseUrl, sessionId, 30_000, serve.home);
   await expect
     .poll(async () => (await listSessions(serve.baseUrl)).find((s) => s.id === sessionId)?.acp_session_id)
     .toBe(sid);
+
+  // A ready ACP connection alone does not prove the native store can be handed to Terminal view.
   await expect
     .poll(
       async () => {
@@ -255,6 +257,7 @@ test("view switch preserves the claude conversation in both directions", async (
       { timeout: 10_000 },
     )
     .toMatchObject({ context: "continues" });
+
   const disable = await postAcp(serve.baseUrl, sessionId, "/disable");
   expect(
     disable.ok,
