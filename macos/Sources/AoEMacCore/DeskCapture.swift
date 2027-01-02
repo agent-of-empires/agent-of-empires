@@ -48,6 +48,23 @@ public enum DeskDirectory {
     }
 }
 
+/// One item in the Dock menu: the desk it adds to and its menu title.
+public struct DeskMenuItem: Equatable, Sendable {
+    public let deskID: String
+    public let title: String
+
+    public init(deskID: String, title: String) {
+        self.deskID = deskID
+        self.title = title
+    }
+}
+
+public enum DeskDockMenu {
+    public static func items(for desks: [Desk]) -> [DeskMenuItem] {
+        desks.map { DeskMenuItem(deskID: $0.id, title: "Add to \($0.title)…") }
+    }
+}
+
 /// Builds the signed `desks.act` parameters the Desks plugin's terminal view
 /// uses to add a question to a desk. The plugin treats a valid signature as
 /// the user's own action and creates an item at stage "asked".

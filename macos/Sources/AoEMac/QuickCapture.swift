@@ -51,62 +51,6 @@ final class QuickCaptureController {
     }
 }
 
-struct QuickCaptureView: View {
-    @ObservedObject var model: DeskCaptureModel
-    let onClose: () -> Void
-    @FocusState private var textFocused: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Picker("Desk", selection: $model.selectedDeskID) {
-                ForEach(model.desks) { desk in
-                    Text(desk.title).tag(desk.id)
-                }
-            }
-            .pickerStyle(.menu)
-            .disabled(model.busy)
-            TextField("What do you want to add?", text: $model.text, axis: .vertical)
-                .lineLimit(3...6)
-                .textFieldStyle(.roundedBorder)
-                .focused($textFocused)
-                .disabled(model.busy)
-                .accessibilityIdentifier("quick-capture-text")
-            if let confirmation = model.confirmation {
-                Text(confirmation)
-                    .font(.callout)
-                    .foregroundStyle(.green)
-            }
-            if let error = model.errorMessage {
-                Text(error)
-                    .font(.callout)
-                    .foregroundStyle(.red)
-                    .textSelection(.enabled)
-            }
-            HStack {
-                if model.busy {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-                Spacer()
-                Button("Cancel", action: onClose)
-                    .keyboardShortcut(.cancelAction)
-                Button("Add") { model.add() }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(
-                        model.busy
-                            || model.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    )
-                    .accessibilityIdentifier("quick-capture-add")
-            }
-        }
-        .padding(20)
-        .frame(width: 420, alignment: .leading)
-        .onAppear {
-            DispatchQueue.main.async { textFocused = true }
-        }
-    }
-}
-
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = AppModel()
@@ -122,14 +66,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(item)
             return menu
         }
-        for desk in desks {
+        for entry in DeskDockMenu.items(for: desks) {
             let item = NSMenuItem(
-                title: "Add to \(desk.title)…",
+                title: entry.title,
                 action: #selector(addToDesk(_:)),
                 keyEquivalent: ""
             )
             item.target = self
-            item.representedObject = desk.id
+            item.representedObject = entry.deskID
             menu.addItem(item)
         }
         return menu
