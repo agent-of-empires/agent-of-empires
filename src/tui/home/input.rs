@@ -4480,7 +4480,8 @@ impl HomeView {
                         crate::session::ForkDenied::AgentCannotFork { .. }
                         | crate::session::ForkDenied::ChildNotCapturable { .. }
                         | crate::session::ForkDenied::ForksOnlyInSandbox { .. }
-                        | crate::session::ForkDenied::SandboxedParent { .. } => {
+                        | crate::session::ForkDenied::SandboxedParent { .. }
+                        | crate::session::ForkDenied::UnqualifiedWithoutResume => {
                             "Fork not supported"
                         }
                         crate::session::ForkDenied::NoParentSession
