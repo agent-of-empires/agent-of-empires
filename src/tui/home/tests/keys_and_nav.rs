@@ -118,6 +118,7 @@ fn stop_in_terminal_view_does_not_target_agent_session() {
     // Agent view: Stop arms the agent-session stop and opens its confirm.
     env.view.view_mode = ViewMode::Structured;
     env.view.stop_selected();
+    render_geometry(&mut env.view);
     assert_eq!(
         env.view.confirm_dialog.as_ref().map(|d| d.action()),
         Some("stop_session"),
