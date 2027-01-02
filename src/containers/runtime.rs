@@ -923,7 +923,11 @@ impl ContainerRuntime {
     }
 
     pub fn remove(&self, name: &str, force: bool) -> Result<()> {
-        match self.base.remove(name, force) {
+        self.reconcile_removal(name, self.base.remove(name, force))
+    }
+
+    fn reconcile_removal(&self, name: &str, result: Result<()>) -> Result<()> {
+        match result {
             Err(error) if is_runtime_timeout(&error) => match self.does_container_exist(name) {
                 Ok(false) => Ok(()),
                 _ => Err(error),
@@ -1173,6 +1177,29 @@ mod tests {
             .wait(&tokio_util::sync::CancellationToken::new())
             .unwrap();
         assert_eq!(state, image_pull::PullState::Done { digest: None });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel]
+    fn removal_timeout_succeeds_only_when_inspection_proves_absence() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        for (script, absent) in [
+            ("echo 'No such container' >&2; exit 1", true),
+            ("echo present", false),
+            ("echo 'internal server error' >&2; exit 1", false),
+        ] {
+            let (_dir, runtime) = digest_runtime(script);
+            let timeout = DockerError::IoError(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "runtime timeout",
+            ));
+            assert_eq!(
+                runtime.reconcile_removal("c1", Err(timeout)).is_ok(),
+                absent,
+                "{script}"
+            );
+        }
     }
 
     #[cfg(unix)]

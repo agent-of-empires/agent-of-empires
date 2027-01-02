@@ -491,6 +491,33 @@ fn reconcile_pin(
 mod tests {
     use super::*;
 
+    #[test]
+    #[serial_test::serial]
+    fn teardown_failure_retains_named_volumes() {
+        use crate::session::test_support::{write_script, EnvGuard};
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        write_script(
+            &dir.path().join("docker"),
+            &format!(
+                "printf '%s\\n' \"$*\" >> '{}'\necho 'daemon busy' >&2\nexit 1",
+                calls.display()
+            ),
+        );
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = EnvGuard::set(&[("PATH", path.as_str())]);
+        let container = DockerContainer::new("retain", "img", ContainerRuntime::docker());
+        assert!(matches!(container.teardown("retain"), Teardown::Failed(_)));
+        assert_eq!(
+            std::fs::read_to_string(calls).unwrap(),
+            "rm -f -v aoe-sandbox-retain\n"
+        );
+    }
+
     /// Create ran with an inherited `DOCKER_HOST`, so the pin must name that endpoint and the
     /// later stop must reach it, not the daemon's ambient one.
     #[test]

@@ -170,6 +170,8 @@ impl TerminalManager {
                     for (key, value) in &env.inherit {
                         command.env(key, value);
                     }
+                    // Before the env-file below, which the runtime does inherit.
+                    crate::process::close_descriptors_on_exec(command.as_std_mut());
                     if let Some(file) = TargetEnvFile::create(&env.target_env)? {
                         file.attach(command.as_std_mut())?;
                     }
@@ -178,6 +180,7 @@ impl TerminalManager {
                 None => {
                     let mut command = Command::new(command);
                     command.args(args).current_dir(cwd);
+                    crate::process::close_descriptors_on_exec(command.as_std_mut());
                     command
                 }
             };
@@ -188,7 +191,6 @@ impl TerminalManager {
                 .kill_on_drop(true);
             #[cfg(unix)]
             command.process_group(0);
-            crate::process::close_descriptors_on_exec(command.as_std_mut());
             // Original I/O and connection admission cover spawn, never the output await.
             spawn(&mut command)?
         };
@@ -303,6 +305,45 @@ impl Drop for GroupKillGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sandboxed_run_hands_the_runtime_its_env_file() {
+        use crate::session::test_support::{isolate_app_dir, write_script, EnvGuard};
+        let _app = isolate_app_dir();
+        let bin = tempfile::tempdir().unwrap();
+        write_script(&bin.path().join("docker"), "cat /dev/fd/9");
+        let path = format!(
+            "{}:{}",
+            bin.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = EnvGuard::set(&[("PATH", path.as_str())]);
+        let sandbox = TerminalSandbox {
+            container_name: "aoe-sandbox-test".into(),
+            env_entries: vec![EnvEntry::Literal {
+                key: "TERM".into(),
+                value: "xterm".into(),
+            }],
+        };
+        let mgr = TerminalManager::new();
+        let id = mgr
+            .create_and_run(
+                "s-env-file",
+                ("true", vec![]),
+                bin.path().to_path_buf(),
+                Some(&sandbox),
+                None,
+                |command| Ok(command.spawn()?),
+            )
+            .await
+            .unwrap();
+        mgr.capture(&id, None)
+            .unwrap()
+            .with_output(|out| assert_eq!(out.stdout, "TERM=xterm\n", "{}", out.stderr))
+            .await
+            .unwrap();
+    }
 
     /// Dropping `create_and_run` must kill the command's descendants, not
     /// only the command itself.

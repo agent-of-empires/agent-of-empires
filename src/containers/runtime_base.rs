@@ -2069,6 +2069,7 @@ mod tests {
                     "case \"$1\" in\n\
                      info) {} ;;\n\
                      inspect) {} ;;\n\
+                     rm|stop) if [ -f \"${{0%/*}}/failure\" ]; then cat \"${{0%/*}}/failure\" >&2; exit 1; fi ;;\n\
                      run) if [ \"$2\" = --help ]; then echo '  --cgroups string  (default \"{}\")'; else {refuse_init}echo fake-id; fi ;;\n\
                      esac",
                     reply(self.info),
@@ -2110,6 +2111,36 @@ mod tests {
 
         fn ran(&self, prefix: &str) -> bool {
             self.log().iter().any(|line| line.starts_with(prefix))
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel]
+    fn removal_and_stop_preserve_exact_argv_and_missing_errors() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        for missing in [false, true] {
+            let fake = Spec {
+                docker: true,
+                label: None,
+                scopes: false,
+                ..spec()
+            }
+            .build();
+            if missing {
+                std::fs::write(fake.dir.path().join("failure"), DOCKER_MISSING).unwrap();
+            }
+            let removed = fake.runtime.remove("c1", true);
+            let stopped = fake.runtime.stop_container("c1");
+            if missing {
+                assert!(matches!(removed, Err(DockerError::ContainerNotFound(_))));
+                assert!(matches!(stopped, Err(DockerError::ContainerNotFound(_))));
+            } else {
+                removed.unwrap();
+                stopped.unwrap();
+            }
+            assert!(fake.ran("docker rm -f -v c1 AOE_X="));
+            assert_eq!(fake.log().last().unwrap(), "docker stop c1 AOE_X=");
         }
     }
 
@@ -2428,28 +2459,118 @@ mod tests {
         }
     }
 
-    /// Against a real daemon, when one is running; skipped otherwise.
+    fn runtime_tests_required() -> bool {
+        std::env::var("AOE_REQUIRE_CONTAINER_RUNTIME_TESTS").as_deref() == Ok("1")
+    }
+
+    fn real_docker_available() -> bool {
+        let available = DOCKER.is_available() && DOCKER.is_daemon_running();
+        assert!(
+            available || !runtime_tests_required(),
+            "AOE_REQUIRE_CONTAINER_RUNTIME_TESTS=1 requires a working Docker daemon"
+        );
+        available
+    }
+
     #[test]
     #[serial_test::parallel]
-    fn cgroup_probe_template_is_accepted_by_a_real_runtime() {
+    fn docker_missing_container_and_inspect_templates() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
-        for base in [&DOCKER, &PODMAN] {
-            let Some((query, _)) = base.cgroup_probe else {
-                continue;
-            };
-            if !base.is_available() || !base.is_daemon_running() {
-                continue;
-            }
-            let mut cmd = base.command();
-            cmd.args(["info", "--format", query]);
-            let output = base.probe_output(&mut cmd).unwrap();
-            assert!(output.status.success(), "{}: {output:?}", base.name);
-            let stdout = String::from_utf8_lossy(&output.stdout);
+        if !real_docker_available() {
+            return;
+        }
+        let runtime = crate::containers::ContainerRuntime::docker();
+        let prefix = "aoe-runtime-test-";
+        let name = format!("{prefix}{}", uuid::Uuid::new_v4());
+        assert!(!runtime.does_container_exist(&name).unwrap());
+        assert!(!runtime.is_container_running(&name).unwrap());
+        let Ok(image) = std::env::var("AOE_SANDBOX_TEST_IMAGE") else {
             assert!(
-                stdout.split_whitespace().count() >= 2,
-                "{}: {stdout}",
-                base.name
+                !runtime_tests_required(),
+                "AOE_SANDBOX_TEST_IMAGE must name a local image"
             );
+            return;
+        };
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                _ = DOCKER.remove(&self.0, true);
+            }
+        }
+        let _cleanup = Cleanup(name.clone());
+        let output = DOCKER
+            .command()
+            .args([
+                "run",
+                "--pull=never",
+                "-d",
+                "--name",
+                &name,
+                &image,
+                "sleep",
+                "60",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "Docker run: {output:?}");
+
+        // Each call below fails, or comes back empty, when the daemon rejects its template.
+        use crate::containers::image_update::LocalDigest;
+        assert!(!matches!(
+            runtime.local_image_digest(&image),
+            LocalDigest::Missing | LocalDigest::Unavailable
+        ));
+        assert!(runtime.is_container_running(&name).unwrap());
+        let id = runtime.inspect_container_id(&name).unwrap();
+        assert!(runtime.container_working_dir(&name).is_some());
+        assert_eq!(runtime.workspace_root_identity(&name).unwrap(), None);
+        assert_eq!(
+            runtime.agent_tool_matches(&name, "codex").unwrap(),
+            Some(true)
+        );
+        assert!(runtime.batch_container_states(prefix).contains_key(&name));
+        assert!(runtime.batch_stats(prefix).contains_key(&name));
+        let snapshot =
+            crate::containers::execution::RuntimeExecutionSnapshot::capture(&runtime).unwrap();
+        crate::containers::execution::ContainerExecutionSnapshot::capture(snapshot, &name).unwrap();
+        assert!(!id.is_empty());
+        let output = DOCKER
+            .command()
+            .args(["inspect", "--format", STOP_SETTINGS_FORMAT, &name])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "stop settings: {output:?}");
+    }
+
+    fn assert_cgroup_probe_template(base: &RuntimeBase) {
+        let (query, _) = base.cgroup_probe.expect("cgroup probe template");
+        let mut cmd = base.command();
+        cmd.args(["info", "--format", query]);
+        let output = base.probe_output(&mut cmd).unwrap();
+        assert!(output.status.success(), "{}: {output:?}", base.name);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.split_whitespace().count() >= 2,
+            "{}: {stdout}",
+            base.name
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel]
+    fn docker_accepts_cgroup_probe_template() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        if real_docker_available() {
+            assert_cgroup_probe_template(&DOCKER);
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel]
+    fn podman_accepts_cgroup_probe_template_when_available() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        if PODMAN.is_available() && PODMAN.is_daemon_running() {
+            assert_cgroup_probe_template(&PODMAN);
         }
     }
 }

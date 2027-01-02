@@ -518,7 +518,7 @@ case "$1" in
         id=${resource##*/}
         if [ "$#" -eq 3 ]; then
             mounts=$(cat "$resource/mounts" 2>/dev/null || echo '[]')
-            printf '[{"Id":"%s","State":{"Running":true},"Mounts":%s}]\n' "$id" "$mounts"
+            printf '[{"Id":"%s","State":{"Running":%s},"Mounts":%s}]\n' "$id" "$(cat "$resource/running")" "$mounts"
         else
             case "$4" in
                 '{{.Id}}') printf '%s\n' "$id" ;;
@@ -1164,12 +1164,74 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
-    async fn a_structured_launch_checks_a_running_containers_bind_before_reusing_it() {
-        // (structured, bind is the project, accepted)
-        for (structured, compatible, accepted) in [
-            (true, false, false),
-            (true, true, true),
-            (false, false, true),
+    async fn a_launch_refuses_a_running_container_it_cannot_reuse() {
+        for (tool, stale_row, refusal) in [
+            ("claude", false, "predates the shared credential file"),
+            ("bash", true, "sandbox migration is pending"),
+        ] {
+            let app = crate::session::test_support::isolate_app_dir();
+            crate::session::config::update_config(|config| {
+                config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+            })
+            .unwrap();
+            let claude = app.path().join(".claude");
+            std::fs::create_dir_all(&claude).unwrap();
+            std::fs::write(
+                claude.join(".credentials.json"),
+                crate::session::sandbox_login::claude::fixtures::credential(u64::MAX / 2),
+            )
+            .unwrap();
+            let (runtime, _path) = construction_runtime();
+            let project = runtime.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let mut instance = construction_instance(&project);
+            instance.tool = tool.into();
+            if stale_row {
+                instance.sandbox_store_generation = 0;
+            }
+            let _hooks = ConstructionHookCleanup(instance.id.clone());
+            let name = instance
+                .sandbox_info
+                .as_ref()
+                .unwrap()
+                .container_name
+                .clone();
+            seed_running_resource(runtime.path(), "old", &name);
+            let (_state, store) = native(&instance).await;
+            let result = tokio::task::spawn_blocking(move || {
+                instance
+                    .ensure_container_with_hook_in(
+                        &*store,
+                        &tokio_util::sync::CancellationToken::new(),
+                        None,
+                        Instance::mint_before_start_env,
+                    )
+                    .map(|(_, created)| created)
+            })
+            .await
+            .unwrap();
+            let error = format!("{:#}", result.expect_err(refusal));
+            assert!(error.contains(refusal), "{tool}: {error}");
+            assert!(runtime.path().join("resources/old").exists(), "{tool}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_structured_launch_checks_container_generation_and_bind_before_reusing_it() {
+        // (structured, running, current generation, project bind, expected creation)
+        for (structured, running, current, compatible, created) in [
+            (true, true, true, false, None),
+            (true, true, true, true, Some(false)),
+            (false, true, true, false, Some(false)),
+            (true, false, true, true, Some(false)),
+            (true, false, true, false, None),
+            (false, false, true, false, Some(false)),
+            (true, true, false, true, None),
+            (true, false, false, true, Some(true)),
+            (true, false, false, false, Some(true)),
         ] {
             let _app = crate::session::test_support::isolate_app_dir();
             crate::session::config::update_config(|config| {
@@ -1188,6 +1250,11 @@ mod tests {
                 .container_name
                 .clone();
             seed_running_resource(runtime.path(), "old", &name);
+            let resource = runtime.path().join("resources/old");
+            std::fs::write(resource.join("running"), running.to_string()).unwrap();
+            if !current {
+                std::fs::write(resource.join("generation"), "0").unwrap();
+            }
             let source = if compatible {
                 project.to_string_lossy().into_owned()
             } else {
@@ -1216,14 +1283,34 @@ mod tests {
             })
             .await
             .unwrap();
-            let label = format!("structured={structured} compatible={compatible}");
-            if accepted {
-                assert!(!result.expect(&label), "{label}: reused, not created");
+            let label = format!("structured={structured} running={running} current={current} compatible={compatible}");
+            if let Some(created) = created {
+                assert_eq!(result.expect(&label), created, "{label}");
+                assert_eq!(resource.exists(), !created, "{label}");
+                let live = if created {
+                    runtime.path().join("resources/built-original")
+                } else {
+                    resource.clone()
+                };
+                assert_eq!(
+                    std::fs::read_to_string(live.join("running")).unwrap(),
+                    "true",
+                    "{label}"
+                );
             } else {
                 let error = result.expect_err(&label).to_string();
-                assert!(error.contains("extra_volumes"), "{label}: {error}");
+                let expected = if !current {
+                    "legacy store generation"
+                } else {
+                    "extra_volumes"
+                };
+                assert!(error.contains(expected), "{label}: {error}");
+                assert_eq!(
+                    std::fs::read_to_string(resource.join("running")).unwrap(),
+                    running.to_string(),
+                    "{label}: refused launches preserve the container"
+                );
             }
-            assert!(runtime.path().join("resources/old").exists(), "{label}");
         }
     }
 

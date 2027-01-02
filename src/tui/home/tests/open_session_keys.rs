@@ -100,6 +100,79 @@ fn m_in_terminal_view_targets_terminal_pane() {
     );
 }
 
+#[test]
+#[serial]
+fn selected_terminal_keys_follow_sandbox_mode() {
+    use crate::session::{AuxiliaryObservation, AuxiliaryTarget, PaneObservation, PanePresence};
+    use crate::tui::home::{TerminalMode, ViewMode};
+
+    for sandboxed in [true, false] {
+        let mut env = create_test_env_empty();
+        let id = add_session(&mut env.view, "selected");
+        env.view.default_terminal_mode = TerminalMode::Host;
+        env.view.mutate_instance(&id, |instance| {
+            if sandboxed {
+                instance.sandbox_info = Some(crate::session::SandboxInfo {
+                    provider: None,
+                    enabled: true,
+                    container_id: None,
+                    image: "test:latest".into(),
+                    container_name: "test-container".into(),
+                    extra_env: None,
+                    custom_instruction: None,
+                    before_start_env: Vec::new(),
+                    before_start_hook_env: Vec::new(),
+                    container_workdir: None,
+                    workspace_root_identity: None,
+                });
+            }
+            instance.auxiliary = [
+                AuxiliaryTarget::Host { index: 0 },
+                AuxiliaryTarget::Container { index: 0 },
+            ]
+            .into_iter()
+            .map(|target| AuxiliaryObservation {
+                target,
+                pane: PaneObservation {
+                    state: PanePresence::Alive,
+                    ..Default::default()
+                },
+            })
+            .collect();
+        });
+        env.view.flat_items = env.view.build_flat_items();
+        env.view.cursor = 0;
+        env.view.update_selected();
+        env.view.view_mode = ViewMode::Terminal;
+
+        env.view.handle_key(key(KeyCode::Char('c')), None);
+        let expected = if sandboxed {
+            TerminalMode::Container
+        } else {
+            TerminalMode::Host
+        };
+        assert_eq!(env.view.get_terminal_mode(&id), expected);
+        assert_eq!(env.view.info_dialog.is_some(), !sandboxed);
+        // Dismiss the non-sandbox explanation before the next key.
+        env.view.info_dialog = None;
+        assert!(matches!(
+            env.view.handle_key(key(KeyCode::Char('T')), None),
+            Some(Action::AttachTerminal(got, mode)) if got == id && mode == expected
+        ));
+        env.view.handle_key(key(KeyCode::Char('x')), None);
+        let (target_id, body) = env.view.pending_stop_auxiliary.as_ref().unwrap();
+        assert_eq!(target_id, &id);
+        assert_eq!(
+            body.target,
+            if sandboxed {
+                AuxiliaryTarget::Container { index: 0 }
+            } else {
+                AuxiliaryTarget::Host { index: 0 }
+            }
+        );
+    }
+}
+
 fn structured_session_env() -> (TestEnv, String) {
     let mut env = create_test_env_empty();
     let id = add_session(&mut env.view, "acp-one");

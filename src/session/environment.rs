@@ -960,6 +960,83 @@ mod tests {
     use super::*;
     use crate::session::test_support::EnvGuard;
 
+    #[test]
+    fn container_env_file_preserves_literal_values_and_private_permissions() -> anyhow::Result<()> {
+        let pairs = [
+            ("EMPTY", ""),
+            (
+                "LITERAL",
+                " 'quoted' \"double\" $HOME `id` $(id); #! \\ %s = ",
+            ),
+            ("_UNICODE9", "café=日本語"),
+        ];
+        let file = container_env_file(pairs)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                file.as_file().metadata()?.permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        // Env-files are data, not shell scripts: split only the first '=' and
+        // preserve every literal byte, including surrounding whitespace.
+        let content = std::fs::read_to_string(file.path())?;
+        let decoded = content
+            .lines()
+            .map(|line| line.split_once('=').expect("env-file assignment"))
+            .collect::<Vec<_>>();
+        assert_eq!(decoded, pairs);
+        Ok(())
+    }
+
+    #[test]
+    fn container_env_file_rejects_unrepresentable_entries() {
+        for (key, value) in [
+            ("KEY", "before\nafter"),
+            ("KEY", "before\rafter"),
+            ("KEY", "before\0after"),
+            ("", "value"),
+            ("9KEY", "value"),
+            ("BAD-KEY", "value"),
+            ("BAD=KEY", "value"),
+            ("BAD KEY", "value"),
+            ("KEY\nINJECT", "value"),
+            ("KEY\rINJECT", "value"),
+            ("KEY\0INJECT", "value"),
+            ("ÉKEY", "value"),
+        ] {
+            assert!(
+                container_env_file([(key, value)]).is_err(),
+                "accepted {key:?}={value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_context_notice_prints_literal_data_without_terminal_controls() -> anyhow::Result<()> {
+        for (message, expected) in [
+            ("", "\n"),
+            (
+                "' \" $HOME `printf injected` $(printf injected); %s %n \\c \\n",
+                "' \" $HOME `printf injected` $(printf injected); %s %n \\c \\n\n",
+            ),
+            (
+                "line\nreturn\rtab\t\x1b[31m\x07\0\x7f",
+                "line\\nreturn\\rtab\\t\\u{1b}[31m\\u{7}\\u{0}\\u{7f}\n",
+            ),
+            ("café 日本語", "café 日本語\n"),
+        ] {
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", &native_context_notice_command(message)])
+                .output()?;
+            assert!(output.status.success(), "{message:?}");
+            assert!(output.stderr.is_empty(), "{message:?}");
+            assert_eq!(output.stdout, expected.as_bytes(), "{message:?}");
+        }
+        Ok(())
+    }
+
     fn owned(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs
             .iter()
