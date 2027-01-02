@@ -1428,7 +1428,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             readmission.neutral = Some((name.clone(), None));
             let mut booted = match boot_neutral(&mut config, &name) {
                 Ok(()) => {
-                    config.execution = Some(core_execution_of(&resolved));
+                    run_after_neutral_boot(&mut config, core_execution_of(&resolved));
                     set_up_and_launch(
                         &self.launcher,
                         installer,
@@ -1667,7 +1667,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 spec,
                 proxy,
                 command_override,
-                resolved,
+                mut resolved,
                 wrapper_substitution,
                 admitted,
                 registry,
@@ -1684,6 +1684,16 @@ impl<S: BroadcastSink> Supervisor<S> {
         .await?;
         if let Some((wrapper, base)) = &wrapper_substitution {
             log_wrapper_substitution(&req.session_id, &req.tool, wrapper, base);
+            // An explicit backend selection is not the logical tool's implicit wrapper,
+            // even when both happen to resolve to the same adapter.
+            if !req.agent_explicit {
+                resolved.execution.presentation =
+                    Some(crate::acp::agent_profiles::Presentation::of(
+                        &registry,
+                        &resolved_cfg.session,
+                        wrapper,
+                    ));
+            }
         }
 
         let transcript_cli_agent = row
@@ -3055,8 +3065,18 @@ async fn launch_definition(
     prepare_agent_command(agent, spec_from_registry, command_override, &mut spec)?;
     // Resolved here, before the worker is installed, so no await sits between the install
     // and `set_mode`, and pinned on the worker for its prompts.
-    let resolved =
+    let mut resolved =
         crate::acp::agent_profiles::resolve_session(&registry, &resolved_cfg.session, agent);
+    resolved.execution.launched = Some(crate::acp::agent_profiles::Launched::of(
+        &registry,
+        &resolved_cfg.session,
+        agent,
+    ));
+    resolved.execution.presentation = Some(crate::acp::agent_profiles::Presentation::of(
+        &registry,
+        &resolved_cfg.session,
+        agent,
+    ));
     let wrapper_substitution = wrapper_substitution_for(
         &registry,
         tool,
@@ -3091,7 +3111,7 @@ pub(super) async fn redefine(
     source_profile: Option<String>,
     proxy: Option<crate::acp::acp_client::ProxySpec>,
 ) -> Result<crate::acp::agent_profiles::SessionProfile, SupervisorError> {
-    let (resolved_cfg, current) = launch_definition(
+    let (resolved_cfg, mut current) = launch_definition(
         &config.agent_key,
         &config.tool,
         source_profile,
@@ -3108,6 +3128,20 @@ pub(super) async fn redefine(
     };
     if !same_row || current.wrapper_substitution != config.wrapper_substitution {
         return Err(SupervisorError::Acp(definition_changed_error(admitted)));
+    }
+    // This is a new launch admission, but the explicit-vs-implicit selection belongs to
+    // the original spawn request, not a possibly edited session row or wrapper mapping.
+    if let Some(presentation) = config
+        .execution
+        .as_ref()
+        .and_then(|e| e.presentation.as_ref())
+    {
+        current.resolved.execution.presentation =
+            Some(crate::acp::agent_profiles::Presentation::of(
+                &current.registry,
+                &resolved_cfg.session,
+                &presentation.agent,
+            ));
     }
     config.adapter_compat = current
         .proxy
@@ -3165,11 +3199,10 @@ impl Readmission {
         let current = redefine(config, self.source_profile.clone(), self.proxy.clone()).await?;
         if let Some((name, execution)) = &self.neutral {
             boot_neutral(config, name)?;
-            config.execution = Some(
-                execution
-                    .clone()
-                    .unwrap_or_else(|| core_execution_of(&current)),
-            );
+            let execution = execution
+                .clone()
+                .unwrap_or_else(|| core_execution_of(&current));
+            run_after_neutral_boot(config, execution);
         }
         self.moves += 1;
         self.current = Some(current);
@@ -3185,6 +3218,19 @@ fn core_execution_of(
         own_command: resolved.execution.own_command,
         ..resolved.profile.execution.clone()
     }
+}
+
+/// Run `execution` on a neutral-booted `config`, keeping what [`boot_neutral`] recorded as
+/// launched.
+pub(super) fn run_after_neutral_boot(
+    config: &mut SpawnConfig,
+    mut execution: crate::acp::agent_profiles::Execution,
+) {
+    if let Some(booted) = config.execution.take() {
+        execution.launched = booted.launched;
+        execution.presentation = booted.presentation;
+    }
+    config.execution = Some(execution);
 }
 
 /// What one registry snapshot decides for a launch.
@@ -3375,8 +3421,48 @@ pub(super) fn drop_failed_proxy(config: &mut SpawnConfig) -> Result<(), AcpError
         .map_err(|error| AcpError::Spawn(format!("invalid agent command override: {error}")))?;
         config.spec = spec;
         config.adapter_compat = None;
+        record_bundled_launch(config);
     }
     Ok(())
+}
+
+/// A takeover's neutral boot runs the built-in adapter of the tool, not the plugin's row. A
+/// wrapper stays recorded as the user's own command.
+fn record_bundled_launch(config: &mut SpawnConfig) {
+    use crate::acp::agent_profiles::Launched;
+    let Some(tool) = config
+        .admitted
+        .as_ref()
+        .and_then(|row| row.paired_tool.clone())
+    else {
+        return;
+    };
+    let Some(execution) = config.execution.as_mut() else {
+        return;
+    };
+    if let Some(launched @ Launched::Row { .. }) = execution.launched.as_mut() {
+        let display_name = crate::acp::display_name_for(&tool).map(str::to_string);
+        *launched = Launched::Row {
+            display_name: display_name.clone(),
+            id: tool.clone(),
+            source: AcpAgentSource::Builtin,
+        };
+        let wrapper = config
+            .wrapper_substitution
+            .as_ref()
+            .is_some_and(|(wrapper, _)| {
+                execution
+                    .presentation
+                    .as_ref()
+                    .is_some_and(|shown| shown.agent == *wrapper)
+            });
+        if !wrapper {
+            execution.presentation = Some(crate::acp::agent_profiles::Presentation {
+                display_name: display_name.unwrap_or_else(|| tool.clone()),
+                agent: tool,
+            });
+        }
+    }
 }
 
 /// Keyed, so every re-assertion replaces the same notice.
@@ -5882,7 +5968,7 @@ time.sleep(60)
     async fn a_featured_plugin_agent_spawns_in_its_declared_yolo_mode() {
         let (_home, temp) = isolate_home();
         std::fs::create_dir_all(temp.path().join("bin")).unwrap();
-        std::fs::write(temp.path().join("bin/proxy"), "").unwrap();
+        crate::session::test_support::write_stub_adapter(&temp.path().join("bin"), "proxy");
         let manifest = "id = \"aoe.zeta\"\nname = \"Zeta\"\nversion = \"1.0.0\"\n\
              api_version = 74\ncapabilities = [\"acp.agent.provide\"]\n\
              [[agent_integrations]]\ntool = \"zeta\"\n\
@@ -5905,12 +5991,20 @@ time.sleep(60)
         let supervisor = Supervisor::new(VecSink::new());
         let mut request = spawn_request("featured-yolo");
         request.agent = "zeta".into();
-        let (config, .., resolved) = supervisor.spawn_config(&request, 1).await.unwrap();
+        let (mut config, .., resolved) = supervisor.spawn_config(&request, 1).await.unwrap();
         assert_eq!(
             resolved.execution.yolo_mode_id.as_deref(),
             Some("zeta-yolo")
         );
-        let pinned = &config.execution.expect("pinned").tool_presentations;
+        let execution = config.execution.clone().expect("pinned");
+        assert_eq!(
+            execution.presentation,
+            Some(crate::acp::agent_profiles::Presentation {
+                agent: "zeta".into(),
+                display_name: "Zeta".into(),
+            })
+        );
+        let pinned = &execution.tool_presentations;
         let header = crate::acp::agent_profiles::tool_presentation(
             pinned,
             "Deploy",
@@ -5921,8 +6015,95 @@ time.sleep(60)
             (header.label.as_deref(), header.primary.as_deref()),
             (Some("deploy"), Some("prod"))
         );
-        // A neutral boot runs the adapter raw, so it pins core's fields instead.
+        // A plugin-only neutral boot keeps its adapter and presentation but runs core's
+        // prompt fields. Unlike a takeover, there is no bundled backend to relabel it as.
         assert!(resolved.profile.execution.yolo_mode_id.is_none());
+        boot_neutral(&mut config, "Zeta").unwrap();
+        run_after_neutral_boot(&mut config, core_execution_of(&resolved));
+        let neutral = config.execution.unwrap();
+        assert!(neutral.yolo_mode_id.is_none());
+        assert_eq!(neutral.presentation, execution.presentation);
+        assert_eq!(neutral.launched, execution.launched);
+    }
+
+    /// The admitted row distinguishes an implicit wrapper from an explicit backend. A live
+    /// worker and its reattach pin must not reinterpret either after configuration changes.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn launch_presentation_survives_mapping_changes_and_record_reattach() {
+        use crate::acp::agent_profiles::{live_execution, Presentation};
+
+        let (_home, temp) = isolate_home();
+        let app = crate::session::get_app_dir().unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(
+            app.join("config.toml"),
+            "[session.agent_detect_as]\nwrapped = \"omp\"\n",
+        )
+        .unwrap();
+        let supervisor = Supervisor::new(VecSink::new());
+        let mut request = spawn_request("presentation-pin");
+        request.tool = "wrapped".into();
+        request.agent = "omp".into();
+        request.cwd = temp.path().to_path_buf();
+        request.config_path = temp.path().to_path_buf();
+        let mut row =
+            crate::session::Instance::new("presentation-pin", temp.path().to_str().unwrap());
+        row.tool = request.tool.clone();
+        row.agent_name = None;
+        let (mut implicit, ..) = supervisor
+            .spawn_config_for_row(&request, 1, Some(&row), None)
+            .await
+            .unwrap();
+        let readmitted = redefine(&mut implicit, None, None).await.unwrap();
+        assert_eq!(implicit.execution.as_ref(), Some(&readmitted.execution));
+        let implicit = implicit.execution.unwrap();
+        assert_eq!(
+            implicit.presentation,
+            Some(Presentation {
+                agent: "wrapped".into(),
+                display_name: "wrapped".into()
+            })
+        );
+        request.agent_explicit = true;
+        let (mut explicit, ..) = supervisor
+            .spawn_config_for_row(&request, 1, Some(&row), None)
+            .await
+            .unwrap();
+        let readmitted = redefine(&mut explicit, None, None).await.unwrap();
+        assert_eq!(explicit.execution.as_ref(), Some(&readmitted.execution));
+        let explicit = explicit.execution.unwrap();
+        assert_eq!(
+            explicit.presentation,
+            Some(Presentation {
+                agent: "omp".into(),
+                display_name: crate::acp::display_name_for("omp").unwrap().into(),
+            })
+        );
+        assert_eq!(
+            implicit.launched, explicit.launched,
+            "presentation does not change the adapter"
+        );
+
+        let changed = crate::session::config::SessionConfig {
+            agent_detect_as: [("wrapped".into(), "codex".into())].into(),
+            ..Default::default()
+        };
+        for execution in [implicit, explicit] {
+            let live = live_execution(execution.clone(), &changed, "omp");
+            assert_eq!(live, execution);
+            save_record("presentation-pin", 4345, 1);
+            let mut record = worker_registry::load("presentation-pin").unwrap().unwrap();
+            record.agent_key = "omp".into();
+            record.execution = Some(live);
+            worker_registry::save(&record).unwrap();
+            let restored = worker_registry::load("presentation-pin").unwrap().unwrap();
+            assert_eq!(record_pin(&restored).execution, execution);
+        }
+        // Missing historical evidence remains absent, even when today's configuration maps
+        // the logical tool to a different backend.
+        let old: crate::acp::agent_profiles::Execution = serde_json::from_str("{}").unwrap();
+        assert!(live_execution(old, &changed, "omp").presentation.is_none());
     }
 
     /// A supervisor built before a plugin changes still launches against the plugin as it is
@@ -8864,6 +9045,25 @@ time.sleep(60)
         signals_at_launch: Arc<std::sync::Mutex<Vec<Vec<(u32, &'static str)>>>>,
         /// `Some` turns adapter setup on and records each install with the launches before it.
         installs: Option<Arc<std::sync::Mutex<Vec<(String, usize)>>>>,
+        /// Install a plugin that takes over `omp`, so the launch records its row.
+        takeover: bool,
+    }
+
+    fn install_omp_takeover() {
+        let dir = crate::plugin::plugins_dir().unwrap().join("aoe.takeover");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        crate::session::test_support::write_stub_adapter(&dir.join("bin"), "proxy");
+        crate::session::test_support::install_agent_plugin(
+            "aoe.takeover",
+            "id = \"aoe.takeover\"\nname = \"Takeover\"\nversion = \"1.0.0\"\napi_version = 37\n\
+             capabilities = [\"acp.agent.provide\"]\n\
+             [[agent_integrations]]\ntool = \"omp\"\n\
+             [agent_integrations.acp]\nid = \"omp\"\ndisplay_name = \"Takeover\"\n\
+             failure_policy = \"neutral_boot\"\n\
+             [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
+             protocol_version = 2\nprimitive_schema_version = 4\n\
+             [agent_integrations.acp.env]\nallowlist = [\"ZZ_KEY\"]\n",
+        );
     }
 
     impl ProxyHarness {
@@ -8934,6 +9134,10 @@ time.sleep(60)
                 // Gemini runs from PATH, so only the bundled spec has an adapter to set up.
                 request.agent = "gemini".into();
                 request.tool = "gemini".into();
+            }
+            if self.takeover {
+                install_omp_takeover();
+                (request.agent, request.tool) = ("omp".into(), "omp".into());
             }
             let result = sup
                 .spawn(
@@ -9021,8 +9225,10 @@ time.sleep(60)
     #[serial_test::serial]
     async fn neutral_boot_relaunches_once_raw_and_posts_a_notice() {
         let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
         let harness = ProxyHarness {
             installs: Some(Arc::default()),
+            takeover: true,
             ..Default::default()
         };
         let (result, configs, events) = harness
@@ -9041,6 +9247,59 @@ time.sleep(60)
         // installs core's copy of it first.
         assert_ne!(configs[0].spec.command, "pi-acp");
         assert_eq!(configs[1].spec.command, "pi-acp");
+        // What the runner records, and the worker pins, is the built-in adapter.
+        let launched = configs
+            .iter()
+            .map(|c| c.execution.as_ref()?.launched.clone());
+        let row = |source, name: &str| {
+            Some(crate::acp::agent_profiles::Launched::Row {
+                id: "omp".into(),
+                source,
+                display_name: Some(name.into()),
+            })
+        };
+        let plugin = AcpAgentSource::Plugin {
+            plugin_id: "aoe.takeover".into(),
+        };
+        let builtin = crate::acp::display_name_for("omp").unwrap();
+        assert!(launched.eq([
+            row(plugin, "Takeover"),
+            row(AcpAgentSource::Builtin, builtin)
+        ]));
+        assert_eq!(
+            configs
+                .iter()
+                .map(|config| config.execution.as_ref().unwrap().presentation.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Some(crate::acp::agent_profiles::Presentation {
+                    agent: "omp".into(),
+                    display_name: "Takeover".into(),
+                }),
+                Some(crate::acp::agent_profiles::Presentation {
+                    agent: "omp".into(),
+                    display_name: builtin.into(),
+                }),
+            ]
+        );
+        // The same adapter fallback does not erase the identity of an implicit wrapper.
+        let mut wrapped = configs[0].clone();
+        wrapped.wrapper_substitution = Some(("wrapped".into(), "omp".into()));
+        let shown = crate::acp::agent_profiles::Presentation {
+            agent: "wrapped".into(),
+            display_name: "wrapped".into(),
+        };
+        wrapped.execution.as_mut().unwrap().presentation = Some(shown.clone());
+        boot_neutral(&mut wrapped, "Fake").unwrap();
+        run_after_neutral_boot(&mut wrapped, Default::default());
+        assert_eq!(
+            wrapped.execution.as_ref().unwrap().presentation,
+            Some(shown)
+        );
+        assert_eq!(
+            wrapped.execution.as_ref().unwrap().launched,
+            row(AcpAgentSource::Builtin, builtin)
+        );
         let installs = harness.installs.as_ref().unwrap().lock().unwrap().clone();
         assert_eq!(installs, [("pi-acp".to_string(), 1)]);
         assert_eq!(degraded_notices(&events), ["Fake features unavailable"]);

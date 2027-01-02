@@ -191,6 +191,11 @@ describe("SessionRow row tags", () => {
     renderRow(makeWorkspace("w", mixed));
     expect(chip()?.getAttribute("title")).toBe("2 queued messages");
     cleanup();
+    renderRow(
+      ws({ view: "structured", queued_count: 1, queue_reason: "worker_down", acp_agent_display_name: "Zeta Agent" }),
+    );
+    expect(chip()?.getAttribute("title")).toContain("Zeta Agent");
+    cleanup();
     // A reason with nothing queued shows no chip.
     renderRow(ws({ view: "structured", queue_reason: "compacting" }));
     expect(chip()).toBeNull();

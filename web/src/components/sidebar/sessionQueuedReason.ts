@@ -34,7 +34,7 @@ export function workspaceQueuedReason(
 ): string | null {
   const reasons = sessions
     .filter((_, i) => (counts[i] ?? 0) > 0)
-    .map((s) => sessionQueuedReason(s, agentName(s.acp_agent ?? s.tool)));
+    .map((s) => sessionQueuedReason(s, s.acp_agent_display_name ?? agentName(s.acp_agent ?? s.tool)));
   const [first] = reasons;
   return first && reasons.every((r) => r === first) ? first : null;
 }

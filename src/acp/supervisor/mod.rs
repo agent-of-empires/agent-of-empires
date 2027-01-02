@@ -891,6 +891,9 @@ pub struct SpawnRequest {
     pub session_id: String,
     /// The ACP backend `pick_agent_for_tool` resolved.
     pub agent: String,
+    /// This launch selected a nonempty agent override rather than the tool's default.
+    /// Ephemeral request provenance, independent of the persisted session row.
+    pub agent_explicit: bool,
     /// The session's logical tool (`Instance.tool`); host hooks see this as `AOE_TOOL`.
     pub tool: String,
     pub cwd: PathBuf,

@@ -386,7 +386,7 @@ impl PluginAdapter {
         }
         .ok_or_else(missing)?;
         let bin = package.join(rel).canonicalize().map_err(|_| missing())?;
-        if bin.starts_with(&package) && bin.is_file() {
+        if bin.starts_with(&package) && which::which(&bin).is_ok() {
             Ok(bin)
         } else {
             Err(missing())
@@ -483,7 +483,7 @@ fn installed_bin_path(app_dir: &Path, binary: &str) -> PathBuf {
 /// `None`.
 pub fn bundled_adapter_bin(app_dir: &Path, binary: &str) -> Option<PathBuf> {
     let candidate = installed_bin_path(app_dir, binary);
-    candidate.is_file().then_some(candidate)
+    which::which(&candidate).is_ok().then_some(candidate)
 }
 
 /// Digest of everything the install is built from, so a source edit
@@ -613,7 +613,7 @@ fn install_with_cancel(
             } else {
                 produced
             };
-            if produced.is_file() {
+            if which::which(&produced).is_ok() {
                 Ok(None)
             } else {
                 Err(AdapterError::BinaryMissing(binary.to_string()))
@@ -1042,6 +1042,20 @@ pub fn prebuilt_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The prebuilt adapter `binary` in `dir`, when it is an executable file.
+pub fn prebuilt_bin(dir: &Path, binary: &str) -> Option<PathBuf> {
+    let path = dir.join(binary);
+    which::which(&path).is_ok().then_some(path)
+}
+
+/// Why `binary` in the prebuilt `dir` can't be run.
+pub fn prebuilt_unusable(dir: &Path, binary: &str) -> String {
+    format!(
+        "`{binary}` in AOE_ACP_ADAPTERS_DIR ({}) is missing or is not an executable file",
+        dir.display()
+    )
+}
+
 /// Why a Session start can't run `adapter`, or `None` when it can: from the
 /// prebuilt dir (core's only), or aoe's own install, which a start makes while
 /// `auto_install` is on, once the agent CLI it drives is found.
@@ -1052,12 +1066,9 @@ pub fn pinned_launch_block(
     auto_install: bool,
 ) -> Option<String> {
     if let (AdapterRef::Core(binary), Some(dir)) = (adapter, prebuilt_dir()) {
-        return (!dir.join(binary).is_file()).then(|| {
-            format!(
-                "`{binary}` isn't in AOE_ACP_ADAPTERS_DIR ({})",
-                dir.display()
-            )
-        });
+        return prebuilt_bin(&dir, binary)
+            .is_none()
+            .then(|| prebuilt_unusable(&dir, binary));
     }
     if let Some(reason) = adapter.unapproved() {
         return Some(reason);
@@ -1176,9 +1187,9 @@ fn npm_ci_argv(node: &ResolvedNode, extra: &[&str]) -> Option<(PathBuf, Vec<Stri
 
 /// The version dir an explicit adapter path in `argv` runs from: `<root>/<binary>/<version>` under
 /// core's installs, `<root>/<plugin_id>/<agent_id>/<binary>/<version>` under a plugin's.
-pub fn explicit_version_dir<'a>(
+pub fn explicit_version_dir(
     app_dir: &Path,
-    argv: impl IntoIterator<Item = &'a str>,
+    argv: impl IntoIterator<Item = impl AsRef<Path>>,
 ) -> Option<PathBuf> {
     let core = bundled_adapters_dir(app_dir);
     let plugin = app_dir.join("acp-worker").join("plugin-adapters");
@@ -1186,7 +1197,7 @@ pub fn explicit_version_dir<'a>(
         [(&core, 2), (&plugin, 4)]
             .into_iter()
             .find_map(|(root, depth)| {
-                let rest = Path::new(arg).strip_prefix(root).ok()?;
+                let rest = arg.as_ref().strip_prefix(root).ok()?;
                 let parts: Vec<_> = rest.components().take(depth).collect();
                 (parts.len() == depth
                     && parts
@@ -1401,7 +1412,12 @@ pub(crate) mod test_fixtures {
     pub(crate) fn touch_bin(app_dir: &Path, binary: &str) {
         let bin = installed_bin_path(app_dir, binary);
         std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-        std::fs::write(bin, b"#!/usr/bin/env node\n").unwrap();
+        std::fs::write(&bin, b"#!/usr/bin/env node\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 
     /// The version dir `binary` installs into, and its lease file.
@@ -1508,7 +1524,7 @@ mod tests {
 
         let installed = version.join("node_modules").join(package);
         std::fs::create_dir_all(installed.join("dist")).unwrap();
-        std::fs::write(installed.join("dist/index.js"), "").unwrap();
+        crate::session::test_support::write_stub_adapter(&installed.join("dist"), "index.js");
         let manifest = serde_json::json!({"name": package, "version": "1.0.0", "bin": {binary: "dist/index.js"}});
         std::fs::write(installed.join("package.json"), manifest.to_string()).unwrap();
         std::fs::write(
@@ -1672,7 +1688,7 @@ mod tests {
         std::fs::create_dir_all(&pkg_dir).unwrap();
         // Installed, so the orphan sweep leaves its versions to `remove_unused_versions`.
         std::fs::create_dir_all(crate::plugin::plugins_dir_in(&app).join("acme")).unwrap();
-        let fake_npm = "#!/bin/sh\nmkdir -p node_modules/up/dist\ntouch node_modules/up/dist/x.js\n\
+        let fake_npm = "#!/bin/sh\nmkdir -p node_modules/up/dist\ntouch node_modules/up/dist/x.js\nchmod +x node_modules/up/dist/x.js\n\
             echo '{\"name\":\"up\",\"version\":\"1.0.0\",\"bin\":{\"up\":\"dist/x.js\"}}' > node_modules/up/package.json\n";
         std::fs::write(&node_bin, fake_npm).unwrap();
         std::fs::set_permissions(&node_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2489,5 +2505,18 @@ chmod +x node_modules/.bin/codex-acp
             "PATH".into(),
             "/usr/bin".into()
         )]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prebuilt_bin_accepts_a_non_utf8_dir() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"adapters-\xff"));
+        std::fs::create_dir(&dir).unwrap();
+        crate::session::test_support::write_stub_adapter(&dir, "stub");
+        assert_eq!(super::prebuilt_bin(&dir, "stub"), Some(dir.join("stub")));
     }
 }

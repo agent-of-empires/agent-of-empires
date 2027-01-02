@@ -158,6 +158,18 @@ async fn session_adapter(
     (agent, adapter)
 }
 
+/// The name users know `agent` by, under the configuration `instance` spawns with.
+async fn agent_display_name(instance: &crate::session::Instance, agent: String) -> String {
+    let fallback = agent.clone();
+    blocking_on_instance_session(instance, move |session| {
+        crate::acp::AgentRegistry::with_defaults()
+            .display_name(&agent, &session)
+            .to_string()
+    })
+    .await
+    .unwrap_or(fallback)
+}
+
 /// How to install a session's adapter, for the startup error banner. Describes
 /// the adapter `install-agent` installs, which for a custom `agent_acp_cmd`
 /// agent is none.
@@ -216,9 +228,7 @@ pub async fn agent_install_info(
         block => block,
     };
     Json(AgentInstallInfo {
-        display_name: crate::acp::display_name_for(&agent)
-            .unwrap_or(&agent)
-            .to_string(),
+        display_name: agent_display_name(&instance, agent.clone()).await,
         install_command: binary
             .as_deref()
             .and_then(crate::acp::install_hints::install_hint_for),

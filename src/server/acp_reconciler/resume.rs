@@ -797,6 +797,10 @@ async fn build_spawn_request(
     let tool = instance.tool.clone();
     let agent_command_override = command_override_for_spawn(&tool, &instance.command);
     let yolo_mode = instance.yolo_mode;
+    let agent_explicit = instance
+        .agent_name
+        .as_deref()
+        .is_some_and(|name| !name.is_empty());
     let agent = supervisor
         .pick_agent_for_tool(
             &tool,
@@ -886,6 +890,7 @@ async fn build_spawn_request(
         expected_lifecycle_generation: target.lifecycle_generation,
         session_id: target.id.clone(),
         agent,
+        agent_explicit,
         tool,
         cwd,
         config_path,

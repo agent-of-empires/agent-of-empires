@@ -239,15 +239,17 @@ describe("model default", () => {
   it("saves under the profile and Agent the Daemon names for the Session, and names that Agent", async () => {
     defaults.saveAgentModelDefault.mockResolvedValue("committed");
     await mountWithDefault(
-      { profile: "team", agent_key: "cursor", model: null, pinned: false },
+      { profile: "team", agent_key: "cursor", agent_display_name: "Cursor CLI", model: null, pinned: false },
       { modelDefault: { ...target, agent: "corp-cursor" } },
     );
-    const cursor = screen.getByRole("menuitemcheckbox", { name: "Default for new Cursor Sessions in Structured view" });
+    const cursor = screen.getByRole("menuitemcheckbox", {
+      name: "Default for new Cursor CLI Sessions in Structured view",
+    });
     fireEvent.click(cursor);
     expect(defaults.saveAgentModelDefault).toHaveBeenCalledWith("team", "cursor", "claude-opus-4-7");
     await waitFor(() =>
       expect(toasts.infoAction).toHaveBeenCalledWith(
-        "Claude Opus 4.7 is now the default for new Cursor Sessions in Structured view",
+        "Claude Opus 4.7 is now the default for new Cursor CLI Sessions in Structured view",
         "Agent defaults ›",
         open,
       ),

@@ -12,6 +12,7 @@ pub const RETIRED_BUNDLED_AGENT: &str = "aoe-agent";
 pub(super) const LEGACY_AGENT: (&str, &str) = ("claude-code", "claude");
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -82,6 +83,15 @@ fn first_warning(plugin: &str, agent: &str, reason: &str) -> bool {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .insert((plugin.to_owned(), agent.to_owned(), reason.to_owned()))
+}
+
+/// The tool `name` stands for, itself unless it is a legacy name.
+pub(super) fn current_tool_name(name: &str) -> &str {
+    if name == LEGACY_AGENT.0 {
+        LEGACY_AGENT.1
+    } else {
+        name
+    }
 }
 
 /// The outcome of [`AgentRegistry::resolve_spec`].
@@ -444,13 +454,7 @@ impl AgentRegistry {
         self.agents
             .get(name)
             .or_else(|| self.agents.values().find(|agent| agent.answers_to(name)))
-            .or_else(|| {
-                self.paired_agent(if name == LEGACY_AGENT.0 {
-                    LEGACY_AGENT.1
-                } else {
-                    name
-                })
-            })
+            .or_else(|| self.paired_agent(current_tool_name(name)))
     }
 
     /// A built-in row named `name`, which no plugin or user config can shadow.
@@ -488,13 +492,22 @@ impl AgentRegistry {
         if let Some(agent) = self.builtin_row(name) {
             return Some(agent);
         }
-        if session.agent_acp_cmd.contains_key(name) {
+        if self.runs_own_command(name, session) {
             return None;
         }
         if let Some(base) = self.inherited_base(name, &session.agent_detect_as) {
             return self.resolved(&base);
         }
         self.resolved(name)
+    }
+
+    /// Whether a spawn of `name` runs the user's `agent_acp_cmd`.
+    fn runs_own_command(
+        &self,
+        name: &str,
+        session: &crate::session::config::SessionConfig,
+    ) -> bool {
+        self.builtin_row(name).is_none() && session.agent_acp_cmd.contains_key(name)
     }
 
     /// What a spawn of `name` runs. A built-in row wins, then the user's `agent_acp_cmd` and
@@ -547,6 +560,85 @@ impl AgentRegistry {
         self.paired_agent(tool).or_else(|| self.resolved(tool))
     }
 
+    /// The name to show users for `name`: the declared name of the registry row a spawn of it
+    /// runs, else the name of the tool `name`. A wrapper or custom agent takes no plugin name,
+    /// and the user's own command takes no tool name where it replaces an ACP row.
+    pub fn display_name<'a>(
+        &'a self,
+        name: &'a str,
+        session: &crate::session::config::SessionConfig,
+    ) -> Cow<'a, str> {
+        let row = self.launched_row(name, session);
+        self.name_of_row(name, session, row, self.runs_own_command(name, session))
+    }
+
+    /// Whether `name` is a wrapper that spawns as `base`: its `agent_detect_as`, with no
+    /// command of its own.
+    pub fn wraps(
+        &self,
+        name: &str,
+        base: &str,
+        session: &crate::session::config::SessionConfig,
+    ) -> bool {
+        self.builtin_row(name).is_none()
+            && !session.agent_acp_cmd.contains_key(name)
+            && self
+                .inherited_base(name, &session.agent_detect_as)
+                .is_some_and(|found| found == base)
+    }
+
+    fn name_of_row<'a>(
+        &'a self,
+        name: &'a str,
+        session: &crate::session::config::SessionConfig,
+        row: Option<&'a ResolvedAcpAgent>,
+        own_command: bool,
+    ) -> Cow<'a, str> {
+        let replaced = own_command && self.for_tool(name).is_some();
+        let wrapper = self.builtin_row(name).is_none()
+            && self
+                .inherited_base(name, &session.agent_detect_as)
+                .is_some();
+        row.filter(|_| !wrapper)
+            .map(|row| row.display_name.as_str())
+            .or_else(|| display_name_for(name))
+            .map(Cow::Borrowed)
+            .or_else(|| {
+                tool_label(session, name)
+                    .filter(|_| !wrapper && !replaced)
+                    .map(Cow::Owned)
+            })
+            .unwrap_or(Cow::Borrowed(name))
+    }
+
+    /// [`Self::display_name`] of each of `names`, with the id added where two share one, as
+    /// `claude` and its legacy alias `claude-code` do.
+    pub fn distinct_display_names(
+        &self,
+        names: &[&str],
+        session: &crate::session::config::SessionConfig,
+    ) -> Vec<String> {
+        let shown: Vec<Cow<str>> = names
+            .iter()
+            .map(|name| self.display_name(name, session))
+            .collect();
+        let mut labels: Vec<String> = shown.iter().map(|label| label.to_string()).collect();
+        // A declared name can spell a suffixed label, so repeat until none is shared. A label
+        // equal to its base takes its id, so each takes it once.
+        loop {
+            let shared: Vec<usize> = (0..labels.len())
+                .filter(|&i| labels[i] == shown[i])
+                .filter(|&i| labels.iter().filter(|other| **other == labels[i]).count() > 1)
+                .collect();
+            if shared.is_empty() {
+                return labels;
+            }
+            for i in shared {
+                labels[i] = format!("{} ({})", shown[i], names[i]);
+            }
+        }
+    }
+
     /// Entries sorted by name.
     pub fn list(&self) -> Vec<(&String, &AgentSpec)> {
         let mut entries: Vec<_> = self.agents.iter().map(|(n, a)| (n, &a.spec)).collect();
@@ -586,11 +678,20 @@ pub fn runs_always_yolo(
 /// The name users know a registry agent by, for headlines such as
 /// "Codex couldn't start".
 pub fn display_name_for(agent: &str) -> Option<&'static str> {
-    match agent {
-        "claude-code" => crate::agents::native_definition("claude"),
-        _ => crate::agents::native_definition(agent),
-    }
-    .map(|def| def.display_name)
+    crate::agents::native_definition(current_tool_name(agent)).map(|def| def.display_name)
+}
+
+/// The name `/api/agents` gives `tool`: a built-in keeps its name, and a user's custom agent
+/// shadows a plugin tool.
+pub fn tool_label(session: &crate::session::config::SessionConfig, tool: &str) -> Option<String> {
+    let shadowed = crate::agents::get_agent(tool).is_none()
+        && session
+            .custom_agents
+            .get(tool)
+            .is_some_and(|command| !command.trim().is_empty());
+    crate::agents::labels_for(tool)
+        .filter(|_| !shadowed)
+        .map(|(name, _)| name)
 }
 
 /// The agent a structured-view session of `tool` spawns as: an explicit override, the tool's
@@ -632,8 +733,8 @@ pub(crate) fn pick_acp_agent_name_with_default(
     default_agent.to_string()
 }
 
-/// [`pick_acp_agent_name_with_default`] without the default agent: `None` when nothing
-/// configured or registered serves `tool`.
+/// [`pick_acp_agent_name`] without the default agent: `None` when nothing configured or
+/// registered serves `tool`.
 pub(crate) fn pick_own_acp_agent_name(
     registry: &AgentRegistry,
     session: &crate::session::config::SessionConfig,
@@ -726,7 +827,7 @@ mod tests {
     fn plugin_dir(root: &std::path::Path, name: &str) -> std::path::PathBuf {
         let dir = root.join(name);
         std::fs::create_dir_all(dir.join("bin")).unwrap();
-        std::fs::write(dir.join("bin/proxy"), "").unwrap();
+        crate::session::test_support::write_stub_adapter(&dir.join("bin"), "proxy");
         dir
     }
 
@@ -752,7 +853,7 @@ mod tests {
         std::fs::write(dir.join("adapter/package-lock.json"), "{}").unwrap();
         let approved = inputs_digest(&read_inputs(&dir, "adapter").unwrap());
         std::fs::write(dir.join("adapter/package-lock.json"), "{\"changed\":1}").unwrap();
-        std::fs::write(dir.join("bin/proxy-v2"), "").unwrap();
+        crate::session::test_support::write_stub_adapter(&dir.join("bin"), "proxy-v2");
         let row = |grant: Option<&str>, change: Change| {
             let mut loaded = acp_plugin("acme.zeta", "zzzeta", "zeta-acp", &[], &dir);
             loaded.manifest.agent_integrations[0]
@@ -1124,7 +1225,7 @@ mod tests {
             (false, &["codex"]),
         ] {
             let approved = aliases != ["codex"];
-            std::fs::write(dir.join("bin/proxy"), "").unwrap();
+            crate::session::test_support::write_stub_adapter(&dir.join("bin"), "proxy");
             // The loader rejects a manifest that forwards a reserved variable.
             let manifest = acp_manifest("aoe.claude", "claude", "claude", aliases)
                 .replace(", \"LD_PRELOAD\"", "");
@@ -1270,6 +1371,7 @@ mod tests {
         ]);
         let session = crate::session::config::SessionConfig {
             agent_acp_cmd: [
+                ("cursor".to_string(), "my-cursor acp".to_string()),
                 ("zeta-cli".to_string(), "my-zeta acp".to_string()),
                 ("zzzeta".to_string(), "my-zzzeta".to_string()),
             ]
@@ -1322,6 +1424,34 @@ mod tests {
             assert_eq!(got.from_registry, from_registry, "{name}");
             assert_eq!(got.proxy.is_some(), proxied, "{name}");
         }
+        for (name, shown) in [
+            ("claude", "Claude Code"),
+            ("zeta-acp", "Acp"),
+            ("zzmine", "Acp"),
+            ("zeta-cli", "zeta-cli"),
+            ("cursor", "Cursor"),
+            ("wrapper", "wrapper"),
+            ("nope", "nope"),
+        ] {
+            assert_eq!(registry.display_name(name, &session), shown, "{name}");
+        }
+        assert_eq!(registry.display_name("zeta-cli", &bare), "Acp");
+        assert_eq!(
+            registry.distinct_display_names(&["claude", "claude-code", "codex"], &bare),
+            ["Claude Code (claude)", "Claude Code (claude-code)", "Codex"]
+        );
+        let mut copy = registry.clone();
+        copy.agents.get_mut("zeta-acp").unwrap().display_name = "Claude Code (claude)".into();
+        copy.agents.get_mut("codex").unwrap().display_name =
+            "Claude Code (claude) (zeta-acp)".into();
+        assert_eq!(
+            copy.distinct_display_names(&["claude", "claude-code", "zeta-acp", "codex"], &bare)
+                [2..],
+            [
+                "Claude Code (claude) (zeta-acp)",
+                "Claude Code (claude) (zeta-acp) (codex)"
+            ]
+        );
         assert!(registry.resolve_spec("nope", &session).unwrap().is_none());
     }
 
@@ -1353,7 +1483,64 @@ mod tests {
                 assert_eq!(registry.for_tool(name).unwrap().id, "claude", "{name}");
                 let got = registry.resolve_spec(name, &session).unwrap().unwrap();
                 assert!(got.from_registry && got.proxy.is_some(), "{name}");
+                assert_eq!(registry.display_name(name, &session), "Acp", "{name}");
             }
+            let row = registry.resolved("claude").unwrap();
+            assert!(row.launch_names().any(|a| a == "claude-code"));
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_tool_without_an_acp_row_shows_its_declared_name_unless_the_user_shadows_it() {
+        use crate::acp::agent_profiles::Launched;
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::test_support::install_agent_plugin(
+            "acme.runner",
+            "id = \"acme.runner\"\nname = \"Runner\"\nversion = \"1.0.0\"\napi_version = 74\n\
+             [[agent_integrations]]\ntool = \"zzrunner\"\ndisplay_name = \"Zz Runner\"\n\
+             command = \"zzrunner\"\n",
+        );
+        // The same kind of tool, but with an ACP row for the user's command to replace.
+        let id = "acme.zzacp";
+        plugin_dir(&crate::plugin::plugins_dir().unwrap(), id);
+        let manifest = acp_manifest(id, "zzacp", "zzacp-acp", &[])
+            .replace(", \"LD_PRELOAD\"", "")
+            .replace(
+                "tool = \"zzacp\"\n",
+                "tool = \"zzacp\"\ndisplay_name = \"Zz Acp\"\ncommand = \"zzacp\"\n",
+            );
+        crate::session::test_support::install_agent_plugin(id, &manifest);
+        let registry = AgentRegistry::with_snapshot(&crate::plugin::registry());
+        assert!(registry.for_tool("zzacp").is_some());
+        let label = tool_label(&Default::default(), "zzacp");
+        assert_eq!(label.as_deref(), Some("Zz Acp"));
+        let plain = crate::session::config::SessionConfig::default();
+        let mut own = plain.clone();
+        own.agent_acp_cmd
+            .insert("zzrunner".into(), "zzrunner acp".into());
+        own.agent_acp_cmd.insert("zzacp".into(), "zzacp acp".into());
+        let mut custom = plain.clone();
+        custom
+            .custom_agents
+            .insert("zzrunner".into(), "my-runner".into());
+        let mut detect = plain.clone();
+        detect
+            .agent_detect_as
+            .insert("zzacp".into(), "codex".into());
+        assert_eq!(
+            Launched::of(&registry, &detect, "zzacp"),
+            Launched::OwnCommand
+        );
+        for (tool, session, shown) in [
+            ("zzrunner", &plain, "Zz Runner"),
+            ("zzrunner", &custom, "zzrunner"),
+            ("zzrunner", &own, "Zz Runner"),
+            ("zzacp", &own, "zzacp"),
+            ("zzacp", &detect, "zzacp"),
+        ] {
+            assert_eq!(registry.display_name(tool, session), shown, "{tool}");
         }
     }
 

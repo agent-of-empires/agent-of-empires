@@ -90,10 +90,8 @@ impl ResolvedAcpAgent {
             .iter()
             .map(|key| key.to_string())
             .collect();
-        let (display_name, paired_tool) = match id {
-            "claude-code" => (crate::acp::display_name_for(id), Some("claude")),
-            _ => (crate::acp::display_name_for(id), Some(id)),
-        };
+        let display_name = crate::acp::display_name_for(id);
+        let paired_tool = Some(super::agent_registry::current_tool_name(id));
         let structured_fork = paired_tool
             .and_then(crate::agents::native_definition)
             .is_some_and(|def| def.structured_fork);
@@ -335,8 +333,9 @@ fn resolve_beneath(root: &Path, rel: &str) -> Result<String, String> {
             "proxy command {rel:?} escapes the install directory"
         ));
     }
-    if !path.is_file() {
-        return Err(format!("proxy command {rel:?} is not a regular file"));
+    // The runner executes it directly.
+    if which::which(&path).is_err() {
+        return Err(format!("proxy command {rel:?} is not an executable file"));
     }
     path.into_os_string()
         .into_string()
@@ -432,7 +431,7 @@ mod tests {
         use crate::acp::adapters::AdapterRef;
         let temp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(temp.path().join("bin")).unwrap();
-        std::fs::write(temp.path().join("bin/proxy"), "").unwrap();
+        crate::session::test_support::write_stub_adapter(&temp.path().join("bin"), "proxy");
         let bundled = ResolvedAcpAgent::builtin("claude-code", "claude-agent-acp", &[], "").spec;
         let declared = |adapter: &str| -> AcpDeclaration {
             toml::from_str(&format!(
@@ -468,7 +467,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("plugin");
         std::fs::create_dir_all(root.join("bin")).unwrap();
-        std::fs::write(root.join("bin/proxy"), "").unwrap();
+        crate::session::test_support::write_stub_adapter(&root.join("bin"), "proxy");
+        std::fs::write(root.join("bin/data"), "").unwrap();
         std::fs::create_dir_all(root.join("bin/dir")).unwrap();
         std::fs::write(temp.path().join("outside"), "").unwrap();
         std::os::unix::fs::symlink(temp.path().join("outside"), root.join("bin/link")).unwrap();
@@ -479,6 +479,7 @@ mod tests {
             "../outside",
             "/etc/hosts",
             "bin/missing",
+            "bin/data",
             "bin/dir",
             "bin",
         ] {

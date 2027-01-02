@@ -163,9 +163,15 @@ it("prefills the replacement composer after a rate-limit handoff without sending
   const primer = Promise.withResolvers<void>();
   const server = setupServer(
     http.get("/api/agents", () => HttpResponse.json([agent("claude"), agent("codex")])),
-    http.get("/api/acp/agents", () =>
-      HttpResponse.json(["claude", "codex"].map((name) => ({ name, description: name, command: name }))),
-    ),
+    http.get("/api/acp/agents", ({ request }) => {
+      if (new URL(request.url).searchParams.get("session_id") !== "s1") {
+        return new HttpResponse(null, { status: 400 });
+      }
+      return HttpResponse.json([
+        { name: "claude", description: "claude", command: "claude", current: true, switch_ready: true },
+        { name: "codex", description: "codex", command: "codex", current: false, switch_ready: true },
+      ]);
+    }),
     http.get("/api/sessions/s1/account-targets", () => HttpResponse.json({ targets: [] })),
     http.post("/api/sessions/s1/acp/switch-agent", async ({ request }) => {
       switchBodies.push(await request.json());

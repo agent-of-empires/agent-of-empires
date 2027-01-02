@@ -138,11 +138,15 @@ pub(crate) fn connect(db_path: &Path) -> Result<Connection> {
     }
     let conn = Connection::open(db_path)
         .with_context(|| format!("open event log at {}", db_path.display()))?;
+    configure_writer(&conn)?;
+    Ok(conn)
+}
+
+pub(crate) fn configure_writer(conn: &Connection) -> Result<()> {
     conn.pragma_update(None, "journal_mode", "WAL")
         .context("enable WAL mode")?;
     conn.pragma_update(None, "synchronous", "NORMAL")
-        .context("set synchronous=NORMAL")?;
-    Ok(conn)
+        .context("set synchronous=NORMAL")
 }
 
 pub(crate) fn initialize_schema(conn: &Connection, schema: &Schema) -> Result<()> {

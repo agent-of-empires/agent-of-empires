@@ -783,10 +783,9 @@ pub(crate) async fn start_server(
         let app_dir = crate::session::get_app_dir().context("acp event store: resolve app dir")?;
         let db_path = app_dir.join("acp_events.db");
         Arc::new(
-            crate::acp::event_store::EventStore::open(
+            crate::acp::event_store::EventStore::open_for_daemon(
                 &db_path,
                 config.acp.replay_events as usize,
-                Default::default(),
             )
             .context("acp event store: open")?,
         )

@@ -46,6 +46,10 @@ pub struct AcpTranscript {
     /// Resolved ACP registry key shown in the header. Updated when the backend
     /// switches mid-session.
     pub agent_name: Option<String>,
+    /// When the daemon last handed the session to another agent; its name may have changed
+    /// even where the id did not.
+    pub agent_switched_at: Option<crate::time::Timestamp>,
+    pub session_assigned_seq: Option<u64>,
     /// The daemon-owned ordered transcript, reconciled by row id from the WS
     /// `transcript_snapshot` / `transcript_delta` channel and the
     /// `?view=rows` replay. `render.rs` projects these to text; nothing here
@@ -262,6 +266,8 @@ impl AcpTranscript {
             session_id: session_id.into(),
             session_title: None,
             agent_name: None,
+            agent_switched_at: None,
+            session_assigned_seq: None,
             server_rows: Vec::new(),
             projection_revision: 0,
             pending_approvals: Vec::new(),
@@ -499,7 +505,7 @@ impl AcpTranscript {
                 .background_tasks
                 .iter()
                 .any(|t| t.status == crate::acp::state::BackgroundTaskStatus::Running)
-            || !state.lifecycle_runs.is_empty()
+            || state.lifecycle_runs.iter().any(|r| !r.finished)
             || state.subagents.iter().any(|s| s.state.is_active());
         self.background_task_count = state
             .background_tasks
@@ -507,10 +513,13 @@ impl AcpTranscript {
             .filter(|t| t.status == crate::acp::state::BackgroundTaskStatus::Running)
             .count();
         self.lifecycle_runs = state.lifecycle_runs;
+        self.lifecycle_runs.retain(|r| !r.finished);
         self.pending_wakeup = state.pending_wakeup;
         self.armed_monitor = state.armed_monitor;
         self.set_subagents(state.subagents);
         self.agent_name = Some(state.agent.0);
+        self.agent_switched_at = state.last_agent_switch.map(|switch| switch.switched_at);
+        self.session_assigned_seq = state.session_assigned_seq;
         self.turn_active = state.turn_active;
         self.steering = state.steering;
         self.cancelling = state.cancelling;
@@ -849,7 +858,18 @@ mod tests {
         );
         assert!(t.background_agent_active);
 
-        t.apply_reduced_state(2, reduced(&[]), &[], true);
+        let ended = reduced(&[
+            Event::WorkflowRunStarted {
+                run_id: "r".into(),
+                started_at: None,
+            },
+            Event::WorkflowRunFinished {
+                run_id: "r".into(),
+                status: None,
+                inferred: Some(false),
+            },
+        ]);
+        t.apply_reduced_state(2, ended, &[], true);
         assert_eq!(t.background_task_count, 0);
         assert!(t.lifecycle_runs.is_empty());
         assert!(t.pending_wakeup.is_none() && t.armed_monitor.is_none());

@@ -259,14 +259,18 @@ tokio::task_local! {
 
 /// Everything after the runner's `--`: the proxy, when present, then the
 /// adapter command it wraps.
-pub(super) fn agent_argv(proxy: Option<&ProxySpec>, command: &str, args: &[String]) -> Vec<String> {
+pub(super) fn agent_argv(
+    proxy: Option<&ProxySpec>,
+    command: &std::ffi::OsStr,
+    args: &[String],
+) -> Vec<std::ffi::OsString> {
     let mut argv = Vec::new();
     if let Some(proxy) = proxy {
-        argv.push(proxy.command.clone());
-        argv.extend(proxy.args.iter().cloned());
+        argv.push((&proxy.command).into());
+        argv.extend(proxy.args.iter().map(Into::into));
     }
-    argv.push(command.to_string());
-    argv.extend(args.iter().cloned());
+    argv.push(command.to_owned());
+    argv.extend(args.iter().map(Into::into));
     argv
 }
 
@@ -406,7 +410,7 @@ async fn poll_runner_spawn(
     // the adapter only: they ride a carrier key the runner strips and applies to
     // its child, because HOME, PATH or XDG_CONFIG_HOME set on the runner itself
     // would move its worker registry (#1383) or change which binary it loads.
-    let mut host_environment = carrier_environment(config, sandbox_argv.is_some());
+    let host_environment = carrier_environment(config, sandbox_argv.is_some());
     refuse_unresolved_adapter(
         config,
         resolution.as_ref().and_then(|r| r.as_ref().err()),
@@ -414,16 +418,12 @@ async fn poll_runner_spawn(
         std::env::var_os("PATH").as_deref(),
     )?;
     let resolved = resolution.and_then(Result::ok);
-    let (spawn_command, extra_path_dirs): (String, Vec<std::path::PathBuf>) =
+    let (spawn_command, extra_path_dirs): (std::path::PathBuf, Vec<std::path::PathBuf>) =
         match (&sandbox_argv, &resolved) {
-            (Some(s), _) => (s.docker_binary.clone(), Vec::new()),
-            (None, Some(r)) => (
-                r.path.to_string_lossy().into_owned(),
-                r.prepend_paths.clone(),
-            ),
-            (None, None) => (config.spec.command.clone(), Vec::new()),
+            (Some(s), _) => ((&s.docker_binary).into(), Vec::new()),
+            (None, Some(r)) => (r.path.clone(), r.prepend_paths.clone()),
+            (None, None) => ((&config.spec.command).into(), Vec::new()),
         };
-    super::spawn::prepend_to_configured_path(&mut host_environment, &extra_path_dirs);
 
     if let Some(proxy) = &config.proxy {
         let (id, command) = (proxy.plugin_id.clone(), proxy.command.clone());
@@ -558,12 +558,15 @@ async fn poll_runner_spawn(
     {
         cmd.arg("--adapter-version-dir").arg(dir);
     }
+    for dir in &extra_path_dirs {
+        cmd.arg("--path-dir").arg(dir);
+    }
     cmd.arg("--");
     let (command, args) = match &sandbox_argv {
-        Some(s) => (s.docker_binary.as_str(), s.docker_args.as_slice()),
+        Some(s) => (s.docker_binary.as_ref(), s.docker_args.as_slice()),
         // The resolved absolute path (or the bare command) bypasses any PATH
         // lookup inside the runner.
-        None => (spawn_command.as_str(), config.spec.args.as_slice()),
+        None => (spawn_command.as_os_str(), config.spec.args.as_slice()),
     };
     cmd.args(agent_argv(config.proxy.as_ref(), command, args));
 
@@ -612,7 +615,7 @@ async fn poll_runner_spawn(
         );
         let runtime = super::spawn::prime_runtime_for_spawn(
             config,
-            &spawn_command,
+            &spawn_command.to_string_lossy(),
             &snapshot,
             &host_environment,
             sandbox_argv.as_ref(),
@@ -719,7 +722,7 @@ async fn poll_runner_spawn(
         socket = %socket_path.display(),
         runner = %current_exe.display(),
         agent = %config.spec.command,
-        resolved = %spawn_command,
+        resolved = %spawn_command.display(),
         "spawning detached structured view runner"
     );
 

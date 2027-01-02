@@ -239,6 +239,11 @@ const requestCases: RequestCase[] = [
   ],
   ["GET /api/sessions/weird%2Fid/acp/context-primer?before_seq=42", () => api.fetchContextPrimer("weird/id", 42)],
   [
+    "GET /api/acp/agents?session_id=weird%2Fid",
+    () => api.fetchAcpAgents("weird/id"),
+    { respond: json([]), result: [] },
+  ],
+  [
     "GET /api/acp/agents",
     () => api.fetchAcpAgents(),
     { respond: json([{ name: "codex" }]), result: [{ name: "codex" }] },

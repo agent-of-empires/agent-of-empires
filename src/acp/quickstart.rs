@@ -67,7 +67,7 @@ impl Detection {
 /// Whether the bundled `pi-acp` adapter can start a turn here.
 pub fn pi_adapter_ready(app_dir: Option<&Path>) -> bool {
     if let Some(dir) = crate::acp::adapters::prebuilt_dir() {
-        return dir.join(PI_ADAPTER).is_file();
+        return crate::acp::adapters::prebuilt_bin(&dir, PI_ADAPTER).is_some();
     }
     app_dir.is_some_and(|app_dir| crate::acp::adapters::runtime_is_ready(app_dir, PI_ADAPTER))
 }

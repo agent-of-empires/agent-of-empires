@@ -3624,6 +3624,8 @@ fn status_policy_for_subject(
         }
         | Event::BackgroundAgentCompleted { .. }
         | Event::BackgroundTaskFinished { .. }
+        | Event::WorkflowRunStarted { .. }
+        | Event::WorkflowRunFinished { .. }
         | Event::SubagentUpdated { .. } => Some(StatusPolicy::Background),
         Event::RateLimitAutoResumed { .. } => Some(StatusPolicy::Heal),
         _ => None,
@@ -4368,6 +4370,61 @@ mod tests {
         .await;
     }
 
+    /// A runner-backed adapter's own `ended` is the live evidence the follow-up hold needs.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_live_adapters_workflow_end_holds_its_worker() {
+        use crate::acp::event_store::ControlKnowledge::Known;
+        use crate::acp::protocol::AcpEventScope;
+        use crate::server::managed::with_managed;
+
+        with_managed(|scope| {
+            Box::pin(async move {
+                let mut live = test_support::managed_control_session_without_autonomous(
+                    scope,
+                    "workflow-hold",
+                )
+                .await;
+                let state = live.state.clone();
+                let id = live.id().to_owned();
+                let mut publications = state.acp_events_tx.subscribe();
+                let frame = |key: &str, run: serde_json::Value| {
+                    serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
+                        "sessionId":live.sid,"update":{"sessionUpdate":"session_info_update",
+                            "_meta":{"aoe":{"v":6,"key":key,"workflow_run":run}}}}})
+                };
+                let started = frame(
+                    "start",
+                    serde_json::json!({"id":"w","state":"started","ttl_ms":60000}),
+                );
+                let ended = frame("end", serde_json::json!({"id":"w","state":"ended"}));
+
+                let prompt = live.start_prompt("go").await;
+                live.native.send(started).await;
+                observed_frame(&mut publications, &id, |event| {
+                    matches!(event, Event::WorkflowRunStarted { .. })
+                })
+                .await;
+                live.finish_prompt(&prompt, None).await;
+                observed_frame(&mut publications, &id, |event| {
+                    matches!(event, Event::Stopped { .. })
+                })
+                .await;
+                live.native.send(ended).await;
+                let finished = observed_frame(&mut publications, &id, |event| {
+                    matches!(event, Event::WorkflowRunFinished { .. })
+                })
+                .await;
+
+                assert_eq!(finished.scope, AcpEventScope::SessionCurrent);
+                let store = &state.acp_event_store;
+                assert_eq!(store.has_in_flight_turn(&id).unwrap(), Known(false));
+                assert_eq!(store.holds_live_work(&id).unwrap(), Known(true));
+            })
+        })
+        .await;
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn legacy_native_idle_work_is_visible_and_blocks_provider_switch() {
@@ -4610,6 +4667,43 @@ mod tests {
         assert!(!fold.sign_in_required);
         assert!(fold.connection_unavailable.is_none());
         assert!(!fold.turn_active);
+    }
+
+    /// A run's end may be the last event of a session, so it alone must settle the row.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn acp_event_listener_settles_the_row_when_a_workflow_run_ends() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let mut inst = Instance::new("acp-run-end", "/tmp/acp");
+        inst.runtime = crate::session::View::Structured;
+        inst.status = Status::Running;
+        let id = inst.id.clone();
+        let state = test_support::build_test_app_state(vec![inst]);
+        let finished = crate::acp::Event::WorkflowRunFinished {
+            run_id: "w".into(),
+            status: None,
+            inferred: Some(false),
+        };
+        state
+            .acp_event_store
+            .record(&id, 1, &finished, &EventMetadata::history())
+            .expect("record");
+
+        let listener = tokio::spawn(acp_event_listener(state.clone()));
+        state
+            .acp_events_tx
+            .send(retry_status_frame(&id, 1, finished, None))
+            .expect("listener is subscribed");
+
+        await_row(
+            &state,
+            &id,
+            |i| i.status == Status::Idle,
+            "the ended run must leave the row Idle",
+        )
+        .await;
+        listener.abort();
     }
 
     /// #5671: a Retry's `Starting` ignores the retired worker's trailing frames and moves on the

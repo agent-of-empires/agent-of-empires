@@ -478,6 +478,10 @@ async fn spawn_worker(
             expected_lifecycle_generation: inst.lifecycle_generation,
             session_id: id.to_string(),
             agent: inst.tool.clone(),
+            agent_explicit: inst
+                .agent_name
+                .as_deref()
+                .is_some_and(|name| !name.is_empty()),
             tool: inst.tool.clone(),
             // The canonical instance, so this is the workspace directory when the
             // attach converted the session, not the path it started from.

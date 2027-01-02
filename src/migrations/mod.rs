@@ -106,6 +106,8 @@ mod v091_mcp_drift_stores;
 mod v092_reconcile_acp;
 mod v093_instance_runtime;
 mod v094_handoff_native_history;
+mod v095_workflow_ledger;
+pub(crate) mod v096_acp_checkpoint_archive;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -140,7 +142,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 94;
+const CURRENT_VERSION: u32 = 96;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -437,6 +439,12 @@ const MIGRATIONS: &[Migration] = &[
         "handoff_native_history",
         v094_handoff_native_history::run,
     ),
+    (95, "workflow_ledger", v095_workflow_ledger::run),
+    (
+        96,
+        "acp_checkpoint_archive",
+        v096_acp_checkpoint_archive::run,
+    ),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
@@ -617,6 +625,21 @@ fn run_migrations_inner(
                 position: index + 1,
                 total: pending.len(),
             });
+            let _archive_lifetime = if *version == v096_acp_checkpoint_archive::VERSION {
+                let transaction = transaction.context("Missing migration lifecycle transaction")?;
+                let lifetime = transaction
+                    .try_lifetime()?
+                    .ok_or(DaemonBlocksMigration("A daemon still owns its lifetime"))?;
+                if !crate::daemon::status::daemon_status().is_absent_or_self(std::process::id()) {
+                    return Err(DaemonBlocksMigration(
+                        "Existing daemon identity is live or ambiguous",
+                    )
+                    .into());
+                }
+                Some(lifetime)
+            } else {
+                None
+            };
             match (*version, transaction) {
                 (44, Some(transaction)) => {
                     v044_reconcile_serve_passphrase_policy::run_with_exclusion(transaction, serve)

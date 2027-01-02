@@ -4534,11 +4534,8 @@ fn daemon_start_recovers_from_stale_self_pid_across_handoff_and_v044_recovery() 
             std::fs::write(app.join(".schema_version"), "43").expect("write pre-v044 schema");
             std::fs::write(app.join("serve.launch"), b"{").expect("write malformed launch");
         } else {
-            std::fs::write(
-                app.join(".schema_version"),
-                agent_of_empires::migrations::current_schema_version().to_string(),
-            )
-            .expect("write current schema");
+            // A schema-current launcher needs a committed ACP archive receipt.
+            h.run_cli_ok(&["migrate"]);
         }
 
         let port = pick_free_port();

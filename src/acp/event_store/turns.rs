@@ -180,6 +180,10 @@ const UNRESOLVED_WORKFLOW_RUNS_SQL: &str =
              AND COALESCE(json_extract(later.event_json, '$.WorkflowRunStarted.run_id'),
                           json_extract(later.event_json, '$.WorkflowRunFinished.run_id')) =
                  json_extract(started.event_json, '$.WorkflowRunStarted.run_id')
+             -- Another worker's finish does not close this run; a host one (no owner) does.
+             AND (later.discriminant = 'WorkflowRunStarted'
+                  OR COALESCE(json_extract(later.qualification_json, '$.native_origin.owner') =
+                              json_extract(started.qualification_json, '$.native_origin.owner'), 1))
        )
      ORDER BY started.seq ASC";
 
@@ -902,6 +906,16 @@ impl EventStore {
         )
     }
 
+    pub fn has_unresolved_workflow_runs(&self, session_id: &str) -> bool {
+        logged(
+            self.conn()
+                .prepare_cached(UNRESOLVED_WORKFLOW_RUNS_SQL)
+                .and_then(|mut statement| statement.exists(params![session_id])),
+            "has_unresolved_workflow_runs",
+            session_id,
+        )
+        .unwrap_or(false)
+    }
     /// Unresolved background tasks and armed monitors.
     pub fn unresolved_background_task_launches(
         &self,
@@ -1195,6 +1209,9 @@ impl EventStore {
         })
     }
 
+    /// A background task, reported workflow run or agent finished after the latest
+    /// `Stopped`, so a follow-up turn may be pending. A workflow run counts once, for
+    /// a finish its live worker reported; old finishes expire.
     fn has_unhandled_finish(&self, session_id: &str) -> Result<ControlKnowledge<bool>> {
         use ControlKnowledge::{Indeterminate, Known};
         let stale_cutoff =
@@ -1206,14 +1223,15 @@ impl EventStore {
             };
             let recent: bool = conn.query_row(
                 "SELECT EXISTS (
-                     SELECT 1 FROM acp_events
-                     WHERE session_id = ?1
-                       AND discriminant IN ('BackgroundTaskFinished', 'BackgroundAgentCompleted')
-                       AND created_at >= ?3
-                       AND (?2 IS NULL OR seq > ?2))",
+                     SELECT 1 FROM acp_events f
+                     WHERE f.session_id = ?1
+                       AND f.discriminant IN ('BackgroundTaskFinished', 'BackgroundAgentCompleted')
+                       AND f.created_at >= ?3 AND (?2 IS NULL OR f.seq > ?2))",
                 params![session_id, stopped, stale_cutoff],
                 |row| row.get(0),
             )?;
+            let recent =
+                recent || super::workflow_ledger::pending(conn, session_id, stopped, stale_cutoff)?;
             Ok(if !recent {
                 Known(false)
             } else if stopped.is_some() {
@@ -1548,6 +1566,23 @@ mod tests {
         AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None)
     }
 
+    /// Metadata of an event the worker `pid` published.
+    fn owned_by(pid: u32, scope: crate::acp::event_sender::EventScope) -> EventMetadata {
+        EventMetadata {
+            scope,
+            native_origin: Some(crate::acp::state::NativeEventOrigin {
+                context: serde_json::from_value(serde_json::to_value([31u8; 32]).unwrap()).unwrap(),
+                generation: 1,
+                attempt_id: serde_json::from_value(serde_json::json!(uuid::Uuid::nil())).unwrap(),
+                producer: uuid::Uuid::nil(),
+                owner: Some(crate::acp::runner_lifecycle::RunnerIdentity::unattested(
+                    pid, 1,
+                )),
+            }),
+            ..EventMetadata::history()
+        }
+    }
+
     fn fold_log(store: &EventStore) -> crate::acp::state::AcpState {
         let mut state = empty_state();
         for stored in store.replay_from("s-1", 0).unwrap() {
@@ -1776,7 +1811,11 @@ mod tests {
             run_id: "w".into(),
             started_at: None,
         };
-        let run_finished = Event::WorkflowRunFinished { run_id: "w".into() };
+        let run_finished = |inferred| Event::WorkflowRunFinished {
+            run_id: "w".into(),
+            status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+            inferred: Some(inferred),
+        };
         // (events, holds live work)
         let cases = [
             (vec![], false),
@@ -1792,11 +1831,63 @@ mod tests {
             (
                 vec![
                     user_prompt("go"),
-                    run_started,
+                    run_started.clone(),
                     stopped("prompt_complete"),
-                    run_finished,
+                    run_finished(true),
                 ],
                 false,
+            ),
+            (
+                vec![
+                    user_prompt("go"),
+                    run_started.clone(),
+                    stopped("prompt_complete"),
+                    run_finished(false),
+                ],
+                true,
+            ),
+            (
+                vec![
+                    user_prompt("go"),
+                    run_started.clone(),
+                    stopped("prompt_complete"),
+                    run_finished(true),
+                    run_finished(false),
+                ],
+                true,
+            ),
+            (
+                vec![
+                    user_prompt("go"),
+                    run_started.clone(),
+                    stopped("prompt_complete"),
+                    run_finished(true),
+                    run_finished(false),
+                    agent_chunk("done"),
+                    stopped("prompt_complete"),
+                ],
+                false,
+            ),
+            // A repeated report after the follow-up turn.
+            (
+                vec![
+                    run_started.clone(),
+                    run_finished(false),
+                    stopped("prompt_complete"),
+                    run_finished(false),
+                ],
+                false,
+            ),
+            // A new run under the same id.
+            (
+                vec![
+                    run_started.clone(),
+                    run_finished(false),
+                    stopped("prompt_complete"),
+                    run_started,
+                    run_finished(false),
+                ],
+                true,
             ),
             (
                 vec![
@@ -1828,6 +1919,57 @@ mod tests {
                 "case {i}"
             );
         }
+    }
+
+    #[test]
+    fn only_a_live_finish_from_its_own_worker_holds_or_closes_a_run() {
+        use crate::acp::event_sender::{EventMetadata, EventScope};
+        let (_tmp, store) = open_store(1000);
+        let started = Event::WorkflowRunStarted {
+            run_id: "w".into(),
+            started_at: None,
+        };
+        let finished = Event::WorkflowRunFinished {
+            run_id: "w".into(),
+            status: None,
+            inferred: Some(false),
+        };
+        let live = EventScope::SessionCurrent;
+        record_projection(
+            &store,
+            "s",
+            1,
+            [user_prompt("go"), stopped("prompt_complete")],
+        );
+        let record = |seq, event: &Event, metadata: EventMetadata| {
+            store.record("s", seq, event, &metadata).unwrap();
+        };
+        record(3, &started, owned_by(1, live));
+        record(4, &started, owned_by(2, live));
+        record(5, &finished, owned_by(1, EventScope::HistoryOnly));
+        assert!(store.has_unresolved_workflow_runs("s"), "worker 2's run");
+        record_projection(&store, "s", 6, [stopped("prompt_complete")]);
+        record(7, &finished, owned_by(2, EventScope::HistoryOnly));
+        assert!(!store.has_unresolved_workflow_runs("s"));
+        let holds = || store.holds_live_work("s").unwrap();
+        assert_eq!(holds(), ControlKnowledge::Known(false), "history");
+        record(8, &finished, owned_by(2, live));
+        assert_eq!(holds(), ControlKnowledge::Known(true));
+        record_projection(&store, "s", 9, [stopped("prompt_complete")]);
+        record(10, &started, owned_by(2, EventScope::HistoryOnly));
+        record(11, &finished, owned_by(2, live));
+        assert_eq!(
+            holds(),
+            ControlKnowledge::Known(false),
+            "history cannot reset the first finish"
+        );
+        record(12, &started, owned_by(2, live));
+        record(13, &finished, owned_by(2, live));
+        assert_eq!(
+            holds(),
+            ControlKnowledge::Known(true),
+            "a genuine new start"
+        );
     }
 
     /// A child's latest snapshot decides; a switch drops the old agent's children.
@@ -2480,6 +2622,61 @@ mod tests {
         assert!(
             store.replay_from("s-1", 0).unwrap().len() < 1200,
             "the prune must delete rows"
+        );
+    }
+
+    #[test]
+    fn a_pruned_run_log_replays_to_the_live_recent_list() {
+        use crate::acp::event_sender::EventScope;
+        let (_tmp, store) = open_store(0);
+        let start = |id: &str| Event::WorkflowRunStarted {
+            run_id: id.into(),
+            started_at: None,
+        };
+        let finish = |id: &str, inferred| Event::WorkflowRunFinished {
+            run_id: id.into(),
+            status: None,
+            inferred: Some(inferred),
+        };
+        let progress = Event::WorkflowRunProgress {
+            run_id: "w".into(),
+            progress: crate::acp::state::WorkflowProgress {
+                label: None,
+                completed: Some(1),
+                total: Some(2),
+            },
+        };
+        // Worker 1 never finished "w"; worker 2 reused the id and then fell out of Recent.
+        let mut events = vec![
+            (start("w"), 1),
+            (progress, 1),
+            (start("w"), 2),
+            (finish("w", false), 2),
+        ];
+        for i in 0..20 {
+            let id = format!("r{i}");
+            events.extend([
+                (start(&id), 2),
+                (finish(&id, true), 2),
+                (finish(&id, false), 2),
+            ]);
+        }
+        let mut live = empty_state();
+        for (seq, (event, pid)) in (1..).zip(&events) {
+            let metadata = owned_by(*pid, EventScope::SessionCurrent);
+            store.record("s-1", seq, event, &metadata).unwrap();
+            live.apply_scoped_event(seq, event, &metadata).unwrap();
+        }
+        // The last run started before the cutoff and finished after it.
+        let cutoff = events.len() as i64 - 2;
+        let deleted =
+            super::super::prune_completed_pairs(&store.conn(), &store.schema, "s-1", cutoff)
+                .unwrap();
+        assert_eq!(fold_log(&store).lifecycle_runs, live.lifecycle_runs);
+        assert!(deleted > 0, "the prune must delete rows");
+        assert_eq!(
+            store.replay_from("s-1", 0).unwrap().len() + deleted,
+            events.len()
         );
     }
 

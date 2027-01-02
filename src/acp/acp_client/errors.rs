@@ -219,10 +219,7 @@ impl AcpError {
             Unresolved::NotInstalled => match crate::acp::adapters::prebuilt_dir() {
                 Some(dir) if !matches!(adapter, Some(AdapterRef::Plugin(_))) => unavailable(
                     Why::NotInAdaptersDir,
-                    format!(
-                        "`{command}` isn't in AOE_ACP_ADAPTERS_DIR ({})",
-                        dir.display()
-                    ),
+                    crate::acp::adapters::prebuilt_unusable(&dir, command),
                 ),
                 _ => match adapter.as_ref().and_then(AdapterRef::unapproved) {
                     // doctor cannot approve a plugin, so no doctor hint for this case.

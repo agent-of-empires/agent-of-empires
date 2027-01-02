@@ -16,12 +16,19 @@ pub struct SessionViewInfo {
     pub title: String,
     pub tool: String,
     pub acp_agent: Option<String>,
+    pub acp_worker_agent: Option<String>,
+    /// The Daemon's name for [`Self::agent_label`], captured at launch for a live worker.
+    pub acp_agent_display_name: Option<String>,
     pub paths: SessionPathRoots,
 }
 
 impl SessionViewInfo {
     pub fn agent_label(&self) -> String {
-        self.acp_agent.clone().unwrap_or_else(|| self.tool.clone())
+        self.acp_worker_agent
+            .as_ref()
+            .or(self.acp_agent.as_ref())
+            .cloned()
+            .unwrap_or_else(|| self.tool.clone())
     }
 }
 
@@ -31,6 +38,8 @@ impl From<crate::daemon::SessionResponse> for SessionViewInfo {
             title: session.title,
             tool: session.tool,
             acp_agent: session.acp_agent,
+            acp_worker_agent: session.acp_worker_agent,
+            acp_agent_display_name: session.acp_agent_display_name,
             paths: SessionPathRoots {
                 id: session.id,
                 project_path: session.project_path,

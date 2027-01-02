@@ -3557,17 +3557,22 @@ pub struct AgentDefaultModel {
     profile: String,
     /// The `acp_defaults` key the Agent reads from (`claude` for a legacy `claude-code`).
     agent_key: String,
+    agent_display_name: String,
     model: Option<String>,
     /// `pin_model` is on, with or without a model: a write would set the pin.
     pinned: bool,
 }
 
 impl AgentDefaultModel {
-    fn of(acp: &crate::session::config::AcpConfig, profile: &str, agent: &str) -> Self {
-        let defaults = acp.acp_defaults_for(agent);
+    fn of(config: &crate::session::Config, profile: &str, agent: &str) -> Self {
+        let defaults = config.acp.acp_defaults_for(agent);
+        let agent_key = config.acp.acp_defaults_key_for(agent);
         Self {
             profile: profile.to_string(),
-            agent_key: acp.acp_defaults_key_for(agent).to_string(),
+            agent_display_name: crate::acp::AgentRegistry::with_defaults()
+                .display_name(agent_key, &config.session)
+                .to_string(),
+            agent_key: agent_key.to_string(),
             model: defaults.and_then(|d| d.model()),
             pinned: defaults.is_some_and(|d| d.pin_model),
         }
@@ -3590,10 +3595,6 @@ impl std::fmt::Display for DefaultModelRefused {
 }
 
 impl std::error::Error for DefaultModelRefused {}
-
-fn agent_display(agent: &str) -> &str {
-    crate::acp::agent_registry::display_name_for(agent).unwrap_or(agent)
-}
 
 /// 404 unless `name` is an existing profile, even on a first run with none, so a write
 /// can't mint `profiles/<name>`.
@@ -3627,7 +3628,7 @@ pub async fn get_session_agent_default_model(
     };
     let result = tokio::task::spawn_blocking(move || {
         let (agent, config) = crate::server::session_spawn::spawn_defaults_agent(&instance);
-        AgentDefaultModel::of(&config.acp, &instance.effective_profile(), &agent)
+        AgentDefaultModel::of(&config, &instance.effective_profile(), &agent)
     })
     .await;
     match result {
@@ -3649,7 +3650,7 @@ pub async fn get_agent_default_model(
     let result = tokio::task::spawn_blocking(move || {
         require_listed_profile(&name)?;
         crate::session::resolve_config(&name)
-            .map(|resolved| AgentDefaultModel::of(&resolved.acp, &name, &agent))
+            .map(|resolved| AgentDefaultModel::of(&resolved, &name, &agent))
             .map_err(|e| {
                 api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -3715,9 +3716,8 @@ pub async fn set_agent_default_model(
             settings_write_pause(&AGENT_DEFAULT_MODEL_READ, &name);
             let resolved = crate::session::merge_configs(global.clone(), profile);
             // Only a name a spawn reads defaults under: the spawn's registry or a valid command.
-            let registered = crate::acp::AgentRegistry::with_defaults()
-                .get(&agent)
-                .is_some();
+            let registry = crate::acp::AgentRegistry::with_defaults();
+            let registered = registry.get(&agent).is_some();
             let own_cmd = resolved
                 .session
                 .agent_acp_cmd
@@ -3728,7 +3728,7 @@ pub async fn set_agent_default_model(
                     match crate::acp::inherited_acp_base(&agent, &resolved.session.agent_detect_as)
                     {
                         Some(base) => {
-                            let base = agent_display(&base);
+                            let base = registry.display_name(&base, &resolved.session);
                             format!("{agent} runs as {base} in Structured view, so it uses {base}'s Agent defaults.")
                         }
                         None => format!("unknown Agent '{agent}'"),
@@ -3744,7 +3744,7 @@ pub async fn set_agent_default_model(
                     crate::daemon::ApiErrorCode::ModelPinned,
                     format!(
                         "{}'s model is pinned in Agent defaults; change it there.",
-                        agent_display(&agent)
+                        registry.display_name(&agent, &resolved.session)
                     ),
                 )
                 .into());
@@ -3768,7 +3768,7 @@ pub async fn set_agent_default_model(
                 .insert("model".to_string(), serde_json::json!(model));
             // The machine config the checks ran against, not a later read.
             Ok(AgentDefaultModel::of(
-                &crate::session::merge_configs(global, profile).acp,
+                &crate::session::merge_configs(global, profile),
                 &name,
                 &agent,
             ))
@@ -5357,7 +5357,10 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{name}: {body}");
             assert_eq!(
                 body,
-                json!({"profile": "work", "agent_key": key, "model": "m", "pinned": false}),
+                json!({
+                    "profile": "work", "agent_key": key, "agent_display_name": "Claude Code",
+                    "model": "m", "pinned": false
+                }),
                 "{name}"
             );
             assert_eq!(
