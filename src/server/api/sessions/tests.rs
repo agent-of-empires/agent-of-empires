@@ -6813,6 +6813,108 @@ async fn a_defaulted_view_opens_terminal_without_an_adapter() {
     assert_eq!(row.status, crate::session::Status::Stopped);
 }
 
+/// A tool with no terminal launch command opens as a worker even under `auto`; a command
+/// override gives it a terminal program again.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_omitted_view_opens_a_worker_for_a_worker_only_tool() {
+    use crate::server::test_support as support;
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    let app = crate::session::get_app_dir().unwrap();
+    crate::session::purge_owners::initialize(&app).unwrap();
+    crate::tmux::tool_retirement::initialize(&app).unwrap();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })
+    .expect("acknowledge the agent hook paths");
+    crate::session::Storage::new_unwatched("test").unwrap();
+    crate::session::config::update_config(|config| {
+        config
+            .session
+            .agent_acp_cmd
+            .insert("worker-only".into(), "claude-agent-acp".into());
+    })
+    .unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let view = create::default_view_for("default", project.path(), "worker-only", None, "").await;
+    assert_eq!(view, crate::session::View::Structured);
+    let overridden =
+        create::default_view_for("default", project.path(), "worker-only", None, "/bin/true").await;
+    assert_eq!(overridden, crate::session::View::Terminal);
+    assert!(validate_session_tool_identity(
+        "worker-only",
+        "default",
+        project.path()
+    ));
+
+    support::seed_instances_on_disk_for_test("test", Vec::new());
+    let (launcher, _) = support::counting_failing_launcher();
+    let state = support::build_test_app_state_with_launcher(Vec::new(), launcher);
+    support::refresh_canonical_metadata_for_test(&state).await;
+    let (status, created) = post_create(
+        &state,
+        serde_json::json!({
+            "path": "", "scratch": true, "tool": "worker-only",
+            "profile": "test", "title": "worker-only", "initial_prompt": "go", "cli": {},
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap();
+    let row = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|row| row.id == id)
+        .cloned()
+        .unwrap();
+    assert_eq!(row.runtime, crate::session::View::Structured);
+    assert_eq!(row.pending_initial_turn.as_ref().unwrap().text, "go");
+}
+
+/// An ACP-only tool with no terminal program cannot fall back to terminal when its adapter is
+/// missing, so the defaulted view refuses with installation guidance before creating a row.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_worker_only_tool_without_its_adapter_is_refused() {
+    use crate::server::test_support as support;
+    let _home = crate::session::test_support::isolate_app_dir();
+    let app = crate::session::get_app_dir().unwrap();
+    crate::session::purge_owners::initialize(&app).unwrap();
+    crate::tmux::tool_retirement::initialize(&app).unwrap();
+    crate::session::Storage::new_unwatched("test").unwrap();
+    let adapter = format!("aoe-test-missing-{}", std::process::id());
+    crate::session::config::update_config(|config| {
+        config
+            .session
+            .agent_acp_cmd
+            .insert("worker-only".into(), adapter.clone());
+    })
+    .unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let _path = crate::session::test_support::EnvGuard::set(&[("PATH", project.path())]);
+    support::seed_instances_on_disk_for_test("test", Vec::new());
+    let state = support::build_test_app_state(Vec::new());
+    support::refresh_canonical_metadata_for_test(&state).await;
+    let (status, code, body) = post_create_raw(
+        &state,
+        serde_json::json!({
+            "path": project.path(), "tool": "worker-only", "profile": "test", "cli": {},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(code.as_deref(), Some("acp_adapter_missing"));
+    assert_eq!(body["error"], "acp_adapter_missing", "{body}");
+    let message = body["message"].as_str().unwrap_or_default();
+    assert!(message.contains(&adapter), "{body}");
+    assert!(message.contains("aoe acp doctor --fix"), "{body}");
+    assert!(!message.contains("turn Structured off"), "{body}");
+    assert!(state.instances.read().await.is_empty());
+}
+
 #[test]
 fn create_sources_are_mutually_exclusive() {
     for (view, import, raw_fork, row_fork, conflicts) in [

@@ -110,7 +110,8 @@ test.describe("at 375px", () => {
     await showMoreOptions(page);
     await expect(w.getByTestId("wizard-project-row")).toHaveAttribute("title", `/tmp/${TITLE}`);
     await expect(w.getByTestId("wizard-agent-row")).toContainText("fake-agent");
-    await expect(w.getByRole("radio", { name: "Structured view" })).toHaveAttribute("aria-checked", "true");
+    await expect(w.getByTestId("wizard-view-row")).toHaveCount(0);
+    await expect(w.getByLabel("First message")).toBeVisible();
     await expect(w.getByRole("combobox", { name: "Group" })).toHaveValue("");
     await expect(w.locator("#wizard-title")).toHaveValue("");
   });

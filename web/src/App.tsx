@@ -3821,7 +3821,6 @@ function AppContent({
                   }}
                   prefill={wizardPrefill}
                   nameOnly={caps.nameOnlyWizard}
-                  canFixStructuredView={!caps.readOnly && !caps.cityhall}
                   onEditPreset={
                     caps.canManageSuggestions
                       ? ({ providerId, criterion }) => {

@@ -46,7 +46,7 @@ vi.mock("../../../lib/api", () => ({
   CREATE_OUTCOME_UNKNOWN: "create_outcome_unknown",
   fetchCreateProgress: vi.fn().mockResolvedValue(null),
   fetchCreateOrigin: vi.fn().mockResolvedValue({ bootId: "boot-1" }),
-  fetchSettings: vi.fn().mockResolvedValue({}),
+  fetchSettings: vi.fn().mockResolvedValue({ acp: { structured_view: "structured" } }),
   fetchProfileAgents: vi.fn().mockResolvedValue([]),
   fetchAgents: vi.fn().mockResolvedValue([]),
   fetchIsGitRepo: vi.fn().mockResolvedValue(true),
@@ -98,6 +98,7 @@ beforeEach(() => {
   vi.mocked(fetchProfileAgents)
     .mockReset()
     .mockResolvedValue([agent("claude")]);
+  vi.mocked(fetchSettings).mockResolvedValue({ acp: { structured_view: "structured" } } as never);
   vi.mocked(fetchCreateProgress).mockReset().mockResolvedValue(null);
   vi.mocked(fetchAgentExtensionOffer).mockReset().mockResolvedValue({ ok: true, offer: null });
   vi.mocked(decideAgentExtension).mockReset().mockResolvedValue({ ok: true });
@@ -128,11 +129,7 @@ afterEach(() => {
   localStorage.clear();
 });
 
-function renderWizard(
-  prefill: WizardPrefill = { path: "/tmp/proj", tool: "claude" },
-  servedProfile = "default",
-  canFixStructuredView = false,
-) {
+function renderWizard(prefill: WizardPrefill = { path: "/tmp/proj", tool: "claude" }, servedProfile = "default") {
   const onCreated = vi.fn();
   const onClose = vi.fn();
   const onCreatedInBackground = vi.fn();
@@ -146,7 +143,6 @@ function renderWizard(
       onOpenCreating={onOpenCreating}
       onCreatedInBackground={onCreatedInBackground}
       prefill={prefill}
-      canFixStructuredView={canFixStructuredView}
     />,
   );
   return { onCreated, onClose, onCreatedInBackground };
@@ -310,24 +306,35 @@ describe("SessionWizard native import late defaults", () => {
   );
 });
 
-describe("SessionWizard structured view payload", () => {
-  it.each([
-    ["auto", "structured"],
-    ["terminal", "terminal"],
-    ["structured", "structured"],
-    ["off", "terminal"],
-  ])("opens on and sends the configured default view %s (#3517)", async (setting, view) => {
-    vi.mocked(fetchSettings).mockResolvedValueOnce({ acp: { structured_view: setting } } as never);
+describe("SessionWizard runtime payload", () => {
+  it.each(["auto", "terminal", "structured", "off"])(
+    "leaves the runtime to the Daemon for the configured default %s (#8372)",
+    async (setting) => {
+      vi.mocked(fetchSettings).mockResolvedValueOnce({ acp: { structured_view: setting } } as never);
+      renderWizard();
+      await launch();
+      await waitFor(() => expect(createSession).toHaveBeenCalled());
+      expect(payload()).toMatchObject({ tool: "claude" });
+      expect(payload().view).toBeUndefined();
+    },
+  );
+
+  it("has no Structured vs Terminal choice in the form", async () => {
     renderWizard();
-    await launch();
-    await waitFor(() => expect(createSession).toHaveBeenCalled());
-    expect(payload()).toMatchObject({ tool: "claude", view });
+    await waitFor(() => expect(screen.getByTestId("wizard-agent-row").textContent).toContain("claude"));
+    await waitFor(() => expect(screen.getByTestId("wizard-more-options").getAttribute("aria-expanded")).toBe("true"));
+    expect(screen.queryByTestId("wizard-view-row")).toBeNull();
+    expect(screen.queryByRole("radio", { name: "Structured view" })).toBeNull();
+    expect(screen.queryByRole("radio", { name: "Terminal view" })).toBeNull();
   });
 
   it("sends profile-resolved agent model and effort defaults", async () => {
     vi.mocked(fetchSettings).mockResolvedValueOnce({
       session: { default_tool: "opencode" },
-      acp: { acp_defaults: { opencode: { model: "openai/gpt-5.5", effort: "high" } } },
+      acp: {
+        structured_view: "structured",
+        acp_defaults: { opencode: { model: "openai/gpt-5.5", effort: "high" } },
+      },
       sandbox: {},
     } as never);
     vi.mocked(fetchProfileAgents).mockResolvedValue([agent("opencode")]);
@@ -338,10 +345,10 @@ describe("SessionWizard structured view payload", () => {
     await waitFor(() => expect(createSession).toHaveBeenCalled());
     expect(payload()).toMatchObject({
       tool: "opencode",
-      view: "structured",
       agent_model: "openai/gpt-5.5",
       agent_effort: "high",
     });
+    expect(payload().view).toBeUndefined();
   });
 });
 
@@ -486,17 +493,16 @@ describe("SessionWizard rows", () => {
     await screen.findByText(message + ". Turn it off to launch.");
     expect(createSession).not.toHaveBeenCalled();
   });
-  const viewSwitch = () => screen.getByRole("radio", { name: "Structured view" }) as HTMLButtonElement;
-
   const noAdapter = [agent("claude", { display_name: "Claude Code", acp_create_ready: false })];
 
-  it("creates a terminal session when the adapter is missing", async () => {
+  it("leaves the runtime to the Daemon when the adapter is missing", async () => {
     vi.mocked(fetchProfileAgents).mockResolvedValueOnce(noAdapter);
     renderWizard();
-    await waitFor(() => expect(viewSwitch().disabled).toBe(true));
+    await waitFor(() => expect(screen.getByTestId("wizard-agent-row").textContent).toContain("claude"));
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalled());
-    expect(payload()).toMatchObject({ view: "terminal" });
+    expect(payload()).toMatchObject({ tool: "claude" });
+    expect(payload().view).toBeUndefined();
   });
 
   describe("an Agent that isn't installed", () => {
@@ -519,9 +525,6 @@ describe("SessionWizard rows", () => {
       const notice = await screen.findByTestId("wizard-agent-missing");
       expect(notice.textContent).toContain(text);
       expect(screen.getByTestId("wizard-agent-install-command").textContent).toBe("npm install -g claude");
-      expect(screen.getByTestId("wizard-structured-reason").textContent).toBe(
-        "Claude Code isn't installed where aoe runs.",
-      );
       // Detection can miss a program, so the Daemon still decides.
       await launch();
       await waitFor(() => expect(createSession).toHaveBeenCalled());
@@ -1979,22 +1982,27 @@ describe("SessionWizard Yolo mode", () => {
     expect(payload()).toMatchObject({ tool: "pi", yolo_mode: false });
   });
 
-  it("locks on for a custom agent with its own adapter only in the view that runs its always-Yolo base", async () => {
-    // A structured session runs own-pi's adapter; a terminal one runs the Pi CLI it detects as.
+  it("locks on for a custom agent with its own adapter only when its base runs that way", async () => {
+    // A resolved structured runtime runs own-pi's adapter; a terminal one runs the Pi CLI it detects as.
     const ownPi = agent("own-pi", { kind: "custom", always_yolo: true, acp_always_yolo: false });
     vi.mocked(fetchProfileAgents).mockResolvedValue([agent("claude"), ownPi]);
     vi.mocked(fetchSettings).mockResolvedValueOnce({
       session: { yolo_mode_default: false },
       sandbox: {},
+      acp: { structured_view: "structured" },
     } as never);
     renderWizard({ path: "/tmp/proj", tool: "own-pi" });
     await waitFor(() => expect(yoloRow()).toContain("asks before running commands"));
     expect(yolo().disabled).toBe(false);
-    fireEvent.click(screen.getByRole("radio", { name: "Terminal view" }));
+    cleanup();
+    vi.mocked(fetchSettings).mockResolvedValueOnce({
+      session: { yolo_mode_default: false },
+      sandbox: {},
+      acp: { structured_view: "terminal" },
+    } as never);
+    renderWizard({ path: "/tmp/proj", tool: "own-pi" });
     await waitFor(() => expect(yoloRow()).toContain("always on for own-pi"));
     expect(yolo().disabled).toBe(true);
-    fireEvent.click(screen.getByRole("radio", { name: "Structured view" }));
-    await waitFor(() => expect(yoloRow()).toContain("asks before running commands"));
   });
 
   it("locks on for a built-in agent aliased to an always-Yolo adapter only in Structured view", async () => {
@@ -2009,19 +2017,22 @@ describe("SessionWizard Yolo mode", () => {
     vi.mocked(fetchSettings).mockResolvedValueOnce({
       session: { yolo_mode_default: false },
       sandbox: {},
+      acp: { structured_view: "terminal" },
+    } as never);
+    renderWizard({ path: "/tmp/proj", tool: "copilot" });
+    await waitFor(() => expect(yoloRow()).toContain("asks before running commands"));
+    expect(yolo().getAttribute("aria-checked")).toBe("false");
+    expect(yolo().disabled).toBe(false);
+    cleanup();
+
+    vi.mocked(fetchSettings).mockResolvedValueOnce({
+      session: { yolo_mode_default: false },
+      sandbox: {},
+      acp: { structured_view: "structured" },
     } as never);
     renderWizard({ path: "/tmp/proj", tool: "copilot" });
     await waitFor(() => expect(yoloRow()).toContain("always on for copilot"));
     expect(yolo().getAttribute("aria-checked")).toBe("true");
-    expect(yolo().disabled).toBe(true);
-
-    fireEvent.click(screen.getByRole("radio", { name: "Terminal view" }));
-    await waitFor(() => expect(yoloRow()).toContain("asks before running commands"));
-    expect(yolo().getAttribute("aria-checked")).toBe("false");
-    expect(yolo().disabled).toBe(false);
-
-    fireEvent.click(screen.getByRole("radio", { name: "Structured view" }));
-    await waitFor(() => expect(yoloRow()).toContain("always on for copilot"));
     expect(yolo().disabled).toBe(true);
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
@@ -2080,7 +2091,10 @@ describe("SessionWizard Pull latest image first", () => {
       runtime_name: "Docker",
     });
     vi.mocked(fetchVolumeIgnoresPreview).mockResolvedValue(null);
-    vi.mocked(fetchSettings).mockResolvedValue({ sandbox: { default_image: IMAGE } } as never);
+    vi.mocked(fetchSettings).mockResolvedValue({
+      sandbox: { default_image: IMAGE },
+      acp: { structured_view: "structured" },
+    } as never);
     vi.mocked(fetchSandboxImageStatus).mockImplementation(async (image) =>
       image === IMAGE ? (status as never) : null,
     );
@@ -2270,6 +2284,76 @@ describe("SessionWizard create failures", () => {
     expect(payload(1).idempotency_key).not.toBe(payload(0).idempotency_key);
   });
 
+  it("Launch without Sandbox refuses rather than drop First message when the host adapter is missing", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue([agent("claude", { acp_create_ready: false })]);
+    createSession.mockResolvedValueOnce(
+      failure("sandbox_image_pull_failed", "starting_container", "Couldn't pull the Sandbox image ghcr.io/x/y:1."),
+    );
+    sandboxed();
+    const field = (await screen.findByLabelText("First message")) as HTMLTextAreaElement;
+    await waitFor(() => expect(field.disabled).toBe(false));
+    fireEvent.change(field, { target: { value: "fix it" } });
+    await launch();
+    await screen.findByTestId("create-failure");
+    fireEvent.click(screen.getByTestId("create-failure-launch_without_sandbox"));
+    await waitFor(() => expect(screen.getByTestId("session-wizard").textContent).toContain("leave out First message"));
+    expect(createSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("Launch without Sandbox confirms when host permissions change to Yolo", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue([
+      agent("own-pi", { kind: "custom", always_yolo: true, acp_always_yolo: false, acp_create_ready: false }),
+    ]);
+    vi.mocked(fetchDockerStatus).mockResolvedValueOnce({
+      available: true,
+      runtime: "docker",
+      runtime_name: "Docker",
+    });
+    vi.mocked(fetchVolumeIgnoresPreview).mockResolvedValue(null);
+    createSession.mockResolvedValueOnce(
+      failure("sandbox_image_pull_failed", "starting_container", "Couldn't pull the Sandbox image ghcr.io/x/y:1."),
+    );
+    renderWizard({ path: "/tmp/proj", tool: "own-pi", sandboxEnabled: true });
+    await launch();
+    await screen.findByTestId("create-failure");
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    onTestFinished(() => confirm.mockRestore());
+    fireEvent.click(screen.getByTestId("create-failure-launch_without_sandbox"));
+    await act(async () => {});
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("Yolo mode"));
+    expect(createSession).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByTestId("create-failure-launch_without_sandbox"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(2));
+    expect(payload(1).sandbox).toBeFalsy();
+  });
+
+  it("Launch without Sandbox refuses rather than drop Issue text from a custom-agent suggestion", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue([
+      agent("own-pi", { kind: "custom", always_yolo: true, acp_always_yolo: false, acp_create_ready: false }),
+    ]);
+    vi.mocked(fetchDockerStatus).mockResolvedValueOnce({
+      available: true,
+      runtime: "docker",
+      runtime_name: "Docker",
+    });
+    vi.mocked(fetchVolumeIgnoresPreview).mockResolvedValue(null);
+    createSession.mockResolvedValueOnce(
+      failure("sandbox_image_pull_failed", "starting_container", "Couldn't pull the Sandbox image ghcr.io/x/y:1."),
+    );
+    renderWizard({
+      path: "/tmp/proj",
+      tool: "own-pi",
+      sandboxEnabled: true,
+      source: { label: "GitHub", title: "Fix", url: "https://example.test/issues/1", text: "issue body" },
+    });
+    fireEvent.click(await screen.findByRole("switch", { name: "Add the issue text to the prompt" }));
+    await launch();
+    await screen.findByTestId("create-failure");
+    fireEvent.click(screen.getByTestId("create-failure-launch_without_sandbox"));
+    await waitFor(() => expect(screen.getByTestId("session-wizard").textContent).toContain("leave out First message"));
+    expect(createSession).toHaveBeenCalledTimes(1);
+  });
+
   it("Create without setup resends with skip_on_create under a new key, and only that once", async () => {
     createSession
       .mockResolvedValueOnce(failure("hook_failed", "running_hooks", "An on_create hook exited with code 1."))
@@ -2419,7 +2503,6 @@ describe("SessionWizard initial prompt", () => {
 describe("SessionWizard First message", () => {
   const field = () => screen.queryByLabelText("First message") as HTMLTextAreaElement | null;
   const type = (text: string) => fireEvent.change(field()!, { target: { value: text } });
-  const view = (name: string) => fireEvent.click(screen.getByRole("radio", { name }));
   const pickAgent = (name: string) => {
     fireEvent.click(screen.getByTestId("wizard-agent-row"));
     fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${name}`) }));
@@ -2429,34 +2512,6 @@ describe("SessionWizard First message", () => {
   it.each<[string, () => void, boolean, string | undefined]>([
     ["sends nothing when left empty", () => {}, true, undefined],
     ["sends what was typed in Structured view", () => type("fix the test"), true, "fix the test"],
-    [
-      "hides in Terminal view and sends nothing",
-      () => {
-        type("fix the test");
-        view("Terminal view");
-      },
-      false,
-      undefined,
-    ],
-    [
-      "hides for an agent without Structured view and sends nothing",
-      () => {
-        type("fix the test");
-        pickAgent("aider");
-      },
-      false,
-      undefined,
-    ],
-    [
-      "keeps typed text through a trip to Terminal view",
-      () => {
-        type("fix the test");
-        view("Terminal view");
-        view("Structured view");
-      },
-      true,
-      "fix the test",
-    ],
   ])("%s", async (_label, edit, shown, sent) => {
     vi.mocked(fetchProfileAgents).mockResolvedValue([agent("claude"), agent("aider", { acp_capable: false })]);
     renderWizard();
@@ -2468,6 +2523,198 @@ describe("SessionWizard First message", () => {
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
     expect(payload().initial_prompt).toBe(sent);
+  });
+
+  it("hides the field for an agent without Structured view", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue([agent("claude"), agent("aider", { acp_capable: false })]);
+    renderWizard({ path: "/tmp/proj", tool: "aider" });
+    await waitFor(() => expect(screen.getByTestId("wizard-agent-row").textContent).toContain("aider"));
+    expect(field()).toBeNull();
+  });
+
+  it("holds a First message when a runtime switch to Terminal view makes it unsendable after settings load", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue([agent("worker", { worker_only: true }), agent("claude")]);
+    vi.mocked(fetchSettings).mockResolvedValue({ acp: { structured_view: "auto" } } as never);
+    renderWizard({ path: "/tmp/proj", tool: "worker" });
+    await waitFor(() => expect(field()?.disabled).toBe(false));
+    type("fix the test");
+
+    pickAgent("claude");
+    await waitFor(() => expect(screen.getByTestId("wizard-prompt-held")).toBeTruthy());
+    expect(field()?.value).toBe("fix the test");
+    await launch();
+    await waitFor(() =>
+      expect(screen.getByTestId("session-wizard").textContent).toContain(
+        "Copy it and clear First message to launch without it",
+      ),
+    );
+    expect(createSession).not.toHaveBeenCalled();
+
+    pickAgent("worker");
+    await waitFor(() => expect(screen.queryByTestId("wizard-prompt-held")).toBeNull());
+    fireEvent.click(screen.getByTestId("wizard-agent-row"));
+    fireEvent.change(screen.getByLabelText("Command override"), { target: { value: "/usr/bin/worker" } });
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(screen.getByTestId("wizard-prompt-held")).toBeTruthy());
+    expect(field()?.value).toBe("fix the test");
+  });
+
+  it("hides in a terminal profile and sends nothing", async () => {
+    vi.mocked(fetchSettings).mockResolvedValueOnce({ acp: { structured_view: "terminal" } } as never);
+    renderWizard();
+    await waitFor(() => expect(screen.getByTestId("wizard-agent-row").textContent).toContain("claude"));
+    fireEvent.click(screen.getByTestId("wizard-more-options"));
+    expect(field()).toBeNull();
+  });
+
+  it("sends an explicit worker view for a plain First message", async () => {
+    renderWizard();
+    await waitFor(() => expect(field()?.disabled).toBe(false));
+    type("fix the test");
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload()).toMatchObject({ view: "structured", initial_prompt: "fix the test" });
+  });
+
+  it("holds a plain First message until the profile settings confirm the runtime", async () => {
+    vi.mocked(fetchSettings).mockRejectedValue(new Error("offline"));
+    renderWizard();
+    await waitFor(() => expect(field()?.disabled).toBe(false));
+    type("fix the test");
+    await launch();
+    await waitFor(() =>
+      expect(screen.getByTestId("session-wizard").textContent).toContain("Couldn't confirm this Agent's runtime"),
+    );
+    expect(createSession).not.toHaveBeenCalled();
+    expect(field()?.value).toBe("fix the test");
+  });
+
+  it("retries an initial settings failure without losing First message or edits", async () => {
+    vi.mocked(fetchSettings).mockRejectedValueOnce(new Error("offline"));
+    renderWizard();
+    await waitFor(() => expect(field()?.disabled).toBe(false));
+    type("fix the test");
+    fireEvent.click(screen.getByRole("switch", { name: "Create a worktree" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Retry defaults" }));
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload()).toMatchObject({ initial_prompt: "fix the test", worktree_enabled: true });
+  });
+
+  it("keeps a held First message when retry recovers to Terminal view, and launches after discard", async () => {
+    vi.mocked(fetchSettings)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue({ acp: { structured_view: "auto" } } as never);
+    renderWizard();
+    await waitFor(() => expect(field()?.disabled).toBe(false));
+    type("fix the test");
+    fireEvent.click(await screen.findByRole("button", { name: "Retry defaults" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Retry defaults" })).toBeNull());
+    await waitFor(() => expect(screen.getByTestId("wizard-prompt-held")).toBeTruthy());
+    expect(field()?.value).toBe("fix the test");
+    expect(field()?.disabled).toBe(false);
+    await launch();
+    await waitFor(() =>
+      expect(screen.getByTestId("session-wizard").textContent).toContain(
+        "Copy it and clear First message to launch without it",
+      ),
+    );
+    expect(createSession).not.toHaveBeenCalled();
+    expect(field()?.value).toBe("fix the test");
+    fireEvent.click(screen.getByRole("button", { name: "Discard message" }));
+    await waitFor(() => expect(field()).toBeNull());
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload().initial_prompt).toBeUndefined();
+  });
+
+  it("keeps a held First message when the same Agent or a command edit keeps Terminal view", async () => {
+    vi.mocked(fetchSettings)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue({ acp: { structured_view: "auto" } } as never);
+    renderWizard();
+    await waitFor(() => expect(field()?.disabled).toBe(false));
+    type("fix the test");
+    fireEvent.click(await screen.findByRole("button", { name: "Retry defaults" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Retry defaults" })).toBeNull());
+    await waitFor(() => expect(screen.getByTestId("wizard-prompt-held")).toBeTruthy());
+
+    pickAgent("claude");
+    expect(screen.getByTestId("wizard-prompt-held")).toBeTruthy();
+    expect(field()?.value).toBe("fix the test");
+
+    fireEvent.click(screen.getByTestId("wizard-agent-row"));
+    fireEvent.change(screen.getByLabelText("Command override"), { target: { value: "/usr/bin/claude" } });
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    expect(screen.getByTestId("wizard-prompt-held")).toBeTruthy();
+    expect(field()?.value).toBe("fix the test");
+
+    await launch();
+    await waitFor(() =>
+      expect(screen.getByTestId("session-wizard").textContent).toContain(
+        "Copy it and clear First message to launch without it",
+      ),
+    );
+    expect(createSession).not.toHaveBeenCalled();
+  });
+
+  it("clears a held First message when an Agent edit changes the runtime to Structured view", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue([agent("claude"), agent("worker", { worker_only: true })]);
+    vi.mocked(fetchSettings)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue({ acp: { structured_view: "auto" } } as never);
+    renderWizard();
+    await waitFor(() => expect(field()?.disabled).toBe(false));
+    type("fix the test");
+    fireEvent.click(await screen.findByRole("button", { name: "Retry defaults" }));
+    await waitFor(() => expect(screen.getByTestId("wizard-prompt-held")).toBeTruthy());
+
+    pickAgent("worker");
+    expect(screen.queryByTestId("wizard-prompt-held")).toBeNull();
+    expect(field()?.value).toBe("fix the test");
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload()).toMatchObject({ tool: "worker", initial_prompt: "fix the test" });
+  });
+
+  it("preserves the displayed runtime for an empty First message when the settings cannot confirm it", async () => {
+    const ownPi = agent("own-pi", { kind: "custom", always_yolo: true, acp_always_yolo: false });
+    vi.mocked(fetchProfileAgents).mockResolvedValue([ownPi]);
+    vi.mocked(fetchSettings).mockRejectedValue(new Error("offline"));
+    renderWizard({ path: "/tmp/proj", tool: "own-pi" });
+    await waitFor(() =>
+      expect(screen.getByTestId("wizard-yolo-row").textContent).toContain("asks before running commands"),
+    );
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload()).toMatchObject({ tool: "own-pi", view: "structured", yolo_mode: false });
+  });
+
+  it("preserves the displayed Structured view when a Command override hides a missing adapter", async () => {
+    const ownPi = agent("own-pi", {
+      kind: "custom",
+      always_yolo: true,
+      acp_always_yolo: false,
+      acp_create_ready: false,
+    });
+    vi.mocked(fetchProfileAgents).mockResolvedValue([ownPi]);
+    vi.mocked(fetchSettings).mockResolvedValue({ acp: { structured_view: "structured" } } as never);
+    renderWizard({ path: "/tmp/proj", tool: "own-pi" });
+    await waitFor(() => expect(screen.getByTestId("wizard-agent-row").textContent).toContain("own-pi"));
+    fireEvent.click(screen.getByTestId("wizard-agent-row"));
+    fireEvent.change(screen.getByLabelText("Command override"), { target: { value: "pi" } });
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("wizard-yolo-row").textContent).toContain("asks before running commands"),
+    );
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload()).toMatchObject({
+      tool: "own-pi",
+      command_override: "pi",
+      view: "structured",
+      yolo_mode: false,
+    });
   });
 });
 

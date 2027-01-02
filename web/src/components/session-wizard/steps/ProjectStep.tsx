@@ -105,7 +105,6 @@ export function ProjectStep({
     onChange("scratch", false);
     onChange("path", s.cwd);
     onChange("tool", agent);
-    onChange("useStructuredView", true);
     onChange("useWorktree", false);
     onChange("extraRepoPaths", []);
     onChange("repoBases", {});

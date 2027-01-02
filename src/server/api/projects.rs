@@ -1735,6 +1735,10 @@ mod tests {
                     .session
                     .custom_agents
                     .insert("my-agent".into(), "true".into());
+                config
+                    .session
+                    .agent_acp_cmd
+                    .insert("worker-only".into(), "claude-agent-acp".into());
             })
             .unwrap();
             for (profile, agent) in [("test", "test-agent"), ("other", "other-agent")] {
@@ -1894,6 +1898,12 @@ mod tests {
             ("padded", "  claude  ", StatusCode::CREATED, Some("claude")),
             ("blank", "   ", StatusCode::CREATED, None),
             ("alias", "open-code", StatusCode::CREATED, Some("opencode")),
+            (
+                "worker-only",
+                "worker-only",
+                StatusCode::CREATED,
+                Some("worker-only"),
+            ),
             ("typo", "nope", StatusCode::BAD_REQUEST, None),
         ] {
             let (code, body) = fx.post(name, "test", json!(tool)).await;

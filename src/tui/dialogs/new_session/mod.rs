@@ -209,6 +209,11 @@ impl From<NewSessionData> for crate::session::builder::InstanceParams {
             tie_workdir_to_name: false,
             worktree_path_id: None,
             session_id: None,
+            view: if data.structured {
+                crate::session::View::Structured
+            } else {
+                crate::session::View::Terminal
+            },
         }
     }
 }
@@ -566,12 +571,21 @@ fn profile_default_tool(profile: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The first of `candidates` that is installed, else the first tool.
-fn first_available(available: &[String], candidates: [Option<&str>; 4]) -> usize {
+/// The first of `candidates` that is installed, else the first eligible implicit default.
+fn first_available(
+    available: &[String],
+    candidates: [Option<&str>; 4],
+    defaults: &[String],
+) -> usize {
     candidates
         .into_iter()
         .flatten()
         .find_map(|tool| available.iter().position(|t| t == tool))
+        .or_else(|| {
+            defaults
+                .iter()
+                .find_map(|tool| available.iter().position(|t| t == tool))
+        })
         .unwrap_or(0)
 }
 
@@ -656,7 +670,9 @@ impl NewSessionDialog {
             )
         };
 
-        let available_tools = tools.for_session(&config.session).into_list();
+        let session_tools = tools.for_session(&config.session);
+        let default_tools = session_tools.implicit_default_list(&config);
+        let available_tools = session_tools.into_list();
 
         let (initial_overrides, overrides_unresolved, overrides_resolved_for) = if path_required {
             (None, false, None)
@@ -680,6 +696,7 @@ impl NewSessionDialog {
                 last_tool.as_deref(),
                 config.session.default_tool.as_deref(),
             ],
+            &default_tools,
         );
 
         let sandbox_enabled = config.sandbox.required
@@ -1471,6 +1488,10 @@ impl NewSessionDialog {
         profile_tool: Option<&str>,
         config: &crate::session::Config,
     ) -> usize {
+        let defaults = self
+            .tools
+            .for_session(&config.session)
+            .implicit_default_list(config);
         first_available(
             &self.available_tools,
             [
@@ -1479,6 +1500,7 @@ impl NewSessionDialog {
                 self.last_tool.as_deref(),
                 config.session.default_tool.as_deref(),
             ],
+            &defaults,
         )
     }
 

@@ -31,7 +31,7 @@ export XDG_CONFIG_HOME=$DEMO/xdg AOE_TMUX_SOCKET=$DEMO/tmux.sock
 export CLAUDE_CONFIG_DIR=$DEMO/claude-config TERM=xterm-256color LANG=C.UTF-8
 export PATH=$PWD/target/debug:$PATH
 mkdir -p $XDG_CONFIG_HOME/agent-of-empires-dev $CLAUDE_CONFIG_DIR
-printf '[session.custom_agents]\nshell = "bash"\n' > $XDG_CONFIG_HOME/agent-of-empires-dev/config.toml
+printf '[session.custom_agents]\nshell = "bash"\n\n[acp]\nstructured_view_agents = ["claude"]\n' > $XDG_CONFIG_HOME/agent-of-empires-dev/config.toml
 ln -sf ~/.claude/.credentials.json $CLAUDE_CONFIG_DIR/.credentials.json
 echo '{"hasCompletedOnboarding":true,"theme":"dark"}' > $CLAUDE_CONFIG_DIR/.claude.json
 nohup aoe serve --foreground --no-open > $DEMO/serve.log 2>&1 &
@@ -48,10 +48,10 @@ Make small git repos under `$DEMO/projects/` so sessions fall into real groups, 
 
 ```sh
 aoe add -t shell-urls -g web-shop --tool shell -l .
-aoe add -t claude-agent -g web-shop --tool claude -l --structured-view --prompt '<one tiny prompt>' .
+aoe add -t claude-agent -g web-shop --tool claude -l --prompt '<one tiny prompt>' .
 ```
 
-Before adding a `--structured-view` session, run `aoe acp doctor` (`--fix` installs the Claude adapter); without it the session falls back to a terminal view. Use `--tool shell` for anything scripted; use one real agent session where the PR touches agent views, and keep its prompt tiny (it may ignore `--model`). Done when every session the clips need shows in `aoe list`. Terminal sessions must have a tmux pane holding the state you will film. Structured sessions (`--structured-view`) have no agent pane, and `aoe list` shows the same persisted state for both view modes, so it cannot prove the view. Require the transcript as evidence: `GET /api/sessions/<id>/acp/replay` (with the dashboard token) must return events for your prompt. A refused replay (non-structured session) or no events after the prompt means it fell back to a terminal view, so fix the adapter before recording.
+The demo config sets `acp.structured_view_agents = ["claude"]` so Claude sessions start as workers. Before adding one, run `aoe acp doctor` (`--fix` installs the Claude adapter); without it the session falls back to a terminal view. Use `--tool shell` for anything scripted; use one real agent session where the PR touches agent views, and keep its prompt tiny (it may ignore `--model`). Done when every session the clips need shows in `aoe list`. Terminal sessions must have a tmux pane holding the state you will film. Structured sessions have no agent pane, and `aoe list` shows the same persisted state for both view modes, so it cannot prove the view. Require the transcript as evidence: `GET /api/sessions/<id>/acp/replay` (with the dashboard token) must return events for your prompt. A refused replay (non-structured session) or no events after the prompt means it fell back to a terminal view, so fix the adapter before recording.
 
 ## 4. Record
 

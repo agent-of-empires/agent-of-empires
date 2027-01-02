@@ -1,7 +1,7 @@
 //! Misc system endpoints: agents, settings, themes, profiles, filesystem,
 //! groups, docker status, system health, devices, about.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::{
@@ -104,6 +104,10 @@ pub struct AgentInfo {
     /// repository's while its trust isn't declined). The repository's `agent_detect_as` can
     /// make this true for an agent that isn't `acp_capable`.
     pub acp_create_ready: bool,
+    /// No terminal launch command is configured for this agent, so a create without a
+    /// command override resolves to the worker runtime whatever `acp.structured_view` says.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub worker_only: bool,
     /// True when `[acp] allowed_agents` permits this agent in the structured
     /// view. Deliberately separate from `acp_capable`, which states an intrinsic
     /// fact (an ACP adapter exists for this agent) that an operator policy does
@@ -193,6 +197,7 @@ fn unavailable_agent_infos<'a>(
                 acp_capable: false,
                 acp_installed: false,
                 acp_create_ready: false,
+                worker_only: false,
                 acp_allowed: false,
                 acp_command: None,
                 acp_args: Vec::new(),
@@ -238,6 +243,7 @@ fn remote_held_agent_infos<'a>(
         acp_capable: false,
         acp_installed: false,
         acp_create_ready: false,
+        worker_only: false,
         acp_allowed: false,
         acp_command: None,
         acp_args: Vec::new(),
@@ -296,15 +302,37 @@ fn build_custom_agent_infos(
     agent_acp_cmd: &HashMap<String, String>,
     agent_detect_as: &HashMap<String, String>,
     policy: &crate::acp::agent_policy::AgentPolicy,
+    listed: &HashSet<String>,
 ) -> Vec<AgentInfo> {
-    let mut entries: Vec<_> = custom_agents
+    // A custom agent with only a valid ACP command and no terminal command is a worker-only
+    // identity: creation accepts it, so the picker must offer it too. Rows the built-in or
+    // plugin catalog already owns keep their own display name.
+    let mut names: Vec<&String> = custom_agents
         .iter()
         .filter(|(name, command)| {
             !name.trim().is_empty()
                 && !command.trim().is_empty()
                 && crate::agents::get_agent(name).is_none()
+                && !listed.contains(name.as_str())
         })
-        .map(|(name, _command)| {
+        .map(|(name, _)| name)
+        .chain(
+            agent_acp_cmd
+                .iter()
+                .filter(|(name, cmd)| {
+                    !name.trim().is_empty()
+                        && crate::agents::get_agent(name).is_none()
+                        && !listed.contains(name.as_str())
+                        && crate::acp::AgentSpec::from_acp_cmd(name, cmd).is_ok()
+                })
+                .map(|(name, _)| name),
+        )
+        .collect();
+    names.sort();
+    names.dedup();
+    let entries: Vec<_> = names
+        .into_iter()
+        .map(|name| {
             let own_adapter = agent_acp_cmd
                 .get(name)
                 .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(name, cmd).is_ok());
@@ -337,6 +365,7 @@ fn build_custom_agent_infos(
                 // Set by `list_agents`, which holds the config the probe needs.
                 acp_installed: false,
                 acp_create_ready: false,
+                worker_only: false,
                 // Custom agents' command values are deliberately never
                 // serialized here; they can hold hostnames or secrets.
                 acp_command: None,
@@ -348,7 +377,6 @@ fn build_custom_agent_infos(
             }
         })
         .collect();
-    entries.sort_by(|left, right| left.name.cmp(&right.name));
     entries
 }
 
@@ -441,6 +469,7 @@ pub async fn list_agents(
                     acp_capable: acp_registry.get(a.name).is_some(),
                     acp_installed: false,
                     acp_create_ready: false,
+                    worker_only: false,
                     acp_allowed: policy.allows(a.name),
                     acp_command,
                     acp_args,
@@ -518,6 +547,7 @@ pub async fn list_agents(
                 acp_capable,
                 acp_installed: false,
                 acp_create_ready: false,
+                worker_only: false,
                 acp_allowed: policy.allows(integration.tool),
                 acp_command,
                 acp_args,
@@ -528,11 +558,13 @@ pub async fn list_agents(
                 default: false,
             });
         }
+        let listed: HashSet<String> = agents.iter().map(|agent| agent.name.clone()).collect();
         agents.extend(build_custom_agent_infos(
             custom_agents,
             agent_acp_cmd,
             agent_detect_as,
             &policy,
+            &listed,
         ));
         use crate::session::builder::structured::{adapter_installed, preparation_hooks_apply};
         let host_environment =
@@ -565,13 +597,19 @@ pub async fn list_agents(
                         adapter_install_command(spec, agent.acp_command.as_deref());
                 }
             }
+            let launch_config = create_config.as_ref().unwrap_or(&config);
             // Every row, since the repository may give a profile-terminal agent an ACP base.
             agent.acp_create_ready = adapter_installed(
                 &agent.name,
-                create_config.as_ref().unwrap_or(&config),
+                launch_config,
                 create_environment.as_deref().unwrap_or(&host_environment),
                 &hooks_apply,
             );
+            agent.worker_only = launch_config
+                .session
+                .launch_command_for(&agent.name)
+                .trim()
+                .is_empty();
             if let Some(repo) = create_config.as_ref() {
                 agent.acp_always_yolo = crate::acp::runs_always_yolo(
                     &agent.name,
@@ -594,7 +632,8 @@ pub async fn list_agents(
             agents.extend(missing);
         }
         // Marked as a create resolves it, and only when a client could select that row.
-        if let Ok(name) = crate::agents::resolve_session_default(&config.session, available) {
+        let defaults = tools.implicit_default_list(&config);
+        if let Ok(name) = crate::agents::resolve_session_default(&config.session, &defaults) {
             if let Some(agent) = agents.iter_mut().find(|agent| agent.name == name) {
                 agent.default =
                     agent.unavailable.is_none() && (agent.kind == "custom" || agent.installed);
@@ -4730,7 +4769,8 @@ mod tests {
             ("blocked", "ocp run blocked acp"),
         ]);
         let policy = crate::acp::agent_policy::AgentPolicy::for_test(true, &["oc-sp"]);
-        let entries = build_custom_agent_infos(&custom, &acp, &HashMap::new(), &policy);
+        let entries =
+            build_custom_agent_infos(&custom, &acp, &HashMap::new(), &policy, &HashSet::new());
 
         let oc_sp = entries.iter().find(|e| e.name == "oc-sp").unwrap();
         assert!(oc_sp.acp_capable && oc_sp.acp_allowed);
@@ -4743,8 +4783,62 @@ mod tests {
         assert!(!blocked.acp_allowed, "policy denies this agent");
 
         // Unrestricted leaves both true, so the default path is unchanged.
-        let entries = build_custom_agent_infos(&custom, &acp, &HashMap::new(), &unrestricted());
+        let entries = build_custom_agent_infos(
+            &custom,
+            &acp,
+            &HashMap::new(),
+            &unrestricted(),
+            &HashSet::new(),
+        );
         assert!(entries.iter().all(|e| e.acp_capable && e.acp_allowed));
+    }
+
+    #[test]
+    fn acp_only_custom_agents_are_listed_once_without_command_values() {
+        let acp = custom_agents(&[
+            ("worker-only", "claude-agent-acp"),
+            ("broken", "my-agent 'unclosed"),
+        ]);
+        let entries = build_custom_agent_infos(
+            &HashMap::new(),
+            &acp,
+            &HashMap::new(),
+            &unrestricted(),
+            &HashSet::new(),
+        );
+        let entry = entries
+            .iter()
+            .find(|e| e.name == "worker-only")
+            .expect("worker-only is listed");
+        assert_eq!(entry.kind, "custom");
+        assert!(entry.acp_capable);
+        assert!(entries.iter().all(|e| e.name != "broken"));
+        assert!(!serde_json::to_string(&entries)
+            .unwrap()
+            .contains("claude-agent-acp"));
+        let both = build_custom_agent_infos(
+            &custom_agents(&[("worker-only", "claude")]),
+            &acp,
+            &HashMap::new(),
+            &unrestricted(),
+            &HashSet::new(),
+        );
+        assert_eq!(
+            both.iter().filter(|e| e.name == "worker-only").count(),
+            1,
+            "an ACP-only command must not duplicate a listed custom agent"
+        );
+        let already = build_custom_agent_infos(
+            &HashMap::new(),
+            &acp,
+            &HashMap::new(),
+            &unrestricted(),
+            &HashSet::from(["worker-only".to_string()]),
+        );
+        assert!(
+            already.is_empty(),
+            "a plugin-declared tool keeps its own row"
+        );
     }
 
     #[test]
@@ -4754,6 +4848,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &unrestricted(),
+            &HashSet::new(),
         );
 
         let json = serde_json::to_string(&entries).unwrap();
@@ -4770,6 +4865,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &unrestricted(),
+            &HashSet::new(),
         );
         let value = serde_json::to_value(&entries).unwrap();
 
@@ -4796,7 +4892,8 @@ mod tests {
         let detect_as =
             custom_agents(&[("my-pi", "pi"), ("own-pi", "pi"), ("my-claude", "claude")]);
         let acp = custom_agents(&[("own-pi", "own-pi-acp")]);
-        let entries = build_custom_agent_infos(&custom, &acp, &detect_as, &unrestricted());
+        let entries =
+            build_custom_agent_infos(&custom, &acp, &detect_as, &unrestricted(), &HashSet::new());
         // (terminal, structured): a terminal session runs the base CLI, a structured one its adapter.
         for (name, expected) in [
             ("my-pi", (true, true)),

@@ -2405,6 +2405,10 @@ fn named_default(
     let has_command = |command: &String| !command.trim().is_empty();
     if session.custom_agents.get(name).is_some_and(has_command)
         || available.iter().any(|tool| tool == name)
+        || session
+            .agent_acp_cmd
+            .get(name)
+            .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(name, cmd).is_ok())
     {
         return Ok(name.to_owned());
     }
@@ -2438,9 +2442,15 @@ pub fn resolve_inherited_tool(
     resolve_default_tool(Some(tool), available).map(|tool| canonical_tool(session, tool))
 }
 
-/// The bundled agent `tool` names exactly, by name or alias; any custom agent keeps its name.
+/// The bundled agent `tool` names exactly, by name or alias; any custom agent or valid
+/// ACP-only identity keeps its name.
 fn canonical_tool(session: &crate::session::config::SessionConfig, tool: String) -> String {
-    if session.custom_agents.contains_key(&tool) {
+    if session.custom_agents.contains_key(&tool)
+        || session
+            .agent_acp_cmd
+            .get(&tool)
+            .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(&tool, cmd).is_ok())
+    {
         return tool;
     }
     canonical_agent_name(tool.trim())
@@ -2449,9 +2459,10 @@ fn canonical_tool(session: &crate::session::config::SessionConfig, tool: String)
 }
 
 /// The default agent for a client that only shows it: an unresolved name stays as configured.
-pub fn session_default_or_configured(session: &crate::session::config::SessionConfig) -> String {
-    let available = crate::tmux::AvailableTools::detect_with_custom_agents(session);
-    match resolve_session_default(session, available.available_list()) {
+pub fn session_default_or_configured(config: &crate::session::Config) -> String {
+    let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
+    let defaults = available.implicit_default_list(config);
+    match resolve_session_default(&config.session, &defaults) {
         Ok(tool) => tool,
         Err(DefaultToolError::Unresolved { name, .. }) => name,
         Err(DefaultToolError::NoneAvailable(_)) => String::new(),
@@ -2552,6 +2563,7 @@ mod tests {
             (Some("Claude"), custom_claude, Ok("Claude".into())),
             (Some("zz-helper"), None, Ok("zz".into())),
             (Some("second"), None, Ok("second".into())),
+            (Some("worker-only"), None, Ok("worker-only".into())),
             (Some(" "), None, Ok("first".into())),
             (None, None, Ok("first".into())),
             (Some(" nope "), None, unresolved("nope")),
@@ -2564,6 +2576,9 @@ mod tests {
             for (name, command) in base.into_iter().chain(extra) {
                 session.custom_agents.insert(name.into(), command.into());
             }
+            session
+                .agent_acp_cmd
+                .insert("worker-only".into(), "claude-agent-acp".into());
             session.default_tool = default.map(String::from);
             let got = match resolve_session_default(&session, &available) {
                 Ok(tool) => Ok(tool),
@@ -2577,6 +2592,18 @@ mod tests {
         assert!(mismatches.is_empty(), "{mismatches:#?}");
     }
 
+    /// A valid ACP-only identity keeps its exact name through canonicalization, including an
+    /// alias of a built-in agent.
+    #[test]
+    fn canonical_tool_keeps_a_valid_acp_only_identity() {
+        let mut session = crate::session::config::SessionConfig::default();
+        session
+            .agent_acp_cmd
+            .insert("open-code".into(), "claude-agent-acp".into());
+        assert_eq!(canonical_tool(&session, "open-code".into()), "open-code");
+        assert_eq!(canonical_tool(&session, "Claude".into()), "claude");
+    }
+
     #[test]
     #[serial_test::serial]
     fn a_default_shown_to_clients_is_the_agent_session_create_picks() {
@@ -2585,11 +2612,14 @@ mod tests {
         let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
         let mut mismatches = Vec::new();
         for (default, expected) in [("Claude", "claude"), ("nope", "nope")] {
-            let session = crate::session::config::SessionConfig {
-                default_tool: Some(default.into()),
+            let config = crate::session::Config {
+                session: crate::session::config::SessionConfig {
+                    default_tool: Some(default.into()),
+                    ..Default::default()
+                },
                 ..Default::default()
             };
-            let got = session_default_or_configured(&session);
+            let got = session_default_or_configured(&config);
             if got != expected {
                 mismatches.push(format!("{default}: got {got:?}, want {expected:?}"));
             }

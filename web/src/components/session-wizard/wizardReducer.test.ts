@@ -166,6 +166,19 @@ describe("acp.structured_view_agents", () => {
     const initial = reducer(reducer(makeState(), seeded()), set("useStructuredView", true));
     expect(reducer(initial, set("tool", "claude")).data.useStructuredView).toBe(true);
   });
+
+  it("opens a worker-only Agent structured until a command override", () => {
+    const listed = [{ name: "worker", kind: "custom", installed: true, worker_only: true } as AgentInfo];
+    const state = run(
+      makeState(
+        { tool: "worker", profileStructuredDefault: false, structuredViewOffered: true, useStructuredView: false },
+        "p",
+      ),
+      { type: "SET_AGENTS", agents: listed, agentsFor: "p", agentsProject: "" },
+    );
+    expect(state.data.useStructuredView).toBe(true);
+    expect(reducer(state, set("commandOverride", "worker-cli")).data.useStructuredView).toBe(false);
+  });
 });
 
 describe("leaving an import under structured_view off", () => {
@@ -182,6 +195,56 @@ describe("leaving an import under structured_view off", () => {
     const next = reducer(importing, edit);
     expect(next.data.importAcpSessionId).toBe("");
     expect(next.data.useStructuredView).toBe(false);
+  });
+});
+
+describe("leaving an import restores the prefill or default", () => {
+  it("restores a terminal prefill after Scratch", () => {
+    const importing = run(
+      makeState({
+        tool: "claude",
+        structuredViewDirty: true,
+        useStructuredView: false,
+        profileStructuredDefault: true,
+        structuredViewOffered: true,
+      }),
+      set("importAcpSessionId", "abc"),
+    );
+    expect(importing.data.useStructuredView).toBe(true);
+    expect(reducer(importing, set("scratch", true)).data.useStructuredView).toBe(false);
+  });
+
+  it("restores the Agent default after Scratch without a prefill", () => {
+    const importing = run(
+      makeState({
+        tool: "claude",
+        profileStructuredDefault: false,
+        structuredViewOffered: true,
+      }),
+      set("importAcpSessionId", "abc"),
+    );
+    expect(importing.data.useStructuredView).toBe(true);
+    expect(reducer(importing, set("scratch", true)).data.useStructuredView).toBe(false);
+  });
+
+  it("keeps an active import structured when its command override changes", () => {
+    const importing = makeState({
+      importAcpSessionId: "abc",
+      tool: "worker",
+      profileStructuredDefault: false,
+      structuredViewOffered: true,
+      useStructuredView: true,
+      agentModel: "m",
+      agentEffort: "high",
+    });
+    const next = reducer(importing, set("commandOverride", "worker-cli"));
+    expect(next.data).toMatchObject({
+      importAcpSessionId: "abc",
+      useStructuredView: true,
+      structuredViewDirty: false,
+      agentModel: "m",
+      agentEffort: "high",
+    });
   });
 });
 

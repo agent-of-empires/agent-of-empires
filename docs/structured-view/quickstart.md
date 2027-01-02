@@ -12,7 +12,7 @@ aoe setup
 this machine; it starts nothing itself. When setup selects Pi, that command is:
 
 ```bash
-aoe add . --agent pi --structured-view
+aoe add . --agent pi
 ```
 
 If you saved another default, such as `codex`, setup keeps it and prints that agent instead.

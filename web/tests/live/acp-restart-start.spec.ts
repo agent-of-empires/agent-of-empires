@@ -180,6 +180,10 @@ recordedTest(
         FAKE_ACP_STALL_NEW_TIMES: "2",
         FAKE_ACP_DEBUG_LOG: (debugLog = join(home, "fake-acp.log")),
       }),
+      seedFn: ({ home, xdg }) => {
+        const config = join(appDirFor(home, xdg, resolveAoeBinary()), "config.toml");
+        writeFileSync(config, `${readFileSync(config, "utf8")}\n[acp]\nstructured_view = "structured"\n`);
+      },
     });
     const PROMPT = "typed during the stalled start";
     const stalls = () => (existsSync(marker) ? readFileSync(marker, "utf8").split("\n").length - 1 : 0);
@@ -208,7 +212,8 @@ recordedTest(
     await wizard.getByTestId("wizard-project-row").click();
     await wizard.getByRole("button", { name: "Scratch", exact: true }).click();
     await showMoreOptions(page);
-    await expect(wizard.getByRole("radio", { name: "Structured view" })).toBeChecked({ timeout: 10_000 });
+    await expect(wizard.getByTestId("wizard-view-row")).toHaveCount(0);
+    await expect(wizard.getByLabel("First message")).toBeVisible();
     const hello = page
       .waitForEvent("websocket", (ws) => ws.url().includes("/acp/ws"))
       .then((ws) => ws.waitForEvent("framereceived"));

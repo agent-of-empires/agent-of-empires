@@ -471,11 +471,13 @@ fn default_show_spans() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, SettingsSection)]
 #[setting_section(name = "acp", category = "Acp")]
 pub struct AcpConfig {
-    /// Whether the structured view is offered, and which view new sessions
-    /// open in. `off` hides the structured option everywhere: the new-session
-    /// dialog and wizard, and switching a terminal session into it.
-    /// `terminal` and `structured` offer it on every surface and preselect that
-    /// view; the toggle still wins per session. Opening structured sessions and
+    /// Whether the structured view is offered, and which runtime new sessions
+    /// open in. `off` hides the structured option everywhere: creation and
+    /// switching a terminal session into it. `terminal` and `structured` pick
+    /// the default runtime; `auto` leaves it to the Agent (terminal unless it
+    /// can only run as a worker). The web, CLI and MCP creates never ask for a
+    /// view; the TUI dialog keeps its Structured checkbox. Each Client picks
+    /// its display surface separately. Opening structured sessions and
     /// switching one back to a terminal are never gated. A structured session
     /// runs the ACP adapter, so it never registers with Claude's Remote Control
     /// app (#3517).
@@ -484,18 +486,18 @@ pub struct AcpConfig {
         label = "New Sessions open in",
         widget = "select",
         options = "auto:Auto,off:Off,terminal:Terminal view,structured:Structured view",
-        summary = "Auto preselects Structured view for new Sessions in the Web dashboard and Terminal view in the terminal app. Off removes Structured view from the new Session dialog and the view switch; you can still switch a Structured view Session to Terminal view."
+        summary = "Auto leaves the runtime to the Agent (Terminal view unless it can only run as a worker). Off removes Structured view from creation and the view switch; Terminal and Structured pick the default runtime for new Sessions."
     )]
     pub structured_view: StructuredView,
-    /// Agent names that open a new Session in Structured view whatever
-    /// `structured_view` says for the rest, so one Agent can be Structured
-    /// while the others keep their own view. `off` still hides Structured view
-    /// everywhere, and an Agent that cannot run it opens terminal.
+    /// Agent names whose new Session opens as a worker (Structured view)
+    /// whatever `structured_view` says for the rest. `off` still hides
+    /// Structured view everywhere, and an Agent that cannot run it opens
+    /// terminal.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[setting(
         label = "Agents that open in Structured view",
         widget = "list",
-        summary = "New Sessions for these Agents start in Structured view; every other Agent follows the setting above."
+        summary = "New Sessions for these Agents open as workers (Structured view); every other Agent follows the setting above."
     )]
     pub structured_view_agents: Vec<String>,
     /// Acp agent used when --agent is not specified (e.g. claude-code,
@@ -2112,8 +2114,9 @@ impl AcpAgentDefaults {
     }
 }
 
-/// How a surface reads `structured_view = auto`: the web dashboard preselects
-/// Structured view, the terminal app and the command line preselect Terminal.
+/// How a caller reads `structured_view = auto`: the terminal app, `aoe add`,
+/// MCP creates and the Daemon's omitted-view resolution read Terminal; a
+/// suggestion preset reads Structured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoView {
     Structured,
@@ -2125,7 +2128,8 @@ impl AcpConfig {
     /// named in `structured_view_agents`, else `structured_view` decides, with
     /// `auto` read as `auto`. `off` keeps Structured view hidden, so nothing
     /// opens there. This is the view's default, not a request: a caller that
-    /// cannot run Structured view still opens terminal.
+    /// cannot run Structured view still opens terminal when it has a terminal
+    /// program; an ACP-only caller gets the adapter refusal.
     pub fn starts_structured_for(&self, tool: &str, auto: AutoView) -> bool {
         let tool = tool.trim();
         self.structured_view.is_offered()
@@ -2613,7 +2617,7 @@ impl SessionConfig {
             }
             if !self.custom_agents.contains_key(name) {
                 tracing::warn!(target: "session.store",
-                    "agent_acp_cmd: '{}' has no matching custom_agents entry; it will not appear in the agent picker",
+                    "agent_acp_cmd: '{}' has no matching custom_agents entry; it runs as a worker only",
                     name
                 );
             }

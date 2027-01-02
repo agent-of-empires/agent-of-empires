@@ -35,7 +35,6 @@ fn stopped_session(h: &TuiTestHarness, title: &str) -> String {
         title,
         "--tool",
         "fake-agent",
-        "--terminal-view",
         "--cmd-override",
         "sleep 600",
     ])
@@ -405,7 +404,6 @@ fn archived_shell(h: &mut TuiTestHarness, title: &str) -> String {
         title,
         "--tool",
         "fake-agent",
-        "--terminal-view",
     ]);
     h.run_cli_ok(&["session", "start", &id]);
     h.run_cli_ok(&["session", "archive", &id, "--no-kill"]);
@@ -644,7 +642,6 @@ fn cli_session_attach_preserves_pi_identity_after_detach_and_daemon_restart() {
         title,
         "--tool",
         "pi",
-        "--terminal-view",
     ]);
     h.run_cli_ok(&["session", "start", &id]);
     let target = session_target(&id, title);

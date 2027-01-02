@@ -36,14 +36,7 @@ import { AgentExtensionDialog } from "./AgentExtensionDialog";
 import { VolumeIgnoresGlobDialog } from "./VolumeIgnoresGlobDialog";
 import { HooksTrustDialog } from "./HooksTrustDialog";
 import { MissingAgentNotice } from "./MissingAgentNotice";
-import { StructuredViewReason } from "./StructuredViewReason";
-import {
-  acpAdapterMissing,
-  isAcpCapable,
-  isAcpEligible,
-  structuredAvailable,
-  structuredBlock,
-} from "../../lib/acpCapableTools";
+import { acpAdapterMissing, isAcpCapable, isAcpEligible, structuredAvailable } from "../../lib/acpCapableTools";
 import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 import { toastBus } from "../../lib/toastBus";
 import {
@@ -130,14 +123,7 @@ const LAST_PROJECT_SCRATCH = "scratch";
 /** A prefill that turns on a setting the folded rows hold, so the user sees it before launching. */
 function prefillSetsHiddenRow(prefill: WizardPrefill | undefined): boolean {
   if (!prefill) return false;
-  return !!(
-    prefill.yoloMode ||
-    prefill.sandboxEnabled ||
-    prefill.useSandbox ||
-    prefill.useWorktree ||
-    prefill.group ||
-    prefill.useStructuredView === false
-  );
+  return !!(prefill.yoloMode || prefill.sandboxEnabled || prefill.useSandbox || prefill.useWorktree || prefill.group);
 }
 
 // Validated against the loaded agents list, since another install may have written it.
@@ -373,8 +359,6 @@ interface Props {
   onRetryServedProfile?: () => Promise<void>;
   /** CityHall client mode: only a title is asked; the server derives the rest. */
   nameOnly?: boolean;
-  /** Offers the fix for an unavailable Structured view; off on read-only and CityHall dashboards. */
-  canFixStructuredView?: boolean;
   /** Opens the preset that produced the prefilled fields for editing. */
   onEditPreset?: (preset: NonNullable<WizardPrefill["template"]>) => void;
 }
@@ -464,7 +448,6 @@ export function SessionWizard({
   servedProfileCheck,
   onRetryServedProfile,
   nameOnly = false,
-  canFixStructuredView = false,
   onEditPreset,
 }: Props) {
   // The form is seeded once, so a later prefill (a slow Start with changes) must not swap its provenance.
@@ -512,7 +495,6 @@ export function SessionWizard({
   // A Retry found the Container runtime still down after a sandbox_unavailable failure.
   const [runtimeDown, setRuntimeDown] = useState(false);
   const [rechecking, setRechecking] = useState(false);
-  const viewGroupRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   useFocusTrap(() => panelRef.current, { restoreFocus: true, opener });
@@ -539,7 +521,7 @@ export function SessionWizard({
   // The failure box grows the footer and shrinks the form above it; keep the pull box it blames in view.
   useEffect(() => {
     if (state.failure && failureFields(state.failure).includes("pullLatestImage"))
-      pullLatestRef.current?.scrollIntoView({ block: "nearest" });
+      pullLatestRef.current?.scrollIntoView?.({ block: "nearest" });
   }, [state.failure]);
   const offline = useServerDown();
   const [progress, setProgress] = useState<CreateProgress | null>(restore?.progress ?? null);
@@ -616,6 +598,8 @@ export function SessionWizard({
   };
   // A served Profile whose defaults failed to load over another's: Launch would send the other's.
   const [defaultsFailed, setDefaultsFailed] = useState<string | null>(null);
+  // A retry after the first load failed, rerun without resetting the form's edits.
+  const [defaultsReload, setDefaultsReload] = useState(0);
   const defaultsReady = defaultsProfile !== null && defaultsProfile === (state.data.profile || servedProfile);
   const defaultsGeneration = useRef(0);
   const overridesFor = useRef<string | null>(null);
@@ -859,7 +843,7 @@ export function SessionWizard({
         // Without settings, the form's own first values or this Profile's earlier ones can launch, not another's.
         const ready = loaded || (!resetDefaults && [null, effectiveProfile].includes(defaultsFor.current));
         if (ready) markDefaults(effectiveProfile);
-        setDefaultsFailed(ready ? null : effectiveProfile);
+        setDefaultsFailed(loaded ? null : effectiveProfile);
       });
     return () => {
       if (generation !== generations.current) return;
@@ -868,7 +852,7 @@ export function SessionWizard({
       setDefaultsProfile(null);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [servedProfile]);
+  }, [servedProfile, defaultsReload]);
 
   // Only a definitive probe answer applies; a failed probe (null) keeps the optimistic default.
   const probePath = state.data.scratch ? "" : state.data.path;
@@ -1339,6 +1323,40 @@ export function SessionWizard({
     const agent = agents.find((a) => a.name === chosen.tool);
     const edited = chosen;
     const structured = structuredAvailable(agent, edited);
+    const firstTurn = edited.initialPrompt.trim() !== "" || (edited.includeIssueText && !!issueText?.trim());
+    // A plain form shows First message only for a predicted Structured session; keep it worker-only
+    // and refuse to guess while the profile settings that decide the runtime are unconfirmed.
+    const plainWorkerPrompt = !showPrompt && structured && edited.useStructuredView && firstTurn;
+    const viewConfirmed = settingsRead || (agent?.worker_only === true && !edited.commandOverride.trim());
+    if (plainWorkerPrompt && !viewConfirmed) {
+      dispatch({
+        type: "SUBMIT_ERROR",
+        error:
+          "Couldn't confirm this Agent's runtime, so First message was not sent. Retry the profile settings, then launch again.",
+      });
+      return;
+    }
+    // A plain First message is never dropped: launch waits until the user clears or discards
+    // it when the selected runtime would not send it.
+    if (!showPrompt && !nameOnly && firstTurn && !(structured && edited.useStructuredView)) {
+      dispatch({
+        type: "SUBMIT_ERROR",
+        error:
+          "First message will not be sent in Terminal view. Copy it and clear First message to launch without it, or choose a Profile that uses Structured view.",
+      });
+      return;
+    }
+    const predictedView = structured && edited.useStructuredView ? "structured" : "terminal";
+    // Without the profile settings, preserve the runtime the form showed so its displayed
+    // permissions stay the ones the launch gets. Import and a manual view already send one.
+    const preserveUnconfirmedView = !viewConfirmed && !edited.importAcpSessionId && !edited.structuredViewDirty;
+    // A Command override hides a missing adapter in the form, but the Daemon ignores it for a
+    // custom adapter, so name the displayed Structured view instead of letting it fall back.
+    const preserveMaskedAdapterView =
+      structured &&
+      edited.useStructuredView &&
+      selectedAgent?.acp_create_ready === false &&
+      !!edited.commandOverride.trim();
     // A plain form's First message goes only to a Structured session: a terminal agent's popup can swallow typed text.
     const d = showPrompt || (structured && edited.useStructuredView) ? edited : { ...edited, initialPrompt: "" };
     // A seeded default can leave the sandbox on while it is unavailable; the server would reject it.
@@ -1365,6 +1383,11 @@ export function SessionWizard({
         pullLatest: pullLatestChecked(pullOfferRef.current, d.pullLatestImage),
         issueText,
       }),
+      // A plain First message goes only to a worker; name the runtime so the Daemon cannot fall back to a pane.
+      ...(plainWorkerPrompt ? { view: "structured" as const } : {}),
+      ...(preserveUnconfirmedView || preserveMaskedAdapterView
+        ? { view: predictedView as "structured" | "terminal" }
+        : {}),
       // Always named: the Daemon that takes the request may serve another Profile than the form shows.
       profile: d.profile || servedProfile,
       suggestion: prefill?.suggestion ?? restore?.suggestion,
@@ -1575,21 +1598,42 @@ export function SessionWizard({
         return;
       }
       case "launch_without_sandbox": {
-        const sent = state.data;
-        const agent = agents.find((a) => a.name === sent.tool);
-        handleChange("sandboxEnabled", false);
-        // On the host a missing adapter turns Structured into Terminal, so show that rather than send it.
+        const data = state.data;
+        const agent = agents.find((a) => a.name === data.tool);
+        const withoutSandbox = { ...data, sandboxEnabled: false };
+        const firstTurn = data.initialPrompt.trim() !== "" || (data.includeIssueText && !!issueText?.trim());
         if (
-          sent.useStructuredView &&
-          structuredAvailable(agent, sent) &&
-          !structuredAvailable(agent, { ...sent, sandboxEnabled: false })
+          data.useStructuredView &&
+          firstTurn &&
+          (!showPrompt || agent?.kind === "custom" || !!data.commandOverride.trim()) &&
+          structuredAvailable(agent, data) &&
+          !structuredAvailable(agent, withoutSandbox)
         ) {
-          // The box held focus and is gone, so focus the row that explains why nothing launched.
-          requestAnimationFrame(() =>
-            viewGroupRef.current?.querySelector<HTMLElement>('[aria-checked="true"]')?.focus(),
-          );
+          dispatch({
+            type: "SUBMIT_ERROR",
+            error:
+              "Turning Sandbox off would start this Session in Terminal instead of Structured view and leave out First message. Keep Sandbox on and clear First message, or install Structured view's adapter, then try again.",
+          });
           return;
         }
+        const forcedYolo = (launch: WizardData) =>
+          (launch.useStructuredView && structuredAvailable(agent, launch)
+            ? agent?.acp_always_yolo
+            : agent?.always_yolo) === true;
+        const beforeYolo = data.yoloMode || forcedYolo(data);
+        const afterYolo = data.yoloMode || forcedYolo(withoutSandbox);
+        if (beforeYolo !== afterYolo) {
+          const hostPermissions = afterYolo
+            ? "always runs with Yolo mode, which skips permission prompts"
+            : "asks before running commands";
+          if (
+            !window.confirm(
+              `Turning Sandbox off runs ${data.tool} on the host, where it ${hostPermissions}. Launch without Sandbox?`,
+            )
+          )
+            return;
+        }
+        handleChange("sandboxEnabled", false);
         // A relaunch, not a retry: handleSubmit sends it under a new key.
         await handleSubmit({ sandboxEnabled: false });
         return;
@@ -1684,7 +1728,6 @@ export function SessionWizard({
   // Until the agent list answers, the view is unknown: show neither a terminal guess nor a block.
   const viewPending = !nameOnly && (agentsStatus === "loading" || agentsStatus === "failed");
   const structuredOn = acpCapable && !adapterMissing && d.useStructuredView;
-  const structuredBlocked = viewPending ? null : structuredBlock(selectedAgent, acpCapable, adapterMissing);
   // Launch works with the form's own values when the Settings can't be read; the notice needs the real ones.
   const settingsRead = defaultsReady && commandMaps !== EMPTY_COMMAND_MAPS;
   const missingAgent =
@@ -1741,10 +1784,18 @@ export function SessionWizard({
     (!!d.initialPrompt.trim() || (d.includeIssueText && !!issueText?.trim())) &&
     (selectedAgent?.kind === "custom" || !!d.commandOverride);
   const agentCustomized = !!(d.extraArgs || d.commandOverride || d.customInstruction);
+  const firstTurnText = d.initialPrompt.trim() !== "" || (d.includeIssueText && !!issueText?.trim());
+  // A plain First message stays shown, editable, when the selected runtime cannot send it,
+  // so the user can copy or discard it before Launch.
+  const heldMessage = !showPrompt && !nameOnly && firstTurnText && !structuredOn && !viewPending;
   // Held in place, disabled, while the view is pending, so the form doesn't grow when it resolves.
-  const messageShown = !nameOnly && (showPrompt || structuredOn || (viewPending && d.useStructuredView));
-  const messageHeld = messageShown && !showPrompt && !structuredOn;
-  const plainMessageReady = messageShown && !messageHeld && !showPrompt && (d.scratch || !!d.path);
+  const messageShown = !nameOnly && (showPrompt || structuredOn || (viewPending && d.useStructuredView) || heldMessage);
+  const messageHeld = messageShown && !showPrompt && !structuredOn && !heldMessage;
+  const plainMessageReady = messageShown && !messageHeld && !heldMessage && !showPrompt && (d.scratch || !!d.path);
+  const discardHeldMessage = () => {
+    handleChange("initialPrompt", "");
+    if (d.includeIssueText) handleChange("includeIssueText", false);
+  };
   // Once, when a preselected project's First message appears; only from the Project row focused on open.
   useEffect(() => {
     // The project and the agent list that shows the field arrive asynchronously, with no handler to do this in.
@@ -1769,11 +1820,17 @@ export function SessionWizard({
     (!!defaultsFailed && defaultsFailed === (d.profile || servedProfile));
   // The title-only form has no Profile row to retry from.
   const retryDefaults = nameOnly && !defaultsReady && !!defaultsFailed && defaultsFailed === servedProfile;
+  // The first load failed, yet the form's own values let Launch run without the settings.
+  const settingsUnread = !!defaultsFailed && defaultsReady && defaultsFailed === (d.profile || servedProfile);
   const retryServed = !d.profile && ((!nameOnly && !servedProfile) || servedProfileCheck === "failed");
+  const retryDefaultsAction = () => {
+    if (retryServed) void retryServedProfile();
+    else if (retryDefaults) void handleProfileChange("");
+    else setDefaultsReload((n) => n + 1);
+  };
   const serverDefault = servedProfile ? `Server default (${servedProfile})` : "Server default";
   const foldedSummary = [
     d.extraRepoPaths.length > 0 && "extra repos",
-    d.structuredViewOffered && !viewPending && agentsStatus !== "missing" && !structuredOn && "terminal view",
     (alwaysYolo || d.yoloMode) && "yolo",
     d.mcpAccess !== "inherit" && `aoe tools ${MCP_ACCESS_LABEL[d.mcpAccess].toLowerCase()}`,
     d.useWorktree && "worktree",
@@ -1904,6 +1961,18 @@ export function SessionWizard({
             className={`${ROW_INPUT} block resize-y px-4 md:px-3`}
           />
         )}
+        {heldMessage && (
+          <p
+            data-testid="wizard-prompt-held"
+            className="px-4 md:px-3 pb-2 text-[11px] md:text-meta text-status-warning-text"
+          >
+            First message will not be sent in Terminal view. Copy it, then clear the field to launch, or choose a
+            Profile that uses Structured view.
+            <button type="button" onClick={discardHeldMessage} className={`${BUTTON_INLINE} ml-2`}>
+              Discard message
+            </button>
+          </p>
+        )}
         {promptUndeliverable && (
           <p
             data-testid="wizard-prompt-undeliverable"
@@ -1946,49 +2015,6 @@ export function SessionWizard({
             />
           )}
           {titleRow}
-          {d.structuredViewOffered && (
-            <SegmentedRow
-              label="View"
-              testId="wizard-view-row"
-              groupRef={viewGroupRef}
-              value={structuredOn || (viewPending && d.useStructuredView) ? "structured" : "terminal"}
-              onChange={(v) => handleChange("useStructuredView", v === "structured")}
-              options={[
-                {
-                  value: "structured",
-                  label: "Structured",
-                  name: "Structured view",
-                  disabled: !!structuredBlocked,
-                },
-                { value: "terminal", label: "Terminal", name: "Terminal view" },
-              ]}
-              summary={
-                viewPending
-                  ? "checking the agent…"
-                  : structuredBlocked
-                    ? "Terminal view only"
-                    : d.useStructuredView
-                      ? "plan, tool calls and diffs as cards"
-                      : "the Agent's own terminal UI"
-              }
-              note={
-                structuredBlocked && (
-                  <StructuredViewReason
-                    key={d.tool}
-                    block={structuredBlocked}
-                    name={selectedAgent?.display_name ?? d.tool}
-                    agentMissing={!!missingAgent}
-                    installCommand={selectedAgent?.acp_install_command}
-                    canFix={canFixStructuredView}
-                    onOpenSettings={() => {
-                      onClose();
-                      onOpenSettingsTab("defaults", "acp.allowed_agents");
-                    }}
-                  />
-                )
-              }
-            />
-          )}
           <SwitchRow
             label="Yolo mode"
             switchLabel="Yolo mode"
@@ -2183,7 +2209,7 @@ export function SessionWizard({
         end={<CloseButton buttonRef={closeRef} onClick={onClose} />}
       />
       <div data-wizard-scroll className={DIALOG_BODY}>
-        {(retryServed || retryDefaults) && (
+        {(retryServed || retryDefaults || settingsUnread) && (
           <div
             role="alert"
             className="mb-4 rounded-lg border border-status-warning/40 bg-status-warning/5 px-3 py-2 text-[15px] md:text-sm text-text-secondary"
@@ -2197,9 +2223,9 @@ export function SessionWizard({
               disabled={
                 retryServed
                   ? resolvingServedProfile || !onRetryServedProfile
-                  : profileSwitching || servedProfileCheck === "checking"
+                  : retryDefaults && (profileSwitching || servedProfileCheck === "checking")
               }
-              onClick={() => void (retryServed ? retryServedProfile() : handleProfileChange(""))}
+              onClick={retryDefaultsAction}
               className={`${BUTTON_INLINE} ml-2`}
             >
               {retryServed ? "Retry server profile" : "Retry defaults"}

@@ -16,7 +16,7 @@ function lifecycleWarningText(name: string, lifecycle: Extract<AgentLifecycleInf
   return `${name} is deprecated (since ${lifecycle.since}): ${lifecycle.note}${replacement}`;
 }
 
-/** The always-visible agent picker grid; the structured-view choice lives in `AgentOptions`. */
+/** The always-visible agent picker grid; launch options live in `AgentPanel`. */
 export function AgentPickerEssentials({ data, onChange, agents }: Props) {
   const selectableAgents = agents.filter(isSelectableAgent);
   const missingPlugins = agents.filter((agent) => agent.unavailable);

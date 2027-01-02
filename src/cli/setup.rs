@@ -175,7 +175,7 @@ pub async fn run(args: SetupArgs) -> Result<()> {
     } else {
         println!("Start a structured session:");
     }
-    println!("  aoe add . --agent {} --structured-view", plan.agent);
+    println!("  aoe add . --agent {}", plan.agent);
 
     if !plan.alternatives.is_empty() {
         println!();

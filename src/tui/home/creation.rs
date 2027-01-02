@@ -9,11 +9,10 @@ impl HomeView {
     /// `session.default_tool`). The first listed agent when none is available.
     pub(super) fn tool_or_default(&self, tool: &str, profile: &str) -> String {
         let available = self.available_tools.for_profile(profile);
-        crate::agents::resolve_default_tool(
-            (!tool.is_empty()).then(|| tool.to_owned()),
-            available.available_list(),
-        )
-        .unwrap_or_default()
+        let config = crate::session::config::profile_config::resolve_config_or_warn(profile);
+        let defaults = available.implicit_default_list(&config);
+        crate::agents::resolve_default_tool((!tool.is_empty()).then(|| tool.to_owned()), &defaults)
+            .unwrap_or_default()
     }
 
     /// Request session creation from the daemon. The stub is a display-only

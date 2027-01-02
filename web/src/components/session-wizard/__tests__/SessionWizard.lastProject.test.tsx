@@ -90,7 +90,7 @@ describe("SessionWizard last-project memory", () => {
     localStorage.setItem("aoe-acp-last-tool", "claude");
     keepFolded();
     createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
-    fetchSettings.mockResolvedValue({});
+    fetchSettings.mockResolvedValue({ acp: { structured_view: "structured" } });
     fetchProfiles.mockResolvedValue([]);
     fetchIsGitRepo.mockResolvedValue(true);
     fetchRecentProjects.mockResolvedValue(RECENTS);
@@ -238,6 +238,57 @@ describe("SessionWizard last-project memory", () => {
       cleanup();
       await act(async () => finish({ ok: true, session: { id: "s1" } }));
       expect(JSON.parse(localStorage.getItem(DRAFT_KEY)!)).toEqual([["initialPrompt", "newer"]]);
+    });
+
+    it("restores the hold with a plain draft that Terminal view cannot send", async () => {
+      localStorage.setItem(DRAFT_KEY, JSON.stringify([["initialPrompt", "keep me"]]));
+      fetchSettings.mockResolvedValue({ acp: { structured_view: "auto" } });
+      const { getByText } = renderWizard();
+      await waitFor(() => expect(screen.getByTestId("wizard-prompt-held")).toBeTruthy());
+      expect(message().value).toBe("keep me");
+      await clickLaunch(getByText);
+      await waitFor(() =>
+        expect(screen.getByTestId("session-wizard").textContent).toContain(
+          "Copy it and clear First message to launch without it",
+        ),
+      );
+      expect(createSession).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Discard message" }));
+      await waitFor(() => expect(screen.queryByLabelText("First message")).toBeNull());
+      await clickLaunch(getByText);
+      await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+      expect(createSession.mock.calls[0][0].initial_prompt).toBeUndefined();
+    });
+
+    it("keeps the hold when a Command override is entered and erased on a reopened draft", async () => {
+      localStorage.setItem(DRAFT_KEY, JSON.stringify([["initialPrompt", "keep me"]]));
+      fetchSettings.mockResolvedValue({ acp: { structured_view: "structured" } });
+      fetchProfileAgents.mockResolvedValue([{ ...structured[0], acp_create_ready: false }]);
+      const { getByText } = renderWizard();
+      await waitFor(() => expect(launchButton(getByText).disabled).toBe(false));
+      expect(screen.getByTestId("wizard-prompt-held")).toBeTruthy();
+      expect(message().value).toBe("keep me");
+
+      fireEvent.click(screen.getByTestId("wizard-agent-row"));
+      const override = screen.getByLabelText("Command override");
+      fireEvent.change(override, { target: { value: "/usr/bin/claude" } });
+      fireEvent.change(override, { target: { value: "" } });
+      fireEvent.click(screen.getByRole("button", { name: "Done" }));
+      expect(screen.getByTestId("wizard-prompt-held")).toBeTruthy();
+      expect(message().value).toBe("keep me");
+
+      await clickLaunch(getByText);
+      await waitFor(() =>
+        expect(screen.getByTestId("session-wizard").textContent).toContain(
+          "Copy it and clear First message to launch without it",
+        ),
+      );
+      expect(createSession).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Discard message" }));
+      await waitFor(() => expect(screen.queryByLabelText("First message")).toBeNull());
+      await clickLaunch(getByText);
+      await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+      expect(createSession.mock.calls[0][0].initial_prompt).toBeUndefined();
     });
 
     it("a refused launch keeps it", async () => {

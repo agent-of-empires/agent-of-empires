@@ -913,7 +913,7 @@ const READ_ONLY_OK: &[&str] = &[
 /// Arguments that satisfy a mutating tool's schema, so a refusal comes from the read-only gate.
 fn mutating_tool_args(tool: &str, id: &str) -> Value {
     match tool {
-        "create_session" => json!({"path": "/tmp", "tool": "claude", "view": "structured"}),
+        "create_session" => json!({"path": "/tmp", "tool": "claude"}),
         "send" => {
             json!({"session_id": id, "message": "hi"})
         }
@@ -974,6 +974,10 @@ async fn create_session_stores_a_structured_prompt_and_its_parent() {
         state.has_acknowledged_agent_hooks = true;
     })
     .expect("acknowledge the agent hook paths");
+    crate::session::config::update_config(|config| {
+        config.acp.structured_view_agents = vec!["claude".into()];
+    })
+    .expect("configure the Agent's default view");
     crate::session::Storage::new_unwatched("test").unwrap();
     let mut parent = Instance::new("parent", "/tmp/aoe-mcp-parent");
     parent.id = "parent".into();
@@ -1023,7 +1027,7 @@ async fn create_session_stores_a_structured_prompt_and_its_parent() {
     .unwrap();
     let create = |path: &std::path::Path, parent_id: &str| {
         json!({
-            "path": path, "tool": "claude", "view": "structured",
+            "path": path, "tool": "claude",
             "title": "worker", "prompt": "review the diff", "parent_session_id": parent_id,
         })
     };
@@ -1054,6 +1058,7 @@ async fn create_session_stores_a_structured_prompt_and_its_parent() {
         .unwrap();
     assert_eq!(row.parent_session_id.as_deref(), Some("parent"));
     assert_eq!(row.group_path, "team");
+    assert!(row.is_structured());
     let turn = row.pending_initial_turn.unwrap();
     assert_eq!(turn.text, "review the diff");
     assert_eq!(turn.origin, crate::daemon::PromptOrigin::Mcp);
@@ -1074,7 +1079,7 @@ async fn create_session_stores_a_structured_prompt_and_its_parent() {
     ];
     for (n, (caller, extra, parent, group)) in cases.into_iter().enumerate() {
         let mut arguments = json!({
-            "path": project.path(), "tool": "claude", "view": "structured", "title": "spawned",
+            "path": project.path(), "tool": "claude", "title": "spawned",
             "prompt": "go",
         });
         arguments
@@ -1092,6 +1097,7 @@ async fn create_session_stores_a_structured_prompt_and_its_parent() {
         assert_eq!(row.parent_session_id.as_deref(), parent, "{caller} {extra}");
         assert_eq!(row.group_path, group, "{caller} {extra}");
         let turn = row.pending_initial_turn.as_ref().unwrap();
+        assert_eq!(turn.text, "go", "{caller} {extra}");
         assert_eq!(
             turn.origin_session.as_deref(),
             Some(caller),
@@ -1113,6 +1119,10 @@ async fn scoped_create_session_always_makes_the_caller_the_parent() {
         state.has_acknowledged_agent_hooks = true;
     })
     .expect("acknowledge the agent hook paths");
+    crate::session::config::update_config(|config| {
+        config.acp.structured_view_agents = vec!["claude".into()];
+    })
+    .expect("configure the Agent's default view");
     crate::session::Storage::new_unwatched("test").unwrap();
     let mut caller = Instance::new("caller", "/tmp/aoe-mcp-scoped-caller");
     caller.id = "caller".into();
@@ -1171,7 +1181,7 @@ async fn scoped_create_session_always_makes_the_caller_the_parent() {
             20,
             "create_session",
             json!({
-                "path": project.path(), "tool": "claude", "view": "structured",
+                "path": project.path(), "tool": "claude",
                 "sandbox": false, "yolo_mode": true,
             }),
         ),
@@ -1195,7 +1205,7 @@ async fn scoped_create_session_always_makes_the_caller_the_parent() {
         .enumerate()
     {
         let mut arguments = json!({
-            "path": project.path(), "tool": "claude", "view": "structured", "title": "spawned",
+            "path": project.path(), "tool": "claude", "title": "spawned",
         });
         arguments
             .as_object_mut()
@@ -1226,7 +1236,7 @@ async fn scoped_create_session_always_makes_the_caller_the_parent() {
         .enumerate()
     {
         let mut arguments = json!({
-            "path": project.path(), "tool": "claude", "view": "structured", "title": "spawned",
+            "path": project.path(), "tool": "claude", "title": "spawned",
         });
         arguments
             .as_object_mut()
@@ -1647,7 +1657,7 @@ async fn a_keyed_retry_returns_the_first_session_and_delivers_nothing() {
             &app,
             "create_session",
             json!({
-                "path": "/tmp/aoe-mcp-keyed", "tool": "claude", "view": view,
+                "path": "/tmp/aoe-mcp-keyed", "tool": "claude",
                 "prompt": "do it again", "idempotency_key": key,
             }),
         )
@@ -1775,29 +1785,25 @@ async fn send_refuses_an_empty_message() {
 async fn create_session_refuses_an_empty_prompt() {
     let _guard = crate::session::test_support::isolate_app_dir();
     let (app, state) = seeded_app(Vec::new(), false).await;
-    for (view, prompt) in [
-        ("terminal", "\n"),
-        ("terminal", "\u{1b}[201~"),
-        ("structured", "  "),
-    ] {
+    for prompt in ["\n", "\u{1b}[201~", "  "] {
         let refused = call_result(
             &app,
             "create_session",
-            json!({"path": "/tmp/aoe-mcp-empty", "tool": "claude", "view": view, "prompt": prompt}),
+            json!({"path": "/tmp/aoe-mcp-empty", "tool": "claude", "prompt": prompt}),
         )
         .await;
         assert_eq!(
             error_code(&refused),
             Some("invalid_request"),
-            "{view} {prompt:?}: {refused}"
+            "{prompt:?}: {refused}"
         );
     }
     assert!(state.instances.read().await.is_empty());
 }
 
-/// A prompt of paste escapes alone strips to nothing for a terminal session, so an omitted view
-/// refuses it before the create runs. The `idempotency_key` is left unused, so a corrected retry
-/// with that key is a fresh create rather than a replay that delivers nothing.
+/// An empty prompt is refused before the create runs, so the `idempotency_key` is left unused
+/// and a corrected retry with that key is a fresh create rather than a replay that delivers
+/// nothing.
 #[tokio::test]
 #[serial_test::serial]
 async fn create_session_refuses_an_empty_prompt_before_the_create_uses_its_key() {
@@ -1834,7 +1840,7 @@ async fn create_session_refuses_an_empty_prompt_before_the_create_uses_its_key()
         json!({
             "path": project.path(),
             "tool": "claude",
-            "prompt": "\u{1b}[200~\u{1b}[201~",
+            "prompt": " \n\t ",
             "idempotency_key": key,
         }),
     )
@@ -1860,8 +1866,8 @@ async fn create_session_refuses_an_empty_prompt_before_the_create_uses_its_key()
     assert_ne!(created["prompt_delivery"], "replayed", "{created}");
 }
 
-/// An omitted view that opens Structured submits the prompt after create. A
-/// finished launch without proof of a conversation cannot deliver or queue it.
+/// An omitted view that opens Structured stores the prompt with the create, so a worker that
+/// cannot start keeps it pending instead of losing it.
 #[tokio::test]
 #[serial_test::serial]
 async fn create_session_submits_an_omitted_views_prompt_into_the_structured_view() {
@@ -1880,7 +1886,7 @@ async fn create_session_submits_an_omitted_views_prompt_into_the_structured_view
     crate::session::Storage::new_unwatched("test").unwrap();
     test_support::seed_instances_on_disk_for_test("test", Vec::new());
 
-    for (case, succeeds) in [("unestablished", true), ("launch_failed", false)] {
+    for (case, succeeds) in [("launched", true), ("launch_failed", false)] {
         let state = test_support::build_test_app_state_impl(
             Vec::new(),
             vecs(&["localhost"]),
@@ -1916,34 +1922,237 @@ async fn create_session_submits_an_omitted_views_prompt_into_the_structured_view
             .cloned()
             .unwrap();
         assert!(row.is_structured(), "{case}: {created}");
-        assert!(row.pending_initial_turn.is_none(), "{case}: {created}");
-        assert_eq!(created["prompt_delivery"], "failed", "{case}: {created}");
-        assert!(
-            !state
-                .acp_event_store
-                .replay_from(id, 0)
-                .unwrap()
-                .iter()
-                .any(|row| matches!(row.event.as_ref(), crate::acp::Event::UserPromptSent { .. })),
+        assert_eq!(
+            created["prompt_delivery"], "pending_initial_turn",
             "{case}: {created}"
         );
-        assert_eq!(created["prompt_sent"], false, "{case}: {created}");
-        assert!(
-            created["prompt_error"]
-                .as_str()
-                .is_some_and(|message| message
-                    .contains("We could not confirm which conversation can receive messages")),
-            "{case}: {created}"
-        );
-        assert!(
-            state
-                .session_service
-                .queued_prompts_snapshot(id)
-                .await
-                .is_empty(),
-            "{case}: {created}"
-        );
+        assert_eq!(created["prompt_sent"], true, "{case}: {created}");
+        assert!(created["prompt_error"].is_null(), "{case}: {created}");
+        if !succeeds {
+            let turn = row.pending_initial_turn.as_ref().unwrap();
+            assert_eq!(turn.text, "review the diff", "{case}: {created}");
+            assert_eq!(turn.origin, crate::daemon::PromptOrigin::Mcp, "{case}");
+        }
     }
+}
+
+/// A defaulted Structured view whose adapter is missing opens Terminal; the prompt is delivered
+/// as a terminal prompt, not stored as a pending worker turn.
+#[tokio::test]
+#[serial_test::serial]
+async fn create_session_prompt_follows_the_terminal_fallback() {
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let app_dir = crate::session::get_app_dir().unwrap();
+    crate::session::purge_owners::initialize(&app_dir).unwrap();
+    crate::tmux::tool_retirement::initialize(&app_dir).unwrap();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })
+    .expect("acknowledge the agent hook paths");
+    crate::session::config::update_config(|config| {
+        config
+            .session
+            .custom_agents
+            .insert("fake".into(), "/bin/true".into());
+        config
+            .session
+            .agent_acp_cmd
+            .insert("fake".into(), "./adapter".into());
+        config.acp.structured_view_agents = vec!["fake".into()];
+    })
+    .expect("configure the Agent's default view");
+    crate::session::Storage::new_unwatched("test").unwrap();
+    test_support::seed_instances_on_disk_for_test("test", Vec::new());
+    let (launcher, _) = test_support::counting_failing_launcher();
+    let state = test_support::build_test_app_state_impl(
+        Vec::new(),
+        vecs(&["localhost"]),
+        Vec::new(),
+        Some(TOKEN.to_string()),
+        false,
+        |state| state.mcp_config.enabled = true,
+        |supervisor| supervisor.with_launcher(launcher),
+    );
+    test_support::refresh_canonical_metadata_for_test(&state).await;
+    let app = test_support::build_router_for_test(state.clone());
+    let project = tempfile::tempdir().unwrap();
+    let created = call(
+        &app,
+        "create_session",
+        json!({"path": project.path(), "tool": "fake", "prompt": "review the diff"}),
+    )
+    .await;
+    let id = created["session"]["id"].as_str().unwrap();
+    let row = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|row| row.id == id)
+        .cloned()
+        .unwrap();
+    assert_eq!(row.runtime, crate::session::View::Terminal, "{created}");
+    assert!(row.pending_initial_turn.is_none(), "{created}");
+    assert_eq!(created["prompt_sent"], false, "{created}");
+    assert_ne!(
+        created["prompt_delivery"], "pending_initial_turn",
+        "{created}"
+    );
+}
+
+/// An explicit ACP agent that cannot run Structured view is refused before any turn is stored.
+#[tokio::test]
+#[serial_test::serial]
+async fn create_session_refuses_an_unknown_explicit_agent_before_storing_a_turn() {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let app_dir = crate::session::get_app_dir().unwrap();
+    crate::session::purge_owners::initialize(&app_dir).unwrap();
+    crate::tmux::tool_retirement::initialize(&app_dir).unwrap();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })
+    .expect("acknowledge the agent hook paths");
+    crate::session::Storage::new_unwatched("test").unwrap();
+    test_support::seed_instances_on_disk_for_test("test", Vec::new());
+    let (launcher, _) = test_support::counting_failing_launcher();
+    let state = test_support::build_test_app_state_impl(
+        Vec::new(),
+        vecs(&["localhost"]),
+        Vec::new(),
+        Some(TOKEN.to_string()),
+        false,
+        |state| state.mcp_config.enabled = true,
+        |supervisor| supervisor.with_launcher(launcher),
+    );
+    test_support::refresh_canonical_metadata_for_test(&state).await;
+    let app = test_support::build_router_for_test(state.clone());
+    let project = tempfile::tempdir().unwrap();
+    let result = call_result(
+        &app,
+        "create_session",
+        json!({
+            "path": project.path(), "tool": "claude", "agent_name": "not-an-agent",
+            "prompt": "go"
+        }),
+    )
+    .await;
+    assert_eq!(error_code(&result), Some("invalid_request"), "{result}");
+    assert_eq!(
+        result["structuredContent"]["http_error"], "acp_adapter_missing",
+        "{result}"
+    );
+    assert!(state.instances.read().await.is_empty());
+}
+
+/// Account selection can pick a pool alias whose adapter is missing and fall back to the
+/// requested tool's terminal view; prompt normalization and ownership follow that final view,
+/// so paste-delimiter-only input is refused before the create consumes its key.
+#[tokio::test]
+#[serial_test::serial]
+async fn create_session_prompt_owner_follows_the_account_fallback() {
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    let app_dir = crate::session::get_app_dir().unwrap();
+    crate::session::purge_owners::initialize(&app_dir).unwrap();
+    crate::tmux::tool_retirement::initialize(&app_dir).unwrap();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })
+    .expect("acknowledge the agent hook paths");
+    crate::session::config::update_config(|config| {
+        config.acp.rate_limit_failover = true;
+        config.acp.rate_limit_prefer_first_account = true;
+        config.acp.rate_limit_failover_accounts = vec!["claude-work".into(), "claude".into()];
+        config.acp.structured_view_agents = vec!["claude".into()];
+        config
+            .session
+            .custom_agents
+            .insert("claude-work".into(), "claude".into());
+        config
+            .session
+            .agent_detect_as
+            .insert("claude-work".into(), "claude".into());
+        config
+            .session
+            .agent_config_dir
+            .insert("claude-work".into(), "~/work".into());
+        config
+            .session
+            .agent_config_dir
+            .insert("claude".into(), "~/main".into());
+        config
+            .session
+            .agent_acp_cmd
+            .insert("claude-work".into(), "./missing-adapter".into());
+    })
+    .expect("configure the account pool");
+    crate::session::Storage::new_unwatched("test").unwrap();
+    test_support::seed_instances_on_disk_for_test("test", Vec::new());
+    let (launcher, _) = test_support::counting_failing_launcher();
+    let state = test_support::build_test_app_state_impl(
+        Vec::new(),
+        vecs(&["localhost"]),
+        Vec::new(),
+        Some(TOKEN.to_string()),
+        false,
+        |state| state.mcp_config.enabled = true,
+        |supervisor| supervisor.with_launcher(launcher),
+    );
+    test_support::refresh_canonical_metadata_for_test(&state).await;
+    let app = test_support::build_router_for_test(state.clone());
+    let project = tempfile::tempdir().unwrap();
+    let key = "paste-only-then-corrected";
+
+    let refused = call_result(
+        &app,
+        "create_session",
+        json!({
+            "path": project.path(),
+            "tool": "claude",
+            "prompt": "\u{1b}[200~\u{1b}[201~",
+            "idempotency_key": key,
+        }),
+    )
+    .await;
+    assert_eq!(error_code(&refused), Some("invalid_request"), "{refused}");
+    assert!(state.instances.read().await.is_empty(), "{refused}");
+
+    let created = call(
+        &app,
+        "create_session",
+        json!({
+            "path": project.path(),
+            "tool": "claude",
+            "prompt": "review the diff",
+            "idempotency_key": key,
+        }),
+    )
+    .await;
+    assert_eq!(created["fresh"], true, "{created}");
+    let id = created["session"]["id"].as_str().unwrap();
+    let row = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|row| row.id == id)
+        .cloned()
+        .unwrap();
+    assert_eq!(row.tool, "claude", "{created}");
+    assert_eq!(row.runtime, crate::session::View::Terminal, "{created}");
+    assert!(row.pending_initial_turn.is_none(), "{created}");
+    assert_ne!(
+        created["prompt_delivery"], "pending_initial_turn",
+        "{created}"
+    );
 }
 
 fn approval_requested(
@@ -3294,6 +3503,10 @@ async fn a_host_session_cannot_be_created_under_a_sandboxed_parent() {
         state.has_acknowledged_agent_hooks = true;
     })
     .expect("acknowledge the agent hook paths");
+    crate::session::config::update_config(|config| {
+        config.acp.structured_view_agents = vec!["claude".into()];
+    })
+    .expect("configure the Agent's default view");
     let project = tempfile::tempdir().unwrap();
     let mut rows = access_fleet(Profile);
     rows.iter_mut()
@@ -3312,7 +3525,7 @@ async fn a_host_session_cannot_be_created_under_a_sandboxed_parent() {
             "mcp-a",
             "create_session",
             json!({
-                "path": project.path(), "tool": "claude", "view": "structured", "title": "host",
+                "path": project.path(), "tool": "claude", "title": "host",
                 "profile": "default", "parent_session_id": parent,
             }),
         )
@@ -3369,7 +3582,7 @@ async fn create_session_without_a_sandbox_choice_follows_the_project_then_the_de
         })
         .unwrap();
         let mut arguments = json!({
-            "path": repo.path(), "tool": "claude", "view": "structured",
+            "path": repo.path(), "tool": "claude",
             "profile": "default", "parent_session_id": "mcp-boxed",
         });
         if let Some(requested) = requested {
@@ -3610,10 +3823,14 @@ async fn create_session_keeps_the_new_level_at_or_below_the_callers() {
         state.has_acknowledged_agent_hooks = true;
     })
     .expect("acknowledge the agent hook paths");
+    crate::session::config::update_config(|config| {
+        config.acp.structured_view_agents = vec!["claude".into()];
+    })
+    .expect("configure the Agent's default view");
     let project = tempfile::tempdir().unwrap();
     let create = |extra: Value| {
         let mut arguments = json!({
-            "path": project.path(), "tool": "claude", "view": "structured", "title": "new", "profile": "default",
+            "path": project.path(), "tool": "claude", "title": "new", "profile": "default",
         });
         arguments
             .as_object_mut()

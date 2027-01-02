@@ -1383,9 +1383,8 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
 }
 
 fn default_agent(profile: &str) -> String {
-    crate::agents::session_default_or_configured(
-        &crate::session::config::profile_config::resolve_config_or_warn(profile).session,
-    )
+    let config = crate::session::config::profile_config::resolve_config_or_warn(profile);
+    crate::agents::session_default_or_configured(&config)
 }
 
 /// Turns a write failure into the CLI error, saying "read-only" when another layer owns the name.

@@ -36,12 +36,12 @@ fn fork_from_refusals_persist_nothing() {
         flags(&["--scratch"]),
         flags(&["--sandbox"]),
         flags(&["--no-sandbox"]),
-        // A terminal fork cannot carry its state onto a structured session;
+        // A terminal fork cannot carry its state onto a worker session;
         // `--scratch` makes a late rejection observable as a leaked dir.
         (
             "Bare",
-            &["--scratch", "--structured-view"][..],
-            "combined with --structured-view",
+            &["--scratch", "--agent", "fake-agent"][..],
+            "cannot be combined with --agent",
         ),
         ("Bare", &[][..], "Nothing to fork"),
         ("Unlaunched", &[][..], "Nothing to fork"),

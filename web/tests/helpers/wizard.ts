@@ -30,7 +30,7 @@ export async function selectProject(page: Page, pathText: string) {
   await recent.click();
 }
 
-/** Unfolds More options in the open wizard, where Title, View, Yolo, Worktree, Sandbox and Group live. */
+/** Unfolds More options in the open wizard, where Title, Yolo, Worktree, Sandbox and Group live. */
 export async function showMoreOptions(page: Page) {
   const toggle = wizard(page).getByTestId("wizard-more-options");
   if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
