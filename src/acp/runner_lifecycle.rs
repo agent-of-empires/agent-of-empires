@@ -2995,7 +2995,7 @@ mod tests {
         }
 
         fn child_up(&self) -> bool {
-            crate::process::process_executing(self.child).unwrap()
+            crate::process::process_birth_is_live(self.child, &self.birth).unwrap()
         }
     }
 
@@ -3046,7 +3046,7 @@ mod tests {
         assert!(escapee.child_up());
         control.kill_group(escapee.id);
         wait_until("the KILL to land", || !control.is_alive(escapee.id));
-        assert!(!escapee.child_up());
+        assert!(!escapee.child_up(), "the setsid child survived the kill");
     }
 
     /// The #7978 stall: `terminate_group` used to wait on a stalled `ps` start, miss its
