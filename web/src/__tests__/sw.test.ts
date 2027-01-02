@@ -270,10 +270,11 @@ describe("service worker notification click with focus-mode windows", () => {
     url: string,
     action: string,
     actions: Record<string, string>,
+    inputs: Record<string, boolean> = {},
   ) {
     const pending: Promise<unknown>[] = [];
     const event = {
-      notification: { close: vi.fn(), data: { url, actions } },
+      notification: { close: vi.fn(), data: { url, actions, inputs } },
       action,
       waitUntil: (p: Promise<unknown>) => pending.push(Promise.resolve(p)),
     };
@@ -299,6 +300,39 @@ describe("service worker notification click with focus-mode windows", () => {
       { action: "deny", title: "Deny" },
     ]);
     expect(options.data.actions).toEqual({ allow: "allow-token", deny: "deny-token" });
+  });
+
+  it("opens the target for a text-input action because a notification has no text field", async () => {
+    const { handlers, showNotification, fetch, matchAll, openWindow } = loadSw();
+    await dispatchPush(handlers, {
+      kind: "notify",
+      title: "Ship it?",
+      tag: "plugin:acme.desks:c-1",
+      seq: 1,
+      url: "https://aoe.test/plugins/acme.desks/desk?link=c-1",
+      actions: [
+        { action: "ship", title: "Ship it", token: "ship-token" },
+        { action: "reply", title: "Comment", token: "reply-token", input: true, placeholder: "Say why" },
+      ],
+    });
+    const [, options] = showNotification.mock.calls[0];
+    expect(options.actions).toEqual([
+      { action: "ship", title: "Ship it" },
+      { action: "reply", title: "Comment" },
+    ]);
+    expect(options.data.actions).toEqual({ ship: "ship-token", reply: "reply-token" });
+    expect(options.data.inputs).toEqual({ reply: true });
+
+    matchAll.mockResolvedValue([]);
+    await clickAction(
+      handlers,
+      "https://aoe.test/plugins/acme.desks/desk?link=c-1",
+      "reply",
+      { reply: "reply-token" },
+      { reply: true },
+    );
+    expect(fetch).not.toHaveBeenCalled();
+    expect(openWindow).toHaveBeenCalledWith("https://aoe.test/plugins/acme.desks/desk?link=c-1");
   });
 
   it("resolves an action button through the daemon without opening a window", async () => {

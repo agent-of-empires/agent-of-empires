@@ -1,5 +1,8 @@
 import Foundation
 import XCTest
+#if canImport(UserNotifications)
+import UserNotifications
+#endif
 
 @testable import AoePush
 
@@ -53,6 +56,25 @@ final class PushKeysTests: XCTestCase {
       XCTAssertEqual(title?.title, "A card waits", strange)
       XCTAssertNil(count, strange)
     }
+  }
+
+  func testChoicesAndTextInputBecomeAStableCategory() throws {
+    let content = Data(
+      #"{"title":"Ship it?","body":"Two checks.","url":"https://mini.example.ts.net/","actions":[{"action":"ship","title":"Ship it","token":"t1"},{"action":"reply","title":"Comment","token":"t2","input":true,"placeholder":"Say why"}]}"#.utf8)
+    let text = try XCTUnwrap(PushText(in: content))
+    XCTAssertEqual(text.actions?.count, 2)
+    XCTAssertEqual(text.actions?[1].action, "reply")
+    XCTAssertEqual(text.actions?[1].input, true)
+    XCTAssertEqual(text.actions?[1].placeholder, "Say why")
+    XCTAssertNil(PushText(in: Data(#"{"title":"A","body":"B"}"#.utf8))?.actions)
+    #if canImport(UserNotifications)
+    let category = try XCTUnwrap(PushActions.category(for: text))
+    XCTAssertEqual(category.identifier, PushActions.category(for: PushText(in: content)!)?.identifier)
+    XCTAssertTrue(category.identifier.hasPrefix("aoe."))
+    XCTAssertEqual(category.actions.count, 2)
+    XCTAssertTrue(category.actions[1] is UNTextInputNotificationAction)
+    XCTAssertFalse(category.actions[0] is UNTextInputNotificationAction)
+    #endif
   }
 
   func testAMessageCanBringOnlyANumber() throws {

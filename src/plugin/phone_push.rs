@@ -21,6 +21,20 @@ const MAX_NAME_CHARS: usize = 20;
 /// Requests held for the sender; a sender further behind loses the oldest.
 const QUEUE: usize = 64;
 
+/// One choice a notification offers, without the signed token the sender mints per device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushActionSpec {
+    pub action: String,
+    pub title: String,
+}
+
+/// A text input a notification offers, for an answer typed on the device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushReplySpec {
+    pub title: String,
+    pub placeholder: String,
+}
+
 /// One notification for the user's devices.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PhonePush {
@@ -29,6 +43,8 @@ pub struct PhonePush {
     pub body: String,
     /// Names the plugin, so one plugin's tag never replaces another's or a Session's notification.
     pub tag: String,
+    /// The plugin's own push tag, before namespacing, carried back with a response.
+    pub raw_tag: String,
     pub target: PushTarget,
     /// The Session the message is about, whatever a tap opens; a hidden one holds it back.
     pub session_id: Option<String>,
@@ -36,6 +52,10 @@ pub struct PhonePush {
     pub toast: bool,
     /// Whether this push retracts a previous notification instead of showing one.
     pub clear: bool,
+    /// Choices the notification offers.
+    pub actions: Vec<PushActionSpec>,
+    /// Text input the notification offers.
+    pub reply: Option<PushReplySpec>,
 }
 
 /// What a tap opens.
@@ -62,6 +82,7 @@ impl PhonePush {
             body: shorten(body.unwrap_or_default(), MAX_BODY_CHARS),
             // A plugin id has no colon, and no other tag starts with `plugin:`.
             tag: format!("plugin:{plugin_id}:{tag}"),
+            raw_tag: tag.to_string(),
             session_id: match &target {
                 PushTarget::Session(id) => Some(id.clone()),
                 PushTarget::Page(_) | PushTarget::Dashboard => None,
@@ -69,6 +90,8 @@ impl PhonePush {
             target,
             toast: true,
             clear: false,
+            actions: Vec::new(),
+            reply: None,
         }
     }
 

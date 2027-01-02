@@ -266,8 +266,12 @@ self.addEventListener("push", (event) => {
   // stays in data so a click can resolve it without opening the dashboard.
   const actions = Array.isArray(payload.actions) ? payload.actions : [];
   const actionTokens = {};
+  const actionInputs = {};
   for (const action of actions) {
-    if (action && action.action && action.token) actionTokens[action.action] = action.token;
+    if (action && action.action && action.token) {
+      actionTokens[action.action] = action.token;
+      if (action.input) actionInputs[action.action] = true;
+    }
   }
   const options = {
     body: payload.body || "",
@@ -275,7 +279,13 @@ self.addEventListener("push", (event) => {
     renotify: true,
     // Store tag + seq so a later "clear" push can match this notification
     // and the seq guard can avoid closing it if a newer one supersedes it.
-    data: { url: tapUrl(payload), tag: payload.tag, seq: payload.seq, actions: actionTokens },
+    data: {
+      url: tapUrl(payload),
+      tag: payload.tag,
+      seq: payload.seq,
+      actions: actionTokens,
+      inputs: actionInputs,
+    },
     icon: "/icon-192.png",
     badge: "/icon-192.png",
   };
@@ -419,6 +429,11 @@ self.addEventListener("notificationclick", (event) => {
   const target = data.url || "/";
   const token = event.action && data.actions && data.actions[event.action];
   if (token) {
+    // Browsers have no field in a notification action, so typed text needs the page.
+    if (data.inputs && data.inputs[event.action]) {
+      event.waitUntil(openTarget(dashboardSessionUrl(target)));
+      return;
+    }
     event.waitUntil(resolveAction(token, target));
     return;
   }

@@ -5,17 +5,26 @@ import Crypto
 #endif
 import Foundation
 
-/// What aoe puts into a notification. The rest of it is for buttons, which the app does not have yet.
+/// What aoe puts into a notification, with the choices and text input a plugin notification offers.
 struct PushText: Decodable, Equatable {
   let title: String
   let body: String
   let url: String?
+  let actions: [PushTextAction]?
 
   /// Nil for a message that only brings a number (`PushCount`).
   init?(in content: Data) {
     guard let read = try? JSONDecoder().decode(Self.self, from: content) else { return nil }
     self = read
   }
+}
+
+struct PushTextAction: Decodable, Equatable {
+  let action: String
+  let title: String
+  let token: String
+  let input: Bool?
+  let placeholder: String?
 }
 
 /// The key pair one computer encrypts this phone's notifications with (RFC 8291). The private part never leaves the
