@@ -130,7 +130,8 @@ pub enum AcpCommands {
         /// Session id whose worker logs to tail.
         #[arg(long)]
         session: Option<String>,
-        /// Follow new lines as they arrive.
+        /// Follow new lines as they arrive, and go on with the new file when the log rotates.
+        /// Needs a `tail` that supports `-F`.
         #[arg(long)]
         follow: bool,
     },
