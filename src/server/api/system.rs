@@ -2538,15 +2538,16 @@ pub async fn system_health(State(state): State<Arc<AppState>>) -> axum::response
             sampler.sample(&instances)
         };
         for agent in &mut snapshot.agents {
-            if agent.usage.is_none() {
-                match store.session_usage_totals(&agent.id) {
-                    Ok(usage) => agent.usage = usage,
-                    Err(error) => tracing::warn!(
-                        target: "server.api",
-                        session = %agent.id,
-                        "read stored usage: {error}"
-                    ),
-                }
+            // Use the retained per-turn sum for every agent, live or after a
+            // restart, so plugin rows and ACP turns read the same total.
+            match store.session_usage_totals(&agent.id) {
+                Ok(Some(usage)) => agent.usage = Some(usage),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(
+                    target: "server.api",
+                    session = %agent.id,
+                    "read stored usage: {error}"
+                ),
             }
         }
         let cost_totals = match store.usage_cost_totals(0) {
@@ -5967,6 +5968,8 @@ mod tests {
                 currency: "USD".into(),
             }),
             model: None,
+            models: Vec::new(),
+            tokens_are_turn: false,
             source: "acp".into(),
             as_of: now,
         };

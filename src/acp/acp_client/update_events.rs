@@ -644,6 +644,8 @@ pub(super) fn prompt_end_usage_event(
             cost: None,
             tokens: Some(tokens),
             model: meta.model,
+            models: meta.models,
+            tokens_are_turn: true,
         },
     })
 }
@@ -1040,6 +1042,8 @@ pub(super) fn map_update_to_events(
                 }),
                 tokens: meta.tokens,
                 model: meta.model,
+                models: meta.models,
+                tokens_are_turn: false,
             };
             vec![Event::UsageUpdated { usage }]
         }
@@ -2403,11 +2407,10 @@ mod tests {
         assert!(lifecycle_events(&envelope(json!({"v": 4, "key": "k"}))).is_empty());
     }
 
-    /// Two consecutive pinned Codex ACP end-turn responses carry cumulative
-    /// totals; the second turn records only the difference.
+    /// Two consecutive pinned Codex ACP end-turn responses carry each prompt's
+    /// own token total; both records keep the full prompt count.
     #[test]
-    fn prompt_end_usage_records_standard_and_vendor_tokens_as_cumulative_deltas() {
-        use crate::process::usage::{delta_from_baseline, ReportedUsage, UsageBaseline};
+    fn prompt_end_usage_records_each_prompts_own_tokens() {
         let pinned = serde_json::json!({
             "stopReason": "end_turn",
             "usage": {
@@ -2477,21 +2480,10 @@ mod tests {
         });
         let second: PromptResponse = serde_json::from_value(doubled).unwrap();
         let second_tokens = tokens_of(&second);
-        let baseline = UsageBaseline::from_reported(&ReportedUsage {
-            tokens: first_tokens,
-            ..ReportedUsage::default()
-        });
-        let delta = delta_from_baseline(
-            &baseline,
-            &ReportedUsage {
-                tokens: second_tokens,
-                ..ReportedUsage::default()
-            },
-        );
-        assert_eq!(delta.tokens.input, Some(1500));
-        assert_eq!(delta.tokens.output, Some(450));
-        assert_eq!(delta.tokens.cached_read, Some(500));
-        assert_eq!(delta.tokens.cached_write, Some(0));
+        assert_eq!(second_tokens.input, Some(3000));
+        assert_eq!(second_tokens.output, Some(900));
+        assert_eq!(second_tokens.cached_read, Some(1000));
+        assert_eq!(second_tokens.cached_write, Some(0));
 
         // Without typed usage, the vendor quota token_count still records.
         let vendor_only = serde_json::json!({

@@ -1902,20 +1902,15 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     if (next.compactionReminderDismissed && next.sessionUsage === null) {
       next.compactionReminderDismissed = null;
     }
-    if (next.usageBaseline && incoming.cost) {
-      const rebasedAmount = Math.max(0, incoming.cost.amount - next.usageBaseline.cost);
-      const rebasedCost = {
-        amount: rebasedAmount,
-        currency: incoming.cost.currency,
-      };
-      next.sessionUsage = {
-        used: incoming.used,
-        size,
-        cost: rebasedCost,
-      };
-    } else {
-      next.sessionUsage = { used: incoming.used, size, cost: incoming.cost };
-    }
+    const cost = incoming.cost
+      ? next.usageBaseline
+        ? {
+            amount: Math.max(0, incoming.cost.amount - next.usageBaseline.cost),
+            currency: incoming.cost.currency,
+          }
+        : incoming.cost
+      : (next.sessionUsage?.cost ?? null);
+    next.sessionUsage = { used: incoming.used, size, cost };
     return next;
   }
   if ("CurrentModeChanged" in event) {

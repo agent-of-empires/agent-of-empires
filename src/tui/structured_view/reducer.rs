@@ -755,6 +755,8 @@ mod tests {
                     cost: None,
                     tokens: None,
                     model: None,
+                    models: Vec::new(),
+                    tokens_are_turn: false,
                 },
             },
         ]);

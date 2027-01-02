@@ -517,7 +517,7 @@ impl DaemonClient {
     pub async fn system_health(&self) -> Result<serde_json::Value, DaemonClientError> {
         let url = self
             .sessions_url
-            .join("/api/system/health")
+            .join("system/health")
             .map_err(|_| DaemonClientError::Transport)?;
         self.request_json(self.http.get(url)).await
     }

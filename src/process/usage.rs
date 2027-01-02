@@ -27,6 +27,42 @@ impl TokenCounts {
             && self.cached_read.is_none()
             && self.cached_write.is_none()
     }
+
+    /// Replace every reported counter in `self` with `fresh`, keeping the
+    /// counters `fresh` omits.
+    pub fn merged_with(&self, fresh: &TokenCounts) -> TokenCounts {
+        TokenCounts {
+            input: fresh.input.or(self.input),
+            output: fresh.output.or(self.output),
+            cached_read: fresh.cached_read.or(self.cached_read),
+            cached_write: fresh.cached_write.or(self.cached_write),
+        }
+    }
+
+    /// Add `add` to `self`, counter by counter. A counter absent from either
+    /// side contributes nothing.
+    pub fn added(&self, add: &TokenCounts) -> TokenCounts {
+        let sum = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+            (a, None) => a,
+            (None, b) => b,
+        };
+        TokenCounts {
+            input: sum(self.input, add.input),
+            output: sum(self.output, add.output),
+            cached_read: sum(self.cached_read, add.cached_read),
+            cached_write: sum(self.cached_write, add.cached_write),
+        }
+    }
+}
+
+/// Token counts attributed to one model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub tokens: TokenCounts,
 }
 
 /// An amount in one currency. Currencies are never added together; for example
@@ -95,6 +131,11 @@ impl UsageBaseline {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ReportedUsage {
     pub tokens: TokenCounts,
+    /// Per-model token counts when the source reports a breakdown.
+    pub models: Vec<ModelUsage>,
+    /// True when the source reports this turn's tokens, not a cumulative
+    /// session total that needs the previous baseline subtracted.
+    pub tokens_are_turn: bool,
     pub cost: Option<UsageCost>,
     pub model: Option<String>,
     pub source: String,
@@ -153,6 +194,7 @@ pub fn delta_from_baseline(previous: &UsageBaseline, current: &ReportedUsage) ->
 pub struct MetaUsage {
     pub tokens: Option<TokenCounts>,
     pub model: Option<String>,
+    pub models: Vec<ModelUsage>,
 }
 
 /// Read token counts and model tolerantly from `_meta`. Recognizes Codex's
@@ -160,11 +202,23 @@ pub struct MetaUsage {
 /// `_meta.aoe.usage` object. Unknown keys and shapes are ignored.
 pub fn parse_meta_usage(meta: &serde_json::Map<String, serde_json::Value>) -> MetaUsage {
     let quota = meta.get("quota");
-    if let Some(usage) = quota
-        .and_then(|q| q.get("model_usage"))
-        .and_then(model_usage_from_value)
-    {
-        return usage;
+    if let Some(models_value) = quota.and_then(|q| q.get("model_usage")) {
+        let models = model_usage_from_value(models_value);
+        if !models.is_empty() {
+            // The quota total already counts every model once; sum the rows only
+            // when the top-level count is absent.
+            let tokens = quota
+                .and_then(|q| q.get("token_count"))
+                .and_then(|v| usage_from_object(v, None))
+                .and_then(|usage| usage.tokens)
+                .or_else(|| sum_model_tokens(&models));
+            let model = single_model_name(&models);
+            return MetaUsage {
+                tokens,
+                model,
+                models,
+            };
+        }
     }
     if let Some(usage) = quota
         .and_then(|q| q.get("token_count"))
@@ -182,33 +236,50 @@ pub fn parse_meta_usage(meta: &serde_json::Map<String, serde_json::Value>) -> Me
     MetaUsage::default()
 }
 
-fn model_usage_from_value(value: &serde_json::Value) -> Option<MetaUsage> {
+fn model_usage_from_value(value: &serde_json::Value) -> Vec<ModelUsage> {
     match value {
         serde_json::Value::Object(map) => {
-            let mut chosen = None;
-            for (key, entry) in map {
-                let model = entry
-                    .get("model")
-                    .and_then(|m| m.as_str())
-                    .map(str::to_owned)
-                    .or_else(|| (!key.is_empty()).then(|| key.clone()));
-                if let Some(usage) = usage_from_object(entry, model.clone()) {
-                    chosen = Some(usage);
-                } else if let Some(usage) = usage_from_tokens_only(entry) {
-                    chosen = Some(MetaUsage {
-                        tokens: Some(usage),
-                        model,
-                    });
-                }
-            }
-            chosen
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            entries
+                .into_iter()
+                .filter_map(|(key, entry)| {
+                    let model = string_field(entry, &["model", "model_name", "modelId"])
+                        .or_else(|| (!key.is_empty()).then(|| key.clone()));
+                    let tokens = usage_from_object(entry, model.clone())
+                        .and_then(|usage| usage.tokens)
+                        .or_else(|| usage_from_tokens_only(entry))?;
+                    Some(ModelUsage { model, tokens })
+                })
+                .collect()
         }
         serde_json::Value::Array(entries) => entries
             .iter()
-            .rev()
-            .find_map(|entry| usage_from_object(entry, None)),
-        _ => None,
+            .filter_map(|entry| {
+                let usage = usage_from_object(entry, None)?;
+                Some(ModelUsage {
+                    model: usage.model,
+                    tokens: usage.tokens?,
+                })
+            })
+            .collect(),
+        _ => Vec::new(),
     }
+}
+
+fn sum_model_tokens(models: &[ModelUsage]) -> Option<TokenCounts> {
+    let tokens = models.iter().fold(TokenCounts::default(), |total, entry| {
+        total.added(&entry.tokens)
+    });
+    (!tokens.is_empty()).then_some(tokens)
+}
+
+fn single_model_name(models: &[ModelUsage]) -> Option<String> {
+    let mut names = models
+        .iter()
+        .filter_map(|entry| entry.model.as_deref().filter(|name| !name.is_empty()));
+    let first = names.next()?.to_owned();
+    names.all(|name| name == first).then_some(first)
 }
 
 fn usage_from_object(value: &serde_json::Value, model: Option<String>) -> Option<MetaUsage> {
@@ -217,6 +288,7 @@ fn usage_from_object(value: &serde_json::Value, model: Option<String>) -> Option
     Some(MetaUsage {
         tokens: Some(tokens),
         model,
+        models: Vec::new(),
     })
 }
 
@@ -524,6 +596,8 @@ mod tests {
                 currency: "USD".into(),
             }),
             model: None,
+            models: Vec::new(),
+            tokens_are_turn: false,
             source: "acp".into(),
             as_of: 0,
         };
@@ -762,6 +836,22 @@ mod tests {
             parse_meta_usage(plain.as_object().unwrap()).tokens,
             parsed.tokens
         );
+
+        let split = serde_json::json!({
+            "quota": {
+                "token_count": {"inputTokens": 1500, "outputTokens": 450},
+                "model_usage": [
+                    {"model": "model-a", "token_count": {"inputTokens": 1000, "outputTokens": 300}},
+                    {"model": "model-b", "token_count": {"inputTokens": 500, "outputTokens": 150}}
+                ]
+            }
+        });
+        let parsed = parse_meta_usage(split.as_object().unwrap());
+        assert_eq!(parsed.tokens.unwrap().input, Some(1500));
+        assert_eq!(parsed.model, None);
+        assert_eq!(parsed.models.len(), 2);
+        assert_eq!(parsed.models[0].model.as_deref(), Some("model-a"));
+        assert_eq!(parsed.models[1].tokens.input, Some(500));
     }
 
     #[test]

@@ -259,6 +259,35 @@ pub struct SessionUsage {
     /// Model the adapter reported with usage, when it names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Per-model token breakdown reported with the turn, when present.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<crate::process::usage::ModelUsage>,
+    /// True when `tokens` is this turn's count, not a cumulative session
+    /// total. Prompt-response usage is per prompt; `usage_update` meta is
+    /// cumulative.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tokens_are_turn: bool,
+}
+
+/// Keep known usage fields when a later update reports only some of them,
+/// such as prompt-end tokens after a cost-bearing `usage_update`.
+fn merge_usage(previous: Option<&SessionUsage>, usage: &SessionUsage) -> SessionUsage {
+    let Some(previous) = previous else {
+        return usage.clone();
+    };
+    SessionUsage {
+        used: usage.used,
+        size: usage.size,
+        cost: usage.cost.clone().or_else(|| previous.cost.clone()),
+        tokens: usage.tokens.or(previous.tokens),
+        model: usage.model.clone().or_else(|| previous.model.clone()),
+        models: if usage.models.is_empty() {
+            previous.models.clone()
+        } else {
+            usage.models.clone()
+        },
+        tokens_are_turn: usage.tokens_are_turn,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2782,7 +2811,10 @@ impl AcpState {
                 {
                     self.armed_monitor = None;
                 }
-                Event::UsageUpdated { usage } => self.historical_usage = Some(usage.clone()),
+                Event::UsageUpdated { usage } => {
+                    self.historical_usage =
+                        Some(merge_usage(self.historical_usage.as_ref(), usage));
+                }
                 // Pre-scope conversation boundaries still delimit display history.
                 // They cannot settle a turn, callback, park, or channel observation.
                 Event::SessionCleared
@@ -3100,7 +3132,9 @@ impl AcpState {
                     };
                 }
             }
-            Event::UsageUpdated { usage } => self.usage = Some(usage.clone()),
+            Event::UsageUpdated { usage } => {
+                self.usage = Some(merge_usage(self.usage.as_ref(), usage));
+            }
             Event::ModeChanged { mode } => self.mode = *mode,
             Event::ModesAvailable {
                 current_mode_id,
@@ -4119,6 +4153,8 @@ mod tests {
             cost: None,
             tokens: None,
             model: None,
+            models: Vec::new(),
+            tokens_are_turn: false,
         });
         let approval = crate::acp::permissions::build_approval(
             ToolCall {
@@ -6070,6 +6106,8 @@ mod tests {
                         cost: None,
                         tokens: None,
                         model: None,
+                        models: Vec::new(),
+                        tokens_are_turn: false,
                     },
                 },
             ]);
@@ -6294,5 +6332,44 @@ mod tests {
             );
             assert!(resumed.steering, "cut at {cut}");
         }
+    }
+
+    #[test]
+    fn token_only_usage_update_keeps_the_last_displayed_cost() {
+        let state = applied_current_session([
+            Event::UsageUpdated {
+                usage: SessionUsage {
+                    used: 10,
+                    size: 100,
+                    cost: Some(UsageCost {
+                        amount: 3.0,
+                        currency: "USD".into(),
+                    }),
+                    tokens: None,
+                    model: Some("sonnet".into()),
+                    models: Vec::new(),
+                    tokens_are_turn: false,
+                },
+            },
+            Event::UsageUpdated {
+                usage: SessionUsage {
+                    used: 20,
+                    size: 100,
+                    cost: None,
+                    tokens: Some(crate::process::usage::TokenCounts {
+                        input: Some(500),
+                        ..Default::default()
+                    }),
+                    model: None,
+                    models: Vec::new(),
+                    tokens_are_turn: true,
+                },
+            },
+        ]);
+        let usage = state.usage.expect("usage retained");
+        assert_eq!(usage.cost.unwrap().amount, 3.0);
+        assert_eq!(usage.model.as_deref(), Some("sonnet"));
+        assert_eq!(usage.tokens.unwrap().input, Some(500));
+        assert_eq!(usage.used, 20);
     }
 }

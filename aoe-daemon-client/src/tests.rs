@@ -1183,3 +1183,16 @@ async fn managed_resume_refusal_does_not_reflect_private_bodies() {
         }
     }
 }
+
+#[tokio::test]
+async fn system_health_keeps_the_proxy_prefix() {
+    let (base, server) = serve_tcp(|request| async move {
+        assert_eq!(request.uri().path(), "/aoe/api/system/health");
+        reply(200, [("content-type", "application/json")], "{}")
+    })
+    .await;
+    let client = DaemonClient::new(&format!("{base}/aoe"), None).unwrap();
+    let body = client.system_health().await.unwrap();
+    assert_eq!(body, serde_json::json!({}));
+    server.await.unwrap();
+}

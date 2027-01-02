@@ -959,4 +959,12 @@ describe("current shared recovery projection", () => {
     expect(state.lastError).toBeNull();
     expect(state.recoveryNotice).toBeNull();
   });
+
+  it("keeps the last displayed cost when a later usage update carries only tokens", () => {
+    let state = ev(emptyAcpState(), 1, {
+      UsageUpdated: { usage: { used: 10, size: 100, cost: { amount: 3, currency: "USD" } } },
+    });
+    state = ev(state, 2, { UsageUpdated: { usage: { used: 20, size: 100 } } });
+    expect(state.sessionUsage).toEqual({ used: 20, size: 100, cost: { amount: 3, currency: "USD" } });
+  });
 });

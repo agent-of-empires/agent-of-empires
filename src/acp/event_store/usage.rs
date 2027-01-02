@@ -168,11 +168,9 @@ fn save_checkpoint(
                 journal_seq = excluded.journal_seq,
                 recorded_at_ms = excluded.recorded_at_ms,
                 baseline_json = excluded.baseline_json
-             WHERE excluded.recorded_at_ms > recorded_at_ms
-                OR (excluded.recorded_at_ms = recorded_at_ms
-                    AND (excluded.journal_generation > journal_generation
-                         OR (excluded.journal_generation = journal_generation
-                             AND COALESCE(excluded.journal_seq, 0) >= COALESCE(journal_seq, 0))))"
+             WHERE excluded.journal_generation > journal_generation
+                OR (excluded.journal_generation = journal_generation
+                    AND COALESCE(excluded.journal_seq, 0) >= COALESCE(journal_seq, 0))"
         ),
         params![
             session_id,
@@ -215,8 +213,8 @@ fn last_baseline(
                 "SELECT baseline_json FROM {USAGE_TURNS_TABLE}
                  WHERE session_id = ?1 AND baseline_json IS NOT NULL
                    AND journal_generation <= ?2
-                 ORDER BY recorded_at_ms DESC, journal_generation DESC,
-                          COALESCE(journal_seq, 0) DESC, turn_id DESC LIMIT 1"
+                 ORDER BY journal_generation DESC, COALESCE(journal_seq, 0) DESC,
+                          recorded_at_ms DESC, turn_id DESC LIMIT 1"
             ),
             params![session_id, generation],
             |row| row.get(0),
@@ -232,7 +230,7 @@ pub(crate) struct PreparedAcpUsageTurn {
     session_id: String,
     generation: i64,
     journal_seq: i64,
-    row: Option<UsageTurnRecord>,
+    rows: Vec<UsageTurnRecord>,
     baseline_json: Option<String>,
     cache: AgentUsage,
 }
@@ -292,31 +290,89 @@ impl EventStore {
         attribution: &UsageAttribution,
     ) -> rusqlite::Result<PreparedAcpUsageTurn> {
         let previous = last_baseline(conn, session_id, generation)?.unwrap_or_default();
-        let delta = delta_from_baseline(&previous, reported);
-        let baseline = previous.merged(reported);
-        let journal_seq = i64::try_from(seq).unwrap_or(i64::MAX);
-        let row = if delta.is_empty() && previous == baseline {
-            None
+        let cumulative = delta_from_baseline(&previous, reported);
+        let (delta_tokens, baseline_tokens) = if reported.tokens_are_turn {
+            // Prompt-response tokens are this turn's values; add them to the
+            // session total without subtracting the previous report.
+            (reported.tokens, previous.tokens.added(&reported.tokens))
         } else {
-            Some(UsageTurnRecord {
-                session_id: session_id.to_owned(),
-                turn_id: format!("{generation}:{seq}"),
-                recorded_at_ms: reported.as_of,
-                agent: attribution.agent.clone(),
-                model: reported.model.clone().or_else(|| attribution.model.clone()),
-                project_path: attribution.project_path.clone(),
-                tokens: delta.tokens,
-                cost: delta.cost.clone(),
-                source: reported.source.clone(),
-            })
+            (
+                cumulative.tokens,
+                previous.tokens.merged_with(&reported.tokens),
+            )
         };
+        let (cost_amount, cost_currency) = match &reported.cost {
+            Some(cost) => (Some(cost.amount), Some(cost.currency.clone())),
+            None => (previous.cost_amount, previous.cost_currency.clone()),
+        };
+        let baseline = UsageBaseline {
+            tokens: baseline_tokens,
+            cost_amount,
+            cost_currency,
+        };
+        let journal_seq = i64::try_from(seq).unwrap_or(i64::MAX);
+        let model = reported.model.clone().or_else(|| attribution.model.clone());
+        let mut rows = Vec::new();
+        if !delta_tokens.is_empty() || cumulative.cost.is_some() {
+            if reported.tokens_are_turn && reported.models.len() > 1 {
+                let mut per_model: Vec<TokenCounts> =
+                    reported.models.iter().map(|entry| entry.tokens).collect();
+                let rest = per_model[1..]
+                    .iter()
+                    .fold(TokenCounts::default(), |total, tokens| total.added(tokens));
+                if let Some(first) = per_model.first_mut() {
+                    let remainder = |total: Option<u64>, other: Option<u64>| {
+                        total.map(|total| total.saturating_sub(other.unwrap_or(0)))
+                    };
+                    first.input = remainder(delta_tokens.input, rest.input);
+                    first.output = remainder(delta_tokens.output, rest.output);
+                    first.cached_read = remainder(delta_tokens.cached_read, rest.cached_read);
+                    first.cached_write = remainder(delta_tokens.cached_write, rest.cached_write);
+                }
+                for (index, entry) in reported.models.iter().enumerate() {
+                    let cost = if index == 0 {
+                        cumulative.cost.clone()
+                    } else {
+                        None
+                    };
+                    rows.push(UsageTurnRecord {
+                        session_id: session_id.to_owned(),
+                        turn_id: format!("{generation}:{seq}:{index}"),
+                        recorded_at_ms: reported.as_of,
+                        agent: attribution.agent.clone(),
+                        model: entry.model.clone().or_else(|| model.clone()),
+                        project_path: attribution.project_path.clone(),
+                        tokens: per_model[index],
+                        cost,
+                        source: reported.source.clone(),
+                    });
+                }
+            } else {
+                let row_model = reported
+                    .models
+                    .first()
+                    .and_then(|entry| entry.model.clone())
+                    .or_else(|| model.clone());
+                rows.push(UsageTurnRecord {
+                    session_id: session_id.to_owned(),
+                    turn_id: format!("{generation}:{seq}"),
+                    recorded_at_ms: reported.as_of,
+                    agent: attribution.agent.clone(),
+                    model: row_model,
+                    project_path: attribution.project_path.clone(),
+                    tokens: delta_tokens,
+                    cost: cumulative.cost.clone(),
+                    source: reported.source.clone(),
+                });
+            }
+        }
         let cache = AgentUsage {
             tokens: baseline.tokens,
             cost: baseline
                 .cost_amount
                 .zip(baseline.cost_currency.clone())
                 .map(|(amount, currency)| UsageCost { amount, currency }),
-            model: reported.model.clone().or_else(|| attribution.model.clone()),
+            model,
             as_of: reported.as_of,
             source: reported.source.clone(),
         };
@@ -324,7 +380,7 @@ impl EventStore {
             session_id: session_id.to_owned(),
             generation,
             journal_seq,
-            row,
+            rows,
             baseline_json: serde_json::to_string(&baseline).ok(),
             cache,
         })
@@ -337,44 +393,60 @@ impl EventStore {
         &self,
         prepared: &PreparedAcpUsageTurn,
     ) -> rusqlite::Result<bool> {
-        let conn = self.conn();
-        let current_generation = journal_generation(&conn, &prepared.session_id)?;
-        let inserted = match &prepared.row {
-            Some(row) => {
-                let baseline_json = (prepared.generation == current_generation)
+        let mut conn = self.conn();
+        let (inserted_rows, current_generation) = {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let current_generation = journal_generation(&tx, &prepared.session_id)?;
+            let store_baseline = prepared.generation == current_generation;
+            let mut inserted_rows = 0usize;
+            for row in &prepared.rows {
+                let baseline_json = store_baseline
                     .then_some(prepared.baseline_json.as_deref())
                     .flatten();
-                insert_row(
-                    &conn,
+                inserted_rows += insert_row(
+                    &tx,
                     row,
                     prepared.generation,
                     Some(prepared.journal_seq),
                     baseline_json,
-                )?
+                )?;
             }
-            None => 0,
-        };
-        if inserted == 1 {
-            if let (Some(row), Some(baseline_json)) =
-                (&prepared.row, prepared.baseline_json.as_deref())
-            {
-                if prepared.generation == current_generation {
+            if inserted_rows > 0 && store_baseline {
+                if let Some(baseline_json) = prepared.baseline_json.as_deref() {
+                    let recorded_at_ms = prepared
+                        .rows
+                        .iter()
+                        .map(|row| row.recorded_at_ms)
+                        .max()
+                        .unwrap_or(0);
                     save_checkpoint(
-                        &conn,
+                        &tx,
                         &prepared.session_id,
                         prepared.generation,
                         prepared.journal_seq,
-                        row.recorded_at_ms,
+                        recorded_at_ms,
                         baseline_json,
                     )?;
                 }
             }
-            prune(&conn, daemon_now_ms())?;
+            tx.commit()?;
+            (inserted_rows, current_generation)
+        };
+        if inserted_rows > 0 {
+            if let Err(error) = prune(&conn, daemon_now_ms()) {
+                tracing::warn!(target: "acp.event_store", session = %prepared.session_id,
+                    "prune usage turns: {error}");
+            }
             self.bump_revision();
         }
         drop(conn);
-        crate::process::usage::record_cached_usage(&prepared.session_id, prepared.cache.clone());
-        Ok(inserted == 1)
+        if inserted_rows > 0 && prepared.generation == current_generation {
+            crate::process::usage::record_cached_usage(
+                &prepared.session_id,
+                prepared.cache.clone(),
+            );
+        }
+        Ok(inserted_rows > 0)
     }
 
     /// Record one completed ACP turn from an adapter's cumulative report,
@@ -425,20 +497,24 @@ impl EventStore {
         let conn = self.conn();
         let inserted = insert_row(&conn, row, 0, None, None)? == 1;
         if inserted {
-            prune(&conn, daemon_now_ms())?;
+            if let Err(error) = prune(&conn, daemon_now_ms()) {
+                tracing::warn!(target: "acp.event_store", session = %row.session_id,
+                    "prune usage turns: {error}");
+            }
             self.bump_revision();
         }
         drop(conn);
         if inserted {
+            let cached = self.session_usage_totals(&row.session_id).ok().flatten();
             crate::process::usage::record_cached_usage(
                 &row.session_id,
-                AgentUsage {
+                cached.unwrap_or_else(|| AgentUsage {
                     tokens: row.tokens,
                     cost: row.cost.clone(),
                     model: row.model.clone(),
                     as_of: row.recorded_at_ms,
                     source: row.source.clone(),
-                },
+                }),
             );
         }
         Ok(inserted)
@@ -459,9 +535,11 @@ impl EventStore {
     /// cumulative baseline, keeping the recorded rows. The next report is
     /// counted in full, as after `/clear` or a context reset.
     pub fn reset_acp_usage_baseline(&self, session_id: &str) -> rusqlite::Result<()> {
-        let conn = self.conn();
-        Self::bump_usage_journal(&conn, session_id)?;
-        clear_baseline(&conn, session_id)?;
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::bump_usage_journal(&tx, session_id)?;
+        clear_baseline(&tx, session_id)?;
+        tx.commit()?;
         self.bump_revision();
         Ok(())
     }
@@ -469,9 +547,11 @@ impl EventStore {
     /// Mark a cleared journal as a new generation, so later turns reuse no
     /// recorded key, and start a new cumulative baseline.
     pub fn advance_usage_journal(&self, session_id: &str) -> rusqlite::Result<i64> {
-        let conn = self.conn();
-        let generation = Self::bump_usage_journal(&conn, session_id)?;
-        clear_baseline(&conn, session_id)?;
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let generation = Self::bump_usage_journal(&tx, session_id)?;
+        clear_baseline(&tx, session_id)?;
+        tx.commit()?;
         self.bump_revision();
         Ok(generation)
     }
@@ -635,6 +715,8 @@ mod tests {
                 currency: "USD".into(),
             }),
             model: Some("sonnet".into()),
+            models: Vec::new(),
+            tokens_are_turn: false,
             source: "acp".into(),
             as_of: at,
         }
@@ -820,14 +902,22 @@ mod tests {
 
         let (_dir2, retry_store) = store();
         let prepared = retry_store
-            .prepare_acp_usage_turn("s-2", 2, &reported(100, 1.0, now), &attribution)
+            .prepare_acp_usage_turn("s-stale-retry", 2, &reported(100, 1.0, now), &attribution)
             .unwrap();
-        retry_store.reset_acp_usage_baseline("s-2").unwrap();
+        retry_store
+            .reset_acp_usage_baseline("s-stale-retry")
+            .unwrap();
         assert!(retry_store
             .insert_prepared_acp_usage_turn(&prepared)
             .unwrap());
+        assert!(crate::process::usage::cached_usage("s-stale-retry").is_none());
         retry_store
-            .record_acp_usage_turn("s-2", 3, &reported(150, 1.5, now + 1_000), &attribution)
+            .record_acp_usage_turn(
+                "s-stale-retry",
+                3,
+                &reported(150, 1.5, now + 1_000),
+                &attribution,
+            )
             .unwrap();
         let turns = retry_store.usage_turns(0).unwrap();
         assert_eq!(turns[0].turn_id, "0:2");
@@ -853,6 +943,158 @@ mod tests {
         let turns = store.usage_turns(0).unwrap();
         assert_eq!(turns[2].tokens.input, Some(50));
         assert!((turns[2].cost.as_ref().unwrap().amount - 0.5).abs() < 1e-9);
+    }
+
+    /// Prompt-response token totals are per prompt: each response adds its own
+    /// tokens once, and the model breakdown keeps one row per model.
+    #[test]
+    fn prompt_turn_tokens_add_once_and_keep_the_model_breakdown() {
+        use crate::process::usage::ModelUsage;
+        let (_dir, store) = store();
+        let attribution = UsageAttribution::default();
+        let prompt = |input: u64, cost: f64, at: i64| ReportedUsage {
+            tokens: TokenCounts {
+                input: Some(input),
+                output: Some(200),
+                cached_read: Some(100),
+                cached_write: Some(0),
+            },
+            models: vec![
+                ModelUsage {
+                    model: Some("model-a".into()),
+                    tokens: TokenCounts {
+                        input: Some(input - 400),
+                        output: Some(120),
+                        cached_read: Some(60),
+                        cached_write: Some(0),
+                    },
+                },
+                ModelUsage {
+                    model: Some("model-b".into()),
+                    tokens: TokenCounts {
+                        input: Some(400),
+                        output: Some(80),
+                        cached_read: Some(40),
+                        cached_write: Some(0),
+                    },
+                },
+            ],
+            tokens_are_turn: true,
+            cost: Some(UsageCost {
+                amount: cost,
+                currency: "USD".into(),
+            }),
+            model: None,
+            source: "acp".into(),
+            as_of: at,
+        };
+        let now = daemon_now_ms();
+        store
+            .record_acp_usage_turn("s-turn", 1, &prompt(1000, 1.0, now), &attribution)
+            .unwrap();
+        store
+            .record_acp_usage_turn("s-turn", 2, &prompt(1200, 1.5, now + 1_000), &attribution)
+            .unwrap();
+        let turns = store.usage_turns(0).unwrap();
+        assert_eq!(turns.len(), 4);
+        assert_eq!(turns[0].model.as_deref(), Some("model-a"));
+        assert_eq!(turns[0].tokens.input, Some(600));
+        assert_eq!(turns[0].cost.as_ref().map(|c| c.amount), Some(1.0));
+        assert_eq!(turns[1].model.as_deref(), Some("model-b"));
+        assert_eq!(turns[1].tokens.input, Some(400));
+        assert!(turns[1].cost.is_none());
+        assert_eq!(turns[2].model.as_deref(), Some("model-a"));
+        assert_eq!(turns[2].tokens.input, Some(800));
+        assert!(turns[2].cost.is_some());
+        let totals = store.session_usage_totals("s-turn").unwrap().unwrap();
+        assert_eq!(totals.tokens.input, Some(2200));
+        assert_eq!(totals.tokens.output, Some(400));
+        assert!((totals.cost.as_ref().unwrap().amount - 1.5).abs() < 1e-9);
+    }
+
+    /// A later sequence stays the baseline even when its observation clock is
+    /// earlier than the previous turn's.
+    #[test]
+    fn checkpoint_order_ignores_a_backwards_observation_clock() {
+        let (_dir, store) = store();
+        let now = daemon_now_ms();
+        let attribution = UsageAttribution::default();
+        store
+            .record_acp_usage_turn("s-clock", 1, &reported(100, 1.0, now), &attribution)
+            .unwrap();
+        store
+            .record_acp_usage_turn(
+                "s-clock",
+                2,
+                &reported(160, 1.6, now - 10_000),
+                &attribution,
+            )
+            .unwrap();
+        store
+            .record_acp_usage_turn("s-clock", 3, &reported(200, 2.0, now), &attribution)
+            .unwrap();
+        let turns = store.usage_turns(0).unwrap();
+        assert_eq!(turns[2].tokens.input, Some(40));
+        assert!((turns[2].cost.as_ref().unwrap().amount - 0.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_prune_failure_does_not_lose_a_committed_turn() {
+        let (_dir, store) = store();
+        let now = daemon_now_ms();
+        let attribution = UsageAttribution::default();
+        store
+            .record_acp_usage_turn("s-prune-fail", 1, &reported(100, 1.0, now), &attribution)
+            .unwrap();
+        {
+            let conn = store.conn();
+            conn.execute(
+                "UPDATE acp_usage_turns SET recorded_at_ms = ?1 WHERE session_id = 's-prune-fail'",
+                params![now - USAGE_RETENTION_MS - 1],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER refuse_usage_prune BEFORE DELETE ON acp_usage_turns
+                 BEGIN SELECT RAISE(ABORT, 'prune failed'); END;",
+            )
+            .unwrap();
+        }
+        assert!(store
+            .record_acp_usage_turn("s-prune-fail", 2, &reported(150, 1.5, now), &attribution,)
+            .unwrap());
+        let turns = store
+            .usage_turns(0)
+            .unwrap()
+            .into_iter()
+            .filter(|turn| turn.session_id == "s-prune-fail")
+            .collect::<Vec<_>>();
+        assert_eq!(turns.len(), 2);
+        let cached = crate::process::usage::cached_usage("s-prune-fail").unwrap();
+        assert_eq!(cached.tokens.input, Some(150));
+        assert!((cached.cost.unwrap().amount - 1.5).abs() < 1e-9);
+        crate::process::usage::forget_cached_usage("s-prune-fail");
+    }
+
+    #[test]
+    fn a_checkpoint_failure_rolls_back_the_turn_row() {
+        let (_dir, store) = store();
+        let attribution = UsageAttribution::default();
+        store
+            .test_conn()
+            .execute_batch(
+                "CREATE TRIGGER refuse_usage_checkpoint BEFORE INSERT ON acp_usage_checkpoints
+                 BEGIN SELECT RAISE(ABORT, 'checkpoint failed'); END;",
+            )
+            .unwrap();
+        assert!(store
+            .record_acp_usage_turn(
+                "s-checkpoint-fail",
+                1,
+                &reported(100, 1.0, daemon_now_ms()),
+                &attribution,
+            )
+            .is_err());
+        assert!(store.usage_turns(0).unwrap().is_empty());
     }
 
     #[test]

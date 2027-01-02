@@ -6,6 +6,7 @@
 //! recorded usage, which this process's cache never sees.
 
 use std::collections::HashMap;
+use std::sync::{mpsc, Arc, Mutex};
 
 use crate::process::metrics::{MetricsSampler, MetricsSnapshot};
 use crate::process::usage::AgentUsage;
@@ -92,18 +93,36 @@ pub struct MetricsPoller {
 
 impl MetricsPoller {
     pub fn new() -> Self {
+        let usage_cache: Arc<Mutex<HashMap<String, AgentUsage>>> = Default::default();
+        let (usage_tx, usage_rx) = mpsc::sync_channel::<()>(1);
+        let fetched = Arc::clone(&usage_cache);
+        let _usage_thread = std::thread::Builder::new()
+            .name("aoe-usage-fetcher".into())
+            .spawn(move || {
+                let mut runtime: Option<tokio::runtime::Runtime> = None;
+                while usage_rx.recv().is_ok() {
+                    let usage = daemon_usage(&mut runtime);
+                    if !usage.is_empty() {
+                        *fetched.lock().unwrap_or_else(|p| p.into_inner()) = usage;
+                    }
+                }
+            })
+            .ok();
         let mut sampler = MetricsSampler::default();
-        let mut runtime: Option<tokio::runtime::Runtime> = None;
+        let sampled = Arc::clone(&usage_cache);
         Self {
             worker: Worker::spawn("aoe-metrics-poller", move |request: SampleRequest| {
                 let mut snapshot = sampler.sample(&request.instances);
                 if request.include_usage {
-                    let usage = daemon_usage(&mut runtime);
-                    if !usage.is_empty() {
-                        for agent in &mut snapshot.agents {
-                            if let Some(found) = usage.get(&agent.id) {
-                                agent.usage = Some(found.clone());
-                            }
+                    // The health request runs on its own thread; a slow Daemon
+                    // never holds up the local CPU/memory sample.
+                    if usage_tx.try_send(()).is_err() {
+                        // A fetch is already queued; reuse the cached usage.
+                    }
+                    let usage = sampled.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                    for agent in &mut snapshot.agents {
+                        if let Some(found) = usage.get(&agent.id) {
+                            agent.usage = Some(found.clone());
                         }
                     }
                 }
