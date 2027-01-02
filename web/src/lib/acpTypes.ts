@@ -145,6 +145,8 @@ export interface ConfigOptionSwitchFailure {
   configId: string;
   value: string;
   reason: string;
+  /** The event that reported it: the same refusal can come again. */
+  seq?: number;
   at: string;
   /** Its notice was dismissed; the daemon still reports it. */
   dismissed?: boolean;
@@ -177,9 +179,9 @@ function adoptFailures(
   const now = new Date().toISOString();
   const wire = reported ? [reported, ...(reported.earlier ?? [])] : [];
   return joinFailures(
-    wire.map(({ config_id: configId, value, reason }) => {
-      const same = known.find((f) => f.configId === configId && f.value === value && f.reason === reason);
-      return { configId, value, reason, at: same?.at ?? now, dismissed: same?.dismissed };
+    wire.map(({ config_id: configId, value, reason, seq }) => {
+      const same = known.find((f) => f.configId === configId && f.value === value && f.seq === seq);
+      return { configId, value, reason, seq, at: same?.at ?? now, dismissed: same?.dismissed };
     }),
   );
 }
@@ -746,7 +748,7 @@ export interface EstablishmentRecovery {
   action: "same" | "fresh";
 }
 
-type ReportedSwitchFailure = { config_id: string; value: string; reason: string };
+type ReportedSwitchFailure = { config_id: string; value: string; reason: string; seq?: number };
 
 /** Fields this client adopts from the daemon's folded `AcpState`. */
 export interface ReducedState {
@@ -2027,7 +2029,7 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
       (failure) => failure.configId !== configId && !(option && isAbout(failure, option)),
     );
     next.configOptionSwitchFailed = joinFailures([
-      { configId, value, reason, at: new Date().toISOString() },
+      { configId, value, reason, seq: frame.seq, at: new Date().toISOString() },
       ...others,
     ]);
     next.pendingConfigOption = null;

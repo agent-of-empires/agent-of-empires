@@ -23,6 +23,7 @@ export function currentControlSnapshot(
     config_id: failure.configId,
     value: failure.value,
     reason: failure.reason,
+    seq: failure.seq,
   });
   return {
     kind: "reduced_state",

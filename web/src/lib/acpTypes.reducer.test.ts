@@ -124,7 +124,7 @@ describe("applyReducedState (Tier 1.2)", () => {
 
   it("takes the daemon's refused options, and keeps a dismissed one dismissed", () => {
     const refused = (config_id: string, value: string) => ({ config_id, value, reason: "not offered" });
-    const failed = { ...refused("effort", "high"), earlier: [refused("model", "new")] };
+    const failed = { ...refused("effort", "high"), seq: 2, earlier: [{ ...refused("model", "new"), seq: 1 }] };
     const both = reducedState({ config_option_switch_failed: failed });
     const shown = (state: AcpState) =>
       openFailures(state.configOptionSwitchFailed)
@@ -138,6 +138,9 @@ describe("applyReducedState (Tier 1.2)", () => {
     state = applyReducedState(reducer(state, { kind: "reset" }), both, [], 3);
     state = ev(state, 3, { ConfigOptionSwitchFailed: refused("model", "new") });
     expect(shown(state)).toEqual([]);
+    // The same refusal after another try is a new one.
+    const again = reducedState({ config_option_switch_failed: { ...failed, seq: 4 } });
+    expect(shown(applyReducedState(state, again, [], 4))).toEqual(["effort"]);
     for (const seq of [4, 5]) state = ev(state, seq, { ConfigOptionSwitchFailed: refused("model", "new") });
     expect(shown(state)).toEqual(["model"]);
     expect(state.configOptionSwitchFailed?.earlier?.[0]).not.toHaveProperty("earlier");

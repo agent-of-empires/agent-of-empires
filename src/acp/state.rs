@@ -387,6 +387,9 @@ pub struct ConfigOptionSwitchFailure {
     pub config_id: String,
     pub value: String,
     pub reason: String,
+    /// The event that reported it: the same refusal can come again. Zero in an older checkpoint.
+    #[serde(default)]
+    pub seq: u64,
     /// Earlier failures of other options, still open, newest first. They have none of their own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier: Vec<Self>,
@@ -3170,6 +3173,7 @@ impl AcpState {
                     config_id: config_id.clone(),
                     value: value.clone(),
                     reason: reason.clone(),
+                    seq,
                     earlier,
                 });
             }
@@ -6059,6 +6063,7 @@ mod tests {
                 config_id: "model".into(),
                 value: "claude-sonnet-4-6".into(),
                 reason: "rate limited".into(),
+                seq: 2,
                 earlier: Vec::new(),
             })
         );

@@ -2275,10 +2275,10 @@ fn toast_new_switch_failure(
     let Some(newest) = &state.transcript.config_option_switch_failed else {
         return;
     };
-    // Older failures that a reconnect brings are new here too.
+    // Older failures that a reconnect brings are new here too, and so is one that came again.
     let shown = |f: &ConfigOptionSwitchFailure| {
         let same = |p: &ConfigOptionSwitchFailure| {
-            (&p.config_id, &p.value, &p.reason) == (&f.config_id, &f.value, &f.reason)
+            (&p.config_id, &p.value, p.seq) == (&f.config_id, &f.value, f.seq)
         };
         prior.iter().flat_map(|p| p.open()).any(same)
     };
@@ -3857,6 +3857,7 @@ mod tests {
             config_id: "ultracode".into(),
             value: "on".into(),
             reason: "not on this model".into(),
+            seq: 2,
             earlier: Vec::new(),
         });
         apply_ws_message(&mut state, &mut deadline, frame(&acp, 2)).await;
@@ -3876,6 +3877,7 @@ mod tests {
             config_id: "model".into(),
             value: "new".into(),
             reason: "not offered".into(),
+            seq: 1,
             earlier: Vec::new(),
         };
         acp.config_option_switch_failed.as_mut().unwrap().earlier = vec![missed];
@@ -3886,6 +3888,11 @@ mod tests {
             names.contains("model") && names.contains("Ultracode"),
             "{text}"
         );
+
+        // So is the same refusal after another try.
+        acp.config_option_switch_failed.as_mut().unwrap().seq = 5;
+        apply_ws_message(&mut state, &mut deadline, frame(&acp, 5)).await;
+        assert!(state.toast.is_some());
     }
 
     fn select_question(
