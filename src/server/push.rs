@@ -788,11 +788,9 @@ impl SubscriptionStore {
                     && existing.auth == sub.auth
                     && !existing.registration.is_empty()
                 {
-                    sub.registration = existing.registration.clone();
                     // Sends queued for the unchanged row stay valid.
-                    if existing.silent == sub.silent {
-                        sub.generation = existing.generation;
-                    }
+                    sub.registration = existing.registration.clone();
+                    sub.generation = existing.generation;
                 }
             }
             guard.insert(sub.endpoint.clone(), sub);
@@ -2646,7 +2644,7 @@ pub async fn get_vapid_public_key(
 /// POST /api/push/subscribe
 /// Stores a browser subscription, binding it to the requesting token's
 /// hash. Idempotent: re-subscribing the same endpoint updates the stored
-/// keys/user-agent. A changed owner, login, key or `silent` bumps the generation
+/// keys/user-agent. A changed owner, login or key bumps the generation
 /// counter, so a send or a 410 for the old row does not reach the new one.
 /// An address that its push service gave up is refused with 410 until the device made new keys.
 pub async fn subscribe(
@@ -5287,19 +5285,11 @@ mod tests {
         let queued = push.store.get(endpoint).await.unwrap();
 
         sub.registration = "fresh-id".into();
+        sub.silent = Some(true); // the app was updated
         push.store.upsert(sub.clone()).await.unwrap();
         let row = push.store.get(endpoint).await.unwrap();
         assert_eq!(row.registration, TEST_REGISTRATION);
-        assert!(subscription_is_current(&push, &login, &queued).await);
-
-        sub.silent = Some(false);
-        push.store.upsert(sub.clone()).await.unwrap();
-        assert!(!subscription_is_current(&push, &login, &queued).await);
-        let queued = push.store.get(endpoint).await.unwrap();
-        assert_eq!(
-            queued.registration, TEST_REGISTRATION,
-            "its buttons still work"
-        );
+        assert_eq!(row.silent, Some(true));
         assert!(subscription_is_current(&push, &login, &queued).await);
 
         sub.auth = "new-auth".into();
