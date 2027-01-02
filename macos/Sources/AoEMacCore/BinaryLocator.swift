@@ -9,7 +9,11 @@ public enum BinaryLocator {
         pathEnvironment: String?,
         fileExists: (String) -> Bool = FileManager.default.fileExists(atPath:),
         isExecutable: (String) -> Bool = FileManager.default.isExecutableFile(atPath:),
-        isRegularFile: (String) -> Bool = defaultIsRegularFile
+        isRegularFile: (String) -> Bool = { path in
+            var isDirectory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
+                && !isDirectory.boolValue
+        }
     ) -> URL? {
         var candidates: [String] = []
         if let bundleURL {
@@ -47,7 +51,11 @@ public enum BinaryLocator {
         pathEnvironment: String?,
         fileExists: (String) -> Bool = FileManager.default.fileExists(atPath:),
         isExecutable: (String) -> Bool = FileManager.default.isExecutableFile(atPath:),
-        isRegularFile: (String) -> Bool = defaultIsRegularFile
+        isRegularFile: (String) -> Bool = { path in
+            var isDirectory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
+                && !isDirectory.boolValue
+        }
     ) -> URL? {
         if name.contains("/") {
             return fileExists(name) ? URL(fileURLWithPath: name) : nil
@@ -66,11 +74,6 @@ public enum BinaryLocator {
         return nil
     }
 
-    static func defaultIsRegularFile(_ path: String) -> Bool {
-        var isDirectory: ObjCBool = false
-        return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
-            && !isDirectory.boolValue
-    }
 }
 
 /// The environment a child `aoe` gets: Finder-launched apps have a minimal
