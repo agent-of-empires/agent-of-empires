@@ -70,6 +70,8 @@ pub enum WsMessage {
         seq: u64,
         state: Box<AcpState>,
         unchanged: Vec<String>,
+        /// Missing revokes action freshness without clearing an older diagnostic.
+        recovery_present: bool,
     },
     /// Daemon's in-memory ring evicted events the client missed.
     /// Consumer should drop local reducer state and call
@@ -135,6 +137,25 @@ pub struct WsHandle {
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(200);
 
 impl WsHandle {
+    /// Keeps the frame channel open until shutdown without yielding a frame.
+    #[cfg(any(test, debug_assertions))]
+    pub fn for_test() -> Self {
+        let (tx, rx) = mpsc::channel(1);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let token = shutdown.clone();
+        let task = tokio::spawn(async move {
+            token.cancelled().await;
+            drop(tx);
+        });
+        Self {
+            rx,
+            task,
+            _drop_guard: shutdown.clone().drop_guard(),
+            shutdown,
+            opened: mpsc::unbounded_channel().0,
+        }
+    }
+
     /// A handle fed by the test, with no socket behind it.
     #[cfg(any(test, debug_assertions))]
     pub fn for_test_with(rx: mpsc::Receiver<Result<WsMessage, WsError>>) -> Self {
@@ -160,7 +181,7 @@ impl WsHandle {
 
     /// Tell the server when this stream turns from a preview into the open session, or back.
     pub fn set_opened(&self, opened: bool) {
-        let _ = self.opened.send(opened);
+        _ = self.opened.send(opened);
     }
 
     /// Ask the reader task to send a Close frame and finish cleanly.
@@ -251,7 +272,7 @@ where
             match stream.next().await {
                 Some(Ok(Message::Text(text))) => return Ok(text),
                 Some(Ok(Message::Ping(payload))) => {
-                    let _ = stream.send(Message::Pong(payload)).await;
+                    stream.send(Message::Pong(payload)).await?;
                 }
                 Some(Ok(Message::Close(frame))) => {
                     return Err(WsError::UnexpectedClose(frame.map(|f| f.code)))
@@ -378,11 +399,14 @@ async fn reader_loop<S>(
             // Before the shutdown, so an opening right before it still arrives.
             Some(opened) = opened.recv() => {
                 if let Ok(frame) = serde_json::to_string(&PreviewOpened { opened }) {
-                    let _ = stream.send(Message::text(frame)).await;
+                    if let Err(error) = stream.send(Message::text(frame)).await {
+                        _ = tx.send(Err(WsError::from(error))).await;
+                        return;
+                    }
                 }
             }
             _ = shutdown.cancelled() => {
-                let _ = stream
+                _ = stream
                     .send(Message::Close(Some(CloseFrame {
                         code: CloseCode::Normal,
                         reason: "client shutdown".into(),
@@ -406,7 +430,10 @@ async fn reader_loop<S>(
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        let _ = stream.send(Message::Pong(payload)).await;
+                        if let Err(error) = stream.send(Message::Pong(payload)).await {
+                            _ = tx.send(Err(WsError::from(error))).await;
+                            return;
+                        }
                     }
                     // The daemon never sends binary; ignore defensively.
                     Some(Ok(
@@ -414,15 +441,15 @@ async fn reader_loop<S>(
                     )) => {}
                     Some(Ok(Message::Close(frame))) => {
                         let code = frame.as_ref().map(|f| f.code);
-                        let _ = tx.send(Err(WsError::UnexpectedClose(code))).await;
+                        _ = tx.send(Err(WsError::UnexpectedClose(code))).await;
                         return;
                     }
                     Some(Err(e)) => {
-                        let _ = tx.send(Err(WsError::from(e))).await;
+                        _ = tx.send(Err(WsError::from(e))).await;
                         return;
                     }
                     None => {
-                        let _ = tx.send(Err(WsError::UnexpectedClose(None))).await;
+                        _ = tx.send(Err(WsError::UnexpectedClose(None))).await;
                         return;
                     }
                 }
@@ -470,6 +497,20 @@ fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
         #[serde(default)]
         unchanged: Vec<String>,
     }
+    #[derive(serde::Deserialize)]
+    struct RecoveryPresenceFrame {
+        state: RecoveryPresence,
+    }
+    #[derive(serde::Deserialize)]
+    struct RecoveryPresence {
+        #[serde(default, deserialize_with = "recovery_present")]
+        recovery: bool,
+    }
+    fn recovery_present<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<bool, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
+    }
     if let Ok(KindProbe { kind: Some(kind) }) = serde_json::from_str::<KindProbe>(raw) {
         let kind = kind.unwrap_or(serde_json::Value::Null);
         match kind.as_str() {
@@ -502,12 +543,18 @@ fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
             // Server-folded control state (Tier 1.3), sent on connect and
             // after events that change it.
             Some("reduced_state") => {
+                // Probe only presence; do not allocate a second JSON tree for the full ACP state.
+                let recovery_present = serde_json::from_str::<RecoveryPresenceFrame>(raw)
+                    .map_err(|_| WsError::Parse)?
+                    .state
+                    .recovery;
                 let frame: ReducedStateFrame =
                     serde_json::from_str(raw).map_err(|_| WsError::Parse)?;
                 return Ok(Some(WsMessage::ReducedState {
                     seq: frame.seq,
                     state: Box::new(frame.state),
                     unchanged: frame.unchanged,
+                    recovery_present,
                 }));
             }
             // A sentinel a newer daemon grew. Dropping it is safe: every
@@ -568,8 +615,8 @@ mod tests {
                 );
                 async move {
                     ws.on_upgrade(move |mut socket| async move {
-                        let _ = socket.send(first_frame).await;
-                        let _ = socket.recv().await;
+                        socket.send(first_frame).await.unwrap();
+                        _ = socket.recv().await;
                     })
                 }
             }),
@@ -587,18 +634,16 @@ mod tests {
 
         let hello = |version: u16| format!(r#"{{"kind":"protocol","version":{version}}}"#);
         let text = |frame: String| ServerMessage::Text(frame.into());
-        let v4_first_frame = r#"{"kind":"reduced_state","seq":1,"state":{}}"#.to_string();
+        let unversioned_first_frame = r#"{"kind":"reduced_state","seq":1,"state":{}}"#.to_string();
         for (first_frame, refused) in [
             (text(hello(RUNTIME_PROTOCOL_VERSION)), None),
             (
                 text(hello(RUNTIME_PROTOCOL_VERSION + 1)),
                 Some(Some(RUNTIME_PROTOCOL_VERSION + 1)),
             ),
-            (
-                text(hello(RUNTIME_PROTOCOL_VERSION - 1)),
-                Some(Some(RUNTIME_PROTOCOL_VERSION - 1)),
-            ),
-            (text(v4_first_frame), Some(None)),
+            // v1.31.0 snapshots lack connection_ready and may carry empty_output rows.
+            (text(hello(9)), Some(Some(9))),
+            (text(unversioned_first_frame), Some(None)),
             (
                 ServerMessage::Binary(hello(RUNTIME_PROTOCOL_VERSION).into_bytes().into()),
                 Some(None),
@@ -747,6 +792,35 @@ mod tests {
             value_of(header::SEC_WEBSOCKET_PROTOCOL).as_deref(),
             Some("aoe-auth, aoe-device.the-binding-secret")
         );
+    }
+
+    #[test]
+    fn reduced_recovery_distinguishes_absent_authority_from_an_explicit_current_clear() {
+        let state = AcpState::new(
+            crate::acp::state::AcpSessionId("presence".into()),
+            crate::acp::state::AgentName("claude".into()),
+            None,
+        );
+        let mut frame = serde_json::json!({
+            "kind":"reduced_state", "seq":1, "state":state,
+        });
+        for expected in [false, true] {
+            if expected {
+                frame["state"]["recovery"] = serde_json::Value::Null;
+            }
+            match parse_text(&frame.to_string()).unwrap().unwrap() {
+                WsMessage::ReducedState {
+                    state,
+                    recovery_present,
+                    ..
+                } => {
+                    assert_eq!(recovery_present, expected);
+                    assert!(state.recovery.is_none());
+                    assert!(!state.connection_ready);
+                }
+                other => panic!("expected reduced state, got {other:?}"),
+            }
+        }
     }
 
     #[test]

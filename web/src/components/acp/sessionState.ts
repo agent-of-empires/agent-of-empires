@@ -7,6 +7,7 @@ export interface SessionStateInput extends Pick<QueuedReasonInput, "agent" | "wa
   containerGone: string | null;
   /** The Daemon refuses every send. */
   readOnly: boolean;
+  conversationUnresolved: boolean;
   /** The Daemon is unreachable; a send that fails then is marked in the transcript. */
   serverDown: boolean;
   /** This view's connection stopped retrying while the Daemon itself answers. */
@@ -56,7 +57,7 @@ const CARD_ORDER: ReadonlyArray<[StateCardKind, (input: SessionStateInput, start
   ["adapter", (input) => !!input.incompatible],
   ["container-gone", (input) => !!input.containerGone],
   ["offline", (input) => input.offline],
-  ["stopped", (input, starting) => !starting && input.stopped],
+  ["stopped", (input, starting) => !starting && !input.conversationUnresolved && input.stopped],
 ];
 
 /** The card and the line under the composer, from one precedence so they never disagree (#6872). For the line, a
@@ -72,6 +73,8 @@ function reasonFor(input: SessionStateInput): ComposerReason | null {
   if (input.incompatible) return { text: input.incompatible, blocking: true };
   if (input.containerGone) return { text: input.containerGone, blocking: true };
   if (input.readOnly) return { text: "This Daemon is read-only, so messages can't be sent.", blocking: true };
+  if (input.conversationUnresolved)
+    return { text: "Messages can't be sent until the conversation is ready.", blocking: true };
   if (input.serverDown) return { text: SERVER_DOWN_LINE, blocking: false };
   if (input.waitingFor) return { text: `Sends when ${input.waitingFor} is ready.`, blocking: false };
   if (input.workerStarting) return { text: `Sends when ${input.agent} starts.`, blocking: false };

@@ -5,6 +5,9 @@ edition = "2021"
 publish = false
 description = "Derive macro emitting settings FieldDescriptors from Config sub-structs (#1692)"
 
+[lints]
+workspace = true
+
 [lib]
 proc-macro = true
 

@@ -40,6 +40,7 @@ async fn publication_restart_child() {
             core_only: true,
             read_acquisition: false,
             auth_mode: crate::daemon::serve_launch::AuthMode::None,
+            host_token: None,
             read_only: false,
             remote: false,
             tunnel_name: None,

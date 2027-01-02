@@ -3,7 +3,7 @@ import type { SignIn } from "../../lib/agentProfile";
 
 const PROMPT_KINDS: ReadonlyArray<ActivityRow["kind"]> = ["user_prompt", "user_diff_comments"];
 /** Rows the Daemon or AoE adds around a turn; none of them is the Agent's answer. */
-const NOT_AN_ANSWER: ReadonlyArray<ActivityRow["kind"]> = ["notice", "advisory", "empty_output", "context_reset"];
+const NOT_AN_ANSWER: ReadonlyArray<ActivityRow["kind"]> = ["notice", "advisory", "context_reset"];
 
 /**
  * The id of the last message when its turn ended without an answer, else null. The Daemon restarts an Agent that

@@ -790,8 +790,7 @@ impl Instance {
         })
     }
 
-    /// The cached terminal resume answer, with the profile config resolved by the caller so a
-    /// projection resolves once per profile.
+    /// Project cached resume facts with one config resolution per profile.
     pub fn terminal_context_resume_cached_with<'a>(
         &self,
         profile_config: impl FnOnce() -> &'a ResumeProfileConfig,
@@ -863,7 +862,7 @@ impl Instance {
     }
 
     /// Why such a launch is refused and both ways out, for a Session named by `session_id`.
-    pub(crate) fn command_selector_remedy(session_id: &str) -> String {
+    pub fn command_selector_remedy(session_id: &str) -> String {
         format!(
             "its command picks a conversation with its own session flag, and AoE holds one for it too. Restart the Session with the session flag removed from its command or arguments, or run `aoe session set-session-id {session_id} \"\"` and restart it to run its command as written."
         )

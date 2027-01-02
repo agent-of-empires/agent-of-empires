@@ -184,13 +184,19 @@ async fn serve(mut socket: WebSocket, state: Arc<AppState>) {
         };
         let frames = match next {
             Next::Frames(due) => sound_due_frames(&state, due).await,
-            Next::Change(change) => match state.runtime.publish_detached(&state).await {
-                Ok(published) => frame_for(&change, &published).into_iter().collect(),
-                Err(error) => {
-                    tracing::error!(target: "server.runtime", %error, "status move not published");
-                    vec![json!({ "kind": "resync" }).to_string()]
+            Next::Change(change) => {
+                match state
+                    .runtime
+                    .publish_after_detached(&state, change.publication_fence)
+                    .await
+                {
+                    Ok(published) => frame_for(&change, &published).into_iter().collect(),
+                    Err(error) => {
+                        tracing::error!(target: "server.runtime", %error, "status move not published");
+                        vec![json!({ "kind": "resync" }).to_string()]
+                    }
                 }
-            },
+            }
             Next::Lagged => {
                 dwells = Dwells::seeded(&state).await;
                 vec![json!({ "kind": "resync" }).to_string()]
@@ -218,6 +224,7 @@ mod tests {
             old: Status::Running,
             new,
             at: Timestamp::now(),
+            publication_fence: crate::session::status_change::PublicationFence::capture(),
             restores_prior: false,
             boot_seed: false,
         }
@@ -229,7 +236,7 @@ mod tests {
         native.status = Status::Waiting;
         let mut structured = crate::session::Instance::new("s", "/tmp/aoe-ws-s");
         structured.status = Status::Waiting;
-        structured.view = crate::session::View::Structured;
+        structured.runtime = crate::session::View::Structured;
         let (native_id, structured_id) = (native.id.clone(), structured.id.clone());
         let due = vec![
             (native_id.clone(), NotificationEvent::Waiting),
@@ -259,6 +266,7 @@ mod tests {
         let id = row.id.clone();
         let state = crate::server::test_support::build_test_app_state(vec![row]);
         let before = state.runtime.snapshot(&state).await.unwrap();
+        let publication = state.publication.write().await;
         state
             .instances
             .write()
@@ -267,6 +275,7 @@ mod tests {
             .find(|inst| inst.id == id)
             .unwrap()
             .status = Status::Waiting;
+        drop(publication);
 
         let published = state.runtime.publish(&state).await.unwrap();
         assert!(published.value.cursor.revision > before.value.cursor.revision);
@@ -298,7 +307,10 @@ mod tests {
 
         let response = crate::server::api::list_sessions(
             State(state.clone()),
-            axum::extract::Query(crate::daemon::ListSessionsQuery { state: None }),
+            axum::extract::Query(crate::daemon::ListSessionsQuery {
+                state: None,
+                profile: None,
+            }),
             axum::http::HeaderMap::new(),
         )
         .await;

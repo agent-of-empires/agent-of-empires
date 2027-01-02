@@ -334,6 +334,7 @@ pub fn native_socket_locator() -> Option<PathBuf> {
 pub(crate) fn tmux_query_command_for_socket(socket: &str) -> Command {
     let mut cmd = Command::new("tmux");
     cmd.args(["-S", socket, "-u"]);
+    cmd.env_remove(env::SERVE_TOKEN_ENV);
     cmd.env_remove("TMUX");
     cmd.env_remove("TMUX_PANE");
     cmd.env_remove("LC_ALL");
@@ -583,12 +584,65 @@ thread_local! {
     pub(crate) static TMUX_COMMAND_EXECUTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// Sessions whose exact-target commands time out, one entry per live [`TmuxTimeoutGuard`].
+#[cfg(any(test, debug_assertions))]
+static TIMED_OUT_SESSIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Test-only: every deadline-bounded tmux command aimed at the exact session `=name` (or one of
+/// its windows or panes) times out until the guard drops, as when the server is too slow to
+/// answer. Keyed by name, so a parallel test's commands run normally.
+#[cfg(any(test, debug_assertions))]
+pub struct TmuxTimeoutGuard(String);
+
+#[cfg(any(test, debug_assertions))]
+impl TmuxTimeoutGuard {
+    pub fn arm(session_name: &str) -> Self {
+        TIMED_OUT_SESSIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(session_name.to_owned());
+        Self(session_name.to_owned())
+    }
+
+    fn times_out(cmd: &Command) -> bool {
+        let sessions = TIMED_OUT_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        cmd.get_args().any(|arg| {
+            let arg = arg.to_string_lossy();
+            arg.strip_prefix('=').is_some_and(|target| {
+                sessions.iter().any(|name| {
+                    target == name
+                        || target
+                            .strip_prefix(name.as_str())
+                            .is_some_and(|rest| rest.starts_with(':'))
+                })
+            })
+        })
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+impl Drop for TmuxTimeoutGuard {
+    fn drop(&mut self) {
+        let mut sessions = TIMED_OUT_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = sessions.iter().position(|name| *name == self.0) {
+            sessions.remove(at);
+        }
+    }
+}
+
 fn run_tmux_command_with_timeout_inner(
     cmd: &mut Command,
     timeout: Duration,
 ) -> std::io::Result<Output> {
     #[cfg(test)]
     TMUX_COMMAND_EXECUTIONS.with(|count| count.set(count.get() + 1));
+    #[cfg(any(test, debug_assertions))]
+    if TmuxTimeoutGuard::times_out(cmd) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "tmux command timed out (test)",
+        ));
+    }
     match crate::process::run_with_timeout(cmd, timeout)? {
         Some(output) => Ok(output),
         None => Err(std::io::Error::new(
@@ -934,7 +988,7 @@ pub fn refresh_session_cache() -> SessionCacheRefresh {
         .is_ok_and(|out| out.stderr.trim_ascii() == b"server exited unexpectedly")
     {
         // The connection was lost, which does not prove that the server is gone. Ask once more.
-        let _ = wait_for_settled_server(Duration::from_secs(2));
+        _ = wait_for_settled_server(Duration::from_secs(2));
         output = scan();
     }
     let (new_data, outcome) = match output {
@@ -1253,10 +1307,10 @@ impl LiveSessionSnapshot {
         names: Option<Vec<MarkedSessionName>>,
         panes: Option<HashMap<String, PaneMetadata>>,
     ) -> Self {
-        let snapshot = Self::new();
-        let _ = snapshot.sessions.set(names);
-        let _ = snapshot.panes.set(panes);
-        snapshot
+        Self {
+            sessions: OnceLock::from(names),
+            panes: OnceLock::from(panes),
+        }
     }
 
     /// `None` for an unknown observation; a missing server is an empty list.
@@ -1769,11 +1823,20 @@ pub(crate) fn batch_pane_metadata_before(
         Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let mut panes = parse_pane_metadata(&stdout);
+            // Exact agent capture, like legacy tool adoption, needs the server birth that
+            // owned the pane IDs. Ordinary pane status remains usable without that proof.
+            // An unmarked legacy agent can have a title that looks like an auxiliary name.
+            let agent_candidate = |pane: &PaneMetadata| {
+                pane.session_kind
+                    .as_deref()
+                    .is_none_or(|marker| marker == SessionKind::Agent.as_marker())
+            };
             if panes.iter().any(|(name, pane)| {
-                name.starts_with(TOOL_PREFIX)
-                    && (pane.pane_dead || matches!(pane.tool_owner, ToolPaneOwner::Unmarked))
+                agent_candidate(pane)
+                    || (name.starts_with(TOOL_PREFIX)
+                        && (pane.pane_dead || matches!(pane.tool_owner, ToolPaneOwner::Unmarked)))
             }) {
-                if let Ok(server) = ToolSession::server_identity() {
+                if let Ok(server) = ToolSession::server_identity_before(deadline) {
                     let mut command = tmux_query_command_for_socket(&server.socket);
                     command.args([
                         "display-message",
@@ -1785,7 +1848,7 @@ pub(crate) fn batch_pane_metadata_before(
                         "-F",
                         format,
                     ]);
-                    if let Ok(output) = run_tmux_command_with_timeout(&mut command) {
+                    if let Ok(output) = deadline.run(&mut command) {
                         let output_text = String::from_utf8_lossy(&output.stdout);
                         if let Some((pid, rows)) = output_text.split_once('\n') {
                             if output.status.success()
@@ -1796,7 +1859,7 @@ pub(crate) fn batch_pane_metadata_before(
                                 panes = parse_pane_metadata(rows);
                                 let server = std::sync::Arc::new(server);
                                 for (name, pane) in &mut panes {
-                                    if name.starts_with(TOOL_PREFIX) {
+                                    if agent_candidate(pane) || name.starts_with(TOOL_PREFIX) {
                                         pane.server = Some(server.clone());
                                     }
                                 }
@@ -2376,7 +2439,7 @@ impl Drop for BlockedProbeWorker<'_> {
     fn drop(&mut self) {
         drop(self.guard.take());
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            _ = handle.join();
         }
     }
 }
@@ -2954,7 +3017,9 @@ fn spawn_passive_resize_worker() {
     let spawn_result = std::thread::Builder::new()
         .name("aoe-passive-resize".to_string())
         .spawn(|| {
-            let _ = PASSIVE_RESIZE_WORKER_THREAD.set(std::thread::current());
+            PASSIVE_RESIZE_WORKER_THREAD
+                .set(std::thread::current())
+                .expect("only the passive resize worker sets this cell");
             loop {
                 if std::panic::catch_unwind(execute_passive_resizes).is_err() {
                     clear_all_passive_resizes_in_flight();
@@ -2979,7 +3044,7 @@ fn spawn_passive_resize_worker() {
 fn refresh_display_snapshots() {
     refresh_session_cache_if_due();
     if pane_snapshot_refresh_due() {
-        let _ = refresh_pane_meta_cache();
+        _ = refresh_pane_meta_cache();
     }
 }
 /// Background poller that keeps the session and pane metadata snapshots fresh
@@ -3727,8 +3792,8 @@ fn probe_agents_available_inner(
 
     #[cfg(test)]
     if let Some((entered, resume)) = AGENT_PROBE_MISS_GATE.with(|gate| gate.borrow_mut().take()) {
-        let _ = entered.send(());
-        let _ = resume.recv();
+        _ = entered.send(());
+        _ = resume.recv();
     }
 
     // A queued caller must consume the preceding probe's publication before starting another.
@@ -4996,7 +5061,7 @@ pub(crate) mod tests {
         struct ReleaseProbe(std::path::PathBuf);
         impl Drop for ReleaseProbe {
             fn drop(&mut self) {
-                let _ = std::fs::write(&self.0, "release");
+                _ = std::fs::write(&self.0, "release");
             }
         }
         for (executable, timeout) in [
@@ -5039,7 +5104,7 @@ pub(crate) mod tests {
                 scope.spawn(move || {
                     let found =
                         probe_agents_available(&[crate::agents::get_agent("vibe").unwrap()]);
-                    let _ = holder_tx.send(("holder", Some(found)));
+                    _ = holder_tx.send(("holder", Some(found)));
                 });
                 let deadline = Instant::now() + Duration::from_secs(5);
                 while !ready.exists() {
@@ -5050,11 +5115,11 @@ pub(crate) mod tests {
                 scope.spawn(move || {
                     let found =
                         probe_agents_available(&[crate::agents::get_agent("claude").unwrap()]);
-                    let _ = waiter_tx.send(("waiter", Some(found)));
+                    _ = waiter_tx.send(("waiter", Some(found)));
                 });
                 scope.spawn(move || {
                     invalidate_agent_availability();
-                    let _ = done_tx.send(("invalidator", None));
+                    _ = done_tx.send(("invalidator", None));
                 });
                 let deadline = Instant::now() + timeout * 2 + Duration::from_secs(2);
                 let mut completed = Vec::new();

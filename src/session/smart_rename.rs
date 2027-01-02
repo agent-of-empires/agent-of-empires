@@ -145,9 +145,10 @@ pub fn resolve_rename_tool<'a>(session_tool: &'a str, rename_setting: &'a str) -
 /// binary (the sandbox image ships them all) and then fail to authenticate. Left
 /// ungated it would fail on every turn forever, since a non-zero exit
 /// deliberately leaves the session un-attempted so a later turn retries.
-// One more input than `check_eligible` (the rename-agent setting); a params
-// struct would only add boilerplate to the two call sites and the unit tests.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Resolve the same eligibility inputs as check_eligible plus the rename-agent setting"
+)]
 pub fn check_eligible_resolved(
     structured: bool,
     setting_on: bool,
@@ -217,9 +218,10 @@ impl OneshotAgent {
     }
 }
 
-// `check_eligible_resolved` plus the plugin declarations; a params struct would
-// only add boilerplate to the two call sites and the unit tests.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Resolve rename eligibility from the request and its plugin declarations without a wrapper used only here"
+)]
 pub fn check_eligible_with_declarations(
     structured: bool,
     setting_on: bool,
@@ -2059,7 +2061,7 @@ claude = "repo-wrapper"
         let _registry = crate::plugin::install_test_registry(Vec::new());
         let mut inst = Instance::new("Vikings", "/tmp");
         inst.tool = "hookprobe".into();
-        inst.view = crate::session::View::Terminal;
+        inst.runtime = crate::session::View::Terminal;
         let id = inst.id.clone();
         let session = inst.tmux_session().unwrap();
         let _guard = TmuxTestSession::from_name(session.name());
@@ -2116,7 +2118,7 @@ claude = "repo-wrapper"
             let mut inst = Instance::new("Vikings", "/tmp");
             inst.tool = tool.into();
             inst.detect_as = "claude".into();
-            inst.view = crate::session::View::Terminal;
+            inst.runtime = crate::session::View::Terminal;
             let id = inst.id.clone();
             let session = inst.tmux_session().unwrap();
             let _guard = TmuxTestSession::from_name(session.name());

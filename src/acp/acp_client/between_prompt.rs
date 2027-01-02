@@ -1,7 +1,7 @@
 //! Between-prompt idle detection: ending agent-initiated turns (a Monitor
 //! or scheduled wake resuming the agent) that no aoe prompt owns (#2325).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -114,19 +114,23 @@ struct TrackerState {
     cost_seen: bool,
     last_lifecycle_at: i64,
     wake_at: i64,
-    /// Latched by a successful untracked background launch.
+    /// Latched by a successful untracked background launch until the turn's accounting.
     off_protocol: bool,
     /// Tool id to its `run_in_background` flag.
     tools: HashMap<String, bool>,
 }
 
 impl TrackerState {
-    /// Clears everything except the timestamp, which only matters once armed.
+    fn reset_idle_signals(&mut self) {
+        self.active = false;
+        self.cost_seen = false;
+        self.wake_at = 0;
+        self.off_protocol = false;
+    }
+
     fn reset(&mut self) {
-        *self = Self {
-            last_lifecycle_at: self.last_lifecycle_at,
-            ..Self::default()
-        };
+        self.reset_idle_signals();
+        self.tools.clear();
     }
 }
 
@@ -137,7 +141,7 @@ pub(super) struct BetweenPromptTracker {
     state: Mutex<TrackerState>,
     /// Async background agents with a live tailer, which removes its id on
     /// completion. Tracked precisely, so they never latch the floor.
-    pub(super) bg_agents: Arc<Mutex<HashSet<String>>>,
+    pub(super) bg_agents: Arc<crate::acp::background_agent::ActiveAgents>,
 }
 
 impl BetweenPromptTracker {
@@ -186,12 +190,13 @@ impl BetweenPromptTracker {
                     state.off_protocol = true;
                 }
             }
-            // A tool open across a reattach never reports its terminal frame
-            // here, so an adopted turn's accounting marker drops the inherited
-            // tool bookkeeping (#2899). Wakes and async agents keep theirs.
-            Some(LifecycleSignal::TerminalUsage) if adopted_turn_active => {
-                state.tools.clear();
+            Some(LifecycleSignal::TerminalUsage) => {
                 state.off_protocol = false;
+                // A tool open across a reattach never reports its terminal
+                // frame here (#2899).
+                if adopted_turn_active {
+                    state.tools.clear();
+                }
             }
             _ => {}
         }
@@ -210,14 +215,22 @@ impl BetweenPromptTracker {
         true
     }
 
+    /// Native tool activity blocks Fresh without arming idle recovery.
+    pub(super) fn record_native_tool(&self, id: &str, in_flight: bool) {
+        let mut state = self.state();
+        if in_flight {
+            if !state.tools.contains_key(id) {
+                state.tools.insert(id.to_owned(), false);
+            }
+        } else {
+            state.tools.remove(id);
+        }
+    }
+
     pub(super) fn work_state(&self) -> BetweenPromptWorkState {
         BetweenPromptWorkState {
             tool_calls: !self.state().tools.is_empty(),
-            background_agents: !self
-                .bg_agents
-                .lock()
-                .expect("between-prompt bg-agents mutex poisoned")
-                .is_empty(),
+            background_agents: !self.bg_agents.is_empty(),
         }
     }
 
@@ -229,9 +242,21 @@ impl BetweenPromptTracker {
         self.state().active = false;
     }
 
-    /// A real prompt supersedes any tracked agent-initiated turn.
-    pub(super) fn reset_for_prompt(&self) {
-        self.state().reset();
+    pub(super) fn deactivate_unsuccessful_turn(&self, terminal: &TerminalClaim, turn: u64) {
+        let mut state = self.state();
+        if terminal.failed() && terminal.claimed_turn() == Some(turn) {
+            state.active = false;
+        }
+    }
+
+    /// A new prompt supersedes inferred signals, not Native custody of open tools.
+    pub(super) fn reset_for_prompt(&self, native: bool) {
+        let mut state = self.state();
+        if native {
+            state.reset_idle_signals();
+        } else {
+            state.reset();
+        }
     }
 
     /// When the idle watchdog should fire, clear all tracking (so a stale wake
@@ -243,8 +268,8 @@ impl BetweenPromptTracker {
         leased: bool,
         subagents_active: bool,
     ) -> Option<bool> {
-        let busy = self.work_state().is_busy() || leased;
         let mut state = self.state();
+        let busy = !state.tools.is_empty() || !self.bg_agents.is_empty() || leased;
         let fire = between_prompt_should_fire(
             state.active,
             now_ms,
@@ -262,10 +287,7 @@ impl BetweenPromptTracker {
         let cost_seen = state.cost_seen;
         state.reset();
         drop(state);
-        self.bg_agents
-            .lock()
-            .expect("between-prompt bg-agents mutex poisoned")
-            .clear();
+        self.bg_agents.clear();
         Some(cost_seen)
     }
 }
@@ -376,6 +398,38 @@ mod tests {
         }
     }
     #[test]
+    fn accounting_ends_an_agent_started_turn_that_launched_a_background_command() {
+        let tracker = BetweenPromptTracker::default();
+        let claim = TerminalClaim::new();
+        let started = |id: &str, is_background_task| LifecycleSignal::ToolStarted {
+            id: id.into(),
+            is_background_task,
+        };
+        let completed = |id: &str| LifecycleSignal::ToolCompleted {
+            id: id.into(),
+            succeeded: true,
+            off_protocol_work: None,
+        };
+        for signal in [
+            started("launch", true),
+            completed("launch"),
+            started("open", false),
+            LifecycleSignal::TerminalUsage,
+        ] {
+            tracker.observe(Some(&signal), None, 1_000, false, &claim);
+        }
+        assert_eq!(tracker.take_idle_fire(1_000 + ms(FAST), false, false), None);
+
+        for signal in [completed("open"), LifecycleSignal::TerminalUsage] {
+            tracker.observe(Some(&signal), None, 2_000, false, &claim);
+        }
+        assert_eq!(
+            tracker.take_idle_fire(2_000 + ms(FAST), false, false),
+            Some(true)
+        );
+    }
+
+    #[test]
     fn failed_main_outcome_fences_ambiguous_progress_but_keeps_background_bookkeeping() {
         for explicit_prompt in [true, false] {
             let tracker = BetweenPromptTracker::default();
@@ -407,7 +461,7 @@ mod tests {
             assert_eq!(claim.current_turn(), failed_turn);
             if explicit_prompt {
                 claim.begin_turn();
-                tracker.reset_for_prompt();
+                tracker.reset_for_prompt(false);
             } else {
                 claim.clear_failed_outcome();
             }

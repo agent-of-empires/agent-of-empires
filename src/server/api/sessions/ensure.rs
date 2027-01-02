@@ -232,6 +232,7 @@ pub(super) fn move_restored_shell_aside(
     row: &Instance,
     state: &AppState,
     pane: &crate::daemon::LegacyToolObservation,
+    resume_policy: crate::session::ResumeAttemptPolicy,
 ) -> anyhow::Result<bool> {
     if row.is_structured()
         || row.is_sandboxed()
@@ -254,8 +255,9 @@ pub(super) fn move_restored_shell_aside(
         shell.observation() == pane && unique_shell_row_identity(state, row)?,
         RestoredShellCollision
     );
-    // The launch this makes room for would be refused, so leave the shell where it is.
+    // Leave the shell in place if the launch this makes room for would be refused.
     crate::session::config::enforce_sandbox(row.is_sandboxed())?;
+    row.check_resume_attempt(resume_policy)?;
     shell
         .move_aside(&name, &shell.destination())
         .map_err(|_| RestoredShellCollision)?;
@@ -715,24 +717,31 @@ pub(super) fn indeterminate_launch_response(
         .into_response()
 }
 
+pub(super) fn resume_failed_response(sid: String) -> axum::response::Response {
+    (
+        StatusCode::CONFLICT,
+        crate::daemon::ApiErrorCode::ResumeFailed.header(),
+        Json(serde_json::json!({
+            "error": "resume_failed", "message": "Resume failed; preserved for explicit retry", "resume_session_id": sid,
+        })),
+    )
+        .into_response()
+}
+
 pub(super) async fn agent_target_response(
     state: &Arc<AppState>,
     id: &str,
     outcome: Option<crate::session::StartOutcome>,
-    resume_command: Option<String>,
     launch_generation: Option<u64>,
     only_if_running: bool,
 ) -> axum::response::Response {
     use crate::session::StartOutcome;
     let already_running = outcome.is_none();
-    let (resume_outcome, prior_session_id) = match outcome {
-        None => (None, None),
-        Some(StartOutcome::Resumed) => (Some("resumed"), None),
-        Some(StartOutcome::Fresh) => (Some("fresh"), None),
-        Some(StartOutcome::ResumeFailed { .. }) => (Some("resume_failed"), None),
-        Some(StartOutcome::FreshAfterFailedResume { sid }) => {
-            (Some("fresh_after_failed_resume"), Some(sid))
-        }
+    let resume_outcome = match outcome {
+        None => None,
+        Some(StartOutcome::Resumed) => Some("resumed"),
+        Some(StartOutcome::Fresh) => Some("fresh"),
+        Some(StartOutcome::ResumeFailed { sid }) => return resume_failed_response(sid),
         Some(StartOutcome::Indeterminate { cause }) => return indeterminate_launch_response(cause),
     };
     let Some(mut instance) = state
@@ -745,8 +754,17 @@ pub(super) async fn agent_target_response(
     else {
         return crate::server::api::session_not_found();
     };
+    if launch_generation.is_some_and(|generation| generation != instance.lifecycle_generation) {
+        return agent_target_error(
+            state,
+            crate::session::LifecycleReservationError::Superseded.into(),
+        );
+    }
     if instance.is_structured() {
-        return StatusCode::BAD_REQUEST.into_response();
+        return crate::server::api::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::SurfaceUnavailable,
+            "This Session runs in Structured view only and has no terminal.",
+        );
     }
     if resume_outcome.is_some() {
         instance = match tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
@@ -833,6 +851,7 @@ pub(super) async fn agent_target_response(
                 tmux_session: Some(name.clone()),
                 legacy_tool: None,
             },
+            input_pane.as_ref(),
         )?;
         Ok((
             title,
@@ -896,31 +915,9 @@ pub(super) async fn agent_target_response(
             crate::session::LifecycleReservationError::Superseded.into(),
         );
     }
-    // The outcome and its recovery hint describe the launch that produced them.
-    if launch_generation.is_some_and(|launch| launch != target.lifecycle_generation) {
-        return agent_target_error(
-            state,
-            crate::session::LifecycleReservationError::Superseded.into(),
-        );
-    }
     let mut body = serde_json::json!(target);
     if let Some(resume_outcome) = resume_outcome {
         body["resume_outcome"] = resume_outcome.into();
-    }
-    if let Some(sid) = prior_session_id {
-        body["message"] = match &resume_command {
-            Some(command) => format!(
-                "Started fresh; the prior conversation {sid} can be reopened in the agent with `{command}`."
-            ),
-            None => format!(
-                "Started fresh; the prior conversation {sid} remains available in the agent's history."
-            ),
-        }
-        .into();
-        if let Some(command) = resume_command {
-            body["resume_command"] = command.into();
-        }
-        body["prior_session_id"] = sid.into();
     }
     crate::server::runtime::mutation_response(&snapshot.value.cursor, Json(body))
 }
@@ -1229,7 +1226,6 @@ mod indeterminate_tests {
                 &state,
                 &row.id,
                 Some(crate::session::StartOutcome::Indeterminate { cause }),
-                None,
                 None,
                 false,
             )

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{SessionResponse, SidebarView};
 
-pub const RUNTIME_PROTOCOL_VERSION: u16 = 9;
+pub const RUNTIME_PROTOCOL_VERSION: u16 = 11;
 pub const RUNTIME_EPOCH_HEADER: &str = "aoe-runtime-epoch";
 pub const RUNTIME_REVISION_HEADER: &str = "aoe-runtime-revision";
 
@@ -177,6 +177,8 @@ pub struct RuntimeInfo {
     pub cli_set_session_id: bool,
     #[serde(default)]
     pub cli_worktree_cleanup_guarded: bool,
+    #[serde(default)]
+    pub cli_acp_prune: bool,
     pub epoch: String,
     pub namespace: String,
     pub tmux_socket: Option<String>,

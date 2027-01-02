@@ -2,14 +2,16 @@
 //! NDJSON stream, one JSON-RPC frame per line.
 
 use super::ordering::{Arrival, ArrivalOrder};
-use super::{Envelope, EnvelopeError, LeaseVerb, Primitive, ProxyHello, RunState};
+use super::{option_previews, Envelope, EnvelopeError, LeaseVerb, Primitive, ProxyHello, RunState};
 use crate::acp::acp_client::session_identity::{
     register_child, stamp_delivered, ChildRoute, Tombstones,
 };
 use agent_client_protocol::v1::schema::{
-    Meta, SessionId, SessionNotification, SessionUpdate, SubagentUpdate,
+    CreateElicitationRequest, ElicitationMode, ElicitationPropertySchema, EnumOption, Meta,
+    MultiSelectItems, PermissionOptionKind, RequestPermissionRequest, SessionId,
+    SessionNotification, SessionUpdate, SubagentUpdate,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::BufRead;
 
@@ -171,9 +173,17 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
 
         let method = frame.get("method").and_then(|m| m.as_str());
         if method != Some("session/update") {
+            let mut has_preview = false;
             for meta in request_metas(&frame) {
-                if let Err(e) = Envelope::from_meta(meta) {
-                    add(n, code_of(&e), e.to_string());
+                match Envelope::from_meta(meta) {
+                    Ok(Some(env)) => has_preview |= env.option_preview.is_some(),
+                    Ok(None) => {}
+                    Err(e) => add(n, code_of(&e), e.to_string()),
+                }
+            }
+            if has_preview {
+                for (code, message) in request_preview_findings(&frame) {
+                    add(n, code, message);
                 }
             }
             continue;
@@ -210,6 +220,7 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                 &mut evicted,
                 Some(&root),
                 announcement,
+                None,
                 established,
             );
         }
@@ -415,28 +426,166 @@ fn code_of(error: &EnvelopeError) -> &'static str {
     }
 }
 
-/// The `_meta` objects the runtime reads on a client-bound request.
+fn option_items(list: Option<&serde_json::Value>) -> impl Iterator<Item = &serde_json::Value> {
+    list.and_then(|l| l.as_array()).into_iter().flatten()
+}
+
+// PermissionOption and EnumOption both deserialize _meta from slot 3 when positional.
+fn option_meta(option: &serde_json::Value) -> Option<&Meta> {
+    option.get("_meta").or_else(|| option.get(3))?.as_object()
+}
+
+/// The `_meta` objects on a client-bound request and its raw option locations.
 fn request_metas(frame: &serde_json::Value) -> Vec<&Meta> {
-    fn items(list: Option<&serde_json::Value>) -> impl Iterator<Item = &serde_json::Value> {
-        list.and_then(|l| l.as_array()).into_iter().flatten()
-    }
     let params = &frame["params"];
-    let mut holders = vec![params];
-    match frame["method"].as_str() {
-        Some("session/request_permission") => holders.extend(items(params.get("options"))),
+    let mut metas = Vec::new();
+    let request_meta = match frame["method"].as_str() {
+        Some("session/request_permission") => {
+            metas.extend(
+                option_items(params.get("options").or_else(|| params.get(2)))
+                    .filter_map(option_meta),
+            );
+            params.get("_meta").or_else(|| params.get(3))
+        }
         Some("elicitation/create") => {
             let properties = params.pointer("/requestedSchema/properties");
             for (_, property) in properties.and_then(|p| p.as_object()).into_iter().flatten() {
-                holders.extend(items(property.get("oneOf")));
-                holders.extend(items(property.pointer("/items/anyOf")));
+                metas.extend(option_items(property.get("oneOf")).filter_map(option_meta));
+                metas
+                    .extend(option_items(property.pointer("/items/anyOf")).filter_map(option_meta));
             }
+            params.get("_meta")
         }
         _ => return Vec::new(),
-    }
-    holders
+    };
+    request_meta
+        .and_then(|meta| meta.as_object())
         .into_iter()
-        .filter_map(|h| h.get("_meta")?.as_object())
+        .chain(metas)
         .collect()
+}
+
+/// The target rules follow `approval_options` and `parse_elicitation`. Decode the
+/// ACP request for these checks; malformed envelopes are reported separately above.
+fn request_preview_findings(frame: &serde_json::Value) -> Vec<(&'static str, String)> {
+    let mut findings = Vec::new();
+    let params = &frame["params"];
+    match frame["method"].as_str() {
+        Some("session/request_permission") => {
+            let Ok(request) = RequestPermissionRequest::deserialize(params) else {
+                return findings;
+            };
+            for preview in option_previews(
+                std::iter::once(&request.meta).chain(request.options.iter().map(|o| &o.meta)),
+            ) {
+                if !request.options.iter().any(|o| {
+                    o.option_id.0.as_ref() == preview.option_id.as_str()
+                        && matches!(
+                            o.kind,
+                            PermissionOptionKind::AllowOnce
+                                | PermissionOptionKind::AllowAlways
+                                | PermissionOptionKind::RejectOnce
+                                | PermissionOptionKind::RejectAlways
+                        )
+                }) {
+                    findings.push((
+                        "unknown_option_preview",
+                        format!(
+                            "option_preview names no permission option: {:?}",
+                            preview.option_id
+                        ),
+                    ));
+                }
+            }
+        }
+        Some("elicitation/create") => {
+            let Ok(request) = CreateElicitationRequest::deserialize(params) else {
+                return findings;
+            };
+            let ElicitationMode::Form(form) = &request.mode else {
+                return findings;
+            };
+            let mut values = Vec::new();
+            for (field, property) in &form.requested_schema.properties {
+                let (titled, bare, decoded_path): (&[EnumOption], &[String], Option<&str>) =
+                    match property {
+                        ElicitationPropertySchema::String(s) => match (&s.one_of, &s.enum_values) {
+                            (Some(options), _) => (options, &[], Some("/oneOf")),
+                            (None, Some(values)) => (&[], values, None),
+                            _ => (&[], &[], None),
+                        },
+                        ElicitationPropertySchema::Array(a) => match &a.items {
+                            MultiSelectItems::Titled(t) => (&t.options, &[], Some("/items/anyOf")),
+                            MultiSelectItems::String(u) => (&[], &u.values, None),
+                            _ => (&[], &[], None),
+                        },
+                        _ => (&[], &[], None),
+                    };
+                // The typed schema drops option lists that do not apply to the decoded field.
+                let raw = &params["requestedSchema"]["properties"][field.as_str()];
+                for path in ["/oneOf", "/items/anyOf"] {
+                    if Some(path) == decoded_path {
+                        continue;
+                    }
+                    for meta in option_items(raw.pointer(path)).filter_map(option_meta) {
+                        if let Some(preview) = Envelope::from_meta(meta)
+                            .ok()
+                            .flatten()
+                            .and_then(|env| env.option_preview)
+                        {
+                            findings.push((
+                                "unknown_option_preview",
+                                format!(
+                                    "option_preview names no form option in field {field:?}: {:?}",
+                                    preview.option_id
+                                ),
+                            ));
+                        }
+                    }
+                }
+                values.extend(bare.iter().map(String::as_str));
+                for option in titled {
+                    values.push(option.value.as_str());
+                    for preview in option_previews([&option.meta]) {
+                        if preview.option_id != option.value {
+                            findings.push((
+                                "unknown_option_preview",
+                                format!(
+                                    "option_preview names {:?}, not its form option {:?}",
+                                    preview.option_id, option.value
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            for preview in option_previews([&request.meta]) {
+                let matches = values
+                    .iter()
+                    .filter(|value| **value == preview.option_id.as_str())
+                    .count();
+                match matches {
+                    0 => findings.push((
+                        "unknown_option_preview",
+                        format!(
+                            "option_preview names no form option: {:?}",
+                            preview.option_id
+                        ),
+                    )),
+                    1 => {}
+                    _ => findings.push((
+                        "ambiguous_option_preview",
+                        format!(
+                            "option_preview matches {matches} form options with value {:?}",
+                            preview.option_id
+                        ),
+                    )),
+                }
+            }
+        }
+        _ => {}
+    }
+    findings
 }
 
 #[cfg(test)]
@@ -673,7 +822,8 @@ mod tests {
             elicitation(json!({"_meta": bad})),
             field(json!({"oneOf": [{"_meta": bad}]})),
             field(json!({"items": {"anyOf": [{"_meta": bad}]}})),
-            permission(json!({"_meta": good, "options": [{"_meta": good}]})),
+            permission(json!({"sessionId": "s", "toolCall": {"toolCallId": "t"},
+                "_meta": good, "options": [{"optionId": "no", "name": "No", "kind": "reject_once", "_meta": good}]})),
             permission(json!({"toolCall": {"_meta": bad, "rawInput": {"_meta": bad}}})),
         ]
         .join("\n");
@@ -682,5 +832,181 @@ mod tests {
             .map(|f| (f.line, f.code))
             .collect();
         assert_eq!(found, [1, 2, 3, 4, 5].map(|line| (line, "bad_envelope")));
+    }
+
+    fn preview_meta(id: &str) -> serde_json::Value {
+        serde_json::json!({"aoe":{"v":4,"key":"preview","option_preview":{"option_id":id,"markdown":"why"}}})
+    }
+
+    fn permission_preview_frame(request: &str, local: &str) -> serde_json::Value {
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{
+        "sessionId":"s","toolCall":{"toolCallId":"t"},"_meta":preview_meta(request),"options":[
+            {"optionId":"allow","name":"Allow","kind":"allow_once","_meta":preview_meta(local)},
+            {"optionId":"reject","name":"Reject","kind":"reject_once"}
+        ]}})
+    }
+
+    fn form_preview_frame(request: &str, local: &str) -> serde_json::Value {
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"elicitation/create","params":{
+        "mode":"form","sessionId":"s","message":"Pick","_meta":preview_meta(request),"requestedSchema":{"type":"object","properties":{
+            "titled":{"type":"string","oneOf":[{"const":"dup","title":"Duplicate","_meta":preview_meta(local)},{"const":"unique","title":"Unique"}],"enum":["shadow"]},
+            "bare":{"type":"string","enum":["dup","bare"]},
+            "titled_multi":{"type":"array","items":{"anyOf":[{"const":"multi","title":"Multi","_meta":preview_meta("multi")}] }},
+            "bare_multi":{"type":"array","items":{"type":"string","enum":["bare_multi"]}}
+        }}}})
+    }
+
+    #[test]
+    fn option_preview_targets_follow_runtime_scope() {
+        use serde_json::Value;
+        let stream = |frames: Vec<Value>| {
+            frames
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let valid = stream(vec![
+            permission_preview_frame("allow", "reject"),
+            form_preview_frame("unique", "dup"),
+            form_preview_frame("bare", "dup"),
+            form_preview_frame("multi", "dup"),
+            form_preview_frame("bare_multi", "dup"),
+        ]);
+        assert!(lint(valid.as_bytes(), LintOptions::default()).is_empty());
+        // A local preview must activate target checks without a request-level preview.
+        let local_only = |mut frame: Value| {
+            frame["params"].as_object_mut().unwrap().remove("_meta");
+            frame
+        };
+        let invalid = stream(vec![
+            permission_preview_frame("missing", "reject"),
+            local_only(permission_preview_frame("allow", "missing")),
+            form_preview_frame("missing", "dup"),
+            local_only(form_preview_frame("unique", "bare")),
+            form_preview_frame("dup", "dup"),
+            form_preview_frame("shadow", "dup"),
+        ]);
+        let got: Vec<_> = lint(invalid.as_bytes(), LintOptions::default())
+            .into_iter()
+            .map(|f| (f.line, f.code))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (1, "unknown_option_preview"),
+                (2, "unknown_option_preview"),
+                (3, "unknown_option_preview"),
+                (4, "unknown_option_preview"),
+                (5, "ambiguous_option_preview"),
+                (6, "unknown_option_preview")
+            ]
+        );
+    }
+
+    #[test]
+    fn positional_permission_preview_targets_are_checked() {
+        use serde_json::{json, Value};
+
+        let frame = |option: Value, meta: Value| {
+            json!({"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":[
+                "s", {"toolCallId":"t","_meta":{"aoe":1}}, [option], meta
+            ]})
+        };
+        let named = |meta: Value| json!({"optionId":"allow","name":"Allow","kind":"allow_once","_meta":meta});
+        let positional = |meta: Value| json!(["allow", "Allow", "allow_once", meta]);
+        let bad = json!({"aoe":1});
+        let stream = [
+            frame(named(preview_meta("missing")), Value::Null),
+            frame(named(Value::Null), preview_meta("missing")),
+            frame(positional(preview_meta("missing")), Value::Null),
+            frame(positional(preview_meta("allow")), preview_meta("allow")),
+            frame(positional(bad.clone()), preview_meta("missing")),
+            frame(named(Value::Null), bad),
+            json!({"method":"session/request_permission","params":{
+                "sessionId":"s","toolCall":{"toolCallId":"t"},
+                "options":[positional(preview_meta("missing"))]
+            }}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let got: Vec<_> = lint(stream.as_bytes(), LintOptions::default())
+            .into_iter()
+            .map(|f| (f.line, f.code))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (1, "unknown_option_preview"),
+                (2, "unknown_option_preview"),
+                (3, "unknown_option_preview"),
+                (5, "bad_envelope"),
+                (5, "unknown_option_preview"),
+                (6, "bad_envelope"),
+                (7, "unknown_option_preview"),
+            ]
+        );
+    }
+
+    #[test]
+    fn option_previews_in_ignored_form_locations_have_no_target() {
+        use serde_json::{json, Value};
+
+        let frame = |property: Value| {
+            json!({"jsonrpc":"2.0","id":2,"method":"elicitation/create","params":{
+                "mode":"form","sessionId":"s","message":"Pick",
+                "requestedSchema":{"type":"object","properties":{
+                    "subject":property,
+                    "other":{"type":"string","enum":["no","ghost"]}
+                }}
+            }})
+        };
+        let choice =
+            |value: &str| json!({"const":value,"title":"Choice","_meta":preview_meta(value)});
+        let stream = [
+            frame(json!({"type":"boolean","oneOf":[choice("no")]})),
+            frame(json!({"type":"array","oneOf":[choice("ghost")],
+                "items":{"anyOf":[choice("real")]}})),
+            frame(json!({"type":"boolean","items":{"anyOf":[choice("ghost")]}})),
+            frame(
+                json!({"type":"array","items":{"type":"string","enum":["real"],
+                "anyOf":[choice("ghost")]}}),
+            ),
+            frame(json!({"type":"array","items":{"anyOf":[choice("real")]}})),
+            frame(json!({"type":"string","oneOf":[choice("real")],"enum":["shadow"]})),
+            frame(
+                json!({"type":"boolean","oneOf":[{"const":"no","title":"Choice",
+                "_meta":{"aoe":1}},choice("ghost")]}),
+            ),
+            frame(
+                json!({"type":"boolean","oneOf":[["ghost","Choice",null,preview_meta("ghost")]]}),
+            ),
+            frame(json!({"type":"string","oneOf":[["real","Choice",null,preview_meta("ghost")]]})),
+            frame(json!({"type":"string","oneOf":[["real","Choice",null,preview_meta("real")]]})),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let got: Vec<_> = lint(stream.as_bytes(), LintOptions::default())
+            .into_iter()
+            .map(|f| (f.line, f.code))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (1, "unknown_option_preview"),
+                (2, "unknown_option_preview"),
+                (3, "unknown_option_preview"),
+                (4, "unknown_option_preview"),
+                (7, "bad_envelope"),
+                (7, "unknown_option_preview"),
+                (8, "unknown_option_preview"),
+                (9, "unknown_option_preview"),
+            ]
+        );
     }
 }

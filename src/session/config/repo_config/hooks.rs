@@ -465,7 +465,7 @@ fn run_hook_with_timeout(
     std::thread::Builder::new()
         .name(format!("aoe-hook-drain-{}", pid))
         .spawn(move || {
-            let _ = tx.send(child.wait_with_output());
+            _ = tx.send(child.wait_with_output());
         })
         .expect("hook drain thread spawn");
 

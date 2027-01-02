@@ -3,7 +3,7 @@ import { ChevronsUpDown, Plus, Settings2 } from "lucide-react";
 
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { addressLabel, addServer, hostOf, type ServerList } from "../lib/servers";
-import { phoneApp, usePhoneAppServerName } from "../lib/phoneApp";
+import { phoneApp, tellAppOfSettings, usePhoneAppServerName } from "../lib/phoneApp";
 import { AddServerDialog } from "./AddServerDialog";
 import { ContextMenu, DropdownMenu, MenuHeading, MenuItem, MenuSeparator } from "./ContextMenu";
 import { moveMenuFocus } from "./menuFocus";
@@ -11,7 +11,7 @@ import { useContextMenu } from "./useContextMenu";
 
 const TITLE = "Switch server";
 
-function Initial({ name, className }: { name: string; className: string }) {
+export function Initial({ name, className }: { name: string; className: string }) {
   return (
     <span
       aria-hidden
@@ -58,6 +58,7 @@ export function ServerSwitcher(props: Props) {
 function AppSwitcher({ name }: { name: string }) {
   useEffect(() => {
     phoneApp()?.hasSwitcher();
+    tellAppOfSettings();
   }, []);
   return (
     <div className={SLOT}>

@@ -111,9 +111,20 @@ pub async fn try_conversation_summary(
         return;
     };
 
-    let events = state.acp_event_store.replay_from(&session_id, 0);
-    let (previous, last_seq) = last_summary(&events);
-    let (delta, snapshot_seq, new_turns) = extract_transcript_delta(&events, last_seq);
+    let events = match state.acp_event_store.replay_from(&session_id, 0) {
+        Ok(events) => events,
+        Err(error) => {
+            tracing::error!(target: "conversation_summary", session = %session_id, %error, "cannot read retained transcript");
+            return;
+        }
+    };
+    let borrowed = || {
+        events
+            .iter()
+            .map(|stored| (stored.seq, stored.event.as_ref()))
+    };
+    let (previous, last_seq) = last_summary(borrowed());
+    let (delta, snapshot_seq, new_turns) = extract_transcript_delta(borrowed(), last_seq);
     if delta.trim().is_empty() {
         return;
     }

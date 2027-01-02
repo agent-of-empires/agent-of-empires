@@ -78,10 +78,6 @@ pub enum StartOutcome {
     /// actually occurred this call depends on the caller having killed
     /// any pre-existing pane first.
     Fresh,
-    /// A previous resume probe failed for `sid`; this attempt started fresh
-    /// instead of retrying it. The old conversation remains in native history,
-    /// but is no longer this session's active association.
-    FreshAfterFailedResume { sid: String },
 }
 
 /// What `start_with_size_opts` did with the agent's session id this call.
@@ -149,7 +145,7 @@ impl Instance {
         skip_on_launch: bool,
         storage: &dyn crate::session::SessionStore,
         require_tracked_row: bool,
-        mut handoff: Option<(TerminalHandoffKey, bool)>,
+        mut handoff: Option<(TerminalHandoffKey, bool, ResumeAttemptPolicy)>,
     ) -> Result<LaunchSidOutcome> {
         storage.check_available()?;
 
@@ -165,7 +161,7 @@ impl Instance {
         if handoff.is_none() && self.terminal_handoff.is_some() {
             return Err(LifecycleReservationError::Busy(LifecycleOperation::Launch).into());
         }
-        if let Some((key, _)) = handoff {
+        if let Some((key, _, _)) = handoff {
             self.validate_terminal_handoff(storage, key)?;
         }
         if self.is_structured() {
@@ -189,13 +185,13 @@ impl Instance {
                     })
                 };
                 anyhow::ensure!(!unproven_birth, LaunchIndeterminateCause::OwnershipUnproven);
-                if let Some((key, _)) = handoff {
+                if let Some((key, _, _)) = handoff {
                     self.complete_terminal_handoff_live_in(storage, key)?;
                 }
                 return Ok(LaunchSidOutcome::Skipped);
             }
             Some(crate::tmux::utils::PaneProbe::Dead) => {
-                if let Some((key, _)) = handoff {
+                if let Some((key, _, _)) = handoff {
                     if let Some(launch) = self
                         .validate_terminal_handoff(storage, key)?
                         .launch
@@ -219,13 +215,18 @@ impl Instance {
             self.ensure_startable()?;
         }
         crate::session::config::enforce_sandbox(self.is_sandboxed())?;
-        if let Some((key, allow_retry)) = handoff {
+        let policy = handoff.map_or(
+            ResumeAttemptPolicy::ExplicitTerminalStart,
+            |(_, _, policy)| policy,
+        );
+        self.check_resume_attempt(policy)?;
+        if let Some((key, allow_retry, _)) = handoff {
             anyhow::ensure!(allow_retry || !self.validate_terminal_handoff(storage, key)?.launch_started,
                 "previous terminal launch did not remain live; retry disable explicitly after correcting its error");
             self.prepare_terminal_handoff_retry_in(storage, key)?;
             self.validate_terminal_handoff_target(storage, key)?;
         }
-        let generation = if let Some((key, allow_retry)) = handoff {
+        let generation = if let Some((key, allow_retry, policy)) = handoff {
             let generation = self.acquire_terminal_handoff_launch_reservation(storage, key)?;
             handoff = Some((
                 TerminalHandoffKey {
@@ -233,6 +234,7 @@ impl Instance {
                     generation,
                 },
                 allow_retry,
+                policy,
             ));
             generation
         } else {
@@ -261,12 +263,17 @@ impl Instance {
             self.fail_reserved_launch(storage, generation, &error, None, None);
             return Err(error);
         }
-        if let Some((key, _)) = handoff {
+        if let Some((key, _, _)) = handoff {
             self.validate_terminal_handoff_target(storage, key)?;
         }
         self.reconcile_sidecar_into_disk_in(storage)?;
-        let expected = self.apply_fresh_launch_intent();
-        self.capture_resume_launch_target_in(CaptureStorage::Scoped(storage));
+        let expected = self.conversation_state();
+        if let Err(error) = self.capture_then_apply_resume_policy(storage, policy) {
+            self.adopt_conversation_state(expected);
+            self.fail_reserved_launch(storage, generation, &error, None, None);
+            return Err(error);
+        }
+        self.apply_fresh_launch_intent();
         if let Err(error) = self.preflight_resume_launch() {
             self.adopt_conversation_state(expected);
             self.fail_reserved_launch(storage, generation, &error, None, None);
@@ -354,13 +361,14 @@ impl Instance {
         key: TerminalHandoffKey,
         driver: &crate::session::TerminalHandoffDriver,
         allow_retry: bool,
+        policy: ResumeAttemptPolicy,
     ) -> Result<()> {
         crate::session::validate_instance_id(&self.id)?;
         anyhow::ensure!(
             driver.session_id() == self.id.as_str(),
             LifecycleReservationError::Superseded
         );
-        self.start_with_size_opts_in(None, false, storage, true, Some((key, allow_retry)))
+        self.start_with_size_opts_in(None, false, storage, true, Some((key, allow_retry, policy)))
             .map(|_| ())
     }
 
@@ -374,7 +382,7 @@ impl Instance {
             .as_ref()
             .ok_or(LifecycleReservationError::Superseded)?;
         anyhow::ensure!(
-            self.view == View::Terminal
+            self.runtime == View::Terminal
                 && self.lifecycle_generation == key.generation
                 && intent.id == key.id
                 && intent.generation == key.generation
@@ -740,13 +748,6 @@ impl Instance {
         }
         Ok(())
     }
-    pub(super) fn apply_fresh_launch_intent(&mut self) -> ConversationState {
-        let expected = self.conversation_state();
-        if self.take_default_fresh_launch() {
-            self.resume_intent = ResumeIntent::Cleared;
-        }
-        expected
-    }
 
     /// The conversation a fresh launch abandons, for the capture-exclusion log.
     ///
@@ -1098,7 +1099,7 @@ impl Instance {
             }
             if let Some((_, transactions)) = prepared.sandbox_context_reset.as_ref() {
                 crate::migrations::v033_isolate_sandbox_content::acknowledge_context_reset(
-                    profile,
+                    storage.storage(),
                     &self.id,
                     crate::migrations::v033_isolate_sandbox_content::NativeContextView::Terminal,
                     self.lifecycle_generation,
@@ -1491,11 +1492,13 @@ impl Instance {
             "Failed to set tmux env keys [{}] at finalize_launch: {}", keys.join(", "), e);
         }
         if let Some(previous) = previous_captured {
-            let _ = crate::tmux::env::set_hidden_env(
+            if let Err(error) = crate::tmux::env::set_hidden_env(
                 session_name,
                 crate::tmux::env::AOE_CAPTURED_SESSION_ID_KEY,
                 &previous,
-            );
+            ) {
+                tracing::warn!(target: "session.store", instance = %self.id, %error, "failed to restore the prior captured sid in tmux env");
+            }
         }
 
         if publish_sid && self.agent_session_id.is_none() {
@@ -2575,7 +2578,7 @@ preassign = true
             .unwrap();
         let name = inst.tmux_session().unwrap().name().to_owned();
         let _pane = TmuxTestSession::from_name(&name);
-        let _ = inst.start_with_size_opts(None, true).unwrap();
+        _ = inst.start_with_size_opts(None, true).unwrap();
 
         let dir = base.join(&inst.id);
         for path in ["restart", "start over a dead pane"] {
@@ -2607,7 +2610,7 @@ preassign = true
                     assert!(std::time::Instant::now() < deadline, "pane did not exit");
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
-                let _ = inst.start_with_size_opts(None, true).unwrap();
+                _ = inst.start_with_size_opts(None, true).unwrap();
             }
 
             assert_ne!(pane_field(&name, "#{pane_pid}"), pid, "{path}");
@@ -3113,7 +3116,9 @@ preassign = true
         after_prepare: impl FnOnce(),
     ) -> [bool; 2] {
         for store in stores {
-            let _ = std::fs::remove_file(store.join("settings.json"));
+            crate::session::test_support::remove_fixture_file_if_present(
+                store.join("settings.json"),
+            );
         }
         let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
         row.reconcile_from_store(&storage).unwrap();
@@ -3137,7 +3142,7 @@ preassign = true
         let name = row.tmux_session().unwrap().name().to_owned();
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
         after_prepare();
-        let _ = row
+        _ = row
             .spawn_prepared_launch(None, &storage, prepared)
             .unwrap_or_else(|failure| panic!("{:#}", failure.error));
         row.commit_lifecycle_launch(&storage, generation, false, None)
@@ -3174,7 +3179,7 @@ preassign = true
         prepared.sandbox_launch = Some(record("launch-2"));
         let name = row.tmux_session().unwrap().name().to_owned();
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
-        let _ = row
+        _ = row
             .spawn_prepared_launch(None, &storage, prepared)
             .unwrap_or_else(|failure| panic!("{:#}", failure.error));
 
@@ -3638,7 +3643,10 @@ preassign = true
         assert!(prepared.fork_mints_child && !prepared.fork_child_capturable);
         inst.apply_prepared_launch_state(&mut prepared, None);
         let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
-        let _ = inst.persist_session_id_with_storage(&storage, &prepared.expected_conversation);
+        assert_eq!(
+            inst.persist_session_id_with_storage(&storage, &prepared.expected_conversation),
+            SidPersistOutcome::Published
+        );
 
         let disk = storage.load().unwrap().remove(0);
         for state in [inst.conversation_state(), disk.conversation_state()] {
@@ -3834,7 +3842,7 @@ preassign = true
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
-    fn direct_start_attests_failed_resume_before_retrying_a_dead_pane() {
+    fn direct_start_requires_explicit_rebind_after_failed_resume() {
         if std::env::var_os("AOE_FROZEN_NATIVE_TEST_CHILD").is_some() {
             crate::process::exec_frozen_environment().unwrap();
             return;
@@ -3858,7 +3866,7 @@ preassign = true
         .and_set("AOE_TMUX_SOCKET", root.path().join("tmux.sock"));
         let ready = root.path().join("direct-agent-ready");
         let script = format!(
-            "#!/bin/sh\ncase \"$1\" in --help|--version) exit 1 ;; esac\nprintf '%s\\n' \"$$\" > {}\nexec /bin/sleep 60\n",
+            "#!/bin/sh\ncase \"$1\" in --help|--version) exit 1 ;; esac\nprintf '%s\\n' \"$$\" \"$*\" > {}\nexec /bin/sleep 60\n",
             crate::session::environment::shell_escape(ready.to_str().unwrap())
         );
         let _agent = crate::session::test_support::install_login_shell_path_command(
@@ -3887,6 +3895,7 @@ preassign = true
         instance.extra_args = "--resume unexpected-conversation".into();
         assert!(instance.supports_native_resume());
         let before = instance.conversation_state();
+        let generation = instance.lifecycle_generation;
         let store = crate::session::Storage::new_unwatched(&instance.source_profile).unwrap();
         store
             .update(|rows, _| {
@@ -3936,19 +3945,19 @@ preassign = true
             root.path(),
             concat!(
                 module_path!(),
-                "::direct_start_attests_failed_resume_before_retrying_a_dead_pane"
+                "::direct_start_requires_explicit_rebind_after_failed_resume"
             ),
         );
         let error = instance
             .start_with_size_opts(None, true)
-            .expect_err("unattested arguments must refuse before replacing the dead pane");
-        assert!(error.is::<ManagedResumeRefused>(), "{error:#}");
-        let public_error = instance.last_error.as_deref().unwrap();
-        assert!(!public_error.contains(sid), "{public_error}");
-        assert!(
-            public_error.contains("aoe session set-session-id <session> \"\""),
-            "{public_error}"
+            .expect_err("a prior failed probe must refuse before replacing the dead pane");
+        assert_eq!(
+            error.downcast_ref::<ManagedResumeRefused>().unwrap().0,
+            ManagedResumeCause::PreviousProbeFailed,
+            "{error:#}"
         );
+        let public_error = error.to_string();
+        assert!(!public_error.contains(sid), "{public_error}");
         assert_eq!(only_pane_id(&name), pane);
         assert_eq!(pane_field(&pane, "#{pane_pid}"), pid);
         assert_eq!(pane_field(&pane, "#{pane_dead}"), "1");
@@ -3960,6 +3969,7 @@ preassign = true
             stored.omp_capture_generation.as_deref(),
             Some("outgoing-generation")
         );
+        assert_eq!(stored.lifecycle_generation, generation);
         assert!(stored.lifecycle_reservation.is_none());
 
         store
@@ -3968,16 +3978,37 @@ preassign = true
                 Ok(())
             })
             .unwrap();
+        let error = instance
+            .start_with_size_opts(None, true)
+            .expect_err("restoring configuration does not reassert failed history");
+        assert_eq!(
+            error.downcast_ref::<ManagedResumeRefused>().unwrap().0,
+            ManagedResumeCause::PreviousProbeFailed
+        );
+        assert_eq!(only_pane_id(&name), pane);
+        assert_eq!(pane_field(&pane, "#{pane_pid}"), pid);
+        assert!(!ready.exists());
+        let asserted = instance.asserted_resume_binding(sid, None).unwrap();
+        store
+            .update(|rows, _| {
+                let row = &mut rows[0];
+                row.resume_binding = Some(asserted);
+                row.resume_intent = ResumeIntent::Use(sid.into());
+                row.resume_probe_failed_sid = None;
+                Ok(())
+            })
+            .unwrap();
         let outcome = instance.start_with_size_opts(None, true).unwrap();
         assert_eq!(outcome, LaunchSidOutcome::Existing { sid: sid.into() });
         let replacement = only_pane_id(&name);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let native_pid = loop {
-            if let Some(pid) = std::fs::read_to_string(&ready)
-                .ok()
-                .and_then(|value| value.trim().parse::<u32>().ok())
-            {
-                break pid;
+            if let Ok(value) = std::fs::read_to_string(&ready) {
+                let mut lines = value.lines();
+                if let (Some(pid), Some(args)) = (lines.next(), lines.next()) {
+                    assert!(args.contains(&format!("--resume {sid}")), "{args}");
+                    break pid.parse::<u32>().unwrap();
+                }
             }
             assert!(
                 std::time::Instant::now() < deadline,
@@ -3991,8 +4022,8 @@ preassign = true
         let stored = store.load().unwrap().remove(0);
         assert_eq!(stored.agent_session_id, before.session_id);
         assert_eq!(stored.agent_session_binding, before.binding);
-        assert_eq!(stored.resume_intent, before.intent);
-        assert_eq!(stored.resume_binding, before.resume_binding);
+        assert_eq!(stored.resume_intent, instance.resume_intent);
+        assert_eq!(stored.resume_binding, instance.resume_binding);
         let active = stored.active_execution.as_ref().unwrap();
         assert!(!active.launch_id.is_empty());
         assert_eq!(active.binding.agent, "claude");

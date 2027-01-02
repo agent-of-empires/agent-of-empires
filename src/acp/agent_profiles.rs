@@ -268,6 +268,9 @@ pub struct AgentProfile {
     /// The adapter loads the agent's own MCP config and reports a forwarded server that
     /// config already defines as a failed startup.
     pub loads_native_mcp_servers: bool,
+    /// The agent may answer `session/load` before it finishes the replay, so what it sends
+    /// before the first prompt still counts as history. Never sent to clients.
+    pub replays_after_load: bool,
     /// The agent's todo tool is trusted, so title heuristics may render a todo card.
     pub todos: bool,
     /// The agent has a Skill tool, so title heuristics may render a skill card.
@@ -454,6 +457,7 @@ impl AgentProfile {
             mcp_env_refs: None,
             ignores_mcp_servers: false,
             loads_native_mcp_servers: false,
+            replays_after_load: false,
             todos: false,
             skills: false,
             subagent_tool_names: Vec::new(),
@@ -558,7 +562,12 @@ fn core(change: impl FnOnce(&mut AgentProfile)) -> Arc<AgentProfile> {
 
 type CoreProfile = LazyLock<Arc<AgentProfile>>;
 
-pub static DEFAULT: CoreProfile = LazyLock::new(|| core(|_| {}));
+pub static DEFAULT: CoreProfile = LazyLock::new(|| {
+    core(|p| {
+        // A custom command can run any agent, an old gemini-cli included.
+        p.replays_after_load = true;
+    })
+});
 
 /// Claude via `claude-agent-acp`.
 pub static CLAUDE: CoreProfile = LazyLock::new(|| {
@@ -768,6 +777,7 @@ pub static OPENCODE: CoreProfile = LazyLock::new(|| {
     core(|p| {
         p.key = "opencode".into();
         p.execution.clear_aliases = strs(&["/new"]);
+        p.execution.clear_requires_driven_reset = true;
         p.native_config_agent = Some("opencode");
         p.todos = true;
         p.subagent_tool_names = strs(&["task"]);
@@ -787,6 +797,8 @@ pub static OPENCODE: CoreProfile = LazyLock::new(|| {
 pub static GEMINI: CoreProfile = LazyLock::new(|| {
     core(|p| {
         p.key = "gemini".into();
+        // Fixed in gemini-cli 0.68.0.
+        p.replays_after_load = true;
         p.execution.yolo_mode_id = Some("yolo".into());
         p.native_config_agent = Some("gemini");
         p.card_aliases = CardAliases {
@@ -823,6 +835,7 @@ pub static OMP: CoreProfile = LazyLock::new(|| {
     core(|p| {
         p.key = "omp".into();
         p.execution.clear_aliases = strs(&["/new"]);
+        p.execution.clear_requires_driven_reset = true;
         p.native_config_agent = Some("omp");
         // `omp acp` replaces a header or `env` value that is exactly an environment variable
         // name with that variable's value; `Bearer ${NAME}` stays literal.
@@ -838,6 +851,7 @@ pub static KIMI: CoreProfile = LazyLock::new(|| {
     core(|p| {
         p.key = "kimi".into();
         p.execution.clear_aliases = strs(&["/new"]);
+        p.execution.clear_requires_driven_reset = true;
         p.execution.yolo_mode_id = Some("yolo".into());
         p.native_config_agent = Some("kimi");
         p.taxonomy_reviewed = true;

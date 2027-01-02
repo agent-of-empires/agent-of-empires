@@ -224,6 +224,7 @@ test("a follow-up added during Clear all survives reopening the session", async 
   expect((await cleared).status()).toBe(204);
   expect(postedBeforeClear).toBe(0);
   await expect.poll(queuedTexts).toEqual(["keep after clear"]);
+  expect(await promptPosts.evaluate((readCount) => readCount())).toBe(1);
 
   await leaveForSettings(page, serve);
   await page.goto(`${serve.baseUrl}/session/${encodeURIComponent(sessionId)}`);

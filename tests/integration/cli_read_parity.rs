@@ -451,7 +451,7 @@ fn row(
     instance.title = title.to_string();
     instance.tool = "claude".into();
     instance.command = "claude --resume".into();
-    instance.view = View::Structured;
+    instance.runtime = View::Structured;
     instance.status = status;
     instance.group_path = group_path.to_string();
     instance.agent_session_id = Some(format!("{id}-agent"));
@@ -807,7 +807,7 @@ async fn compare_transports_with(
         }
         shutdown.cancel();
         owner.abort();
-        let _ = owner.await;
+        _ = owner.await;
         http.await.unwrap();
     }
     for (args, _) in &served {

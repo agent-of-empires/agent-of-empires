@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode, type RefObject } from "react";
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { KeyboardAvoidingView, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { staysHere } from "./listLink.ts";
@@ -35,6 +35,8 @@ const BACK: Partial<Record<Panel, Panel>> = { settings: "list", speech: "setting
 export function ServerSheet(props: {
   panel: Panel | null;
   onPanel: (panel: Panel | null) => void;
+  /** The page in front has the row for the app's settings. */
+  settingsOnPage: boolean;
   servers: readonly Server[];
   states: Record<string, ServerState>;
   open: string | null;
@@ -57,8 +59,14 @@ export function ServerSheet(props: {
 }) {
   const styles = useStyles(makeStyles);
   const { panel, onPanel, servers, sharing, theming } = props;
-  const back = panel && BACK[panel];
-  const goBack = () => onPanel(back ?? null);
+  // The page opens the app's settings too, and back leads to where they were opened.
+  const fromList = useRef(false);
+  useEffect(() => {
+    if (panel === null || panel === "list") fromList.current = panel === "list";
+  }, [panel]);
+  const parent = panel === "settings" && !fromList.current ? null : panel && BACK[panel];
+  const goBack = () => onPanel(parent ?? null);
+  const fills = !onMac && panel !== null && panel in BACK;
   const close = () => onPanel(null);
   const several = servers.length > 1;
   const speechFrom = servers.find((s) => s.origin === sharing.from)?.name ?? "Each server's own";
@@ -74,7 +82,7 @@ export function ServerSheet(props: {
       <Sized>
         <Frame
           title={panel ? TITLE[panel] : ""}
-          onBack={back ? goBack : undefined}
+          onBack={parent || fills ? goBack : undefined}
           onClose={close}
           entered={props.entered}
         >
@@ -99,18 +107,20 @@ export function ServerSheet(props: {
                   <Text style={styles.icon}>⋯</Text>
                   <Text style={styles.name}>Manage servers</Text>
                 </Pressable>
-                <Pressable accessibilityRole="button" style={styles.row} onPress={() => onPanel("settings")}>
-                  <DevicesIcon />
-                  <Label name="This app">
-                    {several && (
-                      <Text style={styles.detail} numberOfLines={3}>
-                        Theme: {themeName(theming, servers)}
-                        {"\n"}Speech: {speechFrom}
-                      </Text>
-                    )}
-                  </Label>
-                  <Text style={styles.detail}>›</Text>
-                </Pressable>
+                {!props.settingsOnPage && (
+                  <Pressable accessibilityRole="button" style={styles.row} onPress={() => onPanel("settings")}>
+                    <DevicesIcon />
+                    <Label name="This app">
+                      {several && (
+                        <Text style={styles.detail} numberOfLines={3}>
+                          Theme: {themeName(theming, servers)}
+                          {"\n"}Speech: {speechFrom}
+                        </Text>
+                      )}
+                    </Label>
+                    <Text style={styles.detail}>›</Text>
+                  </Pressable>
+                )}
               </>
             )}
             {panel === "settings" && (
