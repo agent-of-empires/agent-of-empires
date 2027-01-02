@@ -3,13 +3,21 @@ import AoEMacCore
 
 @main
 struct AoEMacApp: App {
-    @StateObject private var model = AppModel()
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
         WindowGroup("Agent of Empires") {
             ContentView()
-                .environmentObject(model)
+                .environmentObject(appDelegate.model)
         }
         .windowResizability(.contentMinSize)
+        .commands {
+            CommandGroup(after: .newItem) {
+                Button("Add to Desk…") {
+                    appDelegate.openQuickCapture()
+                }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+            }
+        }
     }
 }

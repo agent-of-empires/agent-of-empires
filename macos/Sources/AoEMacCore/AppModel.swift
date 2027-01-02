@@ -85,6 +85,10 @@ public final class AppModel: ObservableObject {
         controller == nil
     }
 
+    public var binaryURL: URL? {
+        controller?.binary
+    }
+
     public func startMonitoring() {
         monitoringWindows += 1
         guard timer == nil else { return }

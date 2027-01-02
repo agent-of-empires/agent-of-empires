@@ -52,6 +52,7 @@ rebuilds the ZIP after stapling.
   the new binary after an explicit Restart or the next start. The upgrade
   check reads `aoe list --json --all` and treats every profile as idle only when
   each row is a live session with status `idle` or `stopped`.
+- Adds an item to a desk from the Dock menu (long-press or right-click the app icon: `Add to <Desk>…`) or from the File menu (`Add to Desk…`, Cmd+Shift+N). The capture window lists the Desks plugin's desks and sends the text as a question to the chosen desk through `aoe plugin call`, so the desk gets an item at stage `asked` and wakes its orchestrator. Desks are read from `~/.agent-of-empires/plugin-data/agent-of-empires.desks`.
 - Registers the app itself as a login item with `SMAppService.mainApp`.
 - Shows an onboarding checklist for tmux (detect, or install with Homebrew when
   available), a signed-in agent CLI (Claude Code, Codex, OpenCode, OMP, Pi,
