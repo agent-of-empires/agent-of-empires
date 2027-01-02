@@ -6115,7 +6115,7 @@ mod tests {
             // One that AoE can't read, and that isn't AoE's, doesn't stop anything.
             let unreadable = worktree.join("build/repo/.gitignore");
             std::fs::write(&unreadable, "*.log\n").unwrap();
-            let mode = std::os::unix::fs::PermissionsExt::from_mode(0);
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o000);
             std::fs::set_permissions(&unreadable, mode).unwrap();
             let within = [".aoe-attachments/final", ".aoe-attachments/a/3", "a/b"];
             let ignored = ["build/b", "build/deep/3", "build/repo/b"];
