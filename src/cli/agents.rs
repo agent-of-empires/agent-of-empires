@@ -55,6 +55,7 @@ struct AgentJson {
     sign_in_argv: Vec<String>,
     credential_paths: Vec<String>,
     keychain_service: Option<String>,
+    auth_state_may_be_elsewhere: bool,
 }
 
 fn argv(command: &str) -> Vec<String> {
@@ -83,6 +84,7 @@ fn agents_json(profile: &str) -> Result<Vec<AgentJson>> {
                 .map(|path| (*path).to_string())
                 .collect(),
             keychain_service: agent.keychain_service.map(str::to_string),
+            auth_state_may_be_elsewhere: agent.auth_state_may_be_elsewhere,
         });
     }
     let registry = crate::plugin::registry();
@@ -133,6 +135,7 @@ fn agents_json(profile: &str) -> Result<Vec<AgentJson>> {
                 .map(|state| state.credential_files.clone())
                 .unwrap_or_default(),
             keychain_service: auth_state.and_then(|state| state.keychain_service.clone()),
+            auth_state_may_be_elsewhere: false,
         });
     }
     Ok(agents)

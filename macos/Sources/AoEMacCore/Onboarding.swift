@@ -73,6 +73,9 @@ public struct AgentCandidate: Equatable, Sendable, Decodable {
     public let signInArgv: [String]
     public let credentialPaths: [String]
     public let keychainService: String?
+    /// The default credential path is not exhaustive (keyring or an env override),
+    /// so a missing file does not prove the Agent is signed out.
+    public let authStateMayBeElsewhere: Bool
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -84,6 +87,7 @@ public struct AgentCandidate: Equatable, Sendable, Decodable {
         case signInArgv = "sign_in_argv"
         case credentialPaths = "credential_paths"
         case keychainService = "keychain_service"
+        case authStateMayBeElsewhere = "auth_state_may_be_elsewhere"
     }
 
     public init(
@@ -95,7 +99,8 @@ public struct AgentCandidate: Equatable, Sendable, Decodable {
         signInCommand: String,
         signInArgv: [String] = [],
         credentialPaths: [String],
-        keychainService: String? = nil
+        keychainService: String? = nil,
+        authStateMayBeElsewhere: Bool = false
     ) {
         self.id = id
         self.displayName = displayName
@@ -106,6 +111,7 @@ public struct AgentCandidate: Equatable, Sendable, Decodable {
         self.signInArgv = signInArgv
         self.credentialPaths = credentialPaths
         self.keychainService = keychainService
+        self.authStateMayBeElsewhere = authStateMayBeElsewhere
     }
 
     public init(from decoder: Decoder) throws {
@@ -119,6 +125,10 @@ public struct AgentCandidate: Equatable, Sendable, Decodable {
         signInArgv = try container.decodeIfPresent([String].self, forKey: .signInArgv) ?? []
         credentialPaths = try container.decodeIfPresent([String].self, forKey: .credentialPaths) ?? []
         keychainService = try container.decodeIfPresent(String.self, forKey: .keychainService)
+        authStateMayBeElsewhere = try container.decodeIfPresent(
+            Bool.self,
+            forKey: .authStateMayBeElsewhere
+        ) ?? false
     }
 }
 
@@ -238,9 +248,11 @@ public struct OnboardingProbe: @unchecked Sendable {
                 ? URL(fileURLWithPath: expanded)
                 : nil
         }
+        // A declared PATH is authoritative: extra directories must not shadow
+        // the Agent or sign-in helper that the declaration selects.
         return BinaryLocator.locate(
             tool: expanded,
-            extraDirectories: extraDirectories(),
+            extraDirectories: override == nil ? extraDirectories() : [],
             pathEnvironment: override ?? pathEnvironment,
             fileExists: { self.fileExists($0) && self.isExecutable($0) },
             isExecutable: { _ in true }
@@ -400,6 +412,8 @@ public struct OnboardingProbe: @unchecked Sendable {
         )
     }
 
+    static let probeDeadline: TimeInterval = 5
+
     private func loadDeclaredAgents() -> [AgentCandidate]? {
         guard let aoe = aoeBinary() else { return nil }
         do {
@@ -409,7 +423,8 @@ public struct OnboardingProbe: @unchecked Sendable {
                 stdin: nil,
                 environment: ChildEnvironment.localValue(
                     current: ProcessInfo.processInfo.environment
-                )
+                ),
+                deadline: Self.probeDeadline
             )
             guard result.exitCode == 0,
                   let data = result.stdout.data(using: .utf8)
@@ -470,7 +485,12 @@ public struct OnboardingProbe: @unchecked Sendable {
             let path = relative.hasPrefix("/")
                 ? relative
                 : homeDirectory.appendingPathComponent(relative).path
-            guard fileExists(path) else { continue }
+            guard fileExists(path) else {
+                if candidate.authStateMayBeElsewhere {
+                    sawUnknown = true
+                }
+                continue
+            }
             guard let data = fileContents(path) else {
                 sawUnknown = true
                 continue
@@ -640,7 +660,8 @@ public struct OnboardingProbe: @unchecked Sendable {
                 stdin: nil,
                 environment: ChildEnvironment.value(
                     current: ProcessInfo.processInfo.environment
-                )
+                ),
+                deadline: Self.probeDeadline
             )
             guard result.exitCode == 0 else { return .unknown }
             return TailscaleStatusParser.parse(result.stdout)
