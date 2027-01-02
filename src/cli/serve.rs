@@ -1865,14 +1865,23 @@ pub(crate) async fn ensure_local_daemon(
     // A verified owner is attachable even when the service record is damaged;
     // only the spawn path consults the record and its supervision reservation.
     let mut existing = existing_daemon_for_attachment(&transaction).await?;
+    // Hold service admission across the record read and any unmanaged spawn,
+    // so a manager child starting at the same time cannot publish supervision
+    // while this Client is taking the unmanaged path.
+    let mut admission = if existing.is_none() {
+        Some(crate::cli::service::ServiceAdmissionLock::acquire()?)
+    } else {
+        None
+    };
     let service_installed = if existing.is_none() {
         crate::cli::service::service_installed()?
     } else {
         false
     };
     if service_installed && allow_start {
-        // Release the lifecycle lock so the manager's Daemon can acquire it
-        // and become the verified owner.
+        // Release admission and the lifecycle lock so the manager's Daemon can
+        // publish supervision, acquire the lock and become the verified owner.
+        drop(admission.take());
         drop(transaction);
         wait_for_service_daemon().await?;
         transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
@@ -1910,13 +1919,15 @@ pub(crate) async fn ensure_local_daemon(
             unreachable!()
         };
         args.read_acquisition = native_profile.is_none();
-        async {
+        let result = async {
             args.resolve_launch(None)?;
             validate_launch_args(profile, &args).await?;
             start_daemon(profile, &args, &transaction, false).await
         }
-        .await
-        .map_err(|error| {
+        .await;
+        drop(transaction);
+        drop(admission.take());
+        result.map_err(|error| {
             if args.core_only {
                 error
             } else {
@@ -1928,6 +1939,7 @@ pub(crate) async fn ensure_local_daemon(
         })?;
         daemon_pid()
     } else {
+        drop(admission.take());
         None
     };
     let endpoint = crate::acp::client::discovery::local_unix_endpoint(

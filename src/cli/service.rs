@@ -1,6 +1,8 @@
 //! `aoe service` command implementation: install the Daemon as a login service.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
@@ -234,6 +236,41 @@ struct InstallGuards {
 /// manager starts its child.
 struct ServiceOperationLock(std::fs::File);
 
+/// Serializes a manager child's supervision reservation with a Client's
+/// admission decision and spawn, so a Client cannot read `supervised=false`
+/// and spawn an unmanaged Daemon after the manager child started.
+pub(crate) struct ServiceAdmissionLock {
+    _file: std::fs::File,
+}
+
+impl ServiceAdmissionLock {
+    pub(crate) fn acquire() -> Result<Self> {
+        let paths = ServicePaths::from_env()?;
+        Self::acquire_in(&paths.app_dir)
+    }
+
+    fn acquire_for_record(record_path: &Path) -> Result<Self> {
+        let parent = record_path
+            .parent()
+            .context("service record path has no parent directory")?;
+        Self::acquire_in(parent)
+    }
+
+    fn acquire_in(app_dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(app_dir)
+            .with_context(|| format!("creating {}", app_dir.display()))?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(app_dir.join("service-admission.lock"))
+            .with_context(|| "opening the service admission lock")?;
+        fs2::FileExt::lock_exclusive(&file).context("locking service admission")?;
+        Ok(Self { _file: file })
+    }
+}
+
 impl ServiceOperationLock {
     fn acquire(paths: &ServicePaths) -> Result<Self> {
         use fs2::FileExt as _;
@@ -298,6 +335,9 @@ fn install_with_reserved(
     ensure_install_profile(&paths.app_dir, profile)?;
     let namespace = paths.namespace;
     let record_path = paths.record_path();
+    // Hold record admission from the existing-record read through the write so
+    // a manager child cannot mark this record supervised in between.
+    let admission = ServiceAdmissionLock::acquire_for_record(&record_path)?;
     let existing_record = read_record(&record_path, backend, namespace)?;
     if let Some(record) = &existing_record {
         if record.profile != profile {
@@ -404,18 +444,19 @@ fn install_with_reserved(
     };
     // Persist the ownership reservation before the definition exists, so a
     // failed record write never leaves a RunAtLoad job that no record covers.
-    write_record(&record_path, &record)?;
+    write_record_locked(&record_path, &record)?;
     if let Err(error) = write_atomic(&unit_path, rendered.as_bytes()) {
         match &existing_record {
             None => {
                 _ = std::fs::remove_file(&record_path);
             }
             Some(previous) => {
-                _ = write_record(&record_path, previous);
+                _ = write_record_locked(&record_path, previous);
             }
         }
         return Err(error);
     }
+    drop(admission);
     drop(reservation);
     println!(
         "Installed the {} service {} at {}",
@@ -749,6 +790,7 @@ fn bind_running_supervision_with(own_service: Option<&str>) -> Result<()> {
     let paths = ServicePaths::from_env()?;
     let backend = backend()?;
     let record_path = paths.record_path();
+    let _admission = ServiceAdmissionLock::acquire_for_record(&record_path)?;
     let Some(mut record) = read_record(&record_path, &*backend, paths.namespace)? else {
         return Ok(());
     };
@@ -756,7 +798,7 @@ fn bind_running_supervision_with(own_service: Option<&str>) -> Result<()> {
         return Ok(());
     }
     record.supervised = true;
-    write_record(&record_path, &record)
+    write_record_locked(&record_path, &record)
 }
 
 fn read_record(
@@ -789,19 +831,56 @@ fn read_record(
 }
 
 fn write_record(path: &Path, record: &ServiceRecord) -> Result<()> {
+    let _admission = ServiceAdmissionLock::acquire_for_record(path)?;
+    write_record_locked(path, record)
+}
+
+fn write_record_locked(path: &Path, record: &ServiceRecord) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(record).context("encoding the service record")?;
     write_atomic(path, &bytes)
 }
 
 fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .context("destination path has no parent directory")?;
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("destination path has no file name")?;
+    let (temp, mut file) = loop {
+        let candidate = parent.join(format!(
+            ".{file_name}.{}.{}.tmp",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("creating {}", candidate.display()))
+            }
+        }
+    };
+    let result = file
+        .write_all(contents)
+        .and_then(|()| file.sync_all())
+        .with_context(|| format!("writing {}", temp.display()))
+        .and_then(|()| {
+            std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))
+        });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
     }
-    let temp = path.with_extension("aoe-tmp");
-    std::fs::write(&temp, contents).with_context(|| format!("writing {}", temp.display()))?;
-    std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))?;
-    Ok(())
+    result
 }
 
 fn resolve_service_binary_in(
@@ -1639,6 +1718,104 @@ mod tests {
         tokio::task::yield_now().await;
         let error = client.await.unwrap().unwrap_err().to_string();
         assert!(error.contains("login service is installed"), "{error}");
+    }
+
+    #[test]
+    fn client_first_admission_keeps_the_manager_reservation_until_after_its_decision() {
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let backend = backend().unwrap();
+        let namespace = BuildNamespace::current();
+        let name = backend.name(namespace, "main", true);
+        let record = ServiceRecord {
+            schema: RECORD_SCHEMA,
+            platform: backend.platform_name().to_string(),
+            namespace: namespace.as_str().to_string(),
+            profile: "main".to_string(),
+            is_default_profile: true,
+            name: name.clone(),
+            unit_path: home.path().join("unit"),
+            binary: home.path().join("aoe"),
+            supervised: false,
+        };
+        write_record(&app_dir.join(RECORD_FILE), &record).unwrap();
+
+        // The Client takes admission first and still sees a staged service.
+        let admission = ServiceAdmissionLock::acquire().unwrap();
+        assert!(!service_installed().unwrap());
+        let (attempting, attempted) = std::sync::mpsc::channel();
+        let (finished, done) = std::sync::mpsc::channel();
+        let manager = std::thread::spawn(move || {
+            attempting.send(()).unwrap();
+            let result = bind_running_supervision_with(Some(&name));
+            finished
+                .send(result.map_err(|error| error.to_string()))
+                .unwrap();
+        });
+        attempted.recv().unwrap();
+        // The manager child cannot publish supervision while Client admission
+        // is held; the Client's spawn decision stays unmanaged in this order.
+        assert!(done
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_err());
+        assert!(!service_installed().unwrap());
+        drop(admission);
+        done.recv().unwrap().unwrap();
+        manager.join().unwrap();
+        assert!(service_installed().unwrap());
+    }
+
+    #[test]
+    fn overlapping_install_and_manager_startup_serialize_record_updates() {
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let record_path = app_dir.join(RECORD_FILE);
+        let backend = backend().unwrap();
+        let namespace = BuildNamespace::current();
+        let name = backend.name(namespace, "main", true);
+        let record = ServiceRecord {
+            schema: RECORD_SCHEMA,
+            platform: backend.platform_name().to_string(),
+            namespace: namespace.as_str().to_string(),
+            profile: "main".to_string(),
+            is_default_profile: true,
+            name: name.clone(),
+            unit_path: home.path().join("unit"),
+            binary: home.path().join("aoe"),
+            supervised: false,
+        };
+        write_record(&record_path, &record).unwrap();
+        let admission = ServiceAdmissionLock::acquire_for_record(&record_path).unwrap();
+        let (finished, done) = std::sync::mpsc::channel();
+        let manager = std::thread::spawn(move || {
+            let result = bind_running_supervision_with(Some(&name));
+            finished
+                .send(result.map_err(|error| error.to_string()))
+                .unwrap();
+        });
+        // Install writes while admission is held; the manager child waits, so
+        // its supervised update cannot be lost between install's read and write.
+        write_record_locked(&record_path, &record).unwrap();
+        assert!(done
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_err());
+        drop(admission);
+        done.recv().unwrap().unwrap();
+        manager.join().unwrap();
+        let saved = read_record(&record_path, &*backend, namespace)
+            .unwrap()
+            .unwrap();
+        assert!(saved.supervised);
+        assert!(
+            std::fs::read_dir(&app_dir).unwrap().all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")),
+            "private temporary writes are cleaned up"
+        );
     }
 
     #[cfg(feature = "web")]
