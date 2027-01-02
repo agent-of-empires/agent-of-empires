@@ -1422,6 +1422,113 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[serial_test::serial(hook_base)]
+    async fn writable_ensure_requires_idle_evidence_but_manual_attach_does_not_clear_the_hold() {
+        if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut instance = Instance::new("held-ensure", "/tmp/held-ensure");
+        instance.source_profile = "default".into();
+        instance.tool = "claude".into();
+        instance.command = "claude".into();
+        instance.status = Status::Running;
+        instance.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "alpine".into(),
+            container_name: "held-ensure".into(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
+        instance.sandbox_idle_required_generation = Some(instance.lifecycle_generation);
+        let name = crate::tmux::Session::generate_name(&instance.id, &instance.title);
+        let pane = TmuxTestSession::from_name(name.clone());
+        let mut args: Vec<String> = vec![
+            "new-session".into(),
+            "-d".into(),
+            "-s".into(),
+            name.clone(),
+            "sh".into(),
+            "-c".into(),
+            "printf 'Claude Code starting...\\n'; exec cat".into(),
+        ];
+        crate::tmux::utils::append_pane_base_index_args(&mut args, &name);
+        crate::tmux::test_helpers::settle_server();
+        assert!(crate::tmux::tmux_command()
+            .args(&args)
+            .status()
+            .unwrap()
+            .success());
+        let pane_id = only_pane_id(&name);
+        wait_for_pane_command(&pane_id, "cat");
+        crate::tmux::refresh_session_cache();
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            "default",
+            vec![instance.clone()],
+        );
+        let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let response = ensure_session(
+            State(state.clone()),
+            Path(instance.id.clone()),
+            Ok(Some(Json(crate::daemon::StartSessionBody {
+                only_if_running: false,
+                require_idle_evidence: true,
+                ..Default::default()
+            }))),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "launch_indeterminate"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], "launch_indeterminate");
+        assert!(body.get("tmux_session").is_none());
+        assert_eq!(
+            state.instances.read().await[0].sandbox_idle_required_generation,
+            Some(instance.lifecycle_generation)
+        );
+
+        let response = ensure_session(
+            State(state.clone()),
+            Path(instance.id.clone()),
+            Ok(Some(Json(crate::daemon::StartSessionBody {
+                only_if_running: false,
+                require_idle_evidence: false,
+                ..Default::default()
+            }))),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(body.get("tmux_session").is_some());
+        assert_eq!(
+            state.instances.read().await[0].sandbox_idle_required_generation,
+            Some(instance.lifecycle_generation),
+            "manual attachment must not clear the hold"
+        );
+        drop(pane);
+    }
+
     #[test]
     #[serial_test::serial(hook_base)]
     fn ensure_agent_confirms_the_foreground_process_not_the_hook() -> anyhow::Result<()> {
