@@ -666,8 +666,10 @@ operation is running. See [plugin consent and job recovery](plugins.md#installin
 ## Plugin update checks
 
 None of these install anything. All four return 403 in `cityhall_mode`.
-Both GET routes return HTTP 500 with JSON `error: "config_error"` when the
-Daemon cannot read the plugin configuration or lockfile.
+Both GET routes can return HTTP 500 with JSON `error: "config_error"` for
+an unreadable plugin configuration or lockfile. If the manual check cannot
+read the lockfile at the start, it returns HTTP 200 with per-plugin errors
+and `saved: false` instead.
 
 - `GET /api/plugins/updates` checks now and returns `{"updates": [status],
   "saved": bool}`. Checks include installed plugins even when the running build
