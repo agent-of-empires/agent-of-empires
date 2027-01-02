@@ -174,7 +174,7 @@ fn create_text(made: &NewDeviceCode) -> String {
          Address: {address}\n\
          Code:    {code} (expires in {expires}s)\n\
          Link:    {link}\n\
-         Scan the QR code or open the link on the new device.\n\
+         Open the link or enter the code on the new device.\n\
          Then check it with `aoe pair status {id}`, allow it with `aoe pair allow {id}`, or end it with `aoe pair close {id}`.\n",
         id = made.id,
         address = made.address,
@@ -337,6 +337,11 @@ mod tests {
         assert!(text.contains("aoe pair status abc"));
         assert!(text.contains("aoe pair allow abc"));
         assert!(text.contains("aoe pair close abc"));
+        assert!(
+            text.contains("Open the link or enter the code"),
+            "text:\n{text}"
+        );
+        assert!(!text.contains("QR"), "text:\n{text}");
     }
 
     #[test]
