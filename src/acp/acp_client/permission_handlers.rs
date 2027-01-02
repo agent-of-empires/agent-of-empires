@@ -219,7 +219,7 @@ pub(super) async fn handle_permission_request(
                 request.tool_call.fields.title.as_deref(),
                 tool_name.as_deref(),
             );
-            if let Some(raw) = request.tool_call.fields.raw_input {
+            if let Some(raw) = request.tool_call.fields.raw_input.as_ref() {
                 cache.record_permission_input(&tool_call_id, raw);
             }
         }

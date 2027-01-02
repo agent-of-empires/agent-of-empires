@@ -20,7 +20,7 @@ pub(super) struct ToolCallContextCache {
     wake_titles: BoundedValues<String>,
     presented_titles: BoundedValues<String>,
     presented_names: BoundedValues<String>,
-    /// Display only: a request's arguments must not feed another approval or a shell command.
+    /// Merged display input only. Never read for another approval or a shell command.
     permission_inputs: BoundedValues<serde_json::Value>,
     /// Calls with a start event and no completion yet. Never evicted: a live
     /// call must keep its marker, so completion and denial remove it.
@@ -69,10 +69,16 @@ impl ToolCallContextCache {
         self.raw_inputs.insert(tool_call_id, raw_input);
     }
 
-    pub(super) fn record_permission_input(&mut self, id: &str, input: serde_json::Value) {
-        if !raw_input_has_no_user_context(&input) && self.presented_names.get(id).is_none() {
-            self.permission_inputs.insert(id.to_owned(), input);
+    pub(super) fn record_permission_input(&mut self, id: &str, input: &serde_json::Value) {
+        if raw_input_has_no_user_context(input) {
+            return;
         }
+        let cached = self.permission_inputs.get(id).or_else(|| self.get(id));
+        let merged = cached.map_or_else(
+            || input.clone(),
+            |raw| merge_permission_raw_input(input, raw),
+        );
+        self.permission_inputs.insert(id.to_owned(), merged);
     }
 
     fn record_started(&mut self, tool_call_id: String) {
@@ -266,20 +272,23 @@ pub(super) fn restore_presentation(
             let first_name =
                 cache.record_presentation_keys(presentations, id, title, name.as_deref());
             let raw = u.fields.raw_input.as_ref().filter(|v| !v.is_null());
-            // The mapper already handles a declared title and input arriving together.
+            let meaningful = raw.filter(|v| !raw_input_has_no_user_context(v));
+            // The mapper already handles a declared title and meaningful input together.
             let key = match (raw, title) {
                 (None, _) if !first_name => None,
-                (Some(_), Some(t)) if presentations.by_title.contains_key(t) => None,
+                (_, Some(t)) if meaningful.is_some() && presentations.by_title.contains_key(t) => {
+                    None
+                }
                 _ => cache
                     .presented_titles
                     .get(id)
                     .or_else(|| cache.presented_names.get(id)),
             };
             let restored = key.and_then(|key| {
-                // A static header needs only the name.
-                let input = raw
+                let input = meaningful
                     .or_else(|| cache.permission_inputs.get(id))
-                    .or_else(|| cache.get(id));
+                    .or_else(|| cache.get(id))
+                    .or(raw);
                 crate::acp::agent_profiles::tool_presentation(presentations, key, None, input)
             });
             if matches!(
@@ -295,7 +304,7 @@ pub(super) fn restore_presentation(
     }
 }
 
-/// Gives each header-less update event the restored header.
+/// Restored arguments can improve a synthesized fallback, never an authored header.
 pub(super) fn apply_restored_presentation(
     events: &mut [Event],
     presentation: Option<crate::acp::state::ToolPresentation>,
@@ -305,11 +314,12 @@ pub(super) fn apply_restored_presentation(
     };
     for event in events {
         if let Event::ToolCallUpdated {
-            tool_presentation: slot @ None,
-            ..
+            tool_presentation, ..
         } = event
         {
-            *slot = Some(presentation.clone());
+            if tool_presentation.as_ref().is_none_or(|p| p.synthesized) {
+                *tool_presentation = Some(presentation.clone());
+            }
         }
     }
 }

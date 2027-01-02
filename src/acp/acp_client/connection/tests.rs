@@ -622,7 +622,7 @@ async fn permission_preserves_claimed_parent_and_only_restarts_unproxied_tools()
             "proxy-parent",
             (1, 1),
             None,
-            false,
+            None,
         ),
         (
             true,
@@ -630,12 +630,20 @@ async fn permission_preserves_claimed_parent_and_only_restarts_unproxied_tools()
             "request-parent",
             (1, 1),
             None,
-            false,
+            None,
         ),
-        (false, None, "request-parent", (2, 0), None, false),
-        (true, None, "request-parent", (1, 2), None, false),
-        (true, None, "request-parent", (1, 2), Some("Custom"), false),
-        (false, None, "request-parent", (2, 1), None, true),
+        (false, None, "request-parent", (2, 0), None, None),
+        (true, None, "request-parent", (1, 2), None, None),
+        (true, None, "request-parent", (1, 2), Some("Custom"), None),
+        (
+            false,
+            None,
+            "request-parent",
+            (2, 1),
+            None,
+            Some("CronDelete"),
+        ),
+        (false, None, "request-parent", (2, 1), None, Some("Monitor")),
     ] {
         let late_input = proxied && claim.is_none();
         let (shared, mut events) = proxy_update();
@@ -648,6 +656,10 @@ async fn permission_preserves_claimed_parent_and_only_restarts_unproxied_tools()
         } else if proxied {
             update["name"] = json!("CronDelete");
         }
+        if late_name == Some("Monitor") {
+            update["rawInput"] =
+                json!({"description":"CI", "persistent":true, "command":"echo launch"});
+        }
         if let Some(label) = authored {
             update["_meta"] = json!({"aoe":{"v":4,"key":"k1","tool_presentation":{"label":label}}});
         }
@@ -659,7 +671,7 @@ async fn permission_preserves_claimed_parent_and_only_restarts_unproxied_tools()
         });
         if handled.contains(Primitive::ParentToolCall) {
             ask["toolCall"]["name"] = json!("CronDelete");
-        } else if proxied || late_name {
+        } else if proxied || late_name == Some("CronDelete") {
             ask["toolCall"]["rawInput"]["id"] = json!("nightly");
         }
         if late_input {
@@ -696,12 +708,16 @@ async fn permission_preserves_claimed_parent_and_only_restarts_unproxied_tools()
                 updates += usize::from(matches!(event, Event::ToolCallUpdated { .. }));
                 transcript.apply_event(seq, event);
                 if waiting_for_update {
+                    if let Some(name) = late_name {
+                        assert!(matches!(event, Event::ToolCallUpdated { tool_name, args_preview: None, .. }
+                            if tool_name.as_deref() == Some(name)));
+                    }
                     break;
                 }
                 if matches!(event, Event::ApprovalRequested { .. }) {
                     let mut late = json!({"sessionUpdate":"tool_call_update","toolCallId":"c1"});
-                    if late_name {
-                        late["name"] = json!("CronDelete");
+                    if let Some(name) = late_name {
+                        late["name"] = json!(name);
                     } else if late_input {
                         late["rawInput"] = json!({"command":"ls","id":"later"});
                     } else {
@@ -724,10 +740,18 @@ async fn permission_preserves_claimed_parent_and_only_restarts_unproxied_tools()
         assert_eq!(tool.parent_tool_call_id.as_deref(), Some(parent));
         assert!(tool.args_preview.contains("ls"));
         assert_eq!((starts, updates), counts);
-        if proxied || late_name {
-            assert_eq!(tool.tool_name.as_deref(), Some("CronDelete"));
+        if proxied || late_name.is_some() {
+            assert_eq!(tool.tool_name.as_deref(), late_name.or(Some("CronDelete")));
             let header = tool.tool_presentation.as_ref().expect("header");
-            if late_input {
+            if late_name == Some("Monitor") {
+                assert_eq!(header.primary.as_deref(), Some("CI"));
+                assert_eq!(header.chips, ["persistent"]);
+                assert_eq!(
+                    super::super::tool_context::shell_command(&shared.tool_context_cache, "c1")
+                        .as_deref(),
+                    Some("echo launch")
+                );
+            } else if late_input {
                 assert!(tool.args_preview.contains("later"));
                 assert_eq!(header.label.as_deref(), authored.or(Some("cron schedules")));
             } else if handled.contains(Primitive::ParentToolCall) {

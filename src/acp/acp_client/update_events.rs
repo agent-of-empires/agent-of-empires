@@ -2371,21 +2371,41 @@ mod tests {
         }))
         .unwrap();
         let current = &agent_profiles::CLAUDE.execution.tool_presentations;
-        for (table, name, title, expected) in [
-            (current, "Monitor", None, Some("monitor")),
-            (current, "Monitor", Some("Watching"), Some("monitor")),
-            (current, "Monitor", Some("CronList"), Some("cron schedules")),
-            (current, "Monitor", None, Some("Own")),
-            (&legacy.tool_presentations, "Monitor", None, None),
-            (current, "CronList", None, Some("cron schedules")),
-            (current, "CronDelete", None, Some("cron schedule deleted")),
+        for (table, name, title, preview, expected) in [
+            (current, "Monitor", None, None, Some("monitor")),
+            (current, "Monitor", None, Some("{}"), Some("monitor")),
+            (
+                current,
+                "Monitor",
+                Some("Watching"),
+                Some("{}"),
+                Some("monitor"),
+            ),
+            (
+                current,
+                "Monitor",
+                Some("CronList"),
+                Some("{}"),
+                Some("cron schedules"),
+            ),
+            (current, "Monitor", None, Some("{}"), Some("Own")),
+            (&legacy.tool_presentations, "Monitor", None, None, None),
+            (current, "CronList", None, None, Some("cron schedules")),
+            (
+                current,
+                "CronDelete",
+                None,
+                None,
+                Some("cron schedule deleted"),
+            ),
             (
                 current,
                 "CronDelete",
                 Some("CronList"),
+                None,
                 Some("cron schedules"),
             ),
-            (current, "CronDelete", None, Some("Own")),
+            (current, "CronDelete", None, None, Some("Own")),
         ] {
             let cache = crate::acp::acp_client::tool_context::ToolContextCache::default();
             let mut start = AcpToolCall::new("watch", "Starting");
@@ -2402,12 +2422,13 @@ mod tests {
             let mut fields = ToolCallUpdateFields::new();
             fields.name = Some(name.into());
             fields.title = title.map(Into::into);
+            fields.raw_input = preview.map(|_| json!({}));
             let late = tool_update("watch", fields);
             let mut model = crate::acp::transcript::TranscriptModel::new();
             for (seq, update) in (1..).zip([SessionUpdate::ToolCall(start), late]) {
                 if seq == 2 && name == "CronDelete" {
                     let mut context = cache.lock().unwrap();
-                    context.record_permission_input("watch", json!({"id":"nightly"}));
+                    context.record_permission_input("watch", &json!({"id":"nightly"}));
                     assert!(context.get("watch").is_none());
                 }
                 let mut input = capture_tool_context_input(&update);
@@ -2421,7 +2442,7 @@ mod tests {
                 apply_restored_presentation(&mut events, restored);
                 for event in &mut events {
                     if let Event::ToolCallUpdated { args_preview, .. } = event {
-                        assert!(args_preview.is_none());
+                        assert_eq!(args_preview.as_deref(), preview);
                     }
                     update_tool_context_cache(&cache, event, &mut input);
                     model.apply_event(seq, event);
