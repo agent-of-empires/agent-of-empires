@@ -36,8 +36,15 @@ pub struct DetectArgs {
 
 #[tracing::instrument(target = "cli.agents", skip_all)]
 pub fn run(profile: &str) -> Result<()> {
-    let config = session_config(profile)?;
-    let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config);
+    let (config, resolution) = session_config(profile)?;
+    let available = match resolution {
+        ConfigResolution::Effective => {
+            crate::tmux::AvailableTools::detect_with_custom_agents(&config)
+        }
+        ConfigResolution::Fallback => {
+            crate::tmux::AvailableTools::detect_with_fallback_custom_agents(&config)
+        }
+    };
     let available_list = available.available_list();
     let colorize = crate::cli::color_enabled();
     let installed_mark = if colorize {
@@ -137,8 +144,13 @@ pub fn run(profile: &str) -> Result<()> {
     Ok(())
 }
 
+enum ConfigResolution {
+    Effective,
+    Fallback,
+}
+
 /// The `[session]` settings of `profile`, or the global ones when it is empty.
-fn session_config(profile: &str) -> Result<SessionConfig> {
+fn session_config(profile: &str) -> Result<(SessionConfig, ConfigResolution)> {
     // `resolve_config` would read the default profile for an empty name.
     if !profile.is_empty() {
         crate::session::resolve_existing_profile(profile)?;
@@ -147,11 +159,11 @@ fn session_config(profile: &str) -> Result<SessionConfig> {
         Ok(config) => config.session,
         Err(error) => {
             tracing::warn!(target: "session.store", %error, "Failed to load global config, using defaults");
-            return Ok(SessionConfig::default());
+            return Ok((SessionConfig::default(), ConfigResolution::Fallback));
         }
     };
     if profile.is_empty() {
-        return Ok(global);
+        return Ok((global, ConfigResolution::Effective));
     }
     let overrides = match load_profile_config(profile) {
         Ok(overrides) => overrides,
@@ -160,7 +172,7 @@ fn session_config(profile: &str) -> Result<SessionConfig> {
             eprintln!(
                 "warning: The config of profile '{profile}' failed to load; its overrides are ignored. Check the profile config and try again.\n  reason: {error}"
             );
-            return Ok(global);
+            return Ok((global, ConfigResolution::Fallback));
         }
     };
     // Only `session` is carried into the merge: a non-finite float elsewhere in the global
@@ -169,7 +181,10 @@ fn session_config(profile: &str) -> Result<SessionConfig> {
         session: global,
         ..Default::default()
     };
-    Ok(merge_configs(base, &overrides).session)
+    Ok((
+        merge_configs(base, &overrides).session,
+        ConfigResolution::Effective,
+    ))
 }
 
 /// Exits 0 when a rule matched, 1 when none did, 2 when an input could not be used.

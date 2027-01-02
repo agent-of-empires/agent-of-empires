@@ -587,6 +587,72 @@ fn test_uppercase_p_picker_switch_profile() {
     assert!(view.profile_picker_dialog.is_none());
 }
 
+#[test]
+#[serial]
+fn switching_profile_warns_for_its_effective_claude_wrapper() {
+    let mut env = create_test_env_empty();
+    std::fs::write(
+        crate::session::config::config_path().unwrap(),
+        r#"
+default_profile = "missing"
+[session.custom_agents]
+wrapper = "wrapper"
+[session.agent_acp_cmd]
+wrapper = "wrapper"
+[session.agent_execution_as]
+wrapper = "claude"
+"#,
+    )
+    .unwrap();
+    for (profile, alias) in [("missing", ""), ("configured", "/clear")] {
+        std::fs::write(
+            crate::session::get_profile_dir(profile)
+                .unwrap()
+                .join("config.toml"),
+            format!(
+                r#"
+[session.agent_clear_alias]
+wrapper = "{alias}"
+"#,
+            ),
+        )
+        .unwrap();
+        let logs = crate::session::test_support::LogCapture::start();
+        env.view.switch_profile(Some(profile.to_owned())).unwrap();
+        let captured = logs.contents();
+        drop(logs);
+        assert_eq!(
+            captured.contains("agent_clear_alias: 'wrapper' runs Claude Code"),
+            profile == "missing",
+            "{profile}: {captured}"
+        );
+    }
+    let logs = crate::session::test_support::LogCapture::start();
+    env.view.switch_profile(None).unwrap();
+    assert!(logs
+        .contents()
+        .contains("agent_clear_alias: 'wrapper' runs Claude Code"));
+    drop(logs);
+
+    for (profile, selected) in [("configured", Some("configured".into())), ("missing", None)] {
+        std::fs::write(
+            crate::session::get_profile_dir(profile)
+                .unwrap()
+                .join("config.toml"),
+            "[session\n",
+        )
+        .unwrap();
+        let logs = crate::session::test_support::LogCapture::start();
+        env.view.switch_profile(selected).unwrap();
+        assert!(
+            !logs
+                .contents()
+                .contains("agent_clear_alias: 'wrapper' runs Claude Code"),
+            "{profile}"
+        );
+    }
+}
+
 fn new_session_agents(view: &mut HomeView) -> Vec<String> {
     view.open_new_session_dialog();
     let dialog = view.new_dialog.as_mut().expect("new session dialog opens");

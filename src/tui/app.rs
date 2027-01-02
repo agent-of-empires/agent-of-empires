@@ -624,6 +624,7 @@ impl App {
         if let Some(rx) = self.available_tools_rx.as_mut() {
             match rx.try_recv() {
                 Ok(DetectedTools { tools }) => {
+                    crate::tmux::warn_agent_discovery(&self.home.config_profile());
                     if self.home.no_agents_dialog.is_some() {
                         if tools.any_in_profiles() {
                             self.home.no_agents_dialog = None;
@@ -6494,6 +6495,54 @@ mod tests {
                 "no spurious onboarding write may rewrite saved state"
             );
             assert!(!app.poll_tool_detection(), "startup completes only once");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn discovery_completion_warns_for_the_current_profile() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        std::fs::write(
+            crate::session::config::config_path().unwrap(),
+            "default_profile = \"default\"\n",
+        )
+        .unwrap();
+        for profile in ["old", "current", "default"] {
+            std::fs::write(
+                crate::session::get_profile_dir(profile).unwrap().join("config.toml"),
+                format!(
+                    "[session]\ncustom_agents = {{ {profile} = \"wrapper\" }}\nagent_acp_cmd = {{ {profile} = \"wrapper\" }}\nagent_execution_as = {{ {profile} = \"claude\" }}\n"
+                ),
+            )
+            .unwrap();
+        }
+        let mut app = App::new(
+            "old",
+            AvailableTools::with_tools(&["claude"]),
+            true,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        for (selected, expected) in [(Some("current".into()), "current"), (None, "default")] {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            app.available_tools_rx = Some(rx);
+            assert!(!app.poll_tool_detection());
+            app.home.switch_profile(selected).unwrap();
+            let logs = crate::session::test_support::LogCapture::start();
+            tx.send(DetectedTools {
+                tools: AvailableTools::with_tools(&["claude"]),
+            })
+            .unwrap();
+            assert!(app.poll_tool_detection());
+            let captured = logs.contents();
+            for profile in ["old", "current", "default"] {
+                assert_eq!(
+                    captured.contains(&format!("agent_clear_alias: '{profile}' runs Claude Code")),
+                    profile == expected,
+                    "{captured}"
+                );
+            }
         }
     }
 

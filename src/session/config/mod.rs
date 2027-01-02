@@ -2546,6 +2546,13 @@ impl SessionConfig {
     /// Log warnings for misconfigured custom agent entries.
     /// Called after config load to surface TOML editing mistakes.
     pub fn warn_custom_agent_issues(&self) {
+        self.warn_custom_agent_issues_for_fallback();
+        self.warn_missing_reset_alias();
+    }
+
+    /// The fallback inventory is useful, but a missing alias is not established
+    /// until the selected profile has actually been resolved.
+    pub(crate) fn warn_custom_agent_issues_for_fallback(&self) {
         for (name, command) in &self.custom_agents {
             if name.is_empty() {
                 tracing::warn!(target: "session.store", "custom_agents: entry with empty name will be ignored");
@@ -2645,6 +2652,22 @@ impl SessionConfig {
                     name, dir
                 );
             }
+        }
+    }
+
+    fn warn_missing_reset_alias(&self) {
+        for (name, native) in &self.agent_execution_as {
+            if name.is_empty()
+                || native != "claude"
+                || !self.runs_own_acp_cmd(name)
+                || self.clear_alias_profile(name).is_some()
+            {
+                continue;
+            }
+            tracing::warn!(target: "session.store",
+                "agent_clear_alias: '{}' runs Claude Code with its own ACP command without a valid reset alias; forwarding /clear can leave AoE with the old conversation ID. Set the [session.agent_clear_alias] entry for {:?} to \"/clear\" if the adapter resets with /clear",
+                name, name
+            );
         }
     }
 }
@@ -5374,6 +5397,53 @@ mod model_value_quoting_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warns_about_unconfigured_clear_for_owned_claude_acp_commands() {
+        let mut config = SessionConfig::default();
+        let cases = [
+            ("missing", "claude", "bridge", "", true),
+            ("invalid", "claude", "bridge", "/reset", true),
+            ("clear", "claude", "bridge", "/clear", false),
+            ("new", "claude", "bridge", "/new", false),
+            ("inherited", "claude", "", "", false),
+            ("detect-only", "", "bridge", "", false),
+            ("other", "codex", "bridge", "", false),
+            ("claude", "claude", "bridge", "", false),
+            ("broken", "claude", "\"", "", false),
+        ];
+        for (name, native, command, alias, _) in cases {
+            config.custom_agents.insert(name.into(), "wrapper".into());
+            if !native.is_empty() {
+                config.agent_execution_as.insert(name.into(), native.into());
+            }
+            if !command.is_empty() {
+                config.agent_acp_cmd.insert(name.into(), command.into());
+            }
+            if !alias.is_empty() {
+                config.agent_clear_alias.insert(name.into(), alias.into());
+            }
+        }
+        for name in ["inherited", "detect-only"] {
+            config.agent_detect_as.insert(name.into(), "claude".into());
+        }
+        let logs = crate::session::test_support::LogCapture::start();
+        config.warn_custom_agent_issues();
+        let captured = logs.contents();
+        for (name, _, _, _, expected) in cases {
+            let warning =
+                format!("agent_clear_alias: '{name}' runs Claude Code with its own ACP command");
+            assert_eq!(captured.contains(&warning), expected, "{name}: {captured}");
+        }
+        assert_eq!(
+            captured
+                .matches("forwarding /clear can leave AoE with the old conversation ID")
+                .count(),
+            2
+        );
+        assert!(captured
+            .contains("Set the [session.agent_clear_alias] entry for \"missing\" to \"/clear\""));
+    }
 
     #[test]
     fn a_clear_alias_applies_only_to_a_custom_agent_with_its_own_acp_command() {

@@ -3900,11 +3900,11 @@ pub struct AvailableTools {
 
 impl AvailableTools {
     /// Startup's local snapshot. Login shells and executable probes run later.
-    pub fn detect_on_path() -> Self {
+    pub fn detect_on_path(profile: &str) -> Self {
         let refs: Vec<_> = crate::agents::listed_agents().collect();
         let session = crate::session::config::Config::load()
             .ok()
-            .map(load_session);
+            .map(|config| load_session(config, profile));
         Self::from_detected(
             agent_availability_snapshot(&refs),
             false,
@@ -3919,23 +3919,36 @@ impl AvailableTools {
         let found = probe_agents_available(&refs);
         let session = crate::session::config::Config::load()
             .ok()
-            .map(load_session);
+            .map(|config| load_session(config, ""));
         Self::from_detected(found, true, None, false, session.as_ref())
     }
 
     pub fn detect_with_custom_agents(session: &crate::session::config::SessionConfig) -> Self {
         session.warn_custom_agent_issues();
+        Self::detect_custom_inventory(session)
+    }
+
+    /// Discovery using fallback configuration after the selected config failed to load.
+    pub fn detect_with_fallback_custom_agents(
+        session: &crate::session::config::SessionConfig,
+    ) -> Self {
+        session.warn_custom_agent_issues_for_fallback();
+        Self::detect_custom_inventory(session)
+    }
+
+    fn detect_custom_inventory(session: &crate::session::config::SessionConfig) -> Self {
         let refs: Vec<_> = crate::agents::listed_agents().collect();
         let found = probe_agents_available(&refs);
         Self::from_detected(found, true, None, false, Some(session))
     }
 
+    /// Background probe only: the UI warns for its active profile when accepting the result.
     pub fn detect_cancellable(cancel: &tokio_util::sync::CancellationToken, force: bool) -> Self {
         let refs: Vec<_> = crate::agents::listed_agents().collect();
         let found = probe_agents_available_inner(&refs, Some(cancel), force);
         let session = crate::session::config::Config::load()
             .ok()
-            .map(load_session);
+            .map(|config| config.session);
         Self::from_detected(found, true, Some(cancel), force, session.as_ref())
     }
 
@@ -4079,11 +4092,30 @@ fn unlisted_custom_names(
     names
 }
 
-/// Load the effective session config once and surface its misconfiguration
-/// warnings here, so discovery and the picker do not reload it or warn twice.
-fn load_session(config: crate::session::config::Config) -> crate::session::config::SessionConfig {
-    config.session.warn_custom_agent_issues();
+/// Keep the global custom-agent inventory for reuse across profiles, but surface
+/// misconfiguration warnings about the active profile's effective command and alias.
+fn load_session(
+    config: crate::session::config::Config,
+    profile: &str,
+) -> crate::session::config::SessionConfig {
+    if profile.is_empty() {
+        config.session.warn_custom_agent_issues();
+    } else {
+        warn_agent_discovery(profile);
+    }
     config.session
+}
+
+/// Diagnose the selected profile without reinstalling its live pane detection rules.
+/// If its configuration cannot be read, do not infer missing aliases from a fallback.
+pub fn warn_agent_discovery(profile: &str) {
+    if profile.is_empty() {
+        if let Ok(config) = crate::session::config::Config::load() {
+            config.session.warn_custom_agent_issues();
+        }
+    } else if let Ok(config) = crate::session::config::profile_config::resolved_config(profile) {
+        config.session.warn_custom_agent_issues();
+    }
 }
 
 #[cfg(test)]
@@ -4393,7 +4425,7 @@ pub(crate) mod tests {
         let executable = home.path().join("bin/claude");
         std::fs::write(&executable, "#!/bin/sh\nexit 1\n").unwrap();
         std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let tools = AvailableTools::detect_on_path();
+        let tools = AvailableTools::detect_on_path("");
         assert_eq!(tools.available_list(), &["claude"]);
         assert!(!home.path().join("probes").exists());
         assert!(
@@ -4800,6 +4832,111 @@ pub(crate) mod tests {
         assert!(
             captured.contains("has an empty command"),
             "misconfigured custom agent must be surfaced once: {captured}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn discovery_warns_about_the_effective_profile_without_changing_global_inventory() {
+        if run_probe_test_in_subprocess() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _env = probe_environment(home.path());
+        let memo = AgentAvailabilityGuard::capture();
+        memo.clear();
+        std::fs::write(
+            crate::session::config::config_path().unwrap(),
+            r#"
+[session.custom_agents]
+global-wrap = "global-wrapper"
+[session.agent_acp_cmd]
+global-wrap = "global-wrapper"
+[session.agent_execution_as]
+global-wrap = "claude"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            crate::session::get_profile_dir("work")
+                .unwrap()
+                .join("config.toml"),
+            r#"
+[session.custom_agents]
+profile-wrap = "profile-wrapper"
+[session.agent_acp_cmd]
+profile-wrap = "profile-wrapper"
+[session.agent_execution_as]
+profile-wrap = "claude"
+[session.agent_clear_alias]
+global-wrap = "/clear"
+"#,
+        )
+        .unwrap();
+        crate::session::get_profile_dir("other").unwrap();
+        let _registry = super::status_rules::ProfileRegistryGuard::take("work");
+        let mut installed = crate::session::Config::default();
+        installed
+            .session
+            .agent_detect_as
+            .insert("profile-wrap".into(), "claude".into());
+        for startup in [true, false] {
+            super::status_rules::install_from_config("work", &installed);
+            let logs = crate::session::test_support::LogCapture::start();
+            let tools = if startup {
+                AvailableTools::detect_on_path("work")
+            } else {
+                AvailableTools::detect_cancellable(
+                    &tokio_util::sync::CancellationToken::new(),
+                    false,
+                )
+            };
+            assert_eq!(
+                super::status_rules::effective_detect_as("work", "profile-wrap", ""),
+                "claude",
+                "read-only discovery must not replace the installed status rules"
+            );
+            let captured = logs.contents();
+            let work = tools.for_profile("work");
+            let other = tools.for_profile("other");
+            drop(logs);
+            let contains = |tools: &AvailableTools, name: &str| {
+                tools.available_list().iter().any(|tool| tool == name)
+            };
+            assert!(contains(&tools, "global-wrap"));
+            assert!(!contains(&tools, "profile-wrap"));
+            assert!(contains(&work, "global-wrap"));
+            assert!(contains(&work, "profile-wrap"));
+            assert!(contains(&other, "global-wrap"));
+            assert!(!contains(&other, "profile-wrap"));
+            assert_eq!(
+                captured.contains("agent_clear_alias: 'profile-wrap' runs Claude Code"),
+                startup,
+                "startup warns, but the background probe waits for the UI to consume its result: {captured}"
+            );
+            assert!(
+                !captured.contains("agent_clear_alias: 'global-wrap' runs Claude Code"),
+                "the profile supplies the global wrapper's alias: {captured}"
+            );
+        }
+        // A malformed profile can occur while it is being edited: an unknown alias is not missing.
+        super::status_rules::install_from_config("work", &installed);
+        std::fs::write(
+            crate::session::get_profile_dir("work")
+                .unwrap()
+                .join("config.toml"),
+            "[session\n",
+        )
+        .unwrap();
+        let logs = crate::session::test_support::LogCapture::start();
+        let _ = AvailableTools::detect_on_path("work");
+        assert!(!logs
+            .contents()
+            .contains("runs Claude Code with its own ACP command"));
+        assert_eq!(
+            super::status_rules::effective_detect_as("work", "profile-wrap", ""),
+            "claude"
         );
     }
 

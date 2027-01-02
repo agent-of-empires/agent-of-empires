@@ -223,6 +223,69 @@ fn agents_report_config_fallback_without_applying_broken_overrides() {
 
 #[test]
 #[serial]
+fn agents_warn_about_missing_reset_alias_only_for_resolved_config() {
+    let home = hermetic_home();
+    let _shell = EnvGuard::new(&["SHELL"]).and_set("SHELL", "/bin/false");
+    let _log = EnvGuard::new(&["AOE_LOG_LEVEL"]).and_set("AOE_LOG_LEVEL", "warn");
+    let (home, socket) = (home.path(), tmux_socket());
+    create_profile("work").unwrap();
+    let app = app_dir(home);
+    let global = r#"
+logging.file_path = "agents-proof.log"
+session.custom_agents.global-wrap = "global-wrapper"
+session.agent_acp_cmd.global-wrap = "global-wrapper"
+session.agent_execution_as.global-wrap = "claude"
+session.agent_detect_as.bad-detect = "not-a-known-agent"
+"#;
+    let valid = r#"
+session.custom_agents.profile-wrap = "profile-wrapper"
+session.agent_acp_cmd.profile-wrap = "profile-wrapper"
+session.agent_execution_as.profile-wrap = "claude"
+session.agent_clear_alias.global-wrap = "/clear"
+"#;
+    std::fs::write(app.join("config.toml"), global).unwrap();
+    let log_path = app.join("agents-proof.log");
+    for (profile, content, warned, fallback) in [
+        ("", valid, Some("global-wrap"), false),
+        ("work", valid, Some("profile-wrap"), false),
+        ("work", "[session\n", None, true),
+    ] {
+        std::fs::write(app.join("profiles/work/config.toml"), content).unwrap();
+        if log_path.exists() {
+            std::fs::remove_file(&log_path).unwrap();
+        }
+        let output = run_aoe(home, &socket, profile, &["agents"]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(stdout.contains("global-wrap"), "{stdout}");
+        assert_eq!(
+            stdout.contains("profile-wrap"),
+            profile == "work" && !fallback,
+            "{stdout}"
+        );
+        assert_eq!(
+            stderr.contains("config of profile 'work' failed to load"),
+            fallback,
+            "{stderr}"
+        );
+        let log = std::fs::read_to_string(&log_path).expect("agents diagnostic log");
+        assert!(
+            log.contains("agent_detect_as: 'bad-detect' maps to unknown agent"),
+            "{log}"
+        );
+        for name in ["global-wrap", "profile-wrap"] {
+            assert_eq!(
+                log.contains(&format!("agent_clear_alias: '{name}' runs Claude Code")),
+                warned == Some(name),
+                "{log}"
+            );
+        }
+    }
+}
+
+#[test]
+#[serial]
 fn settings_explain_says_what_it_ignores_in_a_profile_config() {
     let home = hermetic_home();
     let (home, socket) = (home.path(), tmux_socket());
