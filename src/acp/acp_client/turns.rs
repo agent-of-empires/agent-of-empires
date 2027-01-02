@@ -162,11 +162,29 @@ impl TurnTracker {
 
     /// Clears the live turn only when it is still `identity`, so a late
     /// terminal never ends a newer turn.
-    pub(in crate::acp) fn end(&self, identity: Option<TurnIdentity>) -> bool {
+    pub(in crate::acp) fn end(&self, identity: Option<TurnIdentity>) {
         let mut live = self.live();
-        let ends = identity.is_some() && live.map(|(current, _)| current) == identity;
-        if ends {
+        if identity.is_some() && live.map(|(current, _)| current) == identity {
             *live = None;
+        }
+    }
+
+    /// The live-turn lock for a caller that must not wait, held across a
+    /// terminal's publication so its turn ends with it.
+    pub(in crate::acp) fn try_hold(&self) -> Option<LiveTurn<'_>> {
+        self.live.try_lock().ok().map(LiveTurn)
+    }
+}
+
+/// The held live-turn lock; see [`TurnTracker::try_hold`].
+pub(in crate::acp) struct LiveTurn<'a>(std::sync::MutexGuard<'a, Option<(TurnIdentity, Phase)>>);
+
+impl LiveTurn<'_> {
+    /// Ends the live turn only when it is still `identity`.
+    pub(in crate::acp) fn end(mut self, identity: TurnIdentity) -> bool {
+        let ends = self.0.map(|(current, _)| current) == Some(identity);
+        if ends {
+            *self.0 = None;
         }
         ends
     }

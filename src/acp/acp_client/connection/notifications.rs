@@ -653,10 +653,11 @@ impl Shared {
     ///
     /// Runs on the event writer, which must never wait, so every lock is only
     /// tried and a contended one declines until the next pass. Taken in the
-    /// order publication, between-prompt state, Native idle signals, rate-limit
-    /// captures; `publish` then takes the Supervisor lifecycle and sequence
-    /// slot. The captures stay held through `publish`, so a rejection cannot
-    /// land between the check and the terminal.
+    /// order publication, between-prompt state, Native idle signals, ingress
+    /// state (released at once), rate-limit captures, live turn; `publish`
+    /// then takes the Supervisor lifecycle and sequence slot. The captures and
+    /// the live turn stay held through `publish`, so no rejection lands between
+    /// the check and the terminal, and a stored terminal always ends its turn.
     pub(in crate::acp::acp_client) fn try_repair_turn(
         &self,
         owner: Option<TurnIdentity>,
@@ -689,7 +690,10 @@ impl Shared {
         let tick_can_park = tracking.active()
             && match &native_idle {
                 Some(idle) => {
-                    !self.ingress.autonomous_negotiated()
+                    let Some(autonomous) = self.ingress.try_autonomous_negotiated() else {
+                        return false;
+                    };
+                    !autonomous
                         && idle.scope.is_some()
                         && !self.prompt_in_flight.load(Ordering::Acquire)
                         && !self.adopted_turn_active.load(Ordering::Acquire)
@@ -701,10 +705,13 @@ impl Shared {
         {
             return false;
         }
+        let Some(live_turn) = self.turns.try_hold() else {
+            return false;
+        };
         if !publish() {
             return false;
         }
-        if owner.is_some_and(|owner| self.turns.end(Some(owner))) {
+        if owner.is_some_and(|owner| live_turn.end(owner)) {
             tracking.reset();
         }
         true

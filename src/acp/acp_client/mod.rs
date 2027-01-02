@@ -978,10 +978,15 @@ impl AcpClient {
         if let Some(connection) = connection {
             return connection.try_repair_turn(owner, publish);
         }
+        let Some(live_turn) = self.turns.try_hold() else {
+            return false;
+        };
         if !publish() {
             return false;
         }
-        self.turns.end(owner);
+        if let Some(owner) = owner {
+            live_turn.end(owner);
+        }
         true
     }
 
