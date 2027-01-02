@@ -30,6 +30,9 @@ fn migrate_database(path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::v092_reconcile_acp::{
+        migrate_database as reconcile_acp, migrate_with_snapshot,
+    };
     use super::*;
     use crate::acp::{event_store::EventStore, state::Event};
 
@@ -84,7 +87,8 @@ mod tests {
             .unwrap();
         assert_eq!(stored, None);
         migrate_database(&path).unwrap();
-        super::super::v092_reconcile_acp::migrate_database(&path).unwrap();
+        reconcile_acp(&path).unwrap();
+        migrate_with_snapshot(&path, EventStore::migrate_workflow_ledger).unwrap();
         let store = EventStore::open(&path, 0, Default::default()).unwrap();
         let events = store.replay_from("retained", 0).unwrap();
         assert_eq!(events.len(), 1);

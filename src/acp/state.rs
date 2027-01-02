@@ -1493,8 +1493,7 @@ pub struct WorkflowProgress {
     pub total: Option<u64>,
 }
 
-/// An open workflow run a `_meta.aoe` primitive reported, with its latest
-/// progress.
+/// A workflow run a `_meta.aoe` primitive reported, with its latest progress.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LifecycleRunRecord {
     pub run_id: String,
@@ -1502,6 +1501,17 @@ pub struct LifecycleRunRecord {
     pub progress: Option<WorkflowProgress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub finished: bool,
+    /// `true` when the daemon inferred completion without a producer event.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inferred: bool,
+    /// `None` on a finished run whose end reported no outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<BackgroundTaskStatus>,
+    /// The worker that reported the run. Persisted only in the checkpoint.
+    #[serde(skip)]
+    pub owner: Option<crate::acp::runner_lifecycle::RunnerIdentity>,
 }
 
 /// The latest `ScheduleWakeup`; a client hides it once `at` has passed.
@@ -1522,7 +1532,7 @@ pub struct ArmedMonitor {
     worked: bool,
 }
 
-/// Finished background tasks, and finished background agents, kept for the
+/// Finished background tasks, workflow runs and background agents, each kept for the
 /// Background panel's Recent group.
 pub const MAX_FINISHED_BACKGROUND_TASKS: usize = 20;
 
@@ -1826,7 +1836,8 @@ pub struct AcpState {
     pub background_tasks: Vec<BackgroundTaskRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workflow_runs: Vec<WorkflowRunRecord>,
-    /// Open workflow runs reported through `_meta.aoe`, not a Claude `Workflow`.
+    /// Workflow runs reported through `_meta.aoe`, not a Claude `Workflow`.
+    /// Open runs keep start order; retained finished runs keep completion order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lifecycle_runs: Vec<LifecycleRunRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1881,7 +1892,7 @@ pub struct AcpState {
 /// semantics or `AcpState`'s fields change: a checkpoint from another version
 /// is discarded and the log replayed from the start. Bump it too when
 /// `AcpState::sidebar_status` changes, since boot trusts the stored status.
-pub const FOLD_VERSION: u32 = 9;
+pub const FOLD_VERSION: u32 = 11;
 
 /// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
 #[derive(Serialize)]
@@ -1897,6 +1908,7 @@ struct CheckpointRef<'a> {
     operation_diagnostic_origin: Option<NativeEventOrigin>,
     resources: Vec<Option<Arc<crate::acp::establishment::NativeResourceWitness>>>,
     children: Vec<Option<Arc<crate::acp::event_sender::NativeChildProvenance>>>,
+    run_owners: Vec<Option<crate::acp::runner_lifecycle::RunnerIdentity>>,
 }
 
 #[derive(Deserialize)]
@@ -1912,6 +1924,7 @@ struct Checkpoint {
     operation_diagnostic_origin: Option<NativeEventOrigin>,
     resources: Vec<Option<Arc<crate::acp::establishment::NativeResourceWitness>>>,
     children: Vec<Option<Arc<crate::acp::event_sender::NativeChildProvenance>>>,
+    run_owners: Vec<Option<crate::acp::runner_lifecycle::RunnerIdentity>>,
 }
 
 impl AcpState {
@@ -2000,6 +2013,7 @@ impl AcpState {
                 .iter()
                 .map(|s| s.provenance.clone())
                 .collect(),
+            run_owners: self.lifecycle_runs.iter().map(|r| r.owner).collect(),
             sidebar_phase: *sidebar_phase,
             armed_monitor_worked: armed_monitor.as_ref().is_some_and(|m| m.worked),
         })
@@ -2016,9 +2030,13 @@ impl AcpState {
             operation_diagnostic_origin,
             resources,
             children,
+            run_owners,
             sidebar_phase,
             armed_monitor_worked,
         } = serde_json::from_str(json)?;
+        for (run, owner) in state.lifecycle_runs.iter_mut().zip(run_owners) {
+            run.owner = owner;
+        }
         state.sidebar_phase = sidebar_phase;
         state.operation_effects = operation_effects;
         state.native_availability = native_availability;
@@ -2530,6 +2548,10 @@ pub enum Event {
     },
     WorkflowRunFinished {
         run_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inferred: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<BackgroundTaskStatus>,
     },
     /// A turn began, whoever started it. Its seq is the token for cancelling
     /// exactly that turn.
@@ -2563,7 +2585,7 @@ impl AcpState {
         self.background_tasks
             .iter()
             .any(|t| t.status == BackgroundTaskStatus::Running)
-            || !self.lifecycle_runs.is_empty()
+            || self.lifecycle_runs.iter().any(|r| !r.finished)
             || self.background_agents.iter().any(|a| a.ended_at.is_none())
             || self.subagents.iter().any(|s| s.state.is_active())
     }
@@ -3452,26 +3474,76 @@ impl AcpState {
                 }
             }
             Event::WorkflowRunStarted { run_id, started_at } => {
+                let owner = origin.and_then(|origin| origin.owner);
+                // A reused run id replaces a finished row, or another worker's open one.
+                self.lifecycle_runs
+                    .retain(|r| r.run_id != *run_id || (!r.finished && r.owner == owner));
                 if !self.lifecycle_runs.iter().any(|r| r.run_id == *run_id) {
                     self.lifecycle_runs.push(LifecycleRunRecord {
                         run_id: run_id.clone(),
                         progress: None,
                         started_at: *started_at,
+                        finished: false,
+                        inferred: false,
+                        status: None,
+                        owner,
                     });
                 }
             }
             Event::WorkflowRunProgress { run_id, progress } => {
                 match self.lifecycle_runs.iter_mut().find(|r| r.run_id == *run_id) {
+                    Some(run) if run.finished => {}
                     Some(run) => run.progress = Some(progress.clone()),
                     None => self.lifecycle_runs.push(LifecycleRunRecord {
                         run_id: run_id.clone(),
                         progress: Some(progress.clone()),
                         started_at: None,
+                        finished: false,
+                        inferred: false,
+                        status: None,
+                        owner: origin.and_then(|origin| origin.owner),
                     }),
                 }
             }
-            Event::WorkflowRunFinished { run_id } => {
-                self.lifecycle_runs.retain(|r| r.run_id != *run_id);
+            Event::WorkflowRunFinished {
+                run_id,
+                inferred,
+                status,
+            } => {
+                let owner = origin.and_then(|origin| origin.owner);
+                // A finish closes only its own worker's run; a host finish names no worker.
+                let own = |r: &LifecycleRunRecord| {
+                    r.run_id == *run_id
+                        && (owner.is_none() || r.owner.is_none() || r.owner == owner)
+                };
+                if let Some(index) = self
+                    .lifecycle_runs
+                    .iter()
+                    .position(|r| own(r) && !r.finished)
+                {
+                    let mut run = self.lifecycle_runs.remove(index);
+                    run.finished = true;
+                    run.inferred = *inferred == Some(true);
+                    run.status = *status;
+                    self.lifecycle_runs.push(run);
+                    let finished = self.lifecycle_runs.iter().filter(|r| r.finished).count();
+                    let mut excess = finished.saturating_sub(MAX_FINISHED_BACKGROUND_TASKS);
+                    self.lifecycle_runs.retain(|r| {
+                        !(r.finished && excess > 0 && {
+                            excess -= 1;
+                            true
+                        })
+                    });
+                } else if *inferred != Some(true) {
+                    if let Some(run) = self
+                        .lifecycle_runs
+                        .iter_mut()
+                        .find(|r| own(r) && r.finished && r.inferred)
+                    {
+                        run.inferred = false;
+                        run.status = *status;
+                    }
+                }
             }
             Event::WakeupScheduled { at, reason, .. } => {
                 self.pending_wakeup = Some(PendingWakeup {
@@ -3679,7 +3751,8 @@ impl AcpState {
     }
 
     fn clear_automation_display(&mut self) {
-        self.lifecycle_runs.clear();
+        // Finished runs are history, so they stay in Recent.
+        self.lifecycle_runs.retain(|r| r.finished);
         self.pending_wakeup = None;
         self.armed_monitor = None;
     }
@@ -4018,14 +4091,18 @@ mod tests {
     fn applied(events: impl IntoIterator<Item = Event>) -> AcpState {
         let mut s = fresh_state();
         for event in events {
-            s.apply_scoped_event(
-                s.last_seq.saturating_add(1),
-                &event,
-                &crate::acp::event_sender::EventMetadata::history(),
-            )
-            .unwrap();
+            push(&mut s, event);
         }
         s
+    }
+
+    fn push(s: &mut AcpState, event: Event) {
+        s.apply_scoped_event(
+            s.last_seq.saturating_add(1),
+            &event,
+            &crate::acp::event_sender::EventMetadata::history(),
+        )
+        .unwrap();
     }
 
     fn current_session_metadata() -> crate::acp::event_sender::EventMetadata {
@@ -5359,6 +5436,32 @@ mod tests {
         }
         let back = serde_json::to_string(&ConfigOptionCategory::Other("x".into())).unwrap();
         assert_eq!(back, "\"x\"");
+
+        // Legacy finishes retain unknown provenance when replayed and serialized.
+        let old_json = serde_json::json!({
+            "WorkflowRunFinished": {
+                "run_id": "r-1",
+                "status": "failed"
+            }
+        });
+        let old: Event = serde_json::from_value(old_json.clone()).unwrap();
+        assert!(matches!(
+            &old,
+            Event::WorkflowRunFinished {
+                run_id,
+                inferred: None,
+                status: Some(BackgroundTaskStatus::Failed),
+            } if run_id == "r-1"
+        ));
+        assert_eq!(serde_json::to_value(old).unwrap(), old_json);
+        let reported = Event::WorkflowRunFinished {
+            run_id: "r-1".into(),
+            inferred: Some(false),
+            status: Some(BackgroundTaskStatus::Failed),
+        };
+        let mut reported_json = old_json;
+        reported_json["WorkflowRunFinished"]["inferred"] = serde_json::json!(false);
+        assert_eq!(serde_json::to_value(reported).unwrap(), reported_json);
     }
 
     #[test]
@@ -5745,6 +5848,195 @@ mod tests {
             reason: "user".into(),
         }]);
         assert!(bare.pending_wakeup.is_none() && bare.armed_monitor.is_none());
+    }
+
+    #[test]
+    fn finished_workflow_runs_stay_listed_with_their_outcome() {
+        let started = |id: &str| Event::WorkflowRunStarted {
+            run_id: id.into(),
+            started_at: None,
+        };
+        let finished = |id: &str, inferred| Event::WorkflowRunFinished {
+            run_id: id.into(),
+            inferred: Some(inferred),
+            status: Some(BackgroundTaskStatus::Failed),
+        };
+        let view = |s: &AcpState| {
+            s.lifecycle_runs
+                .iter()
+                .map(|r| (r.run_id.clone(), r.finished, r.status))
+                .collect::<Vec<_>>()
+        };
+
+        let mut s = applied([started("a"), finished("a", false)]);
+        s.apply_scoped_event(3, &Event::SessionCleared, &current_session_metadata())
+            .unwrap();
+        assert_eq!(
+            view(&s),
+            [("a".into(), true, Some(BackgroundTaskStatus::Failed))]
+        );
+        assert!(!s.has_active_background_agent());
+        push(&mut s, started("a"));
+        assert_eq!(view(&s), [("a".into(), false, None)], "a reused id");
+
+        push(&mut s, started("open-first"));
+        for i in 1..=MAX_FINISHED_BACKGROUND_TASKS {
+            let id = format!("b{i}");
+            // Inferred and reported finishes share the cap.
+            for event in [started(&id), finished(&id, i % 2 == 1)] {
+                push(&mut s, event);
+            }
+        }
+        push(&mut s, started("open-second"));
+        push(&mut s, finished("a", true));
+        assert_eq!(s.lifecycle_runs.len(), MAX_FINISHED_BACKGROUND_TASKS + 2);
+        assert_eq!(s.lifecycle_runs[1].run_id, "b2", "b1 finished first");
+        let open: Vec<_> = s
+            .lifecycle_runs
+            .iter()
+            .filter(|r| !r.finished)
+            .map(|r| r.run_id.as_str())
+            .collect();
+        assert_eq!(open, ["open-first", "open-second"]);
+        let last = s.lifecycle_runs.last().unwrap();
+        assert_eq!(
+            (&*last.run_id, last.finished, last.status),
+            ("a", true, Some(BackgroundTaskStatus::Failed))
+        );
+        let before = view(&s);
+        for event in [
+            finished("unknown", false),
+            Event::WorkflowRunFinished {
+                run_id: "b2".into(),
+                inferred: Some(false),
+                status: Some(BackgroundTaskStatus::Completed),
+            },
+        ] {
+            push(&mut s, event);
+        }
+        assert_eq!(
+            view(&s),
+            before,
+            "unknown and duplicate finishes do nothing"
+        );
+    }
+
+    #[test]
+    fn a_reused_run_id_pairs_within_its_worker() {
+        let started = Event::WorkflowRunStarted {
+            run_id: "w".into(),
+            started_at: None,
+        };
+        let finished = Event::WorkflowRunFinished {
+            run_id: "w".into(),
+            inferred: Some(false),
+            status: Some(BackgroundTaskStatus::Failed),
+        };
+        let by = |pid| {
+            let mut metadata = current_session_metadata();
+            metadata.native_origin = Some(NativeEventOrigin {
+                context: serde_json::from_value(serde_json::to_value([31u8; 32]).unwrap()).unwrap(),
+                generation: 1,
+                attempt_id: serde_json::from_value(serde_json::json!(uuid::Uuid::nil())).unwrap(),
+                producer: uuid::Uuid::nil(),
+                owner: Some(crate::acp::runner_lifecycle::RunnerIdentity::unattested(
+                    pid, 1,
+                )),
+            });
+            metadata
+        };
+        let mut s = fresh_state();
+        s.apply_scoped_event(1, &started, &by(1)).unwrap();
+        s.apply_scoped_event(2, &started, &by(2)).unwrap();
+        // The checkpoint keeps who owns the open run.
+        let mut s = AcpState::from_checkpoint(&s.to_checkpoint().unwrap()).unwrap();
+        s.apply_scoped_event(3, &finished, &by(1)).unwrap();
+        assert!(!s.lifecycle_runs[0].finished, "another worker's finish");
+        s.apply_scoped_event(4, &finished, &by(2)).unwrap();
+        assert!(s.lifecycle_runs[0].finished);
+    }
+
+    #[test]
+    fn lifecycle_runs_inferred_then_producer_deterministic_order() {
+        use BackgroundTaskStatus::*;
+        let start = |id: &str| Event::WorkflowRunStarted {
+            run_id: id.into(),
+            started_at: None,
+        };
+        let finish = |status, inferred| Event::WorkflowRunFinished {
+            run_id: "a".into(),
+            status,
+            inferred: Some(inferred),
+        };
+        for status in [
+            Some(Failed),
+            Some(Completed),
+            Some(Stopped),
+            Some(Killed),
+            None,
+        ] {
+            for inferred in [true, false] {
+                let mut s = applied([
+                    start("a"),
+                    start("b"),
+                    finish(Some(Stopped), inferred),
+                    start("c"),
+                ]);
+                push(&mut s, finish(status, false));
+                let runs = &s.lifecycle_runs;
+                assert_eq!(
+                    runs.iter().map(|r| r.run_id.as_str()).collect::<Vec<_>>(),
+                    ["b", "a", "c"]
+                );
+                assert_eq!(
+                    runs[1].status,
+                    if inferred { status } else { Some(Stopped) }
+                );
+                assert!(runs[1].finished && !runs[1].inferred);
+                let before = runs.clone();
+                for event in [finish(Some(Failed), false), finish(Some(Stopped), true)] {
+                    push(&mut s, event);
+                }
+                assert_eq!(
+                    s.lifecycle_runs, before,
+                    "duplicate cannot downgrade {status:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inferred_checkpoint_plus_tail_folds_like_whole_log() {
+        let start = |id: &str| Event::WorkflowRunStarted {
+            run_id: id.into(),
+            started_at: None,
+        };
+        let finish = |inferred| Event::WorkflowRunFinished {
+            run_id: "a".into(),
+            inferred: Some(inferred),
+            status: Some(if inferred {
+                BackgroundTaskStatus::Stopped
+            } else {
+                BackgroundTaskStatus::Failed
+            }),
+        };
+        let events = [
+            start("a"),
+            start("b"),
+            finish(true),
+            start("c"),
+            finish(false),
+            finish(true),
+        ];
+        let full = applied(events.clone());
+        for cut in 0..=events.len() {
+            let head = applied(events[..cut].iter().cloned());
+            let mut resumed = AcpState::from_checkpoint(&head.to_checkpoint().unwrap()).unwrap();
+            for event in &events[cut..] {
+                push(&mut resumed, event.clone());
+            }
+            assert_eq!(comparable(&resumed), comparable(&full), "cut at {cut}");
+        }
     }
 
     #[test]

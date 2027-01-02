@@ -24,6 +24,9 @@ fn migrate_database(path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::v092_reconcile_acp::{
+        migrate_database as reconcile_acp, migrate_with_snapshot,
+    };
     use super::*;
     use crate::acp::{event_store::EventStore, state::Event};
     use crate::time::{Duration, Timestamp};
@@ -142,7 +145,8 @@ mod tests {
         drop(conn);
         for pass in ["first run", "second run"] {
             migrate_database(&path).unwrap();
-            super::super::v092_reconcile_acp::migrate_database(&path).unwrap();
+            reconcile_acp(&path).unwrap();
+            migrate_with_snapshot(&path, EventStore::migrate_workflow_ledger).unwrap();
             let store = EventStore::open(&path, 0, Default::default()).unwrap();
             for (name, _, process_age, waits) in &cases {
                 assert_eq!(

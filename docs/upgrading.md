@@ -39,6 +39,14 @@ Before upgrading, stop the daemon normally and quiesce clients and other publish
 
 Per-file `sessions.json.pre-migration-<stamp>` backups preserve bytes before individual rewrites, not a complete installation snapshot. Retention is bounded and later rewrites can evict the old shape. Quarantine files preserve damaged evidence, not a downgrade backup or proof of readability. Do not combine older rows with newer journals or manufacture missing receipts. Keep the current release unless a consistent pre-upgrade installation and its referenced data can be restored; such restoration is not a supported in-place downgrade.
 
+### Saved ACP diagnostics
+
+The upgrade keeps a private copy of old ACP control checkpoints and a separate SQLite backup of the event store. It does not replay those checkpoints or use them to offer Retry or Start fresh. If the checkpoint held the only copy of a failure, the text is preserved locally, but the old recovery action is not restored.
+
+Keep the event store and its `*.pre-v096-*.db` copies together with the complete application backup. These copies can contain session data. They are owner-only, are not exported by AoE, and do not expire. Deleting a session does not remove its checkpoint from this archive or backup. Do not edit the SQLite tables or delete individual backup files to unstick startup.
+
+If the upgrade stops before committing, leave the schema marker and the database in place and retry after correcting the reported problem. If the archive committed but startup stopped before the schema marker advanced, rerun the upgrade to verify the existing copy and finish. If you need to restore, stop the Daemon and quiesce all writers first. Restore a matching complete application backup, including the pre-upgrade schema marker and the SQLite snapshot containing committed history. Do not lower the marker on its own. If the upgraded Daemon has accepted new work, restoring the old snapshot would drop it. Preserve the upgraded store until you have a plan that protects that newer history.
+
 ## Ownership recovery
 
 Stop the daemon with `aoe serve --stop` and quiesce every publisher before recovery. Resolve ambiguous daemon identity first. Do not delete PID records, locks, rows, tokens or credentials to force admission. Future schemas remain refused. Recovery uses serve, lifetime and state exclusion; a torn inactive historical launch record can be quarantined without removing a healthy peer record or its credentials.

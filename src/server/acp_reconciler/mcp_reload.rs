@@ -219,6 +219,7 @@ async fn advance(state: &Arc<AppState>, id: &str, mut check: McpCheck) -> Option
         |store, id| {
             // A sandboxed command's end is not seen, so it shows as a wake-up.
             let background_work = store.has_unresolved_background_tasks(id)
+                || store.has_unresolved_workflow_runs(id)
                 || store.awaits_background_wake(id, process_start_ms(id)) != Some(false);
             let drained = !background_work
                 && matches!(store.holds_live_work(id), Ok(Known(false)))
@@ -240,7 +241,7 @@ async fn advance(state: &Arc<AppState>, id: &str, mut check: McpCheck) -> Option
                 id,
                 "info",
                 "MCP change pending",
-                "The agent restarts once its background commands and scheduled wake-ups are done. Restart the session to apply the change now.",
+                "The agent restarts once its background work and scheduled wake-ups are done. Restart the session to apply the change now.",
             );
         }
         return Some(check);
@@ -792,6 +793,7 @@ mod tests {
             Idle,
             Turn,
             BackgroundTask,
+            WorkflowRun,
             ExpiredMonitor,
             Admitted,
             ExtraRoot,
@@ -820,6 +822,7 @@ mod tests {
                 true,
                 Some("MCP change pending"),
             ),
+            (true, Work::WorkflowRun, true, true, Some(PENDING)),
             (true, Work::ExpiredMonitor, true, false, Some(PENDING)),
             (true, Work::Admitted, true, true, None),
             (
@@ -1009,6 +1012,13 @@ mod tests {
                         "{case}: the Native operation is now admitted"
                     );
                 }
+                Work::WorkflowRun => {
+                    let started = Event::WorkflowRunStarted {
+                        run_id: "run".into(),
+                        started_at: None,
+                    };
+                    publish(supervisor, "s-mcp", &started);
+                }
                 Work::BackgroundTask => {
                     publish(
                         supervisor,
@@ -1097,6 +1107,11 @@ mod tests {
                 Work::Turn => Event::Stopped {
                     reason: "prompt_complete".into(),
                     initiator: None,
+                },
+                Work::WorkflowRun => Event::WorkflowRunFinished {
+                    run_id: "run".into(),
+                    status: None,
+                    inferred: Some(false),
                 },
                 Work::BackgroundTask => Event::BackgroundTaskFinished {
                     task_id: "server".into(),

@@ -1157,7 +1157,11 @@ fn complete_worker_work<S: BroadcastSink>(
             sink,
             next_seqs,
             session_id,
-            AcpEventData::from_host(Event::WorkflowRunFinished { run_id }),
+            AcpEventData::from_host(Event::WorkflowRunFinished {
+                run_id,
+                status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+                inferred: Some(true),
+            }),
         )
         .1
         {

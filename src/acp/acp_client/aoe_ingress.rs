@@ -423,7 +423,11 @@ fn finish_events(open: Vec<(LeaseNamespace, String)>) -> Vec<Event> {
                 exit_code: None,
                 ended_at: None,
             }),
-            LeaseNamespace::WorkflowRun => Some(Event::WorkflowRunFinished { run_id: id }),
+            LeaseNamespace::WorkflowRun => Some(Event::WorkflowRunFinished {
+                run_id: id,
+                status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+                inferred: Some(true),
+            }),
             LeaseNamespace::Explicit => None,
         })
         .collect()
@@ -520,6 +524,52 @@ mod tests {
     }
 
     #[test]
+    fn an_expired_workflow_does_not_wait_for_a_follow_up() {
+        use crate::acp::event_store::{test_support::record_projection, ControlKnowledge::Known};
+        let i = ingress(true);
+        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+        let mut seq = 0;
+        let mut record = |events: Vec<Event>| {
+            let first = seq + 1;
+            seq += events.len() as u64;
+            record_projection(&store, "s", first, events);
+        };
+        let admitted = |raw| {
+            let Ingested::Deliver(frames) = i.ingest(frame("a", raw), true, 0, 0) else {
+                panic!("expected delivery");
+            };
+            frames
+                .iter()
+                .filter_map(|f| f.lifecycle.as_ref())
+                .flat_map(super::super::update_events::lifecycle_events)
+                .collect()
+        };
+        let holds = || store.holds_live_work("s").unwrap();
+        let stopped = || {
+            vec![Event::Stopped {
+                reason: "end_turn".into(),
+                initiator: None,
+            }]
+        };
+        record(vec![crate::acp::event_store::test_support::user_prompt(
+            "go",
+        )]);
+        record(admitted(
+            json!({"v":6,"key":"start","workflow_run":{"id":"w","state":"started","ttl_ms":1000}}),
+        ));
+        record(stopped());
+        assert_eq!(holds(), Known(true));
+        record(i.lapsed_events(1000));
+        assert_eq!(holds(), Known(false));
+        record(admitted(
+            json!({"v":6,"key":"end","workflow_run":{"id":"w","state":"ended","status":"failed"}}),
+        ));
+        assert_eq!(holds(), Known(true), "the producer may still reply");
+        record(stopped());
+        assert_eq!(holds(), Known(false));
+    }
+
+    #[test]
     fn an_expired_task_and_run_finish_and_release_activity() {
         use crate::acp::event_sender::EventMetadata;
         use crate::acp::state::AcpState;
@@ -557,7 +607,10 @@ mod tests {
                     && task.status == crate::acp::state::BackgroundTaskStatus::Stopped
                     && task.exit_code.is_none()
         ));
-        assert!(state.lifecycle_runs.is_empty());
+        assert!(matches!(
+            state.lifecycle_runs.as_slice(),
+            [run] if run.finished && run.inferred
+        ));
         assert!(!state.has_active_background_agent());
     }
 
@@ -760,7 +813,11 @@ mod tests {
             .iter()
             .map(|e| match e {
                 Event::BackgroundTaskFinished { task_id, .. } => format!("task:{task_id}"),
-                Event::WorkflowRunFinished { run_id } => format!("run:{run_id}"),
+                Event::WorkflowRunFinished {
+                    run_id,
+                    inferred: Some(true),
+                    ..
+                } => format!("run:{run_id}"),
                 _ => panic!("unexpected event"),
             })
             .collect();
