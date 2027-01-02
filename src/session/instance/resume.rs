@@ -312,6 +312,7 @@ impl Instance {
         let session = crate::tmux::Session::from_name(&probe.tmux_session);
         #[cfg(test)]
         let max = tests::probe_max(max);
+        self.probe_stabilization_requires_idle = false;
         let started_at = std::time::Instant::now();
         let mut deadline = started_at + max;
         let mut watch_screen = self.is_sandboxed();
@@ -407,6 +408,7 @@ impl Instance {
                 first_post_shell = None;
             }
             if now >= deadline {
+                self.probe_stabilization_requires_idle = watch_screen;
                 return ProbeResult::Indeterminate(LaunchIndeterminateCause::StabilizationExpired);
             }
             std::thread::sleep(poll);
@@ -807,7 +809,11 @@ impl Instance {
             self.last_error_evidence = None;
         }
         self.last_error_check = Some(std::time::Instant::now());
-        if self.is_sandboxed() && cause == LaunchIndeterminateCause::StabilizationExpired {
+        let requires_idle = std::mem::take(&mut self.probe_stabilization_requires_idle);
+        if self.is_sandboxed()
+            && cause == LaunchIndeterminateCause::StabilizationExpired
+            && requires_idle
+        {
             self.sandbox_idle_required_generation = Some(generation);
         }
         self.release_indeterminate_launch(storage, generation, probe, sandbox_prior)

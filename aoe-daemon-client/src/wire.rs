@@ -1314,6 +1314,9 @@ pub struct StartSessionBody {
     /// Refuses a pane whose program ended instead of starting it. `/start` ignores it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub only_if_running: bool,
+    /// Requires the launch's first manifest idle screen before accepting an automatic send.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_idle_evidence: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]

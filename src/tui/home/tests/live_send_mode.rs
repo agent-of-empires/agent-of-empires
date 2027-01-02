@@ -1214,6 +1214,54 @@ fn a_refused_send_keeps_its_text() {
     }
 }
 
+#[test]
+#[serial]
+fn queued_agent_send_requires_idle_evidence_and_keeps_its_draft() {
+    use crate::daemon::{TerminalTarget, TerminalTargetStatus};
+    use crate::tui::home::live_send::LiveSendTarget;
+    let (mut env, mut native, ids) = a_pending_send(1, "hello");
+    let target = TerminalTarget {
+        tmux_session: "unused".into(),
+        status: TerminalTargetStatus::Alive,
+        agent_process_confirmed: true,
+        agent_pane_id: Some("%4".into()),
+        agent_pane_identity: None,
+        input_pane: None,
+        lifecycle_generation: 1,
+        profile: "test".into(),
+    };
+    let request = native(Err("launch_indeterminate".into()), Some(target))
+        .expect("the queued TUI send prepared the agent");
+    match request {
+        crate::tui::session_feed::SessionRequest::EnsureAgent {
+            only_if_running,
+            require_idle_evidence,
+            ..
+        } => {
+            assert!(!only_if_running, "a send may revive its pane");
+            assert!(
+                require_idle_evidence,
+                "a queued TUI send must require first idle evidence"
+            );
+        }
+        _ => panic!("expected an agent ensure request"),
+    }
+    env.view.apply_session_feed();
+    assert!(env.view.take_native_attachment().is_none());
+    assert_eq!(
+        env.view.info_dialog.as_ref().map(|dialog| dialog.message()),
+        Some("launch_indeterminate")
+    );
+    assert_eq!(
+        env.view
+            .send_drafts
+            .get(&(ids[0].clone(), LiveSendTarget::Agent))
+            .map(String::as_str),
+        Some("hello"),
+        "the refused queued send keeps its draft"
+    );
+}
+
 /// A trashed row is read-only, so its refusal is the end: dismissing it reopens no send dialog.
 fn assert_refusal_is_the_end(env: &mut TestEnv, case: &str, refusal: &str) {
     assert_eq!(

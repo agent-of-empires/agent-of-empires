@@ -181,6 +181,7 @@ impl Instance {
             capture_started_at: None,
             unproven_native_birth_generation: None,
             sandbox_idle_required_generation: None,
+            probe_stabilization_requires_idle: false,
             native_birth_checkpoint: None,
             launch_executable: None,
             launch_declaration: None,

@@ -1377,6 +1377,10 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_idle_required_generation: Option<u64>,
 
+    /// Transient: the current probe expired waiting for manifest idle, not its post-shell fallback.
+    #[serde(skip)]
+    probe_stabilization_requires_idle: bool,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_birth_checkpoint: Option<Box<NativeBirthCheckpoint>>,
 

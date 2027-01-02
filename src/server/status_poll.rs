@@ -9,7 +9,7 @@ use super::idle_reap::reap_idle_sessions;
 use super::reload::load_all_profiles;
 use super::reload::{
     apply_tick_status_decisions, observed_transitions, reload_state_instances_from_disk,
-    seed_tick_tracking, PriorTickTracking,
+    seed_tick_tracking, IdleAcknowledgement, PriorTickTracking,
 };
 use super::session_identity::drain_session_id_updates_in_state;
 use super::sleep_inhibit::update_sleep_inhibit;
@@ -79,6 +79,7 @@ pub(super) fn decide_passive_transition(
 pub(super) struct PassiveTransitionWrites {
     patches: std::collections::HashMap<String, crate::session::PassiveStatusPatch>,
     unread_ids: Vec<String>,
+    pub(super) idle_acknowledgements: Vec<IdleAcknowledgement>,
 }
 
 /// Apply passive writes and retain their exact rows/groups before publication.
@@ -95,6 +96,7 @@ pub(super) async fn flush_passive_transition_writes(
         PassiveTransitionWrites {
             patches,
             unread_ids,
+            ..
         },
     ) in bundles
     {
@@ -701,9 +703,12 @@ pub(super) async fn status_poll_loop_observed(
                 if inst.is_structured() {
                     continue;
                 }
-                bundles
-                    .entry(inst.source_profile.clone())
-                    .or_default()
+                let bundle = bundles.entry(inst.source_profile.clone()).or_default();
+                bundle.idle_acknowledgements.push(IdleAcknowledgement {
+                    id: inst.id.clone(),
+                    lifecycle_generation: inst.lifecycle_generation,
+                });
+                bundle
                     .patches
                     .entry(inst.id.clone())
                     .or_insert_with(|| crate::session::PassiveStatusPatch::from_instance(inst));

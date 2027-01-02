@@ -6993,6 +6993,9 @@ fn wait_for_terminal_agent(instance: &Instance, budget: std::time::Duration) -> 
         // A probe error is "not ready yet" while the pane is still starting; the
         // last one is reported only when the budget runs out.
         loop {
+            if let Some(blocker) = automatic_input_idle_wait_blocker(instance, &blocked) {
+                return Err(blocker.into());
+            }
             let probe =
                 crate::server::api::sessions::ready_agent_session_for_automatic_input(instance);
             if matches!(probe, Ok(Some(_))) {
@@ -7052,6 +7055,21 @@ fn wait_for_terminal_agent(instance: &Instance, budget: std::time::Duration) -> 
         }
     }
     Ok(())
+}
+
+/// Detects a first-run or declared dialog without accepting it or clearing the idle hold.
+fn automatic_input_idle_wait_blocker(
+    instance: &Instance,
+    blocked: &[String],
+) -> Option<TerminalPromptBlocker> {
+    let pane = crate::server::api::sessions::observed_agent_pane_for_automatic_input(instance)
+        .ok()
+        .flatten()?;
+    let tmux = instance.tmux_session().ok()?;
+    let capture = tmux.try_capture_pane_in(&pane, 0).ok()?;
+    let screen = crate::tmux::utils::strip_ansi(&capture);
+    TerminalPromptBlocker::detect(&instance.tool, &screen, || instance.pre_trust_in_effect())
+        .or_else(|| TerminalPromptBlocker::declared(blocked, &screen))
 }
 
 /// Holds a markerless prompt while the pane shows a busy or error status, up to
@@ -10281,6 +10299,63 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
             assert_eq!(turn.error_code.as_deref(), Some(code), "{case}");
             assert!(turn.error.is_some_and(|e| e.contains(hint)), "{case}");
         }
+    }
+
+    /// A held sandbox launch still reports the Claude trust dialog's typed error
+    /// instead of waiting out the idle hold, and leaves the hold in place.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn held_sandbox_initial_turn_stops_on_a_claude_dialog() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.session.pre_trust_agent_folders = false;
+        })
+        .unwrap();
+        let fixtures = tempfile::tempdir().unwrap();
+        let id = "sess-held-dialog";
+        let mut inst = terminal_turn_instance(id, "term-held-dialog", "must-not-type");
+        inst.tool = "claude".into();
+        inst.sandbox_idle_required_generation = Some(inst.lifecycle_generation);
+        inst.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "alpine".into(),
+            container_name: "term-held-dialog".into(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
+        let file = fixtures.path().join("trust");
+        std::fs::write(&file, TRUST_DIALOG_CAPTURE).unwrap();
+        let pane =
+            start_terminal_pane(&inst, &format!("cat '{}'; exec cat", file.display()), false);
+        let service = crate::server::test_support::build_test_app_state(vec![inst])
+            .session_service
+            .clone();
+        let started = std::time::Instant::now();
+        service
+            .drain_terminal_initial_turn_within(id, std::time::Duration::from_secs(40))
+            .await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(15),
+            "the held dialog wait did not stop promptly"
+        );
+        assert!(!pane_text(&pane).contains("must-not-type"));
+        let turn = pending_turn(&service, id).await.expect("turn is kept");
+        assert!(matches!(
+            turn.error_code.as_deref(),
+            Some("agent_folder_not_trusted" | "agent_folder_trust_refused")
+        ));
+        let rows = service.instances.read().await;
+        assert!(rows[0].sandbox_idle_required_generation.is_some());
     }
 
     /// The screen is read again under the final guards: a ready marker that has

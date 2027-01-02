@@ -116,6 +116,21 @@ fn try_capture_for_status(
         .or_else(|| tmux::first_pane_id(session.name()).and_then(capture))
 }
 
+/// The poller accepts only the first window's pane as the Agent pane. Batch metadata
+/// can carry pane zero from a later window when the first window has none.
+fn authoritative_agent_pane<'a>(
+    metadata: Option<&'a tmux::PaneMetadata>,
+    session: &tmux::Session,
+) -> Option<&'a tmux::PaneMetadata> {
+    metadata.filter(|pane| {
+        pane.first_window
+            && !pane.pane_dead
+            && !pane.pane_id.is_empty()
+            && tmux::SessionKind::of(session.name(), pane.session_kind.as_deref())
+                == Some(tmux::SessionKind::Agent)
+    })
+}
+
 /// One read of the hook file, taken at `read_at`.
 #[derive(Debug, Clone, Copy)]
 struct HookRead {
@@ -239,15 +254,21 @@ impl Instance {
             self.detection.pending = None;
         }
         let baseline = self.live_status_baseline;
-        self.update_status_with_metadata_inner(metadata, resolved_name);
+        let captured_agent_idle = self.update_status_with_metadata_inner(metadata, resolved_name);
         if self.sandbox_idle_required_generation.is_some() {
-            if let Some(pane) = metadata.filter(|pane| !pane.pane_dead) {
-                let session = resolved_name
-                    .map(tmux::Session::from_name)
-                    .or_else(|| self.tmux_session().ok());
-                if let Some(session) = session {
-                    if self.screen_reads_idle(&session, &pane.pane_id) == Some(true) {
-                        self.sandbox_idle_required_generation = None;
+            match captured_agent_idle {
+                Some(ScreenIdleState::Idle) => self.sandbox_idle_required_generation = None,
+                Some(_) => {}
+                None => {
+                    let session = resolved_name
+                        .map(tmux::Session::from_name)
+                        .or_else(|| self.tmux_session().ok());
+                    if let Some(session) = session {
+                        if let Some(pane) = authoritative_agent_pane(metadata, &session) {
+                            if self.screen_reads_idle(&session, &pane.pane_id) == Some(true) {
+                                self.sandbox_idle_required_generation = None;
+                            }
+                        }
                     }
                 }
             }
@@ -516,11 +537,14 @@ impl Instance {
         &mut self,
         metadata: Option<&tmux::PaneMetadata>,
         resolved_name: Option<&str>,
-    ) {
+    ) -> Option<ScreenIdleState> {
         let prior = self.agent_mode.take();
         let had_mode = prior.is_some();
-        let evidence = self.poll_screen(metadata, resolved_name, had_mode);
+        let mut captured_agent_idle = None;
+        let evidence =
+            self.poll_screen(metadata, resolved_name, had_mode, &mut captured_agent_idle);
         self.settle_mode(prior, evidence);
+        captured_agent_idle
     }
 
     /// One poll, returning what it saw of the screen the mode is read from.
@@ -529,6 +553,7 @@ impl Instance {
         metadata: Option<&tmux::PaneMetadata>,
         resolved_name: Option<&str>,
         has_mode: bool,
+        captured_agent_idle: &mut Option<ScreenIdleState>,
     ) -> ModeEvidence {
         if matches!(
             self.status,
@@ -758,6 +783,7 @@ impl Instance {
                 hook,
                 (is_dead, has_mode),
                 rules_generation,
+                captured_agent_idle,
             );
         }
 
@@ -1404,6 +1430,7 @@ impl Instance {
         hook: Option<HookRead>,
         (is_dead, has_mode): (bool, bool),
         rules_generation: u64,
+        captured_agent_idle: &mut Option<ScreenIdleState>,
     ) -> ModeEvidence {
         // An edited command can make a named remedy stale, or due again, without moving the
         // screen, so this runs before the returns below that reuse or keep the last verdict.
@@ -1477,12 +1504,26 @@ impl Instance {
         // Stamped before the capture, never after.
         let captured_at = Timestamp::now().as_unix_secs();
         let captured = try_capture_for_status(session, metadata, policy.scope.lines());
+        let captured_authoritative_agent = captured.as_ref().is_some_and(|(pane_id, _)| {
+            authoritative_agent_pane(metadata, session).is_some_and(|pane| pane.pane_id == *pane_id)
+        });
         // A failed capture must not stamp the hook, or the next poll skips the retry.
         let hook_stamp = captured.as_ref().and(hook_stamp);
         let capture_ok = captured.is_some();
         let (pane_id, pane_content) = captured.unwrap_or_default();
         let clean = tmux::utils::strip_ansi(&pane_content);
         let detection = plan.detect(&clean, &observation);
+        if captured_authoritative_agent {
+            *captured_agent_idle = Some(
+                if detection.status == Some(Status::Idle)
+                    && detection.rule != tmux::detect::Detection::idle_by_default().rule
+                {
+                    ScreenIdleState::Idle
+                } else {
+                    ScreenIdleState::NotIdle
+                },
+            );
+        }
         let label = detection.mode.map(str::to_owned);
         let mode_evidence = if capture_ok {
             let pane = self.mode_pane(label.is_some(), metadata, session, is_dead, ownership);
@@ -3570,5 +3611,31 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
             "one observation is all this caller gets, so its proposal decides (#3712)"
         );
         assert_eq!(once.detection.pending, None);
+    }
+
+    #[test]
+    fn later_window_pane_metadata_is_not_the_authoritative_agent_pane() {
+        let session = tmux::Session::from_name("aoe_authoritative_agent");
+        let pane = tmux::PaneMetadata {
+            server: None,
+            session_id: "$1".into(),
+            pane_id: "%0".into(),
+            session_kind: Some("agent".into()),
+            tool_owner: tmux::ToolPaneOwner::Unmarked,
+            pane_dead: false,
+            pane_current_command: Some("claude".into()),
+            pane_start_command_is_protected: false,
+            pane_pid: Some(42),
+            first_window: true,
+            pane_title: None,
+            window_activity: None,
+            window_size: None,
+        };
+        assert!(authoritative_agent_pane(Some(&pane), &session).is_some());
+        let later = tmux::PaneMetadata {
+            first_window: false,
+            ..pane
+        };
+        assert!(authoritative_agent_pane(Some(&later), &session).is_none());
     }
 }

@@ -650,6 +650,13 @@ pub(crate) fn ready_agent_pane_for_automatic_input(
     .map(|(pane, _)| pane))
 }
 
+/// The observed Agent pane, even while its launch still awaits first idle evidence.
+pub(crate) fn observed_agent_pane_for_automatic_input(
+    instance: &Instance,
+) -> anyhow::Result<Option<String>> {
+    Ok(observe_agent_pane(instance, None)?.map(|(_, pane)| pane.pane_id))
+}
+
 pub(super) fn captured_agent_ready(
     instance: &mut Instance,
     pane: &crate::daemon::LegacyToolObservation,
@@ -776,6 +783,7 @@ pub(super) async fn agent_target_response(
     outcome: Option<crate::session::StartOutcome>,
     launch_generation: Option<u64>,
     only_if_running: bool,
+    require_idle_evidence: bool,
 ) -> axum::response::Response {
     use crate::session::StartOutcome;
     let already_running = outcome.is_none();
@@ -844,38 +852,47 @@ pub(super) async fn agent_target_response(
         let (
             (name, agent_process_confirmed, agent_pane_id, agent_pane_identity, input_pane),
             waiting,
-        ) = agent_pane_in(&instance, None, true, false, |name, pane, confirmed| {
-            let eligible = already_running && confirmed;
-            let identity = if eligible && pane.pane_pid.is_some() {
-                crate::tmux::Session::from_name(name)
-                    .agent_pane_identity(&pane.pane_id, &crate::tmux::TmuxCommandDeadline::new())
-                    .ok()
-                    .flatten()
-                    .filter(|identity| {
-                        Some(identity.pane_pid) == pane.pane_pid
-                            && Some(identity.foreground_command.as_str())
-                                == pane.pane_current_command.as_deref()
-                    })
-            } else {
-                None
-            };
-            let input_pane = crate::tmux::Session::from_name(name)
-                .observe_input_pane(&pane.pane_id)
-                .and_then(|receipt| {
-                    anyhow::ensure!(
-                        receipt.identity.pane_pid == pane.pane_pid,
-                        crate::tmux::InputTargetChanged
-                    );
-                    Ok(receipt)
-                });
-            (
-                name.to_owned(),
-                confirmed,
-                eligible.then(|| pane.pane_id.clone()),
-                identity,
-                input_pane,
-            )
-        })?
+        ) = agent_pane_in(
+            &instance,
+            None,
+            true,
+            require_idle_evidence,
+            |name, pane, confirmed| {
+                let eligible = already_running && confirmed;
+                let identity = if eligible && pane.pane_pid.is_some() {
+                    crate::tmux::Session::from_name(name)
+                        .agent_pane_identity(
+                            &pane.pane_id,
+                            &crate::tmux::TmuxCommandDeadline::new(),
+                        )
+                        .ok()
+                        .flatten()
+                        .filter(|identity| {
+                            Some(identity.pane_pid) == pane.pane_pid
+                                && Some(identity.foreground_command.as_str())
+                                    == pane.pane_current_command.as_deref()
+                        })
+                } else {
+                    None
+                };
+                let input_pane = crate::tmux::Session::from_name(name)
+                    .observe_input_pane(&pane.pane_id)
+                    .and_then(|receipt| {
+                        anyhow::ensure!(
+                            receipt.identity.pane_pid == pane.pane_pid,
+                            crate::tmux::InputTargetChanged
+                        );
+                        Ok(receipt)
+                    });
+                (
+                    name.to_owned(),
+                    confirmed,
+                    eligible.then(|| pane.pane_id.clone()),
+                    identity,
+                    input_pane,
+                )
+            },
+        )?
         .ok_or(AgentTargetUnavailable)?;
         let input_pane = match input_pane {
             Err(error) if only_if_running => {
@@ -1280,6 +1297,7 @@ mod indeterminate_tests {
                 &row.id,
                 Some(crate::session::StartOutcome::Indeterminate { cause }),
                 None,
+                false,
                 false,
             )
             .await;

@@ -5996,15 +5996,25 @@ async fn prepare_agent_session_inner(
     if preparation == AgentPreparation::Ensure && state.cityhall_mode {
         return crate::server::api::cityhall_response();
     }
+    let require_idle_evidence = matches!(&body, Ok(Some(Json(body))) if body.require_idle_evidence)
+        || send_admission.is_some();
     if state.read_only && preparation == AgentPreparation::Ensure {
-        return super::ensure::agent_target_response(&state, &id, None, None, false).await;
+        return super::ensure::agent_target_response(&state, &id, None, None, false, false).await;
     }
     if state.read_only {
         return crate::server::api::read_only_response();
     }
     let only_if_running = matches!(&body, Ok(Some(Json(body))) if body.only_if_running);
     if only_if_running && preparation == AgentPreparation::Ensure {
-        return super::ensure::agent_target_response(&state, &id, None, None, true).await;
+        return super::ensure::agent_target_response(
+            &state,
+            &id,
+            None,
+            None,
+            true,
+            require_idle_evidence,
+        )
+        .await;
     }
     let report_start = guarded_start.is_some();
     let resume_policy = match (restart_origin, preparation) {
@@ -7595,9 +7605,15 @@ async fn prepare_agent_session_inner(
     }
     if preparation == AgentPreparation::Ensure {
         let launch_generation = restart_identity.as_ref().map(|(generation, _)| *generation);
-        let mut response =
-            super::ensure::agent_target_response(&state, &id, outcome, launch_generation, false)
-                .await;
+        let mut response = super::ensure::agent_target_response(
+            &state,
+            &id,
+            outcome,
+            launch_generation,
+            false,
+            require_idle_evidence,
+        )
+        .await;
         if response.status().is_success() {
             if let Some(admission) = send_admission {
                 let (generation, pane) = match &restart_identity {
