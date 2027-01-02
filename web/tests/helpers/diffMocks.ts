@@ -55,7 +55,7 @@ export async function mockDiffFiles(page: Page, json: object | ((call: number) =
   );
 }
 
-async function mockDiffFileContents(page: Page, json: object) {
+export async function mockDiffFileContents(page: Page, json: object) {
   await page.route(/\/api\/sessions\/[^/]+\/diff\/file\?/, (r) => r.fulfill({ json }));
 }
 

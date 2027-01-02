@@ -2,6 +2,13 @@ import type { Page, Route } from "@playwright/test";
 
 import { test, expect } from "./helpers/mockedTest";
 import { agentMessageChunk, mockAcpSession, openStructuredSession, stopped, toolCallStarted } from "./helpers/acpMock";
+import {
+  diffFileResponse,
+  diffFilesResponse,
+  mockDiffFileContents,
+  mockDiffFiles,
+  openDiffFile,
+} from "./helpers/diffMocks";
 import { pickPhoneView } from "./helpers/phoneViews";
 import { clickSidebarSession } from "./helpers/sidebar";
 
@@ -88,6 +95,35 @@ test("a phone conversation hidden behind the Terminal stops loading media until 
   await pickPhoneView(page, "Agent");
   await expect.poll(() => held.length).toBe(2);
   await servePng(held[1]!.route);
+  await expect(page.getByAltText("tool output image (image/png)")).toBeVisible();
+});
+
+test("a desktop conversation hidden behind a file or a maximized dock stops loading media", async ({ page }) => {
+  const mock = await mockAcpSession(page, {
+    title: "media-desktop",
+    initialEvents: [...imageCall([400, 300]), stopped()],
+  });
+  await mockDiffFiles(page, diffFilesResponse([{ path: "src/example.ts" }]));
+  await mockDiffFileContents(page, diffFileResponse({ path: "src/example.ts" }, "1\n", "2\n"));
+  const held = await holdMedia(page);
+  const abandoned = (index: number) =>
+    page.waitForEvent("requestfailed", (request) => request === held[index]!.route.request());
+  await openStructuredSession(page, mock);
+  await expect.poll(() => held.length).toBe(1);
+
+  await page.getByTestId("right-dock-toggle").click();
+  const behindFile = abandoned(0);
+  await openDiffFile(page, "example.ts");
+  await behindFile;
+  await page.getByTestId("main-view-tab-agent").click();
+  await expect.poll(() => held.length).toBe(2);
+
+  const behindDock = abandoned(1);
+  await page.getByRole("button", { name: "Maximize panel" }).click();
+  await behindDock;
+  await page.getByRole("button", { name: "Restore panel" }).click();
+  await expect.poll(() => held.length).toBe(3);
+  await servePng(held[2]!.route);
   await expect(page.getByAltText("tool output image (image/png)")).toBeVisible();
 });
 

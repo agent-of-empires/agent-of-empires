@@ -5415,7 +5415,7 @@ mod tests {
         assert!(live_row, "no transcript_delta carried the live image row");
         drop(socket);
         server.abort();
-        let _ = server.await;
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     /// The client reads nothing, so the replay waits in a send when its login ends.

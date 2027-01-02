@@ -92,8 +92,8 @@ interface Props {
   active?: boolean;
   /** False for a non-selected retained view: no chime. Stays true while the stack is covered. */
   selected?: boolean;
-  /** False while none of the transcript can be seen, so it loads no media. Defaults to `selected`, because a desktop
-   *  pane that clears `active` can cover only part of it. */
+  /** False while none of the transcript can be seen, so it loads no media. `active` can be false with part of it still
+   *  in sight. */
   transcriptShown?: boolean;
   /** `SessionResponse.acp_worker_state`, polled. */
   acpWorkerState: WorkerState;
@@ -232,7 +232,7 @@ export function StructuredView(props: Props) {
                     readOnly: !!props.serverReadOnly || !!props.trashedAt || !!props.archivedAt,
                   }}
                 >
-                  <TranscriptShownContext.Provider value={props.transcriptShown ?? props.selected ?? true}>
+                  <TranscriptShownContext.Provider value={props.transcriptShown ?? true}>
                     <AcpChrome
                       view={props}
                       ctx={ctx}
