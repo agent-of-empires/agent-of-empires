@@ -127,6 +127,23 @@ test("a desktop conversation hidden behind a file or a maximized dock stops load
   await expect(page.getByAltText("tool output image (image/png)")).toBeVisible();
 });
 
+test("a desktop conversation behind the panels' sheet keeps loading media", async ({ page }) => {
+  await page.setViewportSize({ width: 1000, height: 800 });
+  const mock = await mockAcpSession(page, {
+    title: "media-sheet",
+    initialEvents: [...imageCall([400, 300]), stopped()],
+  });
+  const held = await holdMedia(page);
+  await openStructuredSession(page, mock);
+  await expect.poll(() => held.length).toBe(1);
+
+  await page.getByTestId("right-dock-toggle").click();
+  await expect(page.getByTestId("right-dock-sheet-backdrop")).toBeVisible();
+  await servePng(held[0]!.route);
+  await expect(page.getByAltText("tool output image (image/png)")).toBeVisible();
+  expect(held).toHaveLength(1);
+});
+
 test("a short image above the reader fails, retries and loads without moving the text", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 800 });
   const mimeType = `image/png; comment=${"long words ".repeat(20)}`;
