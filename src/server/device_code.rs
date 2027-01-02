@@ -627,7 +627,9 @@ fn local_owner() -> Response {
 mod tests {
     use super::*;
     use crate::server::login::LoginManager;
-    use crate::server::push::{login_binding, subscription_is_current, PushState};
+    use crate::server::push::PushState;
+    #[cfg(feature = "web")]
+    use crate::server::push::{login_binding, subscription_is_current};
     use crate::server::test_support;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
@@ -901,8 +903,10 @@ mod tests {
 
     const CODES: &str = "/api/login/device-codes";
     const CLAIM: &str = "/api/login/device/claim";
+    #[cfg(feature = "web")]
     const COLLECT: &str = "/api/login/device/collect";
 
+    #[cfg(feature = "web")]
     #[tokio::test]
     #[serial_test::serial]
     async fn a_new_device_gets_its_own_sign_in_and_no_code_reaches_the_log() {
@@ -1035,6 +1039,7 @@ mod tests {
         assert_eq!(elsewhere, None, "signed-in browsers at that address go on");
     }
 
+    #[cfg(feature = "web")]
     #[tokio::test]
     #[serial_test::serial]
     async fn a_code_needs_a_passphrase_an_address_and_a_writable_daemon() {
