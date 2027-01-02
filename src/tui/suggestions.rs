@@ -19,8 +19,7 @@ use crate::daemon::suggestions::{DismissScope, Item, Prepared, Provider, Snapsho
 #[cfg(test)]
 use crate::daemon::suggestions::{Draft, Prefs, PreparedProject};
 
-#[cfg(not(test))]
-use crate::acp::client::locate_daemon;
+use crate::acp::client::{discover, locate_daemon, HttpClient};
 use crate::daemon::{DaemonClient, DaemonEndpoint};
 use crate::session::Status;
 use crate::tui::components::text::{
@@ -214,12 +213,16 @@ impl SettingsSuggestionOrigin {
         Self { endpoint, profile }
     }
 
+    async fn client(&self) -> Result<DaemonClient, String> {
+        let unreachable = |_| "Could not reach the Daemon. Press r to try again.".to_owned();
+        let auth = HttpClient::new(self.endpoint.clone()).map_err(unreachable)?;
+        auth.single_attempt_daemon_client()
+            .await
+            .map_err(unreachable)
+    }
+
     pub(super) async fn load(&self) -> Result<Snapshot, String> {
-        let client = match crate::acp::client::HttpClient::new(self.endpoint.clone()) {
-            Ok(auth) => auth.single_attempt_daemon_client().await.ok(),
-            Err(_) => None,
-        }
-        .ok_or_else(|| "Could not reach the Daemon. Press r to try again.".to_owned())?;
+        let client = self.client().await?;
         load_suggestions(&client, &self.endpoint.base_url, Some(&self.profile)).await
     }
 }
@@ -384,7 +387,6 @@ async fn load_suggestions(
     Ok(snapshot)
 }
 
-#[cfg(not(test))]
 async fn load(
     client: &DaemonClient,
     daemon: &str,
@@ -407,7 +409,6 @@ async fn load(
 /// Refuses a request bound to a daemon other than the one answering. The
 /// suggestions API checks the profile itself (`expected_profile`); the
 /// settings API does not, so `check_profile` reads it first.
-#[cfg(not(test))]
 async fn check_bound(
     client: &DaemonClient,
     daemon: &str,
@@ -423,7 +424,26 @@ async fn check_bound(
     origin_error(origin, daemon, published.as_deref()).map_or(Ok(()), Err)
 }
 
-#[cfg(not(test))]
+async fn request_client(
+    scope: Option<&SettingsSuggestionOrigin>,
+) -> Result<(String, DaemonClient), String> {
+    if let Some(scope) = scope {
+        // Refuse a moved mutation before authenticating to either endpoint.
+        let current = discover().map_err(text)?;
+        let selected = &scope.endpoint;
+        if current.source != selected.source
+            || current.base_url != selected.base_url
+            || current.unix_path() != selected.unix_path()
+        {
+            return Err(ORIGIN_CHANGED.into());
+        }
+        return Ok((current.base_url, scope.client().await?));
+    }
+    let located = locate_daemon().await.map_err(text)?;
+    let client = located.daemon_client().map_err(text)?;
+    Ok((located.base_url, client))
+}
+
 async fn run(req: &Req) -> Res {
     let (req, scope) = match req {
         Req::FromSettings(scope, req) => {
@@ -434,21 +454,8 @@ async fn run(req: &Req) -> Res {
         }
         req => (req, None),
     };
-    let located = match locate_daemon().await.map_err(text) {
-        Ok(endpoint) => endpoint,
-        Err(message) => return failed(req, message),
-    };
-    if scope.is_some_and(|scope| {
-        let selected = &scope.endpoint;
-        selected.source != located.source
-            || selected.base_url != located.base_url
-            || selected.unix_path() != located.unix_path()
-    }) {
-        return failed(req, ORIGIN_CHANGED.into());
-    }
-    let daemon = located.base_url.clone();
-    let client = match located.daemon_client().map_err(text) {
-        Ok(client) => client,
+    let (daemon, client) = match request_client(scope).await {
+        Ok(access) => access,
         Err(message) => return failed(req, message),
     };
     let pre_trust = matches!(req, Req::PreTrust { .. });
@@ -4098,6 +4105,80 @@ mod tests {
         rig.store.busy = false;
         rig.store.set_profile(Some("default".into()));
         assert!(rig.store.foreign_profile.is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn settings_list_restores_on_the_authenticated_daemon_and_reads_back_its_profile() {
+        use crate::acp::client::passphrase_session::test_daemon::{TestDaemon, PASSPHRASE};
+        use crate::session::test_support::EnvGuard;
+        use axum::{
+            extract::Query,
+            http::StatusCode,
+            routing::{get, post},
+            Json, Router,
+        };
+        use serde_json::{json, Value};
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let other = TestDaemon::start(PASSPHRASE).await;
+        let restores = Arc::new(AtomicUsize::new(0));
+        let routes = Router::new()
+            .route("/api/suggestions/undismiss", post({
+                let restores = restores.clone();
+                move |Json(body): Json<Value>| async move {
+                    assert_eq!(
+                        body,
+                        json!({"provider_id": "fixture", "id": "work-only", "expected_profile": "work"})
+                    );
+                    restores.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::NO_CONTENT
+                }
+            }))
+            .route("/api/suggestions", get({
+                let restores = restores.clone();
+                move |Query(query): Query<HashMap<String, String>>| async move {
+                    assert_eq!(
+                        query.get("expected_profile").map(String::as_str),
+                        Some("work")
+                    );
+                    assert_eq!(restores.load(Ordering::SeqCst), 1);
+                    Json(json!({"profile": "work", "providers": [], "items": []}))
+                }
+            }));
+        let selected = TestDaemon::start_with_authenticated_routes(PASSPHRASE, routes).await;
+        let request = Req::FromSettings(
+            SettingsSuggestionOrigin::new(selected.endpoint.clone(), "work".into()),
+            Box::new(Req::Dismiss {
+                provider_id: "fixture".into(),
+                id: "work-only".into(),
+                dismissed: false,
+                forever: false,
+                trigger: None,
+                origin: Some(Origin {
+                    daemon: Some(selected.endpoint.base_url.clone()),
+                    profile: Some("work".into()),
+                }),
+            }),
+        );
+        let run_at =
+            |url: &str| EnvGuard::set(&[("AOE_DAEMON_URL", url), ("AOE_DAEMON_TOKEN", "")]);
+        {
+            let _env = run_at(&other.endpoint.base_url);
+            let answer = run(&request).await;
+            assert!(matches!(answer, Res::Snapshot(Err(message)) if message == ORIGIN_CHANGED));
+            assert_eq!(other.logins(), 0);
+            assert_eq!(restores.load(Ordering::SeqCst), 0);
+        }
+        let _env = run_at(&selected.endpoint.base_url);
+        let Res::Snapshot(Ok(snapshot)) = run(&request).await else {
+            panic!("the authenticated restore and its readback must succeed");
+        };
+        assert_eq!(snapshot.profile.as_deref(), Some("work"));
+        assert_eq!(selected.logins(), 1);
+        assert_eq!(restores.load(Ordering::SeqCst), 1);
     }
 
     #[test]

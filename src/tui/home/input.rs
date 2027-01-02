@@ -7208,10 +7208,21 @@ impl HomeView {
         row: u16,
     ) -> Option<Action> {
         let abs_idx = self.resolve_row_to_index(col, row)?;
-        // A click in the list gives it the keys back from the suggestions pane.
+        let item = self.flat_items[abs_idx].clone();
         self.unfocus_suggestions();
 
-        let item = self.flat_items[abs_idx].clone();
+        // Leaving the Settings-scoped list can remove Suggested and shift the clicked row.
+        let abs_idx = if self
+            .flat_items
+            .get(abs_idx)
+            .is_some_and(|row| same_row(row, &item))
+        {
+            abs_idx
+        } else {
+            self.flat_items
+                .iter()
+                .position(|row| same_row(row, &item))?
+        };
         let target = match &item {
             Item::Session { id, .. } => Some(id.clone()),
             Item::PluginPage { page, .. } => Some(format!("{}/{}", page.plugin_id, page.id)),
