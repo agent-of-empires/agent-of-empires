@@ -1241,6 +1241,7 @@ async fn publish_usage(
             output: t.output,
             cached_read: t.cached_read,
             cached_write: t.cached_write,
+            reasoning: t.reasoning,
         });
     let cost = req.cost.as_ref().map(|c| crate::process::usage::UsageCost {
         amount: c.amount,
@@ -1277,12 +1278,14 @@ async fn publish_usage(
     let row = crate::process::usage::UsageTurnRecord {
         session_id: req.session_id.clone(),
         turn_id: req.turn_id.clone(),
+        turn_key: req.turn_id.clone(),
         recorded_at_ms: req.at.unwrap_or(now_ms),
         agent,
         model: req.model.clone(),
         project_path,
         tokens: tokens.unwrap_or_default(),
         cost,
+        cost_is_prompt_level: false,
         source: plugin_id.to_owned(),
     };
     let store = Arc::clone(&deps.session_service.acp_event_store);

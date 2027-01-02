@@ -2542,12 +2542,15 @@ pub async fn system_health(State(state): State<Arc<AppState>>) -> axum::response
             // restart, so plugin rows and ACP turns read the same total.
             match store.session_usage_totals(&agent.id) {
                 Ok(Some(usage)) => agent.usage = Some(usage),
-                Ok(None) => {}
-                Err(error) => tracing::warn!(
-                    target: "server.api",
-                    session = %agent.id,
-                    "read stored usage: {error}"
-                ),
+                Ok(None) => agent.usage = None,
+                Err(error) => {
+                    tracing::warn!(
+                        target: "server.api",
+                        session = %agent.id,
+                        "read stored usage: {error}"
+                    );
+                    agent.usage = None;
+                }
             }
         }
         let cost_totals = match store.usage_cost_totals(0) {
@@ -5944,6 +5947,7 @@ mod tests {
         let plugin_row = |turn: &str, amount: f64| crate::process::usage::UsageTurnRecord {
             session_id: "s-plugin".into(),
             turn_id: turn.into(),
+            turn_key: turn.into(),
             recorded_at_ms: now,
             agent: None,
             model: None,
@@ -5953,6 +5957,7 @@ mod tests {
                 amount,
                 currency: "USD".into(),
             }),
+            cost_is_prompt_level: false,
             source: "plugin-omp".into(),
         };
         assert!(state

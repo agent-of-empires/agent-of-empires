@@ -41,10 +41,20 @@ fn health_padding(width: u16) -> u16 {
 }
 
 fn formatted_agent_cost(agent: &AgentMetric) -> String {
-    agent
-        .usage
+    let Some(usage) = &agent.usage else {
+        return "?".to_string();
+    };
+    if !usage.costs.is_empty() {
+        return usage
+            .costs
+            .iter()
+            .map(crate::process::usage::format_cost)
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
+    usage
+        .cost
         .as_ref()
-        .and_then(|u| u.cost.as_ref())
         .map_or_else(|| "?".to_string(), crate::process::usage::format_cost)
 }
 
@@ -122,7 +132,8 @@ fn agent_metrics_cell(agent: &AgentMetric, cost_width: Option<usize>) -> String 
         return format!(" {cpu:>6} {mem:>9} {procs:>6}");
     };
     let cost = formatted_agent_cost(agent);
-    format!(" {cpu:>6} {mem:>9} {procs:>6} {cost:>cost_width$}")
+    let padding = " ".repeat(cost_width.saturating_sub(cost.width()));
+    format!(" {cpu:>6} {mem:>9} {procs:>6} {padding}{cost}")
 }
 
 fn format_agent_title(title: &str, width: usize) -> String {
@@ -418,6 +429,7 @@ mod tests {
                 usage: Some(AgentUsage {
                     tokens: Default::default(),
                     cost: Some(cost),
+                    costs: Vec::new(),
                     model: None,
                     as_of: 0,
                     source: "acp".into(),
@@ -472,6 +484,21 @@ mod tests {
         let at_48 = render_health(48, 14, usd(1.25));
         assert!(at_48.contains("Cost"));
         assert!(at_48.contains("$1.25"));
+    }
+
+    #[test]
+    fn system_health_pads_a_wide_currency_by_rendered_cells() {
+        let cost = UsageCost {
+            amount: 1.25,
+            currency: "积分".into(),
+        };
+        let screen = render_health(60, 14, cost);
+        assert!(screen.contains("1.25 积"), "{screen}");
+        let row = screen
+            .lines()
+            .find(|line| line.contains("costly-agent"))
+            .unwrap();
+        assert!(row.contains("1.25 积"), "{row}");
     }
 
     #[test]

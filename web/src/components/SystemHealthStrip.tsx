@@ -22,6 +22,12 @@ function formatCost(cost: UsageCost | undefined): string {
   return symbol ? `${symbol}${cost.amount.toFixed(2)}` : `${cost.amount.toFixed(2)} ${cost.currency}`;
 }
 
+/** Each currency stays separate; never compare amounts in unlike units. */
+function formatAgentCost(cost: UsageCost | undefined, costs: UsageCost[] | undefined): string {
+  if (costs?.length) return costs.map((entry) => formatCost(entry)).join(", ");
+  return formatCost(cost);
+}
+
 function DetailRow({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex gap-2">
@@ -152,7 +158,7 @@ export function SystemHealthStrip({
                     <td className="text-right">{formatPercent(agent.cpu_fraction)}</td>
                     <td className="text-right">{agent.memory_bytes == null ? "?" : formatBytes(agent.memory_bytes)}</td>
                     <td className="text-right">{agent.procs ?? "?"}</td>
-                    <td className="text-right">{formatCost(agent.usage?.cost)}</td>
+                    <td className="text-right">{formatAgentCost(agent.usage?.cost, agent.usage?.costs)}</td>
                   </tr>
                 ))}
               </tbody>

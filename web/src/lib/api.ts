@@ -748,11 +748,13 @@ export interface UsageTokens {
   output?: number;
   cached_read?: number;
   cached_write?: number;
+  reasoning?: number;
 }
 
 export interface AgentUsage {
   tokens: UsageTokens;
   cost?: UsageCost;
+  costs?: UsageCost[];
   model?: string;
   as_of: number;
   source: string;

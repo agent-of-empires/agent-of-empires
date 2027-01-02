@@ -101,6 +101,38 @@ describe("SystemHealthStrip", () => {
     expect(screen.getAllByText("?").length).toBe(4);
   });
 
+  it("shows each currency total separately instead of picking one", () => {
+    render(
+      <SystemHealthStrip
+        health={health({
+          agents: [
+            {
+              id: "a",
+              title: "one",
+              cpu_fraction: 0.1,
+              memory_bytes: 1024,
+              procs: 1,
+              sandboxed: false,
+              usage: {
+                tokens: { input: 10 },
+                cost: undefined,
+                costs: [
+                  { amount: 2, currency: "USD" },
+                  { amount: 100, currency: "JPY" },
+                ],
+                as_of: 1,
+                source: "acp",
+              },
+            },
+          ],
+        })}
+        expanded
+        onToggle={() => {}}
+      />,
+    );
+    expect(screen.getByText("$2.00, ¥100.00")).toBeTruthy();
+  });
+
   it("does not stack requests when a sample outlives the gap", async () => {
     // A slow daemon must not leave a queue of samples behind it: the next
     // request is scheduled from when the last one settles, not on a clock.

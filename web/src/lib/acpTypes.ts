@@ -109,6 +109,8 @@ export interface RateLimitInfo {
 export interface SessionUsage {
   used: number;
   size: number;
+  /** False when the update carries only turn tokens, not a new context reading. */
+  context_reading?: boolean;
   /** Cumulative session cost, when reported. */
   cost?: { amount: number; currency: string } | null;
 }
@@ -1896,12 +1898,20 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
   if ("UsageUpdated" in event) {
     // Subtract the boundary baseline from the lifetime cost the agent reports.
     const incoming = event.UsageUpdated.usage;
-    // Latch the largest window seen: upstream claude-agent-acp #596 flickers between 200k and 1M.
-    const size = Math.max(incoming.size, next.sessionUsage?.size ?? 0);
+    const hasContext = incoming.context_reading !== false;
+    const previous = next.sessionUsage;
     // Every boundary nulls sessionUsage, so a null previous snapshot re-arms the reminder.
-    if (next.compactionReminderDismissed && next.sessionUsage === null) {
+    if (next.compactionReminderDismissed && previous === null) {
       next.compactionReminderDismissed = null;
     }
+    if (!hasContext && !previous && !incoming.cost) {
+      // Token-only completion after a boundary: no context reading to show.
+      next.sessionUsage = null;
+      return next;
+    }
+    // Latch the largest window seen: upstream claude-agent-acp #596 flickers between 200k and 1M.
+    const size = hasContext ? Math.max(incoming.size, previous?.size ?? 0) : (previous?.size ?? 0);
+    const used = hasContext ? incoming.used : (previous?.used ?? 0);
     const cost = incoming.cost
       ? next.usageBaseline
         ? {
@@ -1909,8 +1919,8 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
             currency: incoming.cost.currency,
           }
         : incoming.cost
-      : (next.sessionUsage?.cost ?? null);
-    next.sessionUsage = { used: incoming.used, size, cost };
+      : (previous?.cost ?? null);
+    next.sessionUsage = { used, size, cost };
     return next;
   }
   if ("CurrentModeChanged" in event) {

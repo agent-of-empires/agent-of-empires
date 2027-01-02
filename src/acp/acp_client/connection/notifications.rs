@@ -122,9 +122,6 @@ pub(super) struct Shared {
     /// The last AoE prompt's text and when it ended (`0` while running), to
     /// drop an echo that trails its `Stopped`.
     pub(super) last_prompt: std::sync::Mutex<(String, i64)>,
-    /// Last context-window reading from a `usage_update`, carried on a
-    /// prompt-end usage report that has no context fields of its own.
-    last_context_usage: std::sync::Mutex<Option<(u64, u64)>>,
     /// Epoch-ms of the last inbound notification, for the resume-idle
     /// watchdog.
     pub(super) last_event_at: AtomicI64,
@@ -236,7 +233,6 @@ impl Shared {
             suppress_history_replay: AtomicBool::new(false),
             seed_user_replay: AtomicBool::new(false),
             last_prompt: Default::default(),
-            last_context_usage: Default::default(),
             last_event_at: AtomicI64::new(now_ms()),
             first_event_after_attach: AtomicBool::new(false),
             prompt_sent_since_attach: AtomicBool::new(false),
@@ -283,20 +279,6 @@ impl Shared {
             turns: state.turns.clone(),
             state,
         }
-    }
-
-    pub(super) fn record_context_usage(&self, used: u64, size: u64) {
-        *self
-            .last_context_usage
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some((used, size));
-    }
-
-    pub(super) fn last_context_usage(&self) -> Option<(u64, u64)> {
-        *self
-            .last_context_usage
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
     }
 
     pub(super) fn native_compacting(&self) -> bool {
@@ -1371,9 +1353,6 @@ impl Shared {
                 &notification.update,
             )
         });
-        if let SessionUpdate::UsageUpdate(usage) = &notification.update {
-            self.record_context_usage(usage.used, usage.size);
-        }
         let mut mapped = map_update_to_events(
             notification.update,
             self.profile,

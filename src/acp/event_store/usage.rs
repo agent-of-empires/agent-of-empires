@@ -3,22 +3,25 @@
 //! event retention has dropped the session's events.
 
 use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
 
 use super::EventStore;
 use crate::process::usage::{
-    delta_from_baseline, AgentUsage, ReportedUsage, TokenCounts, UsageBaseline, UsageCost,
-    UsageTurnRecord,
+    add_cost, delta_from_baseline, AgentUsage, ModelUsage, ReportedUsage, TokenCounts,
+    UsageBaseline, UsageCost, UsageTurnRecord,
 };
 
 pub(super) const USAGE_TURNS_TABLE: &str = "acp_usage_turns";
 const USAGE_JOURNALS_TABLE: &str = "acp_usage_journals";
 const USAGE_CHECKPOINTS_TABLE: &str = "acp_usage_checkpoints";
+const USAGE_PENDING_TABLE: &str = "acp_usage_pending";
 
 /// Per-turn rows are kept for one year.
 const USAGE_RETENTION_MS: i64 = 365 * 24 * 3600 * 1000;
 
-/// `(latest recorded_at_ms, input, output, cached_read, cached_write)` sums.
+/// `(latest recorded_at_ms, input, output, cached_read, cached_write, reasoning)`.
 type SessionUsageTotalsRow = (
+    Option<i64>,
     Option<i64>,
     Option<i64>,
     Option<i64>,
@@ -28,7 +31,7 @@ type SessionUsageTotalsRow = (
 
 /// Who and where a turn belongs to, captured when the turn is recorded so a
 /// later rename or folder move does not rewrite history.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UsageAttribution {
     pub agent: Option<String>,
     pub model: Option<String>,
@@ -56,8 +59,10 @@ pub(crate) fn ensure_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()>
         "CREATE TABLE IF NOT EXISTS {USAGE_TURNS_TABLE} (
             session_id        TEXT    NOT NULL,
             turn_id           TEXT    NOT NULL,
+            turn_key          TEXT    NOT NULL,
             journal_generation INTEGER NOT NULL DEFAULT 0,
             journal_seq       INTEGER,
+            conversation      INTEGER NOT NULL DEFAULT 0,
             recorded_at_ms    INTEGER NOT NULL,
             agent             TEXT,
             model             TEXT,
@@ -66,8 +71,10 @@ pub(crate) fn ensure_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()>
             output_tokens     INTEGER,
             cached_read_tokens INTEGER,
             cached_write_tokens INTEGER,
+            reasoning_tokens  INTEGER,
             cost_amount       REAL,
             cost_currency     TEXT,
+            cost_is_prompt_level INTEGER NOT NULL DEFAULT 0,
             source            TEXT    NOT NULL,
             baseline_json     TEXT,
             PRIMARY KEY (session_id, turn_id)
@@ -76,15 +83,27 @@ pub(crate) fn ensure_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()>
             ON {USAGE_TURNS_TABLE}(recorded_at_ms);
         CREATE TABLE IF NOT EXISTS {USAGE_JOURNALS_TABLE} (
             session_id TEXT    PRIMARY KEY,
-            generation INTEGER NOT NULL
+            generation INTEGER NOT NULL,
+            conversation INTEGER NOT NULL DEFAULT 0
         ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS {USAGE_CHECKPOINTS_TABLE} (
-            session_id         TEXT    PRIMARY KEY,
+            session_id         TEXT    NOT NULL,
+            conversation       INTEGER NOT NULL DEFAULT 0,
             journal_generation INTEGER NOT NULL,
             journal_seq        INTEGER,
             recorded_at_ms     INTEGER NOT NULL,
-            baseline_json      TEXT    NOT NULL
-        ) WITHOUT ROWID;"
+            baseline_json      TEXT    NOT NULL,
+            PRIMARY KEY (session_id, conversation)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS {USAGE_PENDING_TABLE} (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            payload_json TEXT,
+            observed_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_acp_usage_pending_session
+            ON {USAGE_PENDING_TABLE}(session_id, id);"
     ))?;
     Ok(())
 }
@@ -103,6 +122,10 @@ fn daemon_now_ms() -> i64 {
     crate::time::Timestamp::now().as_millis()
 }
 
+fn retention_cutoff(now_ms: i64) -> i64 {
+    now_ms - USAGE_RETENTION_MS
+}
+
 fn opt_u64(value: Option<u64>) -> Option<i64> {
     value.map(|v| i64::try_from(v).unwrap_or(i64::MAX))
 }
@@ -114,6 +137,7 @@ fn from_i64(value: Option<i64>) -> Option<u64> {
 fn insert_row(
     conn: &rusqlite::Connection,
     row: &UsageTurnRecord,
+    conversation: i64,
     generation: i64,
     journal_seq: Option<i64>,
     baseline_json: Option<&str>,
@@ -121,17 +145,22 @@ fn insert_row(
     conn.execute(
         &format!(
             "INSERT OR IGNORE INTO {USAGE_TURNS_TABLE}
-                (session_id, turn_id, journal_generation, journal_seq, recorded_at_ms,
+                (session_id, turn_id, turn_key, journal_generation, journal_seq,
+                 conversation, recorded_at_ms,
                  agent, model, project_path,
                  input_tokens, output_tokens, cached_read_tokens, cached_write_tokens,
-                 cost_amount, cost_currency, source, baseline_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
+                 reasoning_tokens, cost_amount, cost_currency, cost_is_prompt_level,
+                 source, baseline_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                     ?16, ?17, ?18, ?19, ?20)"
         ),
         params![
             row.session_id,
             row.turn_id,
+            row.turn_key,
             generation,
             journal_seq,
+            conversation,
             row.recorded_at_ms,
             row.agent,
             row.model,
@@ -140,8 +169,10 @@ fn insert_row(
             opt_u64(row.tokens.output),
             opt_u64(row.tokens.cached_read),
             opt_u64(row.tokens.cached_write),
+            opt_u64(row.tokens.reasoning),
             row.cost.as_ref().map(|c| c.amount),
             row.cost.as_ref().map(|c| c.currency.as_str()),
+            i64::from(row.cost_is_prompt_level),
             row.source,
             baseline_json,
         ],
@@ -153,6 +184,7 @@ fn insert_row(
 fn save_checkpoint(
     conn: &rusqlite::Connection,
     session_id: &str,
+    conversation: i64,
     generation: i64,
     journal_seq: i64,
     recorded_at_ms: i64,
@@ -161,9 +193,10 @@ fn save_checkpoint(
     conn.execute(
         &format!(
             "INSERT INTO {USAGE_CHECKPOINTS_TABLE}
-                (session_id, journal_generation, journal_seq, recorded_at_ms, baseline_json)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(session_id) DO UPDATE SET
+                (session_id, conversation, journal_generation, journal_seq,
+                 recorded_at_ms, baseline_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(session_id, conversation) DO UPDATE SET
                 journal_generation = excluded.journal_generation,
                 journal_seq = excluded.journal_seq,
                 recorded_at_ms = excluded.recorded_at_ms,
@@ -174,6 +207,7 @@ fn save_checkpoint(
         ),
         params![
             session_id,
+            conversation,
             generation,
             journal_seq,
             recorded_at_ms,
@@ -183,24 +217,25 @@ fn save_checkpoint(
     Ok(())
 }
 
-/// The latest ACP cumulative baseline at or before `generation`. The durable
-/// checkpoint survives turn-row retention; rows are the fallback for stores
-/// written before the checkpoint existed. Equal observation times order by
-/// journal generation and numeric sequence, not by text. A newer generation
-/// can still use a preserved previous baseline until its own first row is
-/// stored.
+/// The latest ACP cumulative baseline for one conversation at or before
+/// `generation`. A retained-journal clear bumps generation but keeps the
+/// conversation, so its baseline still carries into the new journal. A real
+/// reset bumps the conversation, so its new tail starts from an empty baseline
+/// while any queued old tail keeps the old conversation's chain.
 fn last_baseline(
     conn: &rusqlite::Connection,
     session_id: &str,
     generation: i64,
+    conversation: i64,
 ) -> rusqlite::Result<Option<UsageBaseline>> {
     let checkpoint: Option<String> = conn
         .query_row(
             &format!(
                 "SELECT baseline_json FROM {USAGE_CHECKPOINTS_TABLE}
-                 WHERE session_id = ?1 AND journal_generation <= ?2"
+                 WHERE session_id = ?1 AND conversation = ?2
+                   AND journal_generation <= ?3"
             ),
-            params![session_id, generation],
+            params![session_id, conversation, generation],
             |row| row.get(0),
         )
         .optional()?;
@@ -211,242 +246,352 @@ fn last_baseline(
         .query_row(
             &format!(
                 "SELECT baseline_json FROM {USAGE_TURNS_TABLE}
-                 WHERE session_id = ?1 AND baseline_json IS NOT NULL
-                   AND journal_generation <= ?2
+                 WHERE session_id = ?1 AND conversation = ?2 AND baseline_json IS NOT NULL
+                   AND journal_generation <= ?3
                  ORDER BY journal_generation DESC, COALESCE(journal_seq, 0) DESC,
                           recorded_at_ms DESC, turn_id DESC LIMIT 1"
             ),
-            params![session_id, generation],
+            params![session_id, conversation, generation],
             |row| row.get(0),
         )
         .optional()?;
     Ok(json.and_then(|json| serde_json::from_str(&json).ok()))
 }
 
-/// A usage turn computed against one journal generation and baseline, kept so a
-/// failed insert retries the same delta without seeding a later conversation.
-#[derive(Debug, Clone)]
-pub(crate) struct PreparedAcpUsageTurn {
-    session_id: String,
-    generation: i64,
-    journal_seq: i64,
-    rows: Vec<UsageTurnRecord>,
-    baseline_json: Option<String>,
-    cache: AgentUsage,
-}
-
-impl PreparedAcpUsageTurn {
-    pub(crate) fn generation(&self) -> i64 {
-        self.generation
-    }
-}
-
-fn journal_generation(conn: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<i64> {
+fn journal_state(conn: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<(i64, i64)> {
     Ok(conn
         .query_row(
-            &format!("SELECT generation FROM {USAGE_JOURNALS_TABLE} WHERE session_id = ?1"),
+            &format!(
+                "SELECT generation, conversation FROM {USAGE_JOURNALS_TABLE}
+                 WHERE session_id = ?1"
+            ),
             params![session_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?
-        .unwrap_or(0))
+        .unwrap_or((0, 0)))
 }
 
-fn clear_baseline(conn: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<()> {
+/// Advance the journal generation, and the conversation identity when this is a
+/// real usage reset.
+fn bump_journal(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    new_conversation: bool,
+) -> rusqlite::Result<(i64, i64)> {
     conn.execute(
-        &format!("UPDATE {USAGE_TURNS_TABLE} SET baseline_json = NULL WHERE session_id = ?1"),
-        params![session_id],
+        &format!(
+            "INSERT INTO {USAGE_JOURNALS_TABLE} (session_id, generation, conversation)
+             VALUES (?1, 1, ?2)
+             ON CONFLICT(session_id) DO UPDATE SET
+                generation = generation + 1,
+                conversation = conversation + ?2"
+        ),
+        params![session_id, i64::from(new_conversation)],
     )?;
-    conn.execute(
-        &format!("DELETE FROM {USAGE_CHECKPOINTS_TABLE} WHERE session_id = ?1"),
-        params![session_id],
-    )?;
-    Ok(())
+    journal_state(conn, session_id)
 }
 
-impl EventStore {
-    /// Compute one completed ACP turn against the current journal generation
-    /// and baseline without writing it, so a failed insert can retry the same
-    /// delta after storage recovers or the journal moves on.
-    pub(crate) fn prepare_acp_usage_turn(
-        &self,
-        session_id: &str,
-        seq: u64,
-        reported: &ReportedUsage,
-        attribution: &UsageAttribution,
-    ) -> rusqlite::Result<PreparedAcpUsageTurn> {
-        let conn = self.conn();
-        let generation = journal_generation(&conn, session_id)?;
-        self.prepare_acp_usage_turn_at(&conn, session_id, generation, seq, reported, attribution)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingUsageTurn {
+    seq: u64,
+    reported: ReportedUsage,
+    attribution: UsageAttribution,
+}
+
+fn counter_reconciles(aggregate: Option<u64>, values: impl Iterator<Item = Option<u64>>) -> bool {
+    let mut any = false;
+    let mut sum = 0u64;
+    for value in values.flatten() {
+        any = true;
+        sum = sum.saturating_add(value);
     }
+    match aggregate {
+        Some(total) => sum == total,
+        None => !any,
+    }
+}
 
-    fn prepare_acp_usage_turn_at(
-        &self,
-        conn: &rusqlite::Connection,
-        session_id: &str,
-        generation: i64,
-        seq: u64,
-        reported: &ReportedUsage,
-        attribution: &UsageAttribution,
-    ) -> rusqlite::Result<PreparedAcpUsageTurn> {
-        let previous = last_baseline(conn, session_id, generation)?.unwrap_or_default();
-        let cumulative = delta_from_baseline(&previous, reported);
-        let (delta_tokens, baseline_tokens) = if reported.tokens_are_turn {
-            // Prompt-response tokens are this turn's values; add them to the
-            // session total without subtracting the previous report.
-            (reported.tokens, previous.tokens.added(&reported.tokens))
-        } else {
-            (
-                cumulative.tokens,
-                previous.tokens.merged_with(&reported.tokens),
-            )
-        };
-        let (cost_amount, cost_currency) = match &reported.cost {
-            Some(cost) => (Some(cost.amount), Some(cost.currency.clone())),
-            None => (previous.cost_amount, previous.cost_currency.clone()),
-        };
-        let baseline = UsageBaseline {
-            tokens: baseline_tokens,
-            cost_amount,
-            cost_currency,
-        };
-        let journal_seq = i64::try_from(seq).unwrap_or(i64::MAX);
-        let model = reported.model.clone().or_else(|| attribution.model.clone());
-        let mut rows = Vec::new();
-        if !delta_tokens.is_empty() || cumulative.cost.is_some() {
-            if reported.tokens_are_turn && reported.models.len() > 1 {
-                let mut per_model: Vec<TokenCounts> =
-                    reported.models.iter().map(|entry| entry.tokens).collect();
-                let rest = per_model[1..]
-                    .iter()
-                    .fold(TokenCounts::default(), |total, tokens| total.added(tokens));
-                if let Some(first) = per_model.first_mut() {
-                    let remainder = |total: Option<u64>, other: Option<u64>| {
-                        total.map(|total| total.saturating_sub(other.unwrap_or(0)))
-                    };
-                    first.input = remainder(delta_tokens.input, rest.input);
-                    first.output = remainder(delta_tokens.output, rest.output);
-                    first.cached_read = remainder(delta_tokens.cached_read, rest.cached_read);
-                    first.cached_write = remainder(delta_tokens.cached_write, rest.cached_write);
-                }
-                for (index, entry) in reported.models.iter().enumerate() {
-                    let cost = if index == 0 {
-                        cumulative.cost.clone()
-                    } else {
-                        None
-                    };
-                    rows.push(UsageTurnRecord {
-                        session_id: session_id.to_owned(),
-                        turn_id: format!("{generation}:{seq}:{index}"),
-                        recorded_at_ms: reported.as_of,
-                        agent: attribution.agent.clone(),
-                        model: entry.model.clone().or_else(|| model.clone()),
-                        project_path: attribution.project_path.clone(),
-                        tokens: per_model[index],
-                        cost,
-                        source: reported.source.clone(),
-                    });
-                }
-            } else {
-                let row_model = reported
-                    .models
-                    .first()
-                    .and_then(|entry| entry.model.clone())
-                    .or_else(|| model.clone());
+/// Model slices belong to the selected token report only. The aggregate stays
+/// authoritative: a missing or non-reconciling breakdown is dropped rather
+/// than assigning a remainder to one model.
+fn reconciled_models(reported: &ReportedUsage, aggregate: TokenCounts) -> Vec<ModelUsage> {
+    if !reported.tokens_are_turn || reported.models.is_empty() {
+        return Vec::new();
+    }
+    let models = &reported.models;
+    let reconciles = counter_reconciles(
+        aggregate.input,
+        models.iter().map(|entry| entry.tokens.input),
+    ) && counter_reconciles(
+        aggregate.output,
+        models.iter().map(|entry| entry.tokens.output),
+    ) && counter_reconciles(
+        aggregate.cached_read,
+        models.iter().map(|entry| entry.tokens.cached_read),
+    ) && counter_reconciles(
+        aggregate.cached_write,
+        models.iter().map(|entry| entry.tokens.cached_write),
+    ) && counter_reconciles(
+        aggregate.reasoning,
+        models.iter().map(|entry| entry.tokens.reasoning),
+    );
+    if reconciles {
+        models.clone()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Apply one ACP turn against the session's current journal generation and
+/// conversation baseline. Returns whether any row was new.
+fn apply_turn_in_tx(
+    tx: &rusqlite::Connection,
+    session_id: &str,
+    seq: u64,
+    reported: &ReportedUsage,
+    attribution: &UsageAttribution,
+) -> rusqlite::Result<bool> {
+    let (generation, conversation) = journal_state(tx, session_id)?;
+    let turn_key = format!("{generation}:{seq}");
+    let applied: Option<i64> = tx
+        .query_row(
+            &format!(
+                "SELECT 1 FROM {USAGE_TURNS_TABLE}
+                 WHERE session_id = ?1 AND turn_key = ?2 LIMIT 1"
+            ),
+            params![session_id, turn_key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if applied.is_some() {
+        return Ok(false);
+    }
+    let previous = last_baseline(tx, session_id, generation, conversation)?.unwrap_or_default();
+    let cumulative = delta_from_baseline(&previous, reported);
+    let (delta_tokens, baseline_tokens) = if reported.tokens_are_turn {
+        // Prompt-response tokens are this turn's values; add them to the
+        // session total without subtracting the previous report.
+        (reported.tokens, previous.tokens.added(&reported.tokens))
+    } else {
+        (
+            cumulative.tokens,
+            previous.tokens.merged_with(&reported.tokens),
+        )
+    };
+    let (cost_amount, cost_currency) = match &reported.cost {
+        Some(cost) => (Some(cost.amount), Some(cost.currency.clone())),
+        None => (previous.cost_amount, previous.cost_currency.clone()),
+    };
+    let baseline = UsageBaseline {
+        tokens: baseline_tokens,
+        cost_amount,
+        cost_currency,
+    };
+    let baseline_json = serde_json::to_string(&baseline).ok();
+    let journal_seq = i64::try_from(seq).unwrap_or(i64::MAX);
+    let model = reported.model.clone().or_else(|| attribution.model.clone());
+    let mut rows = Vec::new();
+    if !delta_tokens.is_empty() || cumulative.cost.is_some() {
+        let models = reconciled_models(reported, delta_tokens);
+        if !models.is_empty() {
+            for (index, entry) in models.into_iter().enumerate() {
                 rows.push(UsageTurnRecord {
                     session_id: session_id.to_owned(),
-                    turn_id: format!("{generation}:{seq}"),
+                    turn_id: format!("{turn_key}:{index}"),
+                    turn_key: turn_key.clone(),
                     recorded_at_ms: reported.as_of,
                     agent: attribution.agent.clone(),
-                    model: row_model,
+                    model: entry.model.or_else(|| model.clone()),
                     project_path: attribution.project_path.clone(),
-                    tokens: delta_tokens,
-                    cost: cumulative.cost.clone(),
+                    tokens: entry.tokens,
+                    // Prompt-level cost is stored once, not billed to a model.
+                    cost: (index == 0).then(|| cumulative.cost.clone()).flatten(),
+                    cost_is_prompt_level: true,
                     source: reported.source.clone(),
                 });
             }
+        } else {
+            rows.push(UsageTurnRecord {
+                session_id: session_id.to_owned(),
+                turn_id: turn_key.clone(),
+                turn_key,
+                recorded_at_ms: reported.as_of,
+                agent: attribution.agent.clone(),
+                model: model.clone(),
+                project_path: attribution.project_path.clone(),
+                tokens: delta_tokens,
+                cost: cumulative.cost.clone(),
+                cost_is_prompt_level: true,
+                source: reported.source.clone(),
+            });
         }
-        let cache = AgentUsage {
-            tokens: baseline.tokens,
-            cost: baseline
-                .cost_amount
-                .zip(baseline.cost_currency.clone())
-                .map(|(amount, currency)| UsageCost { amount, currency }),
-            model,
-            as_of: reported.as_of,
-            source: reported.source.clone(),
-        };
-        Ok(PreparedAcpUsageTurn {
-            session_id: session_id.to_owned(),
+    }
+    let mut inserted = 0;
+    for row in &rows {
+        inserted += insert_row(
+            tx,
+            row,
+            conversation,
             generation,
-            journal_seq,
-            rows,
-            baseline_json: serde_json::to_string(&baseline).ok(),
-            cache,
+            Some(journal_seq),
+            baseline_json.as_deref(),
+        )?;
+    }
+    if inserted > 0 {
+        if let Some(baseline_json) = baseline_json.as_deref() {
+            save_checkpoint(
+                tx,
+                session_id,
+                conversation,
+                generation,
+                journal_seq,
+                reported.as_of,
+                baseline_json,
+            )?;
+        }
+    }
+    Ok(inserted > 0)
+}
+
+/// Apply every queued usage operation for one session in enqueue order. The
+/// caller owns the transaction, so a failure rolls back both the rows and the
+/// queue entries.
+fn apply_pending_in_tx(tx: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<usize> {
+    let entries: Vec<(i64, String, Option<String>)> = {
+        let mut statement = tx.prepare(&format!(
+            "SELECT id, kind, payload_json FROM {USAGE_PENDING_TABLE}
+             WHERE session_id = ?1 ORDER BY id"
+        ))?;
+        let rows = statement.query_map(params![session_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut applied = 0;
+    for (id, kind, payload) in entries {
+        if kind == "reset" {
+            bump_journal(tx, session_id, true)?;
+        } else if let Some(payload) = payload {
+            let pending: PendingUsageTurn = serde_json::from_str(&payload)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            apply_turn_in_tx(
+                tx,
+                session_id,
+                pending.seq,
+                &pending.reported,
+                &pending.attribution,
+            )?;
+        }
+        tx.execute(
+            &format!("DELETE FROM {USAGE_PENDING_TABLE} WHERE id = ?1"),
+            params![id],
+        )?;
+        applied += 1;
+    }
+    Ok(applied)
+}
+
+impl EventStore {
+    /// Queue one completed ACP turn durably before applying it, so a failed
+    /// insert or a restart replays it with its original identity and
+    /// attribution.
+    pub(crate) fn enqueue_acp_usage_turn(
+        &self,
+        session_id: &str,
+        seq: u64,
+        reported: &ReportedUsage,
+        attribution: &UsageAttribution,
+    ) -> rusqlite::Result<()> {
+        let payload = serde_json::to_string(&PendingUsageTurn {
+            seq,
+            reported: reported.clone(),
+            attribution: attribution.clone(),
         })
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let conn = self.conn();
+        conn.execute(
+            &format!(
+                "INSERT INTO {USAGE_PENDING_TABLE}
+                    (session_id, kind, payload_json, observed_at_ms)
+                 VALUES (?1, 'turn', ?2, ?3)"
+            ),
+            params![session_id, payload, daemon_now_ms()],
+        )?;
+        Ok(())
     }
 
-    /// Write a prepared ACP turn. A row whose generation was left behind by a
-    /// reset keeps its old turn key but never becomes a baseline for the new
-    /// conversation, so a retry cannot shift its next turn's delta.
-    pub(crate) fn insert_prepared_acp_usage_turn(
-        &self,
-        prepared: &PreparedAcpUsageTurn,
-    ) -> rusqlite::Result<bool> {
+    /// Queue a confirmed conversation reset durably, ordered with the turns
+    /// around it.
+    pub(crate) fn enqueue_acp_usage_reset(&self, session_id: &str) -> rusqlite::Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            &format!(
+                "INSERT INTO {USAGE_PENDING_TABLE}
+                    (session_id, kind, payload_json, observed_at_ms)
+                 VALUES (?1, 'reset', NULL, ?2)"
+            ),
+            params![session_id, daemon_now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Apply queued usage operations for one session in order. On failure the
+    /// transaction rolls back and the queue stays for the next event or start.
+    pub(crate) fn flush_usage_pending(&self, session_id: &str) -> rusqlite::Result<()> {
         let mut conn = self.conn();
-        let (inserted_rows, current_generation) = {
+        let applied = {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let current_generation = journal_generation(&tx, &prepared.session_id)?;
-            let store_baseline = prepared.generation == current_generation;
-            let mut inserted_rows = 0usize;
-            for row in &prepared.rows {
-                let baseline_json = store_baseline
-                    .then_some(prepared.baseline_json.as_deref())
-                    .flatten();
-                inserted_rows += insert_row(
-                    &tx,
-                    row,
-                    prepared.generation,
-                    Some(prepared.journal_seq),
-                    baseline_json,
-                )?;
-            }
-            if inserted_rows > 0 && store_baseline {
-                if let Some(baseline_json) = prepared.baseline_json.as_deref() {
-                    let recorded_at_ms = prepared
-                        .rows
-                        .iter()
-                        .map(|row| row.recorded_at_ms)
-                        .max()
-                        .unwrap_or(0);
-                    save_checkpoint(
-                        &tx,
-                        &prepared.session_id,
-                        prepared.generation,
-                        prepared.journal_seq,
-                        recorded_at_ms,
-                        baseline_json,
-                    )?;
-                }
-            }
+            let applied = apply_pending_in_tx(&tx, session_id)?;
             tx.commit()?;
-            (inserted_rows, current_generation)
+            applied
         };
-        if inserted_rows > 0 {
+        if applied > 0 {
             if let Err(error) = prune(&conn, daemon_now_ms()) {
-                tracing::warn!(target: "acp.event_store", session = %prepared.session_id,
+                tracing::warn!(target: "acp.event_store", session = %session_id,
                     "prune usage turns: {error}");
             }
             self.bump_revision();
         }
         drop(conn);
-        if inserted_rows > 0 && prepared.generation == current_generation {
-            crate::process::usage::record_cached_usage(
-                &prepared.session_id,
-                prepared.cache.clone(),
-            );
+        if applied > 0 {
+            self.refresh_cached_usage(session_id);
         }
-        Ok(inserted_rows > 0)
+        Ok(())
+    }
+
+    fn refresh_cached_usage(&self, session_id: &str) {
+        match self.session_usage_totals(session_id) {
+            Ok(Some(usage)) => crate::process::usage::record_cached_usage(session_id, usage),
+            Ok(None) => crate::process::usage::forget_cached_usage(session_id),
+            Err(error) => tracing::warn!(
+                target: "acp.event_store",
+                session = %session_id,
+                "read retained usage for cache: {error}"
+            ),
+        }
+    }
+
+    /// Apply any queued usage operations at start so a turn durable before a
+    /// restart is counted before the next one.
+    pub(super) fn replay_pending_usage(&self) {
+        let sessions: Vec<String> = {
+            let conn = self.conn();
+            conn.prepare(&format!(
+                "SELECT DISTINCT session_id FROM {USAGE_PENDING_TABLE} ORDER BY session_id"
+            ))
+            .and_then(|mut statement| {
+                let rows = statement.query_map([], |row| row.get(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap_or_default()
+        };
+        for session_id in sessions {
+            if let Err(error) = self.flush_usage_pending(&session_id) {
+                tracing::warn!(target: "acp.event_store", session = %session_id,
+                    "replay queued usage: {error}");
+            }
+        }
     }
 
     /// Record one completed ACP turn from an adapter's cumulative report,
@@ -460,42 +605,32 @@ impl EventStore {
         reported: &ReportedUsage,
         attribution: &UsageAttribution,
     ) -> rusqlite::Result<bool> {
-        let prepared = self.prepare_acp_usage_turn(session_id, seq, reported, attribution)?;
-        self.insert_prepared_acp_usage_turn(&prepared)
-    }
-
-    /// Record a turn into the journal generation it was observed in.
-    pub(crate) fn record_acp_usage_turn_at_generation(
-        &self,
-        session_id: &str,
-        generation: i64,
-        seq: u64,
-        reported: &ReportedUsage,
-        attribution: &UsageAttribution,
-    ) -> rusqlite::Result<bool> {
-        let conn = self.conn();
-        let prepared = self.prepare_acp_usage_turn_at(
-            &conn,
-            session_id,
-            generation,
-            seq,
-            reported,
-            attribution,
-        )?;
+        let mut conn = self.conn();
+        let inserted = {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let inserted = apply_turn_in_tx(&tx, session_id, seq, reported, attribution)?;
+            tx.commit()?;
+            inserted
+        };
+        if inserted {
+            if let Err(error) = prune(&conn, daemon_now_ms()) {
+                tracing::warn!(target: "acp.event_store", session = %session_id,
+                    "prune usage turns: {error}");
+            }
+            self.bump_revision();
+        }
         drop(conn);
-        self.insert_prepared_acp_usage_turn(&prepared)
-    }
-
-    /// Current ACP usage journal generation for a session.
-    pub(crate) fn usage_journal_generation(&self, session_id: &str) -> rusqlite::Result<i64> {
-        journal_generation(&self.conn(), session_id)
+        if inserted {
+            self.refresh_cached_usage(session_id);
+        }
+        Ok(inserted)
     }
 
     /// Record one per-turn usage row reported by a plugin. Idempotent on
     /// `(session_id, turn_id)`; returns whether the row was new.
     pub fn record_plugin_usage_turn(&self, row: &UsageTurnRecord) -> rusqlite::Result<bool> {
         let conn = self.conn();
-        let inserted = insert_row(&conn, row, 0, None, None)? == 1;
+        let inserted = insert_row(&conn, row, 0, 0, None, None)? == 1;
         if inserted {
             if let Err(error) = prune(&conn, daemon_now_ms()) {
                 tracing::warn!(target: "acp.event_store", session = %row.session_id,
@@ -505,52 +640,32 @@ impl EventStore {
         }
         drop(conn);
         if inserted {
-            let cached = self.session_usage_totals(&row.session_id).ok().flatten();
-            crate::process::usage::record_cached_usage(
-                &row.session_id,
-                cached.unwrap_or_else(|| AgentUsage {
-                    tokens: row.tokens,
-                    cost: row.cost.clone(),
-                    model: row.model.clone(),
-                    as_of: row.recorded_at_ms,
-                    source: row.source.clone(),
-                }),
-            );
+            // An expired backfill was just pruned; cache only retained rows.
+            self.refresh_cached_usage(&row.session_id);
         }
         Ok(inserted)
     }
 
-    fn bump_usage_journal(conn: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<i64> {
-        conn.execute(
-            &format!(
-                "INSERT INTO {USAGE_JOURNALS_TABLE} (session_id, generation) VALUES (?1, 1)
-                 ON CONFLICT(session_id) DO UPDATE SET generation = generation + 1"
-            ),
-            params![session_id],
-        )?;
-        journal_generation(conn, session_id)
-    }
-
-    /// Start a new conversation boundary: a new generation and an empty
-    /// cumulative baseline, keeping the recorded rows. The next report is
+    /// Start a new conversation boundary: a new generation and a new
+    /// conversation baseline, keeping the recorded rows. The next report is
     /// counted in full, as after `/clear` or a context reset.
     pub fn reset_acp_usage_baseline(&self, session_id: &str) -> rusqlite::Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        Self::bump_usage_journal(&tx, session_id)?;
-        clear_baseline(&tx, session_id)?;
+        apply_pending_in_tx(&tx, session_id)?;
+        bump_journal(&tx, session_id, true)?;
         tx.commit()?;
         self.bump_revision();
         Ok(())
     }
 
-    /// Mark a cleared journal as a new generation, so later turns reuse no
-    /// recorded key, and start a new cumulative baseline.
+    /// Mark a cleared journal as a new generation and conversation, so later
+    /// turns reuse no recorded key and start a fresh cumulative baseline.
     pub fn advance_usage_journal(&self, session_id: &str) -> rusqlite::Result<i64> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let generation = Self::bump_usage_journal(&tx, session_id)?;
-        clear_baseline(&tx, session_id)?;
+        apply_pending_in_tx(&tx, session_id)?;
+        let (generation, _) = bump_journal(&tx, session_id, true)?;
         tx.commit()?;
         self.bump_revision();
         Ok(generation)
@@ -562,9 +677,19 @@ impl EventStore {
         &self,
         session_id: &str,
     ) -> rusqlite::Result<i64> {
-        let conn = self.conn();
-        let generation = Self::bump_usage_journal(&conn, session_id)?;
+        let mut conn = self.conn();
+        let (generation, applied) = {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let applied = apply_pending_in_tx(&tx, session_id)?;
+            let (generation, _) = bump_journal(&tx, session_id, false)?;
+            tx.commit()?;
+            (generation, applied)
+        };
         self.bump_revision();
+        drop(conn);
+        if applied > 0 {
+            self.refresh_cached_usage(session_id);
+        }
         Ok(generation)
     }
 
@@ -572,15 +697,18 @@ impl EventStore {
     /// system-health snapshot falls back to it when a restart has emptied the
     /// Daemon's live observation cache.
     pub fn session_usage_totals(&self, session_id: &str) -> rusqlite::Result<Option<AgentUsage>> {
+        let cutoff = retention_cutoff(daemon_now_ms());
         let conn = self.reader();
         let totals: Option<SessionUsageTotalsRow> = conn
             .query_row(
                 &format!(
                     "SELECT MAX(recorded_at_ms), SUM(input_tokens), SUM(output_tokens),
-                            SUM(cached_read_tokens), SUM(cached_write_tokens)
-                     FROM {USAGE_TURNS_TABLE} WHERE session_id = ?1"
+                            SUM(cached_read_tokens), SUM(cached_write_tokens),
+                            SUM(reasoning_tokens)
+                     FROM {USAGE_TURNS_TABLE}
+                     WHERE session_id = ?1 AND recorded_at_ms >= ?2"
                 ),
-                params![session_id],
+                params![session_id, cutoff],
                 |row| {
                     Ok((
                         row.get(0)?,
@@ -588,31 +716,44 @@ impl EventStore {
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
+                        row.get(5)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((Some(as_of), input, output, cached_read, cached_write)) = totals else {
+        let Some((Some(as_of), input, output, cached_read, cached_write, reasoning)) = totals
+        else {
             return Ok(None);
         };
-        let cost: Option<(String, f64)> = conn
-            .query_row(
-                &format!(
-                    "SELECT cost_currency, SUM(cost_amount) FROM {USAGE_TURNS_TABLE}
-                     WHERE session_id = ?1 AND cost_currency IS NOT NULL
-                       AND cost_amount IS NOT NULL
-                     GROUP BY cost_currency ORDER BY SUM(cost_amount) DESC LIMIT 1"
-                ),
-                params![session_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
+        let cost_rows: Vec<(String, f64)> = {
+            let mut statement = conn.prepare(&format!(
+                "SELECT cost_currency, SUM(cost_amount) FROM {USAGE_TURNS_TABLE}
+                 WHERE session_id = ?1 AND recorded_at_ms >= ?2
+                   AND cost_currency IS NOT NULL AND cost_amount IS NOT NULL
+                 GROUP BY cost_currency ORDER BY cost_currency"
+            ))?;
+            let rows = statement.query_map(params![session_id, cutoff], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut costs: Vec<UsageCost> = Vec::new();
+        for (currency, amount) in cost_rows {
+            add_cost(&mut costs, &UsageCost { amount, currency });
+        }
+        costs.sort_by(|a, b| {
+            a.currency
+                .to_ascii_lowercase()
+                .cmp(&b.currency.to_ascii_lowercase())
+        });
+        let cost = (costs.len() == 1).then(|| costs[0].clone());
         let (model, source): (Option<String>, String) = conn.query_row(
             &format!(
                 "SELECT model, source FROM {USAGE_TURNS_TABLE}
-                 WHERE session_id = ?1 ORDER BY recorded_at_ms DESC, turn_id DESC LIMIT 1"
+                 WHERE session_id = ?1 AND recorded_at_ms >= ?2
+                 ORDER BY recorded_at_ms DESC, turn_id DESC LIMIT 1"
             ),
-            params![session_id],
+            params![session_id, cutoff],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         Ok(Some(AgentUsage {
@@ -621,8 +762,10 @@ impl EventStore {
                 output: from_i64(output),
                 cached_read: from_i64(cached_read),
                 cached_write: from_i64(cached_write),
+                reasoning: from_i64(reasoning),
             },
-            cost: cost.map(|(currency, amount)| UsageCost { amount, currency }),
+            cost,
+            costs,
             model,
             as_of,
             source,
@@ -631,6 +774,7 @@ impl EventStore {
 
     /// Total reported cost per currency across the retained per-turn rows.
     pub fn usage_cost_totals(&self, since_ms: i64) -> rusqlite::Result<Vec<UsageCost>> {
+        let cutoff = since_ms.max(retention_cutoff(daemon_now_ms()));
         let conn = self.reader();
         let mut statement = conn.prepare(&format!(
             "SELECT cost_currency, SUM(cost_amount) FROM {USAGE_TURNS_TABLE}
@@ -638,7 +782,7 @@ impl EventStore {
                AND cost_amount IS NOT NULL
              GROUP BY cost_currency ORDER BY cost_currency"
         ))?;
-        let rows = statement.query_map(params![since_ms], |row| {
+        let rows = statement.query_map(params![cutoff], |row| {
             Ok(UsageCost {
                 currency: row.get(0)?,
                 amount: row.get(1)?,
@@ -649,34 +793,38 @@ impl EventStore {
 
     /// Usage turns recorded at or after `since_ms`, oldest first.
     pub fn usage_turns(&self, since_ms: i64) -> rusqlite::Result<Vec<UsageTurnRecord>> {
+        let cutoff = since_ms.max(retention_cutoff(daemon_now_ms()));
         let conn = self.reader();
         let mut statement = conn.prepare(&format!(
-            "SELECT session_id, turn_id, recorded_at_ms, agent, model, project_path,
+            "SELECT session_id, turn_id, turn_key, recorded_at_ms, agent, model, project_path,
                     input_tokens, output_tokens, cached_read_tokens, cached_write_tokens,
-                    cost_amount, cost_currency, source
+                    reasoning_tokens, cost_amount, cost_currency, cost_is_prompt_level, source
              FROM {USAGE_TURNS_TABLE} WHERE recorded_at_ms >= ?1
              ORDER BY recorded_at_ms, session_id, turn_id"
         ))?;
-        let rows = statement.query_map(params![since_ms], |row| {
-            let cost_amount: Option<f64> = row.get(10)?;
-            let cost_currency: Option<String> = row.get(11)?;
+        let rows = statement.query_map(params![cutoff], |row| {
+            let cost_amount: Option<f64> = row.get(12)?;
+            let cost_currency: Option<String> = row.get(13)?;
             Ok(UsageTurnRecord {
                 session_id: row.get(0)?,
                 turn_id: row.get(1)?,
-                recorded_at_ms: row.get(2)?,
-                agent: row.get(3)?,
-                model: row.get(4)?,
-                project_path: row.get(5)?,
+                turn_key: row.get(2)?,
+                recorded_at_ms: row.get(3)?,
+                agent: row.get(4)?,
+                model: row.get(5)?,
+                project_path: row.get(6)?,
                 tokens: TokenCounts {
-                    input: from_i64(row.get(6)?),
-                    output: from_i64(row.get(7)?),
-                    cached_read: from_i64(row.get(8)?),
-                    cached_write: from_i64(row.get(9)?),
+                    input: from_i64(row.get(7)?),
+                    output: from_i64(row.get(8)?),
+                    cached_read: from_i64(row.get(9)?),
+                    cached_write: from_i64(row.get(10)?),
+                    reasoning: from_i64(row.get(11)?),
                 },
                 cost: cost_amount
                     .zip(cost_currency)
                     .map(|(amount, currency)| UsageCost { amount, currency }),
-                source: row.get(12)?,
+                cost_is_prompt_level: row.get::<_, i64>(14)? != 0,
+                source: row.get(15)?,
             })
         })?;
         let mut out = Vec::new();
@@ -709,6 +857,7 @@ mod tests {
                 output: Some(tokens / 2),
                 cached_read: None,
                 cached_write: None,
+                reasoning: None,
             },
             cost: Some(UsageCost {
                 amount: cost,
@@ -822,6 +971,32 @@ mod tests {
         assert!((resumed.cost.as_ref().unwrap().amount - 1.0).abs() < 1e-9);
     }
 
+    /// Every read applies the retention cutoff even when no later write pruned.
+    #[test]
+    fn reads_hide_rows_past_the_retention_cutoff_without_a_write() {
+        let (_dir, store) = store();
+        let now = daemon_now_ms();
+        store
+            .record_acp_usage_turn(
+                "s-old",
+                1,
+                &reported(100, 1.0, now),
+                &UsageAttribution::default(),
+            )
+            .unwrap();
+        {
+            let conn = store.conn();
+            conn.execute(
+                "UPDATE acp_usage_turns SET recorded_at_ms = ?1 WHERE session_id = 's-old'",
+                params![now - USAGE_RETENTION_MS - 1],
+            )
+            .unwrap();
+        }
+        assert!(store.session_usage_totals("s-old").unwrap().is_none());
+        assert!(store.usage_cost_totals(0).unwrap().is_empty());
+        assert!(store.usage_turns(0).unwrap().is_empty());
+    }
+
     /// A future-dated plugin report does not prune older rows from other
     /// sessions: the cutoff is Daemon time, not the report's timestamp.
     #[test]
@@ -839,6 +1014,7 @@ mod tests {
         let row = UsageTurnRecord {
             session_id: "s-2".into(),
             turn_id: "turn-1".into(),
+            turn_key: "turn-1".into(),
             recorded_at_ms: future,
             agent: None,
             model: None,
@@ -848,6 +1024,7 @@ mod tests {
                 ..TokenCounts::default()
             },
             cost: None,
+            cost_is_prompt_level: false,
             source: "acme.omp".into(),
         };
         store.record_plugin_usage_turn(&row).unwrap();
@@ -876,53 +1053,147 @@ mod tests {
         assert_eq!(turns[1].cost.as_ref().map(|c| c.amount), Some(1.5));
     }
 
-    /// A journal generation advance for a replay keeps the cumulative baseline,
-    /// and a prepared turn inserted after a reset keeps its old key without
-    /// seeding the new conversation's baseline.
+    /// A retained-journal clear keeps the conversation baseline, so a queued
+    /// old write committing after it still anchors the next report.
     #[test]
-    fn journal_replay_keeps_baseline_and_stale_prepared_turn_does_not_seed_it() {
-        let (_dir, replay_store) = store();
+    fn retained_replay_keeps_a_queued_baseline() {
+        let (_dir, store) = store();
         let now = daemon_now_ms();
         let attribution = UsageAttribution::default();
-        replay_store
-            .record_acp_usage_turn("s-1", 1, &reported(100, 1.0, now), &attribution)
+        store
+            .record_acp_usage_turn("s-replay", 1, &reported(50, 0.5, now), &attribution)
+            .unwrap();
+        store
+            .enqueue_acp_usage_turn("s-replay", 2, &reported(100, 1.0, now), &attribution)
             .unwrap();
         assert_eq!(
-            replay_store
-                .advance_usage_journal_preserving_baseline("s-1")
+            store
+                .advance_usage_journal_preserving_baseline("s-replay")
                 .unwrap(),
             1
         );
-        replay_store
-            .record_acp_usage_turn("s-1", 2, &reported(150, 1.5, now + 1_000), &attribution)
-            .unwrap();
-        let turns = replay_store.usage_turns(0).unwrap();
-        assert_eq!(turns[1].turn_id, "1:2");
-        assert_eq!(turns[1].tokens.input, Some(50));
-
-        let (_dir2, retry_store) = store();
-        let prepared = retry_store
-            .prepare_acp_usage_turn("s-stale-retry", 2, &reported(100, 1.0, now), &attribution)
-            .unwrap();
-        retry_store
-            .reset_acp_usage_baseline("s-stale-retry")
-            .unwrap();
-        assert!(retry_store
-            .insert_prepared_acp_usage_turn(&prepared)
-            .unwrap());
-        assert!(crate::process::usage::cached_usage("s-stale-retry").is_none());
-        retry_store
+        store.flush_usage_pending("s-replay").unwrap();
+        store
             .record_acp_usage_turn(
-                "s-stale-retry",
-                3,
+                "s-replay",
+                2,
                 &reported(150, 1.5, now + 1_000),
                 &attribution,
             )
             .unwrap();
-        let turns = retry_store.usage_turns(0).unwrap();
-        assert_eq!(turns[0].turn_id, "0:2");
-        assert_eq!(turns[1].turn_id, "1:3");
-        assert_eq!(turns[1].tokens.input, Some(150));
+        let turns = store
+            .usage_turns(0)
+            .unwrap()
+            .into_iter()
+            .filter(|turn| turn.session_id == "s-replay")
+            .collect::<Vec<_>>();
+        assert_eq!(turns.len(), 3);
+        assert!((turns[1].cost.as_ref().unwrap().amount - 0.5).abs() < 1e-9);
+        assert!((turns[2].cost.as_ref().unwrap().amount - 0.5).abs() < 1e-9);
+        let totals = store.session_usage_totals("s-replay").unwrap().unwrap();
+        assert!((totals.cost.as_ref().unwrap().amount - 1.5).abs() < 1e-9);
+    }
+
+    /// A real reset keeps the old conversation's queued tail adding up to its
+    /// own total, then starts the new conversation from a fresh baseline.
+    #[test]
+    fn reset_keeps_the_old_tail_total_without_seeding_the_new_conversation() {
+        let (_dir, store) = store();
+        let now = daemon_now_ms();
+        let attribution = UsageAttribution::default();
+        store
+            .enqueue_acp_usage_turn("s-tail", 1, &reported(100, 1.0, now), &attribution)
+            .unwrap();
+        store
+            .enqueue_acp_usage_turn("s-tail", 2, &reported(150, 1.5, now + 1), &attribution)
+            .unwrap();
+        store.enqueue_acp_usage_reset("s-tail").unwrap();
+        store.flush_usage_pending("s-tail").unwrap();
+        store
+            .record_acp_usage_turn("s-tail", 1, &reported(150, 1.5, now + 2), &attribution)
+            .unwrap();
+        let turns: Vec<_> = store
+            .usage_turns(0)
+            .unwrap()
+            .into_iter()
+            .filter(|turn| turn.session_id == "s-tail")
+            .collect();
+        assert_eq!(turns.len(), 3);
+        assert!((turns[0].cost.as_ref().unwrap().amount - 1.0).abs() < 1e-9);
+        assert!((turns[1].cost.as_ref().unwrap().amount - 0.5).abs() < 1e-9);
+        assert!((turns[2].cost.as_ref().unwrap().amount - 1.5).abs() < 1e-9);
+        let totals = store.session_usage_totals("s-tail").unwrap().unwrap();
+        assert!((totals.cost.as_ref().unwrap().amount - 3.0).abs() < 1e-9);
+    }
+
+    /// A queued operation survives a restart and is applied before the next
+    /// completed turn, preserving its order and attribution.
+    #[test]
+    fn queued_turns_replay_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.db");
+        {
+            let store = EventStore::open(&path, 100, std::sync::Arc::default()).unwrap();
+            let attribution = UsageAttribution {
+                agent: Some("claude".into()),
+                model: Some("sonnet".into()),
+                project_path: Some("/repo".into()),
+            };
+            store
+                .enqueue_acp_usage_turn(
+                    "s-restart",
+                    1,
+                    &reported(100, 1.0, daemon_now_ms()),
+                    &attribution,
+                )
+                .unwrap();
+            // The process stops between queueing and applying the turn.
+        }
+        let store = EventStore::open(&path, 100, std::sync::Arc::default()).unwrap();
+        store
+            .record_acp_usage_turn(
+                "s-restart",
+                2,
+                &reported(160, 1.6, daemon_now_ms()),
+                &UsageAttribution::default(),
+            )
+            .unwrap();
+        let turns = store.usage_turns(0).unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].tokens.input, Some(100));
+        assert_eq!(turns[0].agent.as_deref(), Some("claude"));
+        assert_eq!(turns[0].model.as_deref(), Some("sonnet"));
+        assert_eq!(turns[1].tokens.input, Some(60));
+    }
+
+    /// A confirmed reset that fails to apply stays queued, and the next turn
+    /// is ordered after it rather than counted into the old conversation.
+    #[test]
+    fn a_failed_reset_is_replayed_in_order() {
+        let (_dir, store) = store();
+        let now = daemon_now_ms();
+        let attribution = UsageAttribution::default();
+        store
+            .record_acp_usage_turn("s-reset", 1, &reported(100, 1.0, now), &attribution)
+            .unwrap();
+        store
+            .test_conn()
+            .execute_batch("ALTER TABLE acp_usage_journals RENAME TO offline_usage_journals")
+            .unwrap();
+        store.enqueue_acp_usage_reset("s-reset").unwrap();
+        assert!(store.flush_usage_pending("s-reset").is_err());
+        store
+            .enqueue_acp_usage_turn("s-reset", 2, &reported(150, 1.5, now + 1), &attribution)
+            .unwrap();
+        store
+            .test_conn()
+            .execute_batch("ALTER TABLE offline_usage_journals RENAME TO acp_usage_journals")
+            .unwrap();
+        store.flush_usage_pending("s-reset").unwrap();
+        let turns = store.usage_turns(0).unwrap();
+        assert_eq!(turns.len(), 2);
+        assert!((turns[0].cost.as_ref().unwrap().amount - 1.0).abs() < 1e-9);
+        assert!((turns[1].cost.as_ref().unwrap().amount - 1.5).abs() < 1e-9);
     }
 
     /// Equal observation times pick the higher numeric sequence as baseline.
@@ -949,7 +1220,6 @@ mod tests {
     /// tokens once, and the model breakdown keeps one row per model.
     #[test]
     fn prompt_turn_tokens_add_once_and_keep_the_model_breakdown() {
-        use crate::process::usage::ModelUsage;
         let (_dir, store) = store();
         let attribution = UsageAttribution::default();
         let prompt = |input: u64, cost: f64, at: i64| ReportedUsage {
@@ -958,6 +1228,7 @@ mod tests {
                 output: Some(200),
                 cached_read: Some(100),
                 cached_write: Some(0),
+                reasoning: Some(10),
             },
             models: vec![
                 ModelUsage {
@@ -967,6 +1238,7 @@ mod tests {
                         output: Some(120),
                         cached_read: Some(60),
                         cached_write: Some(0),
+                        reasoning: Some(6),
                     },
                 },
                 ModelUsage {
@@ -976,6 +1248,7 @@ mod tests {
                         output: Some(80),
                         cached_read: Some(40),
                         cached_write: Some(0),
+                        reasoning: Some(4),
                     },
                 },
             ],
@@ -1000,6 +1273,7 @@ mod tests {
         assert_eq!(turns[0].model.as_deref(), Some("model-a"));
         assert_eq!(turns[0].tokens.input, Some(600));
         assert_eq!(turns[0].cost.as_ref().map(|c| c.amount), Some(1.0));
+        assert!(turns[0].cost_is_prompt_level);
         assert_eq!(turns[1].model.as_deref(), Some("model-b"));
         assert_eq!(turns[1].tokens.input, Some(400));
         assert!(turns[1].cost.is_none());
@@ -1009,7 +1283,71 @@ mod tests {
         let totals = store.session_usage_totals("s-turn").unwrap().unwrap();
         assert_eq!(totals.tokens.input, Some(2200));
         assert_eq!(totals.tokens.output, Some(400));
+        assert_eq!(totals.tokens.reasoning, Some(20));
         assert!((totals.cost.as_ref().unwrap().amount - 1.5).abs() < 1e-9);
+
+        let by_model = crate::process::usage::aggregate_usage(
+            &turns,
+            crate::process::usage::UsageGroupBy::Model,
+            None,
+        );
+        let model_a = by_model.rows.iter().find(|r| r.key == "model-a").unwrap();
+        assert!(model_a.costs.is_empty());
+        assert_eq!(by_model.costs[0].amount, 1.5);
+    }
+
+    /// A non-reconciling breakdown drops the model slices but keeps the
+    /// aggregate authoritative.
+    #[test]
+    fn a_non_reconciling_model_breakdown_keeps_only_the_aggregate() {
+        let (_dir, store) = store();
+        let attribution = UsageAttribution::default();
+        let prompt = ReportedUsage {
+            tokens: TokenCounts {
+                input: Some(100),
+                output: Some(50),
+                cached_read: None,
+                cached_write: None,
+                reasoning: None,
+            },
+            models: vec![
+                ModelUsage {
+                    model: Some("a".into()),
+                    tokens: TokenCounts {
+                        input: Some(60),
+                        output: Some(50),
+                        cached_read: None,
+                        cached_write: None,
+                        reasoning: None,
+                    },
+                },
+                ModelUsage {
+                    model: Some("b".into()),
+                    tokens: TokenCounts {
+                        input: Some(60),
+                        output: Some(0),
+                        cached_read: None,
+                        cached_write: None,
+                        reasoning: None,
+                    },
+                },
+            ],
+            tokens_are_turn: true,
+            cost: Some(UsageCost {
+                amount: 1.0,
+                currency: "USD".into(),
+            }),
+            model: Some("a".into()),
+            source: "acp".into(),
+            as_of: daemon_now_ms(),
+        };
+        store
+            .record_acp_usage_turn("s-bad", 1, &prompt, &attribution)
+            .unwrap();
+        let turns = store.usage_turns(0).unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].model.as_deref(), Some("a"));
+        assert_eq!(turns[0].tokens.input, Some(100));
     }
 
     /// A later sequence stays the baseline even when its observation clock is
@@ -1068,10 +1406,12 @@ mod tests {
             .into_iter()
             .filter(|turn| turn.session_id == "s-prune-fail")
             .collect::<Vec<_>>();
-        assert_eq!(turns.len(), 2);
+        // The expired row is past the retention cutoff even though the failed
+        // prune left it physically present; the fresh turn is still visible.
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].tokens.input, Some(50));
         let cached = crate::process::usage::cached_usage("s-prune-fail").unwrap();
-        assert_eq!(cached.tokens.input, Some(150));
-        assert!((cached.cost.unwrap().amount - 1.5).abs() < 1e-9);
+        assert_eq!(cached.tokens.input, Some(50));
         crate::process::usage::forget_cached_usage("s-prune-fail");
     }
 
@@ -1103,6 +1443,7 @@ mod tests {
         let row = UsageTurnRecord {
             session_id: "s-2".into(),
             turn_id: "turn-1".into(),
+            turn_key: "turn-1".into(),
             recorded_at_ms: daemon_now_ms(),
             agent: Some("omp".into()),
             model: Some("m".into()),
@@ -1112,6 +1453,7 @@ mod tests {
                 ..TokenCounts::default()
             },
             cost: None,
+            cost_is_prompt_level: false,
             source: "acme.omp".into(),
         };
         assert!(store.record_plugin_usage_turn(&row).unwrap());
@@ -1122,6 +1464,32 @@ mod tests {
         assert_eq!(cached.source, "acme.omp");
         assert_eq!(cached.tokens.input, Some(7));
         crate::process::usage::forget_cached_usage("s-2");
+    }
+
+    #[test]
+    fn an_expired_plugin_backfill_is_not_cached() {
+        let (_dir, store) = store();
+        let row = UsageTurnRecord {
+            session_id: "s-old-plugin".into(),
+            turn_id: "turn-old".into(),
+            turn_key: "turn-old".into(),
+            recorded_at_ms: daemon_now_ms() - USAGE_RETENTION_MS - 1,
+            agent: None,
+            model: None,
+            project_path: None,
+            tokens: TokenCounts {
+                input: Some(7),
+                ..TokenCounts::default()
+            },
+            cost: Some(UsageCost {
+                amount: 3.0,
+                currency: "USD".into(),
+            }),
+            cost_is_prompt_level: false,
+            source: "acme.omp".into(),
+        };
+        store.record_plugin_usage_turn(&row).unwrap();
+        assert!(crate::process::usage::cached_usage("s-old-plugin").is_none());
     }
 
     #[test]
@@ -1143,5 +1511,46 @@ mod tests {
         assert!((totals[0].amount - 0.9).abs() < 1e-9);
         assert!(store.session_usage_totals("missing").unwrap().is_none());
         crate::process::usage::forget_cached_usage("s-1");
+    }
+
+    #[test]
+    fn session_totals_keep_mixed_currencies_separate() {
+        let (_dir, store) = store();
+        let now = daemon_now_ms();
+        let attribution = UsageAttribution::default();
+        let usd = |_stream_seq: u32| ReportedUsage {
+            tokens: TokenCounts {
+                input: Some(10),
+                ..TokenCounts::default()
+            },
+            cost: Some(UsageCost {
+                amount: 2.0,
+                currency: "USD".into(),
+            }),
+            tokens_are_turn: true,
+            source: "acp".into(),
+            as_of: now,
+            ..ReportedUsage::default()
+        };
+        let jpy = ReportedUsage {
+            cost: Some(UsageCost {
+                amount: 100.0,
+                currency: "JPY".into(),
+            }),
+            ..usd(0)
+        };
+        store
+            .record_acp_usage_turn("s-mixed", 1, &usd(1), &attribution)
+            .unwrap();
+        store
+            .record_acp_usage_turn("s-mixed", 2, &jpy, &attribution)
+            .unwrap();
+        let usage = store.session_usage_totals("s-mixed").unwrap().unwrap();
+        assert!(usage.cost.is_none());
+        assert_eq!(usage.costs.len(), 2);
+        let usd_total = usage.costs.iter().find(|c| c.currency == "USD").unwrap();
+        let jpy_total = usage.costs.iter().find(|c| c.currency == "JPY").unwrap();
+        assert!((usd_total.amount - 2.0).abs() < 1e-9);
+        assert!((jpy_total.amount - 100.0).abs() < 1e-9);
     }
 }

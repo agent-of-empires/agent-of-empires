@@ -752,6 +752,7 @@ mod tests {
                 usage: SessionUsage {
                     used: 5_000,
                     size: 200_000,
+                    context_reading: true,
                     cost: None,
                     tokens: None,
                     model: None,

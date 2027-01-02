@@ -923,10 +923,9 @@ impl Session {
             Ok(response) => {
                 turn.flags.prompt_cancelled = matches!(response.stop_reason, StopReason::Cancelled);
                 turn.flags.agent_stop_reason = Some(response.stop_reason);
-                if let Some(event) = crate::acp::acp_client::update_events::prompt_end_usage_event(
-                    &response,
-                    self.shared.last_context_usage(),
-                ) {
+                if let Some(event) =
+                    crate::acp::acp_client::update_events::prompt_end_usage_event(&response)
+                {
                     turn.preceding.push(event);
                 }
                 return Ok(Flow::Break);

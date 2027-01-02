@@ -619,12 +619,9 @@ fn output_redacted(
 
 /// Map a `PromptResponse`'s end-of-turn usage into an AoE usage event.
 /// Standard typed `usage` wins over vendor `_meta.quota.token_count`, and the
-/// model comes from the normalized `_meta` parse. `used`/`size` keep the last
-/// context-window reading because the response carries only token totals.
-pub(super) fn prompt_end_usage_event(
-    response: &PromptResponse,
-    context: Option<(u64, u64)>,
-) -> Option<Event> {
+/// model breakdown comes only from the selected token report. This event
+/// carries no context-window reading; reducers keep the previous one.
+pub(super) fn prompt_end_usage_event(response: &PromptResponse) -> Option<Event> {
     let meta = response
         .meta
         .as_ref()
@@ -635,16 +632,19 @@ pub(super) fn prompt_end_usage_event(
             .ok()
             .and_then(|value| crate::process::usage::tokens_from_acp_usage(&value))
     });
-    let tokens = typed.or(meta.tokens)?;
-    let (used, size) = context.unwrap_or((0, 0));
+    let (tokens, models) = match typed {
+        Some(tokens) => (tokens, Vec::new()),
+        None => (meta.tokens?, meta.models),
+    };
     Some(Event::UsageUpdated {
         usage: SessionUsage {
-            used,
-            size,
+            used: 0,
+            size: 0,
+            context_reading: false,
             cost: None,
             tokens: Some(tokens),
             model: meta.model,
-            models: meta.models,
+            models,
             tokens_are_turn: true,
         },
     })
@@ -1036,6 +1036,7 @@ pub(super) fn map_update_to_events(
             let usage = SessionUsage {
                 used: u.used,
                 size: u.size,
+                context_reading: true,
                 cost: u.cost.map(|c| UsageCost {
                     amount: c.amount,
                     currency: c.currency,
@@ -2444,21 +2445,24 @@ mod tests {
                 }
             }
         });
-        let tokens_of =
-            |response: &PromptResponse| match prompt_end_usage_event(response, Some((10, 100))) {
-                Some(Event::UsageUpdated { usage }) => {
-                    assert_eq!((usage.used, usage.size), (10, 100));
-                    assert_eq!(usage.model.as_deref(), Some("model-id"));
-                    usage.tokens.unwrap()
-                }
-                other => panic!("expected usage event, got {other:?}"),
-            };
+        let tokens_of = |response: &PromptResponse| match prompt_end_usage_event(response) {
+            Some(Event::UsageUpdated { usage }) => {
+                assert!(!usage.context_reading);
+                assert_eq!((usage.used, usage.size), (0, 0));
+                assert_eq!(usage.model.as_deref(), Some("model-id"));
+                // Typed usage wins, so the vendor model slices are not attached.
+                assert!(usage.models.is_empty());
+                usage.tokens.unwrap()
+            }
+            other => panic!("expected usage event, got {other:?}"),
+        };
         let first: PromptResponse = serde_json::from_value(pinned.clone()).unwrap();
         let first_tokens = tokens_of(&first);
         assert_eq!(first_tokens.input, Some(1500));
         assert_eq!(first_tokens.output, Some(450));
         assert_eq!(first_tokens.cached_read, Some(500));
         assert_eq!(first_tokens.cached_write, Some(0));
+        assert_eq!(first_tokens.reasoning, Some(50));
 
         let doubled = serde_json::json!({
             "stopReason": "end_turn",
@@ -2484,6 +2488,7 @@ mod tests {
         assert_eq!(second_tokens.output, Some(900));
         assert_eq!(second_tokens.cached_read, Some(1000));
         assert_eq!(second_tokens.cached_write, Some(0));
+        assert_eq!(second_tokens.reasoning, Some(100));
 
         // Without typed usage, the vendor quota token_count still records.
         let vendor_only = serde_json::json!({
@@ -2493,10 +2498,11 @@ mod tests {
             }}}
         });
         let response: PromptResponse = serde_json::from_value(vendor_only).unwrap();
-        let Some(Event::UsageUpdated { usage }) = prompt_end_usage_event(&response, None) else {
+        let Some(Event::UsageUpdated { usage }) = prompt_end_usage_event(&response) else {
             panic!("expected fallback usage event");
         };
         assert_eq!(usage.tokens.unwrap().input, Some(12));
         assert_eq!((usage.used, usage.size), (0, 0));
+        assert!(!usage.context_reading);
     }
 }

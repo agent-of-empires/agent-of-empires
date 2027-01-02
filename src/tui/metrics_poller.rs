@@ -54,7 +54,9 @@ async fn fetch_daemon_usage() -> Result<HashMap<String, AgentUsage>, String> {
         .collect())
 }
 
-fn daemon_usage(runtime: &mut Option<tokio::runtime::Runtime>) -> HashMap<String, AgentUsage> {
+fn daemon_usage(
+    runtime: &mut Option<tokio::runtime::Runtime>,
+) -> Result<HashMap<String, AgentUsage>, String> {
     let runtime = match runtime {
         Some(runtime) => runtime,
         None => match tokio::runtime::Builder::new_current_thread()
@@ -68,21 +70,11 @@ fn daemon_usage(runtime: &mut Option<tokio::runtime::Runtime>) -> HashMap<String
                     %error,
                     "could not start the usage fetch runtime; showing local usage only"
                 );
-                return HashMap::new();
+                return Err(error.to_string());
             }
         },
     };
-    match runtime.block_on(fetch_daemon_usage()) {
-        Ok(usage) => usage,
-        Err(error) => {
-            tracing::debug!(
-                target: "tui.metrics",
-                %error,
-                "Daemon usage unavailable; showing local usage only"
-            );
-            HashMap::new()
-        }
-    }
+    runtime.block_on(fetch_daemon_usage())
 }
 
 /// Background thread that samples system memory + agent counts without blocking
@@ -101,9 +93,17 @@ impl MetricsPoller {
             .spawn(move || {
                 let mut runtime: Option<tokio::runtime::Runtime> = None;
                 while usage_rx.recv().is_ok() {
-                    let usage = daemon_usage(&mut runtime);
-                    if !usage.is_empty() {
-                        *fetched.lock().unwrap_or_else(|p| p.into_inner()) = usage;
+                    match daemon_usage(&mut runtime) {
+                        // Replace even on an empty result so a pruned or expired
+                        // agent does not keep an old cost.
+                        Ok(usage) => {
+                            *fetched.lock().unwrap_or_else(|p| p.into_inner()) = usage;
+                        }
+                        Err(error) => tracing::debug!(
+                            target: "tui.metrics",
+                            %error,
+                            "Daemon usage unavailable; keeping the last usage sample"
+                        ),
                     }
                 }
             })
@@ -121,9 +121,7 @@ impl MetricsPoller {
                     }
                     let usage = sampled.lock().unwrap_or_else(|p| p.into_inner()).clone();
                     for agent in &mut snapshot.agents {
-                        if let Some(found) = usage.get(&agent.id) {
-                            agent.usage = Some(found.clone());
-                        }
+                        agent.usage = usage.get(&agent.id).cloned();
                     }
                 }
                 snapshot

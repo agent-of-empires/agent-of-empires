@@ -555,7 +555,7 @@ impl EventStore {
             cap = max_events_per_session,
             "structured view event store opened"
         );
-        Ok(Self {
+        let store = Self {
             conn: Mutex::new(conn),
             read_conn,
             readers: Mutex::new(Vec::new()),
@@ -578,7 +578,9 @@ impl EventStore {
             handoffs_fail: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, debug_assertions))]
             _temp_directory: None,
-        })
+        };
+        store.replay_pending_usage();
+        Ok(store)
     }
 
     pub fn control_cache(&self) -> &Arc<super::control_cache::ControlStateCache> {

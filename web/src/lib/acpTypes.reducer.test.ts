@@ -967,4 +967,16 @@ describe("current shared recovery projection", () => {
     state = ev(state, 2, { UsageUpdated: { usage: { used: 20, size: 100 } } });
     expect(state.sessionUsage).toEqual({ used: 20, size: 100, cost: { amount: 3, currency: "USD" } });
   });
+
+  it("does not resurrect a cleared context reading from a token-only completion", () => {
+    let state = ev(emptyAcpState(), 1, {
+      UsageUpdated: { usage: { used: 80, size: 100, cost: { amount: 2, currency: "USD" } } },
+    });
+    state = ev(state, 2, "ConversationCompacted");
+    expect(state.sessionUsage).toBeNull();
+    state = ev(state, 3, {
+      UsageUpdated: { usage: { used: 0, size: 0, context_reading: false, cost: null } },
+    });
+    expect(state.sessionUsage).toBeNull();
+  });
 });

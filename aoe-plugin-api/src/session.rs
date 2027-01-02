@@ -194,6 +194,8 @@ pub struct UsagePublishTokens {
     pub cached_read: Option<u64>,
     #[serde(default)]
     pub cached_write: Option<u64>,
+    #[serde(default)]
+    pub reasoning: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

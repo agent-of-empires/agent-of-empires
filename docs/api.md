@@ -36,6 +36,21 @@ Read-only mode (`aoe serve --read-only`) blocks write endpoints
 with `403 read_only`. Read endpoints work normally. `POST /api/push/unsubscribe` also stays
 allowed, so that a device can end its own notifications.
 
+## System health and usage
+
+`GET /api/system/health` returns host headroom plus one row per running agent.
+Each agent row has an optional `usage` object for the last 365 days of retained
+activity: `tokens` (`input`, `output`, `cached_read`, `cached_write` and
+`reasoning`, each omitted when unreported), `cost` when there is exactly one
+currency, `costs` as a separate total per currency, `model`, `as_of` (epoch
+milliseconds) and `source` (`acp` or a plugin id). Currencies are never summed
+together. The top-level `cost_totals` list uses the same per-currency shape.
+
+`GET /api/system/usage?by=day|folder|model|agent&since=YYYY-MM-DD` groups the
+same retained per-turn rows. `since` is midnight UTC. Each row has `turns`
+(logical prompts), token totals and separate `costs` per currency; the response
+also has overall `costs`. Both endpoints stay closed in CityHall mode.
+
 ## Push subscriptions
 
 `POST /api/push/subscribe` answers `410 Gone` for an address that its push service no longer takes, as

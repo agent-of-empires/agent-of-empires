@@ -1092,7 +1092,7 @@ A prompt recorded as a `user` entry is the turn's question only. Sending input t
 
 `sessions.usage.publish` (`api_version >= 76`, `session.usage.publish`) lets the plugin that provides a session's agent record one finished turn's usage and cost. Core stores one row per turn in the same local database the system-health views read, and refreshes the live measurement snapshot. Rows stay on the local host; telemetry is unchanged.
 
-The request is `{ session_id, turn_id, model?, tokens?, cost?, at? }`, with `tokens` holding optional `input`, `output`, `cached_read` and `cached_write` counts and `cost` holding `{ amount, currency }`. `at` is epoch milliseconds and defaults to now. Publish at least one of `tokens` or `cost`. The response is `{ recorded }`: `false` means a turn with the same `session_id` and `turn_id` was already recorded and nothing changed.
+The request is `{ session_id, turn_id, model?, tokens?, cost?, at? }`, with `tokens` holding optional `input`, `output`, `cached_read`, `cached_write` and `reasoning` counts and `cost` holding `{ amount, currency }`. `at` is epoch milliseconds and defaults to now. Publish at least one of `tokens` or `cost`. The response is `{ recorded }`: `false` means a turn with the same `session_id` and `turn_id` was already recorded and nothing changed.
 
 Only the plugin whose agent integration provides the session's agent may publish for it; any other holder of the grant is refused with `plugin_not_declaring`. Currencies are kept separate and never summed together.
 

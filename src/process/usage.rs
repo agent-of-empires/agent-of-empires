@@ -1,7 +1,7 @@
 //! Agent usage and cost reported by ACP adapters and plugins, and the
 //! aggregation `aoe stats` and the system-health surfaces read.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,9 @@ pub struct TokenCounts {
     pub cached_read: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_write: Option<u64>,
+    /// Reasoning or thought tokens when the adapter reports them separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<u64>,
 }
 
 impl TokenCounts {
@@ -26,6 +29,7 @@ impl TokenCounts {
             && self.output.is_none()
             && self.cached_read.is_none()
             && self.cached_write.is_none()
+            && self.reasoning.is_none()
     }
 
     /// Replace every reported counter in `self` with `fresh`, keeping the
@@ -36,6 +40,7 @@ impl TokenCounts {
             output: fresh.output.or(self.output),
             cached_read: fresh.cached_read.or(self.cached_read),
             cached_write: fresh.cached_write.or(self.cached_write),
+            reasoning: fresh.reasoning.or(self.reasoning),
         }
     }
 
@@ -52,6 +57,7 @@ impl TokenCounts {
             output: sum(self.output, add.output),
             cached_read: sum(self.cached_read, add.cached_read),
             cached_write: sum(self.cached_write, add.cached_write),
+            reasoning: sum(self.reasoning, add.reasoning),
         }
     }
 }
@@ -81,6 +87,9 @@ pub struct AgentUsage {
     pub tokens: TokenCounts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<UsageCost>,
+    /// Per-currency retained totals. `cost` is set only when there is one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub costs: Vec<UsageCost>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Observation time, epoch milliseconds.
@@ -119,6 +128,7 @@ impl UsageBaseline {
                 output: reported.tokens.output.or(self.tokens.output),
                 cached_read: reported.tokens.cached_read.or(self.tokens.cached_read),
                 cached_write: reported.tokens.cached_write.or(self.tokens.cached_write),
+                reasoning: reported.tokens.reasoning.or(self.tokens.reasoning),
             },
             cost_amount,
             cost_currency,
@@ -128,7 +138,7 @@ impl UsageBaseline {
 
 /// One usage report, either cumulative per session (ACP adapters) or for a
 /// single turn (plugins).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReportedUsage {
     pub tokens: TokenCounts,
     /// Per-model token counts when the source reports a breakdown.
@@ -174,6 +184,7 @@ pub fn delta_from_baseline(previous: &UsageBaseline, current: &ReportedUsage) ->
         output: delta(previous.tokens.output, current.tokens.output),
         cached_read: delta(previous.tokens.cached_read, current.tokens.cached_read),
         cached_write: delta(previous.tokens.cached_write, current.tokens.cached_write),
+        reasoning: delta(previous.tokens.reasoning, current.tokens.reasoning),
     };
     let cost = current.cost.as_ref().map(|cur| {
         let same_currency = previous.cost_currency.as_deref() == Some(cur.currency.as_str());
@@ -316,6 +327,16 @@ fn usage_from_tokens_only(value: &serde_json::Value) -> Option<TokenCounts> {
                 "cacheWriteInputTokens",
             ],
         ),
+        reasoning: u64_field(
+            value,
+            &[
+                "reasoningOutputTokens",
+                "reasoning_tokens",
+                "reasoningTokens",
+                "thoughtTokens",
+                "thought_tokens",
+            ],
+        ),
     };
     (!tokens.is_empty()).then_some(tokens)
 }
@@ -340,6 +361,15 @@ pub fn tokens_from_acp_usage(value: &serde_json::Value) -> Option<TokenCounts> {
                 "cachedWriteTokens",
                 "cached_write_tokens",
                 "cacheWriteInputTokens",
+            ],
+        ),
+        reasoning: u64_field(
+            value,
+            &[
+                "thoughtTokens",
+                "thought_tokens",
+                "reasoningOutputTokens",
+                "reasoning_tokens",
             ],
         ),
     };
@@ -452,12 +482,16 @@ impl UsageGroupBy {
 pub struct UsageTurnRecord {
     pub session_id: String,
     pub turn_id: String,
+    /// Logical prompt identity shared by per-model slices of one prompt.
+    pub turn_key: String,
     pub recorded_at_ms: i64,
     pub agent: Option<String>,
     pub model: Option<String>,
     pub project_path: Option<String>,
     pub tokens: TokenCounts,
     pub cost: Option<UsageCost>,
+    /// True when the cost belongs to the whole prompt, not one model slice.
+    pub cost_is_prompt_level: bool,
     pub source: String,
 }
 
@@ -467,6 +501,7 @@ pub struct UsageTotals {
     pub output_tokens: u64,
     pub cached_read_tokens: u64,
     pub cached_write_tokens: u64,
+    pub reasoning_tokens: u64,
 }
 
 impl UsageTotals {
@@ -475,6 +510,7 @@ impl UsageTotals {
         self.output_tokens += tokens.output.unwrap_or(0);
         self.cached_read_tokens += tokens.cached_read.unwrap_or(0);
         self.cached_write_tokens += tokens.cached_write.unwrap_or(0);
+        self.reasoning_tokens += tokens.reasoning.unwrap_or(0);
     }
 }
 
@@ -504,6 +540,7 @@ pub fn aggregate_usage(
     since_ms: Option<i64>,
 ) -> UsageStats {
     let mut rows: Vec<UsageStatsRow> = Vec::new();
+    let mut turns_seen: Vec<HashSet<String>> = Vec::new();
     let mut totals: Vec<UsageCost> = Vec::new();
     for turn in turns {
         if since_ms.is_some_and(|since| turn.recorded_at_ms < since) {
@@ -532,8 +569,8 @@ pub fn aggregate_usage(
                 .filter(|a| !a.is_empty())
                 .unwrap_or_else(|| "unknown".into()),
         };
-        let row = match rows.iter_mut().find(|r| r.key == key) {
-            Some(row) => row,
+        let index = match rows.iter().position(|r| r.key == key) {
+            Some(index) => index,
             None => {
                 rows.push(UsageStatsRow {
                     key,
@@ -541,14 +578,19 @@ pub fn aggregate_usage(
                     tokens: UsageTotals::default(),
                     costs: Vec::new(),
                 });
-                rows.last_mut().expect("just pushed")
+                turns_seen.push(HashSet::new());
+                rows.len() - 1
             }
         };
-        row.turns += 1;
-        row.tokens.add(&turn.tokens);
+        if turns_seen[index].insert(turn.turn_key.clone()) {
+            rows[index].turns += 1;
+        }
+        rows[index].tokens.add(&turn.tokens);
         if let Some(cost) = &turn.cost {
-            add_cost(&mut row.costs, cost);
             add_cost(&mut totals, cost);
+            if !(by == UsageGroupBy::Model && turn.cost_is_prompt_level) {
+                add_cost(&mut rows[index].costs, cost);
+            }
         }
     }
     rows.sort_by(|a, b| a.key.cmp(&b.key));
@@ -580,6 +622,7 @@ mod tests {
                 output: Some(50),
                 cached_read: Some(10),
                 cached_write: None,
+                reasoning: None,
             },
             cost_amount: Some(0.50),
             cost_currency: Some("USD".into()),
@@ -590,6 +633,7 @@ mod tests {
                 output: Some(70),
                 cached_read: Some(10),
                 cached_write: Some(5),
+                reasoning: Some(1),
             },
             cost: Some(UsageCost {
                 amount: 0.75,
@@ -609,6 +653,7 @@ mod tests {
                 output: Some(20),
                 cached_read: Some(0),
                 cached_write: Some(5),
+                reasoning: Some(1),
             }
         );
         assert_eq!(
@@ -691,6 +736,7 @@ mod tests {
                 output: Some(50),
                 cached_read: None,
                 cached_write: None,
+                reasoning: None,
             },
             cost: Some(UsageCost {
                 amount: 0.5,
@@ -735,6 +781,7 @@ mod tests {
                 output: Some(300),
                 cached_read: Some(400),
                 cached_write: None,
+                reasoning: None,
             })
         );
         assert_eq!(parsed.model.as_deref(), Some("gpt-5-codex"));
@@ -760,6 +807,7 @@ mod tests {
                 output: Some(400),
                 cached_read: Some(100),
                 cached_write: Some(50),
+                reasoning: None,
             })
         );
     }
@@ -768,7 +816,8 @@ mod tests {
     fn aggregation_keeps_currencies_separate_and_sorts_by_key() {
         let turn = |at: i64, folder: &str, currency: &str, amount: f64| UsageTurnRecord {
             session_id: "s".into(),
-            turn_id: at.to_string(),
+            turn_id: format!("{at}-{folder}-{currency}"),
+            turn_key: format!("{at}-{folder}-{currency}"),
             recorded_at_ms: at,
             agent: Some("claude".into()),
             model: Some("sonnet".into()),
@@ -778,11 +827,13 @@ mod tests {
                 output: Some(5),
                 cached_read: None,
                 cached_write: None,
+                reasoning: None,
             },
             cost: Some(UsageCost {
                 amount,
                 currency: currency.into(),
             }),
+            cost_is_prompt_level: false,
             source: "acp".into(),
         };
         let day = 86_400_000;
@@ -829,6 +880,7 @@ mod tests {
                 output: Some(450),
                 cached_read: Some(500),
                 cached_write: Some(0),
+                reasoning: Some(50),
             })
         );
         let plain = serde_json::json!({"quota": {"token_count": token_count}});
@@ -852,6 +904,78 @@ mod tests {
         assert_eq!(parsed.models.len(), 2);
         assert_eq!(parsed.models[0].model.as_deref(), Some("model-a"));
         assert_eq!(parsed.models[1].tokens.input, Some(500));
+    }
+
+    #[test]
+    fn logical_prompt_turns_count_once_across_model_rows() {
+        let turn = |model: &str, input: u64, key: &str, cost: Option<f64>| UsageTurnRecord {
+            session_id: "s".into(),
+            turn_id: format!("{key}:{model}"),
+            turn_key: key.into(),
+            recorded_at_ms: 0,
+            agent: Some("claude".into()),
+            model: Some(model.into()),
+            project_path: Some("/repo".into()),
+            tokens: TokenCounts {
+                input: Some(input),
+                ..TokenCounts::default()
+            },
+            cost: cost.map(|amount| UsageCost {
+                amount,
+                currency: "USD".into(),
+            }),
+            cost_is_prompt_level: true,
+            source: "acp".into(),
+        };
+        let turns = [
+            turn("a", 60, "1", Some(1.0)),
+            turn("b", 40, "1", None),
+            turn("a", 30, "2", Some(0.5)),
+        ];
+        let by_day = aggregate_usage(&turns, UsageGroupBy::Day, None);
+        assert_eq!(by_day.rows[0].turns, 2);
+        assert_eq!(by_day.rows[0].tokens.input_tokens, 130);
+        assert_eq!(by_day.rows[0].costs[0].amount, 1.5);
+        assert_eq!(by_day.costs[0].amount, 1.5);
+
+        let by_model = aggregate_usage(&turns, UsageGroupBy::Model, None);
+        let model_a = by_model.rows.iter().find(|r| r.key == "a").unwrap();
+        let model_b = by_model.rows.iter().find(|r| r.key == "b").unwrap();
+        assert_eq!(model_a.turns, 2);
+        assert_eq!(model_b.turns, 1);
+        assert!(model_a.costs.is_empty());
+        assert!(model_b.costs.is_empty());
+        assert_eq!(by_model.costs[0].amount, 1.5);
+    }
+
+    #[test]
+    fn reasoning_tokens_are_parsed_as_a_separate_counter() {
+        let typed = serde_json::json!({
+            "inputTokens": 1500,
+            "outputTokens": 450,
+            "thoughtTokens": 50
+        });
+        let tokens = tokens_from_acp_usage(&typed).unwrap();
+        assert_eq!(tokens.reasoning, Some(50));
+        assert_eq!(tokens.output, Some(450));
+
+        let zero = serde_json::json!({"thoughtTokens": 0});
+        assert_eq!(tokens_from_acp_usage(&zero).unwrap().reasoning, Some(0));
+        let absent = serde_json::json!({"inputTokens": 10});
+        assert_eq!(tokens_from_acp_usage(&absent).unwrap().reasoning, None);
+
+        let quota = serde_json::json!({
+            "quota": {"token_count": {
+                "inputTokens": 1500, "outputTokens": 450, "reasoningOutputTokens": 50
+            }}
+        });
+        assert_eq!(
+            parse_meta_usage(quota.as_object().unwrap())
+                .tokens
+                .unwrap()
+                .reasoning,
+            Some(50)
+        );
     }
 
     #[test]
