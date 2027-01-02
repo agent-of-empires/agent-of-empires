@@ -112,24 +112,59 @@ export function parseExact(text: string): unknown {
 const rawSource = (value: unknown): string | null =>
   RAW_JSON.isRawJSON?.(value) ? (value as { rawJSON: string }).rawJSON : null;
 
+// A space-prefixed context line can look like an indented closing fence. Only skip it inside a hunk.
+function hunkEnd(text: string, start: number, before: number, after: number): number {
+  while (start < text.length && (before > 0 || after > 0)) {
+    const prefix = text[start];
+    if (prefix === " " && before > 0 && after > 0) {
+      before--;
+      after--;
+    } else if (prefix === "-" && before > 0) {
+      before--;
+    } else if (prefix === "+" && after > 0) {
+      after--;
+    } else if (!text.startsWith("\\ No newline at end of file", start)) {
+      break;
+    }
+    const end = text.indexOf("\n", start);
+    start = end < 0 ? text.length : end + 1;
+  }
+  return start;
+}
+
 function hasUnfencedPatch(text: string): boolean {
-  // In standalone format-patch mail, the Git header starts the patch regardless of message fences or diffstat.
-  const mail = /^From (?:[\da-f]{40}|[\da-f]{64}) Mon Sep 17 00:00:00 2001\r?\n/;
-  if (mail.test(text) && /^diff --git /m.test(text)) return true;
+  const mail = /^From (?:[\da-f]{40}|[\da-f]{64}) Mon Sep 17 00:00:00 2001\r?\n/.test(text);
+  const patchBody =
+    /\r?\n(?:index [\da-f]+\.\.[\da-f]+\b|(?:old mode|new file mode|deleted file mode|similarity index|dissimilarity index) |--- [^\r\n]*\r?\n\+\+\+ )/y;
+  const hunkHeader = /@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@[^\r\n]*\r?\n/y;
 
   // Git indents commit messages four spaces. Markdown fences allow at most three.
-  const markers = /^(?: {0,3}(`{3,}|~{3,})([^\r\n]*)|diff --(?:git|cc|combined) |--- [^\n]*\n\+\+\+ |@@ -\d)/gm;
+  const markers = /^(?: {0,3}(`{3,}|~{3,})([^\r\n]*)|diff --(?:git|cc|combined) [^\r\n]*|--- [^\n]*\n\+\+\+ |@@ -\d)/gm;
   let fence = "";
-  for (const [, delimiter, info = ""] of text.matchAll(markers)) {
+  let mailPatch = false;
+  let inHunkUntil = 0;
+  for (const match of text.matchAll(markers)) {
+    if (match.index < inHunkUntil) continue;
+    const [marker, delimiter, info = ""] = match;
     if (!delimiter) {
       if (!fence) return true;
+      if (mail && !mailPatch && marker.startsWith("diff --git ")) {
+        patchBody.lastIndex = match.index + marker.length;
+        mailPatch = patchBody.test(text);
+      } else if (mailPatch && marker.startsWith("@@ ")) {
+        hunkHeader.lastIndex = match.index;
+        const hunk = hunkHeader.exec(text);
+        if (hunk) inHunkUntil = hunkEnd(text, hunkHeader.lastIndex, Number(hunk[1] ?? 1), Number(hunk[2] ?? 1));
+      }
     } else if (!fence) {
       fence = delimiter;
     } else if (delimiter.startsWith(fence) && !info.trim()) {
       fence = "";
+      mailPatch = false;
     }
   }
-  return false;
+  // A candidate in a closed example does not count. A commit-message fence can be left open.
+  return mailPatch;
 }
 
 export function looksLikeDiff(text: string): boolean {
@@ -301,7 +336,7 @@ export function outputView(raw: string, prose = false): PayloadView {
       // Not JSON after all; fall through.
     }
   }
-  if (looksLikeDiff(trimmed) && (!prose || hasUnfencedPatch(raw))) {
+  if (looksLikeDiff(trimmed) && (!prose || hasUnfencedPatch(trimmed))) {
     return single("diff", raw);
   }
   return asMarkdown(trimmed, prose) ? single("markdown", trimmed) : single("text", raw);

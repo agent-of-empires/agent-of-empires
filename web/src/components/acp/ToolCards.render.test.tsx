@@ -568,6 +568,7 @@ ${summary}
     ["format-patch with a fenced commit message", `${mail}${example}~~~\n\n---\n${stat}\n${summary}\n`],
     ["format-patch with an unclosed commit-message fence", `${mail}${example}---\n${stat}\n${summary}\n`],
     ["format-patch --no-stat with an unclosed fence", `${mail}${example}`],
+    ["format-patch --no-stat with leading blank lines and an unclosed fence", `\n\n${mail}${example}`],
     ["format-patch with an earlier separator", `${mail}Notes\n---\n${example}---\n${stat}\n${summary}\n`],
     ["patch-with-raw", ":100644 100644 45cf141 c376d89 M\tmessage.txt\n"],
   ];
@@ -586,6 +587,22 @@ ${summary}
     const markdown = getByTestId("tool-markdown");
     expect(markdown.querySelector("strong")?.textContent).toBe("Example");
     expect(markdown.querySelector("pre")?.textContent).toContain("+right");
+  });
+
+  it.each(["~~~", " ~~~"])("keeps a mail patch in Markdown when its example closes with %j", (closer) => {
+    const { getByTestId } = open(fixtures.skill, `${mail}~~~diff\n${patch}\n${closer}\n\n**Example**`);
+    const markdown = getByTestId("tool-markdown");
+    const code = markdown.querySelector("pre")?.textContent;
+    expect(code).toContain("diff --git a/message.txt");
+    expect(code).toContain("-left\n+right");
+    expect(markdown.querySelector("pre ~ p strong")?.textContent).toBe("Example");
+  });
+
+  it("does not close a mail message fence on a hunk context line", () => {
+    const output = `${mail}${example}\n${patch.replace("@@ -1 +1 @@", "@@ -1,2 +1,2 @@")}\n ~~~`;
+    const { getByTestId } = open(fixtures.skill, output);
+    expect(getByTestId("tool-output").querySelector("pre")?.textContent).toContain("-left\n+right\n ~~~");
+    expect(highlightSnippet).toHaveBeenCalledWith(output, expect.objectContaining({ langHint: "diff" }));
   });
 
   const unified = patch.slice(patch.indexOf("--- a/"));
