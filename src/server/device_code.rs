@@ -383,6 +383,12 @@ pub async fn create_handler(
     owner: Owner,
     headers: HeaderMap,
 ) -> Response {
+    if state.core_only {
+        return api_error_with_code_header(
+            ApiErrorCode::DeviceCodeNeedsDashboard,
+            "This Daemon runs without the Web dashboard, so a browser pairing link would not open. Start a Daemon with the dashboard and try again.",
+        );
+    }
     if !state.login_manager.is_enabled() {
         return api_error_with_code_header(
             ApiErrorCode::DeviceCodeNeedsPassphrase,
@@ -820,6 +826,15 @@ mod tests {
 
     impl Dashboard {
         fn new(passphrase: Option<&str>, origin: &str, read_only: bool) -> Self {
+            Self::with_core_only(passphrase, origin, read_only, false)
+        }
+
+        fn with_core_only(
+            passphrase: Option<&str>,
+            origin: &str,
+            read_only: bool,
+            core_only: bool,
+        ) -> Self {
             let host = norm_host(&authority_from_url(origin).unwrap());
             let push = PushState::init(&crate::session::get_app_dir().unwrap()).unwrap();
             let state = test_support::build_test_app_state_with_policy_configured(
@@ -830,6 +845,7 @@ mod tests {
                 |state| {
                     state.login_manager = Arc::new(restarted(passphrase));
                     state.read_only = read_only;
+                    state.core_only = core_only;
                     state.push = Some(Arc::new(push));
                     state.push_enabled = true;
                 },
@@ -1043,5 +1059,20 @@ mod tests {
             assert!(status.is_client_error());
             assert_eq!(body["error"], refusal);
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_core_only_daemon_refuses_to_make_a_browser_pairing_link() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let dash = Dashboard::with_core_only(Some("pw"), ORIGIN, false, true);
+        let (session, binding) = dash.signed_in().await;
+        let session = Some((session.as_str(), &binding));
+        let (status, _, body) = dash
+            .send("POST", CODES, ORIGIN, session, serde_json::json!({}))
+            .await;
+        assert!(status.is_client_error());
+        assert_eq!(body["error"], "device_code_needs_dashboard");
     }
 }

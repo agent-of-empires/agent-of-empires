@@ -103,6 +103,8 @@ public struct SystemCommandRunner: CommandRunning {
         environment: [String: String]?,
         deadline: TimeInterval?
     ) throws -> CommandResult {
+        // Start the clock before launch so a slow start consumes the same budget.
+        let deadlineAt = deadline.map { DispatchTime.now() + $0 }
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
@@ -122,69 +124,118 @@ public struct SystemCommandRunner: CommandRunning {
             process.standardInput = FileHandle.nullDevice
         }
         try process.run()
-
-        // Drain both streams concurrently so a child writing heavily to one
-        // stream cannot fill that pipe's buffer and block before the other
-        // stream is read to EOF.
-        let outRead = outPipe.fileHandleForReading
-        let errRead = errPipe.fileHandleForReading
-        var outData = Data()
-        var errData = Data()
-        let drainQueue = DispatchQueue.global()
-        let drainGroup = DispatchGroup()
-        drainGroup.enter()
-        drainQueue.async {
-            outData = outRead.readDataToEndOfFile()
-            drainGroup.leave()
-        }
-        drainGroup.enter()
-        drainQueue.async {
-            errData = errRead.readDataToEndOfFile()
-            drainGroup.leave()
-        }
         if let stdin, let inPipe, let data = stdin.data(using: .utf8) {
             inPipe.fileHandleForWriting.write(data)
         }
         try? inPipe?.fileHandleForWriting.close()
+        let outRead = outPipe.fileHandleForReading
+        let errRead = errPipe.fileHandleForReading
+        let outFD = outRead.fileDescriptor
+        let errFD = errRead.fileDescriptor
+        setNonBlocking(outFD)
+        setNonBlocking(errFD)
+        var outData = Data()
+        var errData = Data()
+        var outOpen = true
+        var errOpen = true
+        var timedOut = false
+        var buffer = [UInt8](repeating: 0, count: 65536)
+        while outOpen || errOpen || process.isRunning {
+            if let deadlineAt, DispatchTime.now() >= deadlineAt {
+                timedOut = true
+                break
+            }
+            if outOpen {
+                outOpen = !drain(outFD, into: &outData, buffer: &buffer)
+            }
+            if errOpen {
+                errOpen = !drain(errFD, into: &errData, buffer: &buffer)
+            }
+            if !outOpen && !errOpen && !process.isRunning {
+                break
+            }
+            // Wait briefly for data or a child exit, but never past the deadline.
+            var fds: [pollfd] = []
+            if outOpen { fds.append(pollfd(fd: outFD, events: Int16(POLLIN), revents: 0)) }
+            if errOpen { fds.append(pollfd(fd: errFD, events: Int16(POLLIN), revents: 0)) }
+            let waitMilliseconds: Int32 = {
+                let step: Int32 = 10
+                guard let deadlineAt else { return step }
+                let remaining = deadlineAt.uptimeNanoseconds > DispatchTime.now().uptimeNanoseconds
+                    ? deadlineAt.uptimeNanoseconds - DispatchTime.now().uptimeNanoseconds
+                    : 0
+                return Int32(min(UInt64(step), remaining / 1_000_000))
+            }()
+            if fds.isEmpty {
+                Thread.sleep(forTimeInterval: 0.01)
+            } else {
+                _ = poll(&fds, nfds_t(fds.count), waitMilliseconds)
+            }
+        }
         let closePipes = {
             try? outRead.close()
             try? errRead.close()
         }
-        if let deadline {
-            let deadlineAt = DispatchTime.now() + deadline
-            while process.isRunning && DispatchTime.now() < deadlineAt {
-                Thread.sleep(forTimeInterval: 0.02)
-            }
+        if timedOut {
             if process.isRunning {
                 process.terminate()
-                let grace = Date().addingTimeInterval(0.5)
-                while process.isRunning && Date() < grace {
+                let grace = DispatchTime.now() + 0.5
+                while process.isRunning && DispatchTime.now() < grace {
                     Thread.sleep(forTimeInterval: 0.02)
                 }
                 if process.isRunning {
                     kill(process.processIdentifier, SIGKILL)
                 }
+            }
+            closePipes()
+            if process.isRunning {
+                // Keep the reaping responsibility without holding the caller past
+                // its deadline.
+                DispatchQueue.global().async {
+                    process.waitUntilExit()
+                }
+            } else {
                 process.waitUntilExit()
-                closePipes()
-                _ = drainGroup.wait(timeout: .now() + 0.2)
-                throw CommandTimeoutError(seconds: deadline)
             }
-            process.waitUntilExit()
-            // A descendant can keep the pipes open after the direct child exits.
-            if drainGroup.wait(timeout: deadlineAt) == .timedOut {
-                closePipes()
-                _ = drainGroup.wait(timeout: .now() + 0.2)
-                throw CommandTimeoutError(seconds: deadline)
-            }
-        } else {
-            process.waitUntilExit()
-            drainGroup.wait()
+            throw CommandTimeoutError(seconds: deadline ?? 0)
         }
+        process.waitUntilExit()
+        closePipes()
         return CommandResult(
             stdout: String(decoding: outData, as: UTF8.self),
             stderr: String(decoding: errData, as: UTF8.self),
             exitCode: process.terminationStatus
         )
+    }
+
+    private func setNonBlocking(_ fd: Int32) {
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+    }
+
+    /// Reads all currently available bytes. Returns true at EOF or a closed fd.
+    private func drain(_ fd: Int32, into data: inout Data, buffer: inout [UInt8]) -> Bool {
+        while true {
+            let count = buffer.withUnsafeMutableBytes { bytes in
+                read(fd, bytes.baseAddress, bytes.count)
+            }
+            if count > 0 {
+                data.append(buffer, count: count)
+                continue
+            }
+            if count == 0 {
+                return true
+            }
+            if errno == EAGAIN || errno == EWOULDBLOCK {
+                return false
+            }
+            if errno == EINTR {
+                continue
+            }
+            return true
+        }
     }
 }
 
@@ -386,7 +437,7 @@ public final class DaemonController: @unchecked Sendable {
         try startLock.withLock {
             let current = try status()
             guard current.running else { return }
-            if serviceInstalled() {
+            if try serviceSupervised() {
                 throw DaemonControllerError.stopFailed(
                     detail: "This Daemon is managed by the aoe login service. Check it with `aoe service status`, or remove it with `aoe service uninstall`."
                 )
@@ -428,17 +479,26 @@ public final class DaemonController: @unchecked Sendable {
         return true
     }
 
-    /// Whether a login service owns the Daemon lifecycle for this build. An
-    /// older CLI without `service status` reports no installed service.
-    private func serviceInstalled() -> Bool {
-        guard let result = try? run(["service", "status", "--json"], stdin: nil),
-              let data = result.stdout.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let installed = object["installed"] as? Bool
-        else {
-            return false
+    /// Whether a login service owns the shared Daemon lifecycle for this build.
+    /// A failed or unreadable lookup refuses the stop instead of guessing.
+    private func serviceSupervised() throws -> Bool {
+        let result: CommandResult
+        do {
+            result = try run(["service", "status", "--json"], stdin: nil)
+        } catch {
+            throw DaemonControllerError.stopFailed(
+                detail: "Could not check whether a login service manages the Daemon. The Daemon was left running. Try again."
+            )
         }
-        return installed
+        guard let data = result.stdout.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let supervised = object["supervised"] as? Bool
+        else {
+            throw DaemonControllerError.stopFailed(
+                detail: "Could not check whether a login service manages the Daemon. The Daemon was left running. Check `aoe service status`, then try again."
+            )
+        }
+        return supervised
     }
 
     /// Restarts a running Daemon with its recorded launch options, or starts

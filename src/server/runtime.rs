@@ -270,15 +270,28 @@ impl NativeRuntime {
         state: &Arc<AppState>,
         since: PublicationFence,
     ) -> anyhow::Result<Arc<PublishedSnapshot>> {
+        if let Some((started, published)) = &*self.publish_lane.lock().await {
+            if *started > since {
+                return Ok(published.clone());
+            }
+        }
+        // Take the observations before entering the shared publication lane.
+        let started = PublicationFence::capture();
+        let queue_controls = super::api::sessions::queue_control_states(state).await;
+        let recovery = state
+            .session_service
+            .recovery_snapshots(
+                !state.read_only
+                    && !state.cityhall_mode
+                    && *state.canonical_health.read().await == RuntimeHealth::Healthy,
+            )
+            .await?;
         let mut lane = self.publish_lane.lock().await;
         if let Some((started, published)) = &*lane {
             if *started > since {
                 return Ok(published.clone());
             }
         }
-        // Queue controls are part of the projection but must be read outside the publication guard.
-        let started = PublicationFence::capture();
-        let queue_controls = super::api::sessions::queue_control_states(state).await;
         let publication = state.publication.read().await;
         let boot_seeded = std::mem::take(
             &mut *self
@@ -288,10 +301,25 @@ impl NativeRuntime {
         );
         let inputs = self.projection_inputs(state).await;
         let mutation_epoch = inputs.mutation_epoch;
+        // An Error row can have a durable operation diagnostic even when a
+        // concurrent row change or the recovery budget prevents a current sample.
+        // Leave the next normal publisher tick eligible to resample it.
+        let recovery_pending = state.instances.read().await.iter().any(|row| {
+            row.is_structured()
+                && row.status == crate::session::Status::Error
+                && recovery
+                    .get(&row.id)
+                    .is_none_or(|sample| sample.native_probe_pending || !sample.matches(row))
+        });
         let health = state.canonical_health.read().await.clone();
         let project_started = std::time::Instant::now();
-        let mut sessions =
-            super::api::sessions::project_sessions(state, &inputs.workers, &queue_controls).await?;
+        let mut sessions = super::api::sessions::project_sessions_with_recovery(
+            state,
+            &inputs.workers,
+            &queue_controls,
+            &recovery,
+        )
+        .await?;
         let project_ms = project_started.elapsed().as_secs_f64() * 1000.0;
         self.projection_runs.fetch_add(1, Ordering::Relaxed);
         let metadata = state.canonical_metadata.read().await;
@@ -347,7 +375,7 @@ impl NativeRuntime {
                 tracing::debug!(target: "server.runtime", project_ms, changed = false, "projected");
                 self.hooks
                     .reconcile(&contents.sessions, &metadata.status_hooks);
-                self.record_projected(inputs);
+                self.record_projected(inputs, recovery_pending);
                 *lane = Some((started, previous.clone()));
                 return Ok(previous.clone());
             }
@@ -373,7 +401,7 @@ impl NativeRuntime {
             mutation_epoch,
         });
         self.snapshots.send_replace(Some(published.clone()));
-        self.record_projected(inputs);
+        self.record_projected(inputs, recovery_pending);
         self.hooks
             .reconcile(&published.value.contents.sessions, &metadata.status_hooks);
         let mut hooks = Vec::new();
@@ -511,11 +539,12 @@ impl NativeRuntime {
         }
     }
 
-    fn record_projected(&self, inputs: ProjectionInputs) {
+    fn record_projected(&self, inputs: ProjectionInputs, recovery_pending: bool) {
         *self
             .projected
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((inputs, Instant::now()));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            (!recovery_pending).then(|| (inputs, Instant::now()));
     }
 
     /// Call when changing a projection input that does not trigger a publish.
@@ -625,6 +654,7 @@ impl NativeRuntime {
             cli_set_session_id: true,
             cli_worktree_cleanup_guarded: true,
             cli_acp_prune: true,
+            browser_pairing: cfg!(feature = "web") && !state.core_only,
             epoch: self.epoch.clone(),
             namespace: self.namespace.clone(),
             tmux_socket: self.tmux_socket.clone(),

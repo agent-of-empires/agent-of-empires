@@ -7,7 +7,7 @@ import { useMobileKeyBar } from "../lib/mobileKeyBar";
 import { visibleToolbarKeys } from "../lib/terminalToolbarKeys";
 import { MobileTerminalToolbar } from "./MobileTerminalToolbar";
 import { TerminalComposeSheet } from "./TerminalComposeSheet";
-import { composeDraftKey, useComposeDraftSaved } from "../lib/terminalComposeDrafts";
+import { composeDraftKey, markComposeDraftOpened, useComposeDraftSaved } from "../lib/terminalComposeDrafts";
 import { MobileLiveTerminal } from "./MobileLiveTerminal";
 import { TerminalTypingBar } from "./TerminalTypingBar";
 
@@ -29,6 +29,7 @@ import { highlightsFreeTextOption } from "../lib/freeTextOption";
 import { cursorLineIndex } from "../lib/liveMouse";
 import { useConnectionBanner, useTerminalConnectionBanner } from "../hooks/useConnectionBanner";
 import { TerminalConnectionBanners } from "./TerminalConnectionBanners";
+import { SessionRecoveryBanner } from "./acp/SessionBanners";
 import { SessionErrorPanel } from "./SessionErrorPanel";
 import { Spinner } from "./Dialog";
 import { BUTTON_INLINE } from "../lib/surfaces";
@@ -64,6 +65,7 @@ import { PromptBlockedNote } from "./PromptBlockedNote";
 type Props = {
   readOnly: boolean;
   active?: boolean;
+  recoveryCurrent?: boolean;
   /** Paired-terminal instance index for the tabbed terminal groups (#2437).
    *  Ignored for the agent surface; 0 is the primary paired shell. */
   terminalIndex?: number;
@@ -120,7 +122,7 @@ function restartGeneration(
 
 /** Touch-device agent terminal: chrome around the capture-snapshot live pane (MobileLiveTerminal). */
 export function LiveTerminalView(props: Props) {
-  const { session, readOnly, active = true, surface = "agent", terminalIndex = 0 } = props;
+  const { session, readOnly, active = true, surface = "agent", terminalIndex = 0, recoveryCurrent = false } = props;
   const agent = props.surface === undefined || props.surface === "agent" ? props.session : null;
   const base = SURFACES[surface];
   const { focusTarget, dataTerm } = base;
@@ -134,6 +136,32 @@ export function LiveTerminalView(props: Props) {
   // Touch-only chrome (the soft-keyboard toolbar and its toggle FAB) is pointless with a physical keyboard, so it
   // stays off fine-pointer devices now that this view also renders on desktop.
   const coarse = useIsCoarsePointer();
+  const projection = agent?.recovery;
+  const [recoverySnapshot, setRecoverySnapshot] = useState({
+    id: session.id,
+    projection,
+    current: recoveryCurrent,
+    diagnostic: projection ?? null,
+  });
+  if (
+    recoverySnapshot.id !== session.id ||
+    recoverySnapshot.projection !== projection ||
+    recoverySnapshot.current !== recoveryCurrent
+  ) {
+    setRecoverySnapshot({
+      id: session.id,
+      projection,
+      current: recoveryCurrent,
+      diagnostic:
+        recoverySnapshot.id === session.id && (projection === undefined || (!recoveryCurrent && projection === null))
+          ? recoverySnapshot.diagnostic
+          : (projection ?? null),
+    });
+  }
+  const recovery =
+    surface === "agent"
+      ? (projection ?? (recoverySnapshot.id === session.id ? recoverySnapshot.diagnostic : null))
+      : null;
   const [ensureState, setEnsureState] = useState<"pending" | "ready" | "error">("pending");
   const [ensureWarning, setEnsureWarning] = useState<string | null>(null);
   const [ensureError, setEnsureError] = useState<string | null>(null);
@@ -153,6 +181,24 @@ export function LiveTerminalView(props: Props) {
     (session.status === "Starting" || !!agent?.lifecycle_reservation);
   if (wasErrored !== errorHeld && !waitForLaunch) setWasErrored(errorHeld);
   const terminalHeld = errorHeld || waitForLaunch;
+  const terminalReadOnly = readOnly || recovery !== null;
+  const [observeTarget, setObserveTarget] = useState<{
+    sessionId: string;
+    expected: string;
+    observeExpected: string;
+  } | null>(null);
+  const [observationError, setObservationError] = useState<string | null>(null);
+  const observing =
+    observeTarget !== null &&
+    observeTarget.sessionId === session.id &&
+    recoveryCurrent &&
+    projection?.actions.attach === true &&
+    observeTarget.expected === projection.expected &&
+    observeTarget.observeExpected === projection.observe_expected;
+  if (observeTarget && !observing) setObserveTarget(null);
+  const observationPath = observing
+    ? `${base.wsPath}?observe=true&expected=${encodeURIComponent(observeTarget.expected)}&observe_expected=${encodeURIComponent(observeTarget.observeExpected)}`
+    : wsPath;
   const clipboardArmRef = useRef<ArmedClipboardWrite | null>(null);
   const receiveAgentClipboard = useCallback(
     (text: string) => {
@@ -221,9 +267,9 @@ export function LiveTerminalView(props: Props) {
   );
   // Read-only live routes observe existing panes; their backend fences forbid creation, claims and resizing.
   const live = useLiveTerminal(
-    readOnly || ensureState === "ready" ? session.id : null,
-    readOnly,
-    wsPath,
+    observing || (!recovery && readOnly) || (!readOnly && ensureState === "ready") ? session.id : null,
+    terminalReadOnly,
+    observationPath,
     receiveAgentClipboard,
     clearPipeNoticeDismissal,
     (reason) => {
@@ -233,7 +279,8 @@ export function LiveTerminalView(props: Props) {
     },
     agent
       ? {
-          errorHeld: terminalHeld,
+          errorHeld: !observing && terminalHeld,
+          recoveryOnly: recovery !== null && !observing,
           starting: agent.status === "Starting",
           launchAt: agent.agent_launch_at,
         }
@@ -262,7 +309,7 @@ export function LiveTerminalView(props: Props) {
   const toolbarKeys = visibleToolbarKeys(webSettings.mobileToolbarKeys, typingInTerminal, mobileKeyBar === "always");
   // includes() here, not in the bar props: that call makes the compiler reject clearCtrl's memo.
   const toolbarHasCompose = toolbarKeys.includes("compose");
-  const keyRowShown = !readOnly && coarse && showKeyBar && toolbarKeys.length > 0;
+  const keyRowShown = !terminalReadOnly && coarse && showKeyBar && toolbarKeys.length > 0;
   // A hidden toggle is never armed. Hide, OS dismiss, and blur all drop the latch when Ctrl unmounts.
   const ctrlShown = keyRowShown && toolbarKeys.includes("ctrl");
   // Under Only with keyboard the row comes and goes like the keyboard, so tmux's grid ignores it, whichever state the
@@ -301,11 +348,11 @@ export function LiveTerminalView(props: Props) {
     return highlightsFreeTextOption(rows.slice(top).map(stripAnsi), freeText, wrapped);
   }, [freeText, frame]);
   // A new policy object revokes write admission, so only these fences replace it.
-  const policyRef = useRef({ readOnly, errorHeld, sessionId: session.id, surface, terminalIndex });
+  const policyRef = useRef({ readOnly: terminalReadOnly, errorHeld, sessionId: session.id, surface, terminalIndex });
   useLayoutEffect(() => {
-    policyRef.current = { readOnly, errorHeld, sessionId: session.id, surface, terminalIndex };
-    if (readOnly) inputRef.current?.blur();
-  }, [readOnly, errorHeld, session.id, surface, terminalIndex]);
+    policyRef.current = { readOnly: terminalReadOnly, errorHeld, sessionId: session.id, surface, terminalIndex };
+    if (terminalReadOnly) inputRef.current?.blur();
+  }, [terminalReadOnly, errorHeld, session.id, surface, terminalIndex]);
   const awaitingStart = ensureAfterStart && session.status === "Starting";
   const startRef = useRef({ status: session.status, awaitingStart });
   useLayoutEffect(() => {
@@ -325,8 +372,23 @@ export function LiveTerminalView(props: Props) {
     ctrlActiveRef.current = ctrlActive;
   }, [ctrlActive]);
   const [composeOpen, setComposeOpen] = useState(false);
+  const [retryCompose, setRetryCompose] = useState<{
+    version: number;
+    sessionId: string;
+    observeExpected: string;
+  } | null>(null);
+  const retryComposeAllowed =
+    retryCompose === null ||
+    (recoveryCurrent &&
+      projection?.actions.retry_operation === true &&
+      retryCompose.sessionId === session.id &&
+      retryCompose.observeExpected === projection.observe_expected);
 
-  const viewOnly = !readOnly && live.state.connected && notOwner;
+  const retryWriter = !readOnly && active && !observing && live.canRetryExistingWriter;
+  const composeCanSend = retryCompose
+    ? retryComposeAllowed && retryWriter
+    : !terminalReadOnly && active && live.state.connected && live.state.ownerKnown && live.state.isOwner;
+  const viewOnly = !terminalReadOnly && live.state.connected && notOwner;
   // Take control hides the strip first, so the claim resizes the pane once, to the grid without it.
   const { claimAfterResize } = live;
   const [claiming, setClaiming] = useState(false);
@@ -342,6 +404,7 @@ export function LiveTerminalView(props: Props) {
   // Where the Tab escape took focus from: the terminal's input or App's keyboard proxy.
   const escapeOriginRef = useRef<HTMLElement | null>(null);
   const takeControl = useCallback(() => {
+    if (policyRef.current.readOnly) return;
     // The strip unmounts once claiming, so focus goes back to where it was; a touch tap restores nothing, so no
     // soft keyboard opens.
     if (document.activeElement === takeControlRef.current) {
@@ -375,7 +438,8 @@ export function LiveTerminalView(props: Props) {
     (blockedHold.allowWhileOwner || readOnly || notOwner || !live.state.connected || !live.state.ownerKnown)
       ? blockedHold.text
       : null;
-  const { sendData, sendPaste, submitPaste, sendKeysNow, manualReconnect, reconnectAndClaim } = live;
+  const { sendData, sendPaste, submitPaste, submitRecoveryPaste, sendKeysNow, manualReconnect, reconnectAndClaim } =
+    live;
   // Automatic redials keep the dismissal; only a reconnect the user asked for brings the notice back.
   const reconnect = useCallback(() => {
     clearPipeNoticeDismissal();
@@ -405,13 +469,17 @@ export function LiveTerminalView(props: Props) {
     return true;
   }, [viewOnly, holdShown]);
   const slowWhileOwner =
-    !readOnly && live.state.connected && live.state.isOwner && live.state.transportReason === "pipe_owned";
+    !terminalReadOnly && live.state.connected && live.state.isOwner && live.state.transportReason === "pipe_owned";
   const reconnectClaiming = useCallback(() => {
     clearPipeNoticeDismissal();
     reconnectAndClaim();
   }, [clearPipeNoticeDismissal, reconnectAndClaim]);
   useEffect(() => {
     const key = `${session.id}:${surface}:${terminalIndex}`;
+    if (terminalReadOnly) {
+      publishLivePane(key, null);
+      return;
+    }
     publishLivePane(key, {
       sessionId: session.id,
       surface,
@@ -426,6 +494,7 @@ export function LiveTerminalView(props: Props) {
     session.id,
     surface,
     terminalIndex,
+    terminalReadOnly,
     viewOnly,
     takeControl,
     slowWhileOwner,
@@ -445,7 +514,7 @@ export function LiveTerminalView(props: Props) {
   // would replay together and step the mode several times unseen.
   const socketOpen = live.state.connected;
   useEffect(() => {
-    if (surface !== "agent" || readOnly) return;
+    if (surface !== "agent" || terminalReadOnly) return;
     const onKeys = (e: Event) => {
       const detail = (e as CustomEvent<SendTerminalKeysDetail>).detail;
       if (detail.sessionId !== session.id) return;
@@ -456,15 +525,22 @@ export function LiveTerminalView(props: Props) {
     };
     window.addEventListener(SEND_TERMINAL_KEYS_EVENT, onKeys);
     return () => window.removeEventListener(SEND_TERMINAL_KEYS_EVENT, onKeys);
-  }, [surface, readOnly, session.id, sendKeysNow, socketOpen, notOwner]);
+  }, [surface, terminalReadOnly, session.id, sendKeysNow, socketOpen, notOwner]);
   // A queued paste goes out only once this tab owns the pane, possibly much later, so Compose never queues and keeps the draft.
   const submitCompose = useCallback(
     (text: string) => {
-      if (!submitPaste(text)) return false;
+      if (retryCompose) {
+        if (!retryComposeAllowed || !retryWriter) return false;
+        const delivery = submitRecoveryPaste(text, retryCompose.observeExpected);
+        if (!delivery) return false;
+        invalidateRetainedImeContext(inputRef.current);
+        return delivery;
+      }
+      if (terminalReadOnly || !active || !submitPaste(text)) return false;
       invalidateRetainedImeContext(inputRef.current);
       return true;
     },
-    [submitPaste],
+    [retryCompose, retryComposeAllowed, retryWriter, terminalReadOnly, active, submitRecoveryPaste, submitPaste],
   );
   // Drop the hidden inputs' IME context on entering and leaving a password prompt, so none of it stays in the page.
   // Only the foreground terminal may reset App's proxy.
@@ -477,7 +553,11 @@ export function LiveTerminalView(props: Props) {
   }, [secretPrompt, active]);
   const draftKey = composeDraftKey(session.id, surface, terminalIndex);
   const hasDraft = useComposeDraftSaved(draftKey);
-  const openCompose = useCallback(() => flushSync(() => setComposeOpen(true)), []);
+  const openCompose = useCallback(() => {
+    markComposeDraftOpened(draftKey);
+    setRetryCompose(null);
+    flushSync(() => setComposeOpen(true));
+  }, [draftKey]);
   const closeCompose = useCallback((refocusTerminal: boolean) => {
     // Focus first, inside the tap, so iOS keeps the keyboard up for the terminal.
     if (refocusTerminal && !policyRef.current.readOnly) inputRef.current?.focus();
@@ -491,6 +571,8 @@ export function LiveTerminalView(props: Props) {
     setEnsureState("pending");
     setEnsureWarning(null);
     setEnsureError(null);
+    setObserveTarget(null);
+    setObservationError(null);
   }
   const lastEnsuredSessionIdRef = useRef<string | null>(null);
   const { captureSocket } = live;
@@ -548,6 +630,7 @@ export function LiveTerminalView(props: Props) {
   // Resolves once this ensure settles; undefined when none was sent.
   const retryEnsure = useCallback((): Promise<void> | undefined => {
     const policy = policyRef.current;
+    if (surface === "agent" && recovery) return;
     if (
       policy.readOnly ||
       policy.sessionId !== session.id ||
@@ -589,7 +672,7 @@ export function LiveTerminalView(props: Props) {
       .finally(() => {
         if (ensureRequestRef.current === controller) ensureRequestRef.current = null;
       });
-  }, [session.id, surface, terminalIndex]);
+  }, [session.id, surface, terminalIndex, recovery]);
 
   // A refused ensure re-runs once the session is unarchived or restored.
   const shelved = !!session.archived_at || !!session.trashed_at;
@@ -643,14 +726,14 @@ export function LiveTerminalView(props: Props) {
       !agent.lifecycle_reservation &&
       (agent.status === "Running" || agent.status === "Waiting" || agent.status === "Idle");
     // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
-    if (paneDead && (startedRef.current || restarted)) {
+    if (!recovery && paneDead && (startedRef.current || restarted)) {
       const ensure = startedRef.current;
       startedRef.current = false;
       restartAtRef.current = null;
       if (ensure) void retryEnsure();
       else manualReconnect();
     }
-  }, [agent, paneDead, connected, retryEnsure, manualReconnect, readOnly, agentLaunchAt, launchAtDial]);
+  }, [agent, paneDead, connected, retryEnsure, manualReconnect, readOnly, agentLaunchAt, launchAtDial, recovery]);
 
   // Focus MUST be first in the handler so iOS keeps the user-gesture chain and actually shows the keyboard.
   const openKeyboard = useCallback(() => {
@@ -666,9 +749,9 @@ export function LiveTerminalView(props: Props) {
     if (focused instanceof HTMLElement && focused.matches("[data-keyboard-proxy]")) focused.blur();
   }, []);
 
-  if (errorHeld) return <SessionErrorPanel session={session} readOnly={readOnly} />;
+  if (errorHeld && !recovery) return <SessionErrorPanel session={session} readOnly={readOnly} />;
 
-  if (waitForLaunch || (!readOnly && ensureState === "pending")) {
+  if (!recovery && (waitForLaunch || (!readOnly && ensureState === "pending"))) {
     return (
       <div className="flex-1 flex items-center justify-center gap-2 bg-surface-950 text-text-dim">
         <Spinner />
@@ -679,7 +762,7 @@ export function LiveTerminalView(props: Props) {
     );
   }
 
-  if (!readOnly && ensureState === "error") {
+  if (!readOnly && !recovery && ensureState === "error") {
     return (
       <div className="flex-1 flex flex-col items-center justify-center bg-surface-950 gap-2 px-4 text-center">
         <span className="text-xs md:text-meta text-status-error max-w-md break-words">
@@ -715,11 +798,63 @@ export function LiveTerminalView(props: Props) {
         }`}
       />
 
+      {recovery && (
+        <SessionRecoveryBanner
+          key={session.id}
+          sessionId={session.id}
+          recovery={recovery}
+          current={recoveryCurrent && projection != null}
+          readOnly={readOnly}
+          onAttach={() => {
+            const current = projection;
+            if (!recoveryCurrent || !current?.actions.attach) {
+              setObservationError("The current observation permission is unavailable.");
+              return;
+            }
+            if (!current.expected || !current.observe_expected) {
+              setObservationError("No exact terminal observation is available. Refresh the current observation.");
+              return;
+            }
+            setObservationError(null);
+            if (observing) live.manualReconnect();
+            else
+              setObserveTarget({
+                sessionId: session.id,
+                expected: current.expected,
+                observeExpected: current.observe_expected,
+              });
+          }}
+          onRestarted={() => setObserveTarget(null)}
+          onRetryOperation={
+            retryWriter
+              ? () => {
+                  const current = projection;
+                  const observeExpected = current?.observe_expected;
+                  if (!recoveryCurrent || !current?.actions.retry_operation || !observeExpected) return;
+                  setRetryCompose((previous) => ({
+                    version: (previous?.version ?? 0) + 1,
+                    sessionId: session.id,
+                    observeExpected,
+                  }));
+                  flushSync(() => setComposeOpen(true));
+                }
+              : undefined
+          }
+        />
+      )}
+      {observationError && <div role="alert">{observationError}</div>}
+      {observing && <div>Observing existing terminal read-only.</div>}
+      {recovery?.actions.retry_operation && !readOnly && !retryWriter && (
+        <p className="px-4 py-2 text-xs text-text-secondary">
+          Retry needs an existing terminal connection with control.
+        </p>
+      )}
       <TerminalConnectionBanners
         banner={banner}
-        exitedText={surface === "agent" ? "Agent exited" : "Shell ended"}
+        exitedText={surface !== "agent" ? "Shell ended" : recovery ? "Terminal stream closed" : "Agent exited"}
         onRetry={reconnect}
-        onRestart={readOnly ? undefined : retryEnsure}
+        onRestart={terminalReadOnly ? undefined : retryEnsure}
+        observeAllowed={!recovery || observing}
       />
 
       {(ensureWarning || session.initial_prompt_error) && (
@@ -755,7 +890,7 @@ export function LiveTerminalView(props: Props) {
       >
         <MobileLiveTerminal
           frame={live.state.frame}
-          readOnly={readOnly}
+          readOnly={terminalReadOnly}
           liveStats={live.state.stats}
           transport={live.state.transport}
           armAgentClipboard={armAgentClipboard}
@@ -788,7 +923,7 @@ export function LiveTerminalView(props: Props) {
       </div>
 
       <LiveControlStrip
-        mode={readOnly ? "read-only" : viewOnly && !claiming ? "view-only" : null}
+        mode={readOnly ? "read-only" : !recovery && viewOnly && !claiming ? "view-only" : null}
         hold={holdShown}
         ownerKind={live.state.ownerKind}
         lag={live.state.transportReason === "pipe_owned"}
@@ -800,7 +935,7 @@ export function LiveTerminalView(props: Props) {
       />
 
       {/* Mounted before the socket opens, so the first resize already counts its height. */}
-      {!readOnly && coarse && (
+      {!terminalReadOnly && coarse && (
         <TerminalTypingBar
           title={session.title}
           disabled={!live.state.connected}
@@ -845,15 +980,17 @@ export function LiveTerminalView(props: Props) {
 
       {composeOpen && (
         <TerminalComposeSheet
+          key={retryCompose?.version ?? 0}
           draftKey={draftKey}
           title={session.title}
+          freshDraft={retryCompose !== null}
           bottomInset={keyboardHeight}
-          readOnly={readOnly}
+          readOnly={readOnly || !retryComposeAllowed || (retryCompose ? !retryWriter : terminalReadOnly)}
           secretPrompt={secretPrompt}
           active={active}
           onSubmit={submitCompose}
-          notSentReason={blockedReason}
-          canSend={!readOnly && live.state.connected && live.state.ownerKnown && live.state.isOwner}
+          notSentReason={retryCompose ? "Not sent: existing terminal control is unavailable." : blockedReason}
+          canSend={composeCanSend}
           onClose={closeCompose}
         />
       )}

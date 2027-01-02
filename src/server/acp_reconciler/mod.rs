@@ -3357,15 +3357,35 @@ mod tests {
             format!("events: {:?}", state.acp_event_store.replay_from(id, 0))
         });
         let _guard = state.instance_lock(id).await.lock_owned().await;
-        let tick = tokio::spawn({
+        let (entered, dispatched) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        *RESUME_DISPATCH_GATE.lock().unwrap() = Some((entered, released));
+        let mut tick = tokio::spawn({
             let state = Arc::clone(&state);
             async move { Tick::default().run(&state).await }
         });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while state.acp_supervisor.worker_state(id).await != AcpWorkerState::Resuming {
-            assert!(Instant::now() < deadline, "the resume was never admitted");
-            tokio::task::yield_now().await;
-        }
+        let timeout = Duration::from_secs(5);
+        // The preflight probes check the lifecycle table without waiting. Polling
+        // worker state before dispatch can itself cause this one tick to defer.
+        let dispatched = tokio::select! {
+            result = tokio::time::timeout(timeout, dispatched) => matches!(result, Ok(Ok(()))),
+            _ = &mut tick => false,
+        };
+        RESUME_DISPATCH_GATE.lock().unwrap().take();
+        assert!(dispatched, "the tick never dispatched the resume");
+        release.send(()).unwrap();
+        tokio::time::timeout(timeout, async {
+            tokio::select! {
+                result = &mut tick => panic!("the tick settled before the resume was admitted: {result:?}"),
+                () = async {
+                    while state.acp_supervisor.worker_state(id).await != AcpWorkerState::Resuming {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                } => {}
+            }
+        })
+        .await
+        .expect("the resume was never admitted");
 
         let body = DeleteSessionBody::default();
         let outcome = purge_session_artifacts(&state, id, row, &body, None, None, None)

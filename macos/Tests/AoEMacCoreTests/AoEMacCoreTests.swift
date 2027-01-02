@@ -303,9 +303,9 @@ final class DaemonControllerTests: XCTestCase {
             }
             if invocation.arguments == ["service", "status", "--json"] {
                 return CommandResult(
-                    stdout: "{\"installed\":true,\"active\":true}",
+                    stdout: "{\"installed\":false,\"active\":false,\"supervised\":true}",
                     stderr: "",
-                    exitCode: 0
+                    exitCode: 1
                 )
             }
             return CommandResult(stdout: "", stderr: "", exitCode: 0)
@@ -317,6 +317,21 @@ final class DaemonControllerTests: XCTestCase {
         )
         XCTAssertThrowsError(try controller.stop()) { error in
             XCTAssertTrue(error.localizedDescription.contains("login service"))
+        }
+        XCTAssertFalse(runner.invocations.contains { $0.arguments == ["serve", "--stop"] })
+
+        // An unreadable lookup refuses the stop instead of guessing.
+        runner.handler = { invocation in
+            if invocation.arguments == ["serve", "--status"] {
+                return self.runningStatus
+            }
+            if invocation.arguments == ["service", "status", "--json"] {
+                return CommandResult(stdout: "not json", stderr: "", exitCode: 1)
+            }
+            return CommandResult(stdout: "", stderr: "", exitCode: 0)
+        }
+        XCTAssertThrowsError(try controller.stop()) { error in
+            XCTAssertTrue(error.localizedDescription.contains("Could not check"))
         }
         XCTAssertFalse(runner.invocations.contains { $0.arguments == ["serve", "--stop"] })
     }
@@ -520,6 +535,17 @@ final class StorageTests: XCTestCase {
             bundled?.path,
             "/Applications/Agent of Empires.app/Contents/Resources/bin/aoe"
         )
+
+        // A searchable directory named aoe must not shadow a real executable.
+        let regular = BinaryLocator.locate(
+            tool: "aoe",
+            extraDirectories: ["/tmp/bin"],
+            pathEnvironment: "",
+            fileExists: { _ in true },
+            isExecutable: { _ in true },
+            isRegularFile: { $0 == "/tmp/bin/aoe" ? false : true }
+        )
+        XCTAssertNil(regular)
     }
 
     func testTailnetIsUsableOnlyWhenTheTailscaleBackendRuns() {

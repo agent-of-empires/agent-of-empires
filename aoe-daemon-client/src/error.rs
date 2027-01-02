@@ -62,6 +62,8 @@ pub enum ApiErrorCode {
     LifecycleSuperseded,
     /// A conditional mutation no longer identifies its selected target.
     StaleTarget,
+    /// Recovery admission refused Retry before sending input.
+    RecoveryRetryRefused,
     /// A Group move's Sessions are not the ones the client named, or changed before it committed.
     GroupMembershipChanged,
     /// An exact ACP stop committed but the Worker retirement is not yet proven.
@@ -265,6 +267,8 @@ pub enum ApiErrorCode {
     VoiceToolRateLimited,
     /// Adding a device needs a passphrase, so each one has its own sign-in.
     DeviceCodeNeedsPassphrase,
+    /// This Daemon does not serve the Web dashboard login route.
+    DeviceCodeNeedsDashboard,
     /// No address another device can open.
     DeviceCodeUnreachable,
     /// The code is wrong, used, closed or too old; which one is not said.
@@ -310,6 +314,7 @@ impl ApiErrorCode {
             Self::TrashIncomplete => "trash_incomplete",
             Self::LifecycleSuperseded => "lifecycle_superseded",
             Self::StaleTarget => "stale_target",
+            Self::RecoveryRetryRefused => "recovery_retry_refused",
             Self::GroupMembershipChanged => "group_membership_changed",
             Self::AcpWorkerRetirementPending => "acp_worker_retirement_pending",
             Self::ProfileMismatch => "profile_mismatch",
@@ -457,6 +462,7 @@ impl ApiErrorCode {
             Self::VoiceToolConfirmationRequired => "voice_tool_confirmation_required",
             Self::VoiceToolRateLimited => "voice_tool_rate_limited",
             Self::DeviceCodeNeedsPassphrase => "device_code_needs_passphrase",
+            Self::DeviceCodeNeedsDashboard => "device_code_needs_dashboard",
             Self::DeviceCodeUnreachable => "device_code_unreachable",
             Self::DeviceCodeEnded => "device_code_ended",
             Self::TerminalSwitchRefused(reason) => reason.as_str(),
@@ -477,6 +483,7 @@ impl ApiErrorCode {
             | Self::TrashIncomplete
             | Self::LifecycleSuperseded
             | Self::StaleTarget
+            | Self::RecoveryRetryRefused
             | Self::GroupMembershipChanged
             | Self::AcpWorkerRetirementPending
             | Self::ProfileMismatch
@@ -531,6 +538,7 @@ impl ApiErrorCode {
             | Self::DaemonRestartUnavailable
             | Self::SpeechNotConfigured
             | Self::DeviceCodeNeedsPassphrase
+            | Self::DeviceCodeNeedsDashboard
             | Self::DeviceCodeUnreachable
             | Self::SpeechChanged
             | Self::SandboxLoginRequired
@@ -716,6 +724,7 @@ impl ApiErrorCode {
             b"trash_incomplete" => Self::TrashIncomplete,
             b"lifecycle_superseded" => Self::LifecycleSuperseded,
             b"stale_target" => Self::StaleTarget,
+            b"recovery_retry_refused" => Self::RecoveryRetryRefused,
             b"group_membership_changed" => Self::GroupMembershipChanged,
             b"acp_worker_retirement_pending" => Self::AcpWorkerRetirementPending,
             b"profile_mismatch" => Self::ProfileMismatch,
@@ -863,6 +872,7 @@ impl ApiErrorCode {
             b"voice_tool_confirmation_required" => Self::VoiceToolConfirmationRequired,
             b"voice_tool_rate_limited" => Self::VoiceToolRateLimited,
             b"device_code_needs_passphrase" => Self::DeviceCodeNeedsPassphrase,
+            b"device_code_needs_dashboard" => Self::DeviceCodeNeedsDashboard,
             b"device_code_unreachable" => Self::DeviceCodeUnreachable,
             b"device_code_ended" => Self::DeviceCodeEnded,
             other => Self::TerminalSwitchRefused(
@@ -1056,7 +1066,10 @@ impl ManagedResumeCause {
                 "Managed resume refused: wrapper contract missing.\n\
                  Restore truthful session.agent_execution_as and\n\
                  session.agent_config_dir in trusted global/profile config.\n\
-                 Both must match the original agent and store."
+                 Both must match the original agent and store.\n\
+                 Keep the Native conversation ID while repairing this configuration.\n\
+                 Fresh abandons pending AoE input without replay and omits AoE restore flags.\n\
+                 An undeclared wrapper may still restore its own history; Fresh does not promise a new native conversation."
             ),
             Self::UnsupportedManagedArguments(selector) => {
                 Self::unsupported_arguments_message(selector)
@@ -1342,6 +1355,7 @@ mod tests {
             TrashIncomplete,
             LifecycleSuperseded,
             StaleTarget,
+            RecoveryRetryRefused,
             GroupMembershipChanged,
             ProfileMismatch,
             PendingTargetGone,
@@ -1489,6 +1503,7 @@ mod tests {
             VoiceToolTimeout,
             VoiceUnreachable,
             DeviceCodeNeedsPassphrase,
+            DeviceCodeNeedsDashboard,
             DeviceCodeUnreachable,
             DeviceCodeEnded,
         ];
