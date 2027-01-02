@@ -1,6 +1,7 @@
 //! Canonical session projection, including terminal and structured rows.
 use super::*;
 use crate::session::Status;
+use crate::tui::home::PendingStructuredInput;
 use crate::tui::session_feed::{SessionFeed, SessionFeedResult};
 
 fn structured_row(env: &mut TestEnv, status: Status) -> String {
@@ -57,6 +58,112 @@ fn daemon_row(instance: &Instance, status: &str) -> crate::daemon::SessionRespon
     row.last_error_evidence = None;
     row.pane_dead_observed = false;
     row
+}
+
+#[test]
+#[serial]
+fn fresh_recovery_preserves_new_input_and_restores_old_input_only_on_rejection() {
+    use crate::daemon::{MutationReceipt, RestartOutcome};
+    use crate::session::{
+        RecoveryActions, RuntimeEvidence, SessionRecovery, SessionRecoveryAction,
+        SessionRecoveryReason, SessionRecoveryRequest,
+    };
+
+    for accepted in [false, true] {
+        let mut env = create_test_env_empty();
+        let id = structured_row(&mut env, Status::Error);
+        env.view.select_session_by_id(&id);
+        let mut row = daemon_row(env.view.get_instance(&id).unwrap(), "Error");
+        row.recovery = Some(SessionRecovery {
+            reason: SessionRecoveryReason::OperationFailed,
+            diagnostic: "failed".into(),
+            evidence: None,
+            runtime: RuntimeEvidence::AcpTransportReady,
+            work_in_progress: false,
+            uncertainty: None,
+            guidance: "Start fresh".into(),
+            actions: RecoveryActions {
+                fresh: true,
+                ..Default::default()
+            },
+            expected: "observed-selection".into(),
+            observe_expected: None,
+        });
+        let SessionFeedResult::Snapshot(mut snapshot) = snapshot_of(vec![row]) else {
+            unreachable!();
+        };
+        env.view
+            .session_feed
+            .publish_for_test(SessionFeedResult::Snapshot(snapshot.clone()));
+        env.view.apply_session_feed();
+        env.view.pending_paste_for_structured_view.insert(
+            id.clone(),
+            PendingStructuredInput::from_parts(
+                vec!["previous submission".into()],
+                "previous draft".into(),
+            ),
+        );
+
+        env.view
+            .operation_retry_drafts
+            .insert(id.clone(), "old Retry draft".into());
+        let mut respond = env.view.session_feed.restart_driver_for_test();
+        env.view
+            .restart_selected_recovery(SessionRecoveryRequest {
+                action: SessionRecoveryAction::Fresh,
+                expected: "observed-selection".into(),
+            })
+            .unwrap();
+        env.view.apply_restart_results();
+        assert!(!env.view.pending_paste_for_structured_view.contains_key(&id));
+        env.view.pending_paste_for_structured_view.insert(
+            id.clone(),
+            PendingStructuredInput::from_parts(vec!["new submission".into()], "new draft".into()),
+        );
+
+        let committed = std::sync::Arc::make_mut(&mut snapshot);
+        committed.cursor.revision += 1;
+        let row = &mut committed.contents.sessions[0];
+        let response = if accepted {
+            row.lifecycle_generation += 1;
+            row.recovery = None;
+            Ok(MutationReceipt {
+                cursor: committed.cursor.clone(),
+                outcome: RestartOutcome {
+                    lifecycle_generation: row.lifecycle_generation,
+                    profile: row.profile.clone(),
+                    target: None,
+                },
+            })
+        } else {
+            Err("definitively refused".into())
+        };
+        assert!(respond(response).is_some());
+        env.view
+            .session_feed
+            .publish_for_test(SessionFeedResult::Snapshot(snapshot));
+        env.view.apply_session_feed();
+        env.view.apply_restart_results();
+        let (completed, draft) = env
+            .view
+            .pending_paste_for_structured_view
+            .remove(&id)
+            .expect("post-Fresh input survives")
+            .into_parts();
+        let completed: Vec<_> = completed
+            .iter()
+            .map(|prompt| prompt.text.as_str())
+            .collect();
+        if accepted {
+            assert!(!env.view.operation_retry_drafts.contains_key(&id));
+            assert_eq!(completed, ["new submission"]);
+            assert_eq!(draft.text, "new draft");
+        } else {
+            assert_eq!(env.view.operation_retry_drafts[&id], "old Retry draft");
+            assert_eq!(completed, ["previous submission", "new submission"]);
+            assert_eq!(draft.text, "previous draft\nnew draft");
+        }
+    }
 }
 
 /// A `default`-profile row held by the view, returned whole so a test can also
@@ -2042,6 +2149,127 @@ fn disk_ahead_reload_keeps_complete_model_and_newer_frame_applies_without_waitin
     assert!(
         !env.view.apply_session_feed(),
         "complete cursor is acknowledged once"
+    );
+}
+
+#[test]
+#[serial]
+fn recovery_retry_is_blank_and_cannot_retarget_or_fall_back_to_ordinary_actions() {
+    use crate::tui::{app::Action, dialogs::ContextMenuAction};
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.instance_at(0).id.clone();
+    env.view.select_session_by_id(&id);
+    let _driver = env.view.session_feed.request_driver_for_test();
+    let mut row = daemon_row(env.view.get_instance(&id).unwrap(), "Error");
+    row.recovery = Some(crate::session::SessionRecovery {
+        reason: crate::session::SessionRecoveryReason::OperationFailed,
+        diagnostic: "Provider rejected the operation.".into(),
+        evidence: None,
+        runtime: crate::session::RuntimeEvidence::AcpTransportReady,
+        work_in_progress: false,
+        uncertainty: None,
+        guidance: "Compose explicit new input in the existing Agent.".into(),
+        actions: crate::session::RecoveryActions {
+            attach: true,
+            retry_operation: true,
+            restart_same: true,
+            stop: true,
+            fresh: true,
+        },
+        expected: "selection-a".into(),
+        observe_expected: Some("observation-a".into()),
+    });
+    publish_canonical_snapshot(&mut env, vec![row.clone()], vec![], 1);
+    env.view.pending_paste = Some("DO_NOT_REPLAY_OLD_INPUT".into());
+    env.view
+        .dispatch_context_menu_action(ContextMenuAction::RetryOperation);
+    assert!(env.view.send_message_dialog.is_some());
+    assert!(env.view.handle_key(key(KeyCode::Enter), None).is_none());
+    env.view
+        .dispatch_context_menu_action(ContextMenuAction::RetryOperation);
+    for character in "explicit new input".chars() {
+        env.view.handle_key(key(KeyCode::Char(character)), None);
+    }
+    let recovery = row.recovery.as_mut().unwrap();
+    recovery.expected = "selection-b".into();
+    recovery.observe_expected = Some("observation-b".into());
+    publish_canonical_snapshot(&mut env, vec![row.clone()], vec![], 2);
+    assert!(env.view.handle_key(key(KeyCode::Enter), None).is_none());
+    assert!(
+        env.view.send_message_dialog.is_none(),
+        "stale selection closes the old Retry dialog"
+    );
+    env.view.handle_key(key(KeyCode::Esc), None);
+    assert_eq!(
+        env.view.pending_paste.as_deref(),
+        Some("DO_NOT_REPLAY_OLD_INPUT")
+    );
+    env.view
+        .dispatch_context_menu_action(ContextMenuAction::RetryOperation);
+    assert!(matches!(
+        env.view.handle_key(key(KeyCode::Enter), None),
+        Some(Action::RetryOperation(intent))
+            if intent.session_id == id
+                && intent.text == "explicit new input"
+                && intent.expected == "observation-b"
+    ));
+    env.view
+        .dispatch_context_menu_action(ContextMenuAction::StopExisting);
+    assert!(env.view.confirm_dialog.is_some());
+    row.recovery.as_mut().unwrap().actions.stop = false;
+    publish_canonical_snapshot(&mut env, vec![row.clone()], vec![], 3);
+    assert!(env.view.handle_key(key(KeyCode::Char('y')), None).is_none());
+    assert!(env.view.confirm_dialog.is_none());
+    assert!(
+        env.view.info_dialog.is_some(),
+        "withdrawn Stop is refused after explicit confirmation"
+    );
+    env.view.handle_key(key(KeyCode::Esc), None);
+    row.recovery = None;
+    row.status = "Running".into();
+    publish_canonical_snapshot(&mut env, vec![row], vec![], 4);
+    assert_eq!(env.view.get_instance(&id).unwrap().status, Status::Running);
+    env.view
+        .dispatch_context_menu_action(ContextMenuAction::Recovery);
+    assert!(env.view.restart_dialog.is_none() && env.view.no_agents_dialog.is_none());
+    env.view
+        .dispatch_context_menu_action(ContextMenuAction::StopExisting);
+    assert!(
+        env.view.confirm_dialog.is_none(),
+        "missing recovery is not ordinary Stop"
+    );
+}
+
+#[test]
+#[serial]
+fn stopped_recovery_keeps_confirmed_exit_diagnostic_visible() {
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.instance_at(0).id.clone();
+    env.view.select_session_by_id(&id);
+    let _driver = env.view.session_feed.request_driver_for_test();
+    let mut row = daemon_row(env.view.get_instance(&id).unwrap(), "Stopped");
+    row.view = crate::session::View::Terminal;
+    row.recovery = Some(crate::session::SessionRecovery {
+        reason: crate::session::SessionRecoveryReason::RuntimeExited,
+        diagnostic: "CONFIRMED_NATIVE_EXIT".into(),
+        evidence: None,
+        runtime: crate::session::RuntimeEvidence::PaneExited {
+            exit_code: Some(17),
+        },
+        work_in_progress: false,
+        uncertainty: None,
+        guidance: "REVIEW_EXPLICIT_RECOVERY_CHOICES".into(),
+        actions: crate::session::RecoveryActions::default(),
+        expected: "exit-selection".into(),
+        observe_expected: None,
+    });
+    publish_canonical_snapshot(&mut env, vec![row], vec![], 1);
+    let screen = render_home_to_string(&mut env.view, 120, 40);
+    assert_eq!(env.view.get_instance(&id).unwrap().status, Status::Stopped);
+    assert!(screen.contains("CONFIRMED_NATIVE_EXIT"), "{screen}");
+    assert!(
+        screen.contains("REVIEW_EXPLICIT_RECOVERY_CHOICES"),
+        "{screen}"
     );
 }
 
