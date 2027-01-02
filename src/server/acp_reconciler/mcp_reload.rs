@@ -307,9 +307,19 @@ async fn advance(state: &Arc<AppState>, id: &str, mut check: McpCheck) -> Option
     };
     match supervisor.shutdown_for_reload(id, observed, compared).await {
         Ok(()) => {}
-        Err(SupervisorError::Superseded(_)) => return Some(check),
-        Err(error) if error.is_registry_busy() => return Some(check),
+        Err(SupervisorError::Superseded(_)) => {
+            #[cfg(test)]
+            eprintln!("MCP reload deferred: shutdown superseded");
+            return Some(check);
+        }
+        Err(error) if error.is_registry_busy() => {
+            #[cfg(test)]
+            eprintln!("MCP reload deferred: shutdown returned RegistryBusy (lock/fence category)");
+            return Some(check);
+        }
         Err(error) => {
+            #[cfg(test)]
+            eprintln!("MCP reload deferred: other shutdown error");
             tracing::warn!(target: "acp.mcp", session = %id, %error, "stopping the worker to reload MCP servers failed");
             return Some(check);
         }
@@ -407,6 +417,8 @@ async fn reload_selection(state: &AppState, id: &str) -> ReloadSelection {
 /// give them again. Only a readable worker record shows there were none.
 fn launch_context_refusal(id: &str) -> Option<&'static str> {
     let Ok(Some(record)) = worker_registry::load_strict(id) else {
+        #[cfg(test)]
+        eprintln!("MCP reload refused: launch record not available (missing/unreadable/busy)");
         return Some("What this session was started with could not be read, so it was not restarted. Restart the session to apply the change.");
     };
     // Older runners record one empty key for "none".
@@ -415,6 +427,10 @@ fn launch_context_refusal(id: &str) -> Option<&'static str> {
             .provider_env_keys
             .iter()
             .all(|key| key.is_empty() || key == "AOE_AGENT_MODEL");
+    #[cfg(test)]
+    if !none {
+        eprintln!("MCP reload refused: extra launch context");
+    }
     (!none).then_some("This session was started with extra directories, an agent, a model or environment values that an automatic restart would drop, so it was not restarted. Start it again with them to apply the change.")
 }
 
@@ -758,7 +774,20 @@ mod tests {
                 assert!(supervisor.take_respawn_requests().is_empty());
 
                 // The same change can retire the same saved worker without an intervening signal.
-                assert!(advance(state, id, next).await.is_none());
+                eprintln!("MCP reload: beginning second advance");
+                let pending = advance(state, id, next).await;
+                let _diag = crate::test_diag::on_panic("second MCP advance", || match pending {
+                    Some(check) => format!(
+                        "deferred: changed={}, announced={}, not_before set={}, unanswered={}; \
+                         cause unknown without a refusal or shutdown marker",
+                        check.changed,
+                        check.announced,
+                        check.not_before.is_some(),
+                        check.unanswered
+                    ),
+                    None => "second advance completed".into(),
+                });
+                assert!(pending.is_none());
                 assert!(supervisor.running_lease(id).is_none());
                 assert!(McpStamp::reload_held(id));
                 assert_eq!(supervisor.take_respawn_requests(), [id.to_owned()]);
