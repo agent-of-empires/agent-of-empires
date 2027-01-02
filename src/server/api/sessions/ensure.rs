@@ -689,9 +689,10 @@ fn agent_pane_in<T>(
             return Err(crate::session::LaunchIndeterminateCause::StabilizationExpired.into());
         }
         crate::session::PaneReadiness::WaitingForIdleScreen => waiting = true,
-        crate::session::PaneReadiness::Unavailable => {
+        crate::session::PaneReadiness::Unavailable if require_idle_evidence => {
             return Err(crate::session::LaunchIndeterminateCause::ObservationFailed.into());
         }
+        crate::session::PaneReadiness::Unavailable => waiting = true,
         crate::session::PaneReadiness::NotReady => return Ok(None),
     }
     let agent_process_confirmed = !instance.expects_shell()
@@ -825,6 +826,7 @@ pub(super) async fn agent_target_response(
     let worker_state = state.clone();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         use crate::session::SessionStore;
+        let read_only = worker_state.read_only;
         let native = crate::server::session_store::NativeSessionStore::open(
             worker_state,
             &instance.source_profile,
@@ -839,44 +841,42 @@ pub(super) async fn agent_target_response(
         );
         anyhow::ensure!(!instance.is_structured(), AgentTargetUnavailable);
         native.configuration(Some(&instance.source_profile))?;
-        let (name, agent_process_confirmed, agent_pane_id, agent_pane_identity, input_pane) =
-            agent_pane_in(&instance, None, true, false, |name, pane, confirmed| {
-                let eligible = already_running && confirmed;
-                let identity = if eligible && pane.pane_pid.is_some() {
-                    crate::tmux::Session::from_name(name)
-                        .agent_pane_identity(
-                            &pane.pane_id,
-                            &crate::tmux::TmuxCommandDeadline::new(),
-                        )
-                        .ok()
-                        .flatten()
-                        .filter(|identity| {
-                            Some(identity.pane_pid) == pane.pane_pid
-                                && Some(identity.foreground_command.as_str())
-                                    == pane.pane_current_command.as_deref()
-                        })
-                } else {
-                    None
-                };
-                let input_pane = crate::tmux::Session::from_name(name)
-                    .observe_input_pane(&pane.pane_id)
-                    .and_then(|receipt| {
-                        anyhow::ensure!(
-                            receipt.identity.pane_pid == pane.pane_pid,
-                            crate::tmux::InputTargetChanged
-                        );
-                        Ok(receipt)
-                    });
-                (
-                    name.to_owned(),
-                    confirmed,
-                    eligible.then(|| pane.pane_id.clone()),
-                    identity,
-                    input_pane,
-                )
-            })?
-            .map(|(target, _)| target)
-            .ok_or(AgentTargetUnavailable)?;
+        let (
+            (name, agent_process_confirmed, agent_pane_id, agent_pane_identity, input_pane),
+            waiting,
+        ) = agent_pane_in(&instance, None, true, false, |name, pane, confirmed| {
+            let eligible = already_running && confirmed;
+            let identity = if eligible && pane.pane_pid.is_some() {
+                crate::tmux::Session::from_name(name)
+                    .agent_pane_identity(&pane.pane_id, &crate::tmux::TmuxCommandDeadline::new())
+                    .ok()
+                    .flatten()
+                    .filter(|identity| {
+                        Some(identity.pane_pid) == pane.pane_pid
+                            && Some(identity.foreground_command.as_str())
+                                == pane.pane_current_command.as_deref()
+                    })
+            } else {
+                None
+            };
+            let input_pane = crate::tmux::Session::from_name(name)
+                .observe_input_pane(&pane.pane_id)
+                .and_then(|receipt| {
+                    anyhow::ensure!(
+                        receipt.identity.pane_pid == pane.pane_pid,
+                        crate::tmux::InputTargetChanged
+                    );
+                    Ok(receipt)
+                });
+            (
+                name.to_owned(),
+                confirmed,
+                eligible.then(|| pane.pane_id.clone()),
+                identity,
+                input_pane,
+            )
+        })?
+        .ok_or(AgentTargetUnavailable)?;
         let input_pane = match input_pane {
             Err(error) if only_if_running => {
                 let ended = error.is::<crate::tmux::InputTargetChanged>()
@@ -895,6 +895,17 @@ pub(super) async fn agent_target_response(
             },
             input_pane.as_ref(),
         )?;
+        if !waiting && !read_only && instance.sandbox_idle_required_generation.is_some() {
+            let store: &dyn crate::session::SessionStore = &native;
+            store.update(|rows, _| {
+                if let Some(row) = rows.iter_mut().find(|row| row.id == instance.id) {
+                    if row.lifecycle_generation == generation {
+                        row.sandbox_idle_required_generation = None;
+                    }
+                }
+                Ok(())
+            })?;
+        }
         Ok((
             title,
             crate::daemon::TerminalTarget {

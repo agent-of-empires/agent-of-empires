@@ -661,6 +661,16 @@ async fn send_terminal_message_inner(
             SendKeysError::Ignored
         } else if error.is::<crate::session::SessionGone>() {
             SendKeysError::Gone
+        } else if let Some(cause) = error.downcast_ref::<crate::session::LaunchIndeterminateCause>()
+        {
+            SendKeysError::Preparation {
+                response: Box::new(super::ensure::indeterminate_launch_response(*cause)),
+                detail: serde_json::json!({
+                    "error": "launch_indeterminate",
+                    "cause": cause.as_str(),
+                    "message": cause.message(),
+                }),
+            }
         } else if error.is::<TerminalNotRunning>() {
             SendKeysError::NotRunning
         } else if error.is::<RecoveryRetryRefused>() {

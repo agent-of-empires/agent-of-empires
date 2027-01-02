@@ -6923,8 +6923,9 @@ async fn prepare_agent_session_inner(
                     let (target, ready) =
                         observed.ok_or(crate::session::LifecycleReservationError::Superseded)??;
                     if ready {
-                        row.sandbox_idle_required_generation =
-                            snapshot.sandbox_idle_required_generation;
+                        if snapshot.sandbox_idle_required_generation.is_none() {
+                            row.sandbox_idle_required_generation = None;
+                        }
                         return Ok(None);
                     }
                     revival = target;

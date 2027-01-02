@@ -267,6 +267,7 @@ pub(crate) fn instance() -> Value {
         "omp_capture_generation": "g",
         "lifecycle_generation": 5_000_000_000_u64,
         "unproven_native_birth_generation": 5_000_000_000_u64,
+        "sandbox_idle_required_generation": 5_000_000_000_u64,
         "native_birth_checkpoint": {
             "generation": 5_000_000_000_u64,
             "session_name": "agent",
