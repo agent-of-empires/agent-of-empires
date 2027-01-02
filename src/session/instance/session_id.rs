@@ -1514,6 +1514,8 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn store_fork_opens_child_with_existing_flag_for_flag_pair_resume() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::plugin::install_test_registry(Vec::new());
         let mut takeover = crate::agents::get_agent("opencode").unwrap().clone();
         let mut support = takeover.session_support.unwrap();
         support.resume = crate::agents::ResumeStrategy::FlagPair {
