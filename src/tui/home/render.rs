@@ -4809,16 +4809,16 @@ impl HomeView {
     /// A worker row is started from the Web dashboard, so Enter is not the way
     /// there and the hint names that instead of a start.
     fn render_stopped_preview(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let worker = self
-            .selected_session
-            .as_deref()
-            .and_then(|id| self.get_instance(id))
-            .is_some_and(|inst| inst.is_structured());
-        let hint = if worker {
-            let key = self.key_label(ActionId::Serve);
-            (!key.is_empty()).then(|| press_hint(theme, key, " to open the Web dashboard."))
-        } else {
-            self.activate_hint(theme, " to start it.")
+        let worker = self.selected_session.as_deref().filter(|id| {
+            self.get_instance(id)
+                .is_some_and(|inst| inst.is_structured())
+        });
+        let hint = match worker {
+            Some(id) => Some(Line::from(Span::styled(
+                self.structured_open_hint(id),
+                Style::default().fg(theme.hint),
+            ))),
+            None => self.activate_hint(theme, " to start it."),
         };
         render_placeholder(
             frame,

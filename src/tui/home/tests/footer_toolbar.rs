@@ -222,6 +222,27 @@ fn opening_hints_follow_the_view_on_screen() {
     );
 }
 
+/// The stopped worker placeholder points at the Web dashboard when this build
+/// and plugin can open it, otherwise at the complete CLI attach command.
+#[test]
+#[serial]
+fn stopped_worker_preview_names_the_available_destination() {
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.selected_session.clone().unwrap();
+    env.view.mutate_instance(&id, |inst| {
+        inst.runtime = crate::session::View::Structured;
+        inst.status = crate::session::Status::Stopped;
+    });
+    let shown = render_home_to_string(&mut env.view, 160, 24);
+    assert!(shown.contains("Stopped"), "{shown}");
+    if crate::tui::home::input::dashboard_available() {
+        assert!(shown.contains("Web dashboard"), "{shown}");
+    } else {
+        assert!(shown.contains(&format!("`aoe acp attach {id}`")), "{shown}");
+        assert!(!shown.contains("Web dashboard"), "{shown}");
+    }
+}
+
 /// A paired Tool view has no compose target for a worker Session, so the
 /// stored paste is informational and `m` is unbound.
 #[test]

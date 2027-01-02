@@ -1057,84 +1057,8 @@ impl App {
                                         _ => break,
                                     }
                                 }
-                                if burst_keys.len() >= PASTE_BURST_MIN_LEN
-                                    && !Self::is_auto_repeat_burst(&burst_keys)
-                                {
-                                    let (paste_text, trailing_enter) =
-                                        Self::split_trailing_enter(&burst_str, &burst_keys);
-                                    if !paste_text.is_empty() {
-                                        tracing::debug!(target: "tui.input",
-                                            "paste-burst: routed {} chars via handle_paste (chars={:?})",
-                                            paste_text.len(), paste_text
-                                        );
-                                        self.route_pasted_text(&paste_text).await;
-                                    }
-                                    if let Some(enter) = trailing_enter {
-                                        if !self.should_quit {
-                                            self.handle_key(enter, terminal).await?;
-                                        }
-                                    }
-                                } else {
-                                    self.replay_short_burst(burst_keys, terminal).await?;
-                                }
-                                if !self.should_quit {
-                                    if let Some(evt) = deferred {
-                                        match evt {
-                                            Event::Key(k) => { self.handle_key(k, terminal).await?; }
-                                            Event::Paste(text) => { self.route_pasted_text(&text).await; }
-                                            Event::Resize(_, _) => { terminal.autoresize()?; self.needs_redraw = true; }
-                                            Event::Mouse(mouse) => {
-                                                let hit_list = self.home.hit_list(mouse.column, mouse.row);
-                                                let hit_preview = self.home.hit_preview(mouse.column, mouse.row);
-                                                let hit_diff = self.home.is_diff_open()
-                                                    && self.home.hit_diff(mouse.column, mouse.row);
-                                                let hit_scroll_target = hit_diff
-                                                    || hit_list
-                                                    || hit_preview
-                                                    || self.home.owns_wheel();
-                                                match mouse.kind {
-                                                    MouseEventKind::ScrollUp if hit_scroll_target => { self.home.handle_scroll_up(mouse.column, mouse.row); }
-                                                    MouseEventKind::ScrollDown if hit_scroll_target => { self.home.handle_scroll_down(mouse.column, mouse.row); }
-                                                    // Mid-burst a click selects and enters or
-                                                    // leaves live mode; opening a structured
-                                                    // view would race the draining keys.
-                                                    MouseEventKind::Down(MouseButton::Left) => {
-                                                        let _ = self.home.leave_live_on_click_away(mouse.column, mouse.row);
-                                                        // As on the normal path, a press on a link is not a focus.
-                                                        if self.home.preview_link_at(mouse.column, mouse.row).is_none() {
-                                                            let _ = self.home.track_pane_press(
-                                                                mouse.kind,
-                                                                mouse.modifiers,
-                                                                mouse.column,
-                                                                mouse.row,
-                                                            );
-                                                        }
-                                                        if self.home.handle_context_menu_click(mouse.column, mouse.row)
-                                                            || self.handle_home_overlay_click(mouse.column, mouse.row)
-                                                        {
-                                                        } else if self.home.handle_tips_badge_click(mouse.column, mouse.row)
-                                                            || self.home.handle_web_link_click(mouse.column, mouse.row)
-                                                        {
-                                                            let _ = self.home.clear_preview_selection();
-                                                        } else if hit_list {
-                                                            if let Some(action @ Action::EnterLiveSend(_)) =
-                                                                self.home.handle_click(mouse.column, mouse.row)
-                                                            {
-                                                                self.execute_action(action, terminal)?;
-                                                            }
-                                                        }
-                                                    }
-                                                    MouseEventKind::Drag(_) => { let _ = self.home.track_pane_press(mouse.kind, mouse.modifiers, mouse.column, mouse.row); }
-                                                    MouseEventKind::Up(MouseButton::Left) => { self.focus_pressed_pane(mouse.column, mouse.row); }
-                                                    MouseEventKind::Down(MouseButton::Right) if hit_list => { self.home.handle_right_click(mouse.column, mouse.row); }
-                                                    MouseEventKind::Moved => { self.home.handle_hover(mouse.column, mouse.row); }
-                                                    _ => {}
-                                                }
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
+                                self.replay_burst(&burst_str, &burst_keys, deferred, terminal)
+                                    .await?;
 
                                 if !self.needs_redraw {
                                     self.draw(terminal)?;
@@ -2538,21 +2462,127 @@ pub(crate) fn e2e_render_ack(initial: bool) -> Result<()> {
 }
 
 impl App {
-    /// Replay a burst too short for the paste detector. A key can open a dialog
-    /// that does not take pastes, such as the switch-to-terminal confirmation,
-    /// so paint it before the next buffered key can answer it.
-    async fn replay_short_burst<W: Write>(
+    /// Dispatch one key from a paste burst. A key can install a modal that rejects
+    /// pastes, such as the switch-to-terminal warning, so paint it before the next
+    /// buffered key can answer it.
+    async fn dispatch_burst_key<W: Write>(
         &mut self,
-        burst_keys: Vec<KeyEvent>,
+        key: KeyEvent,
         terminal: &mut Terminal<HyperlinkBackend<W>>,
     ) -> Result<()> {
-        for k in burst_keys {
-            self.handle_key(k, terminal).await?;
-            if self.should_quit {
-                break;
+        self.handle_key(key, terminal).await?;
+        if !self.should_quit && !self.home.wants_paste_burst() {
+            self.draw(terminal)?;
+        }
+        Ok(())
+    }
+
+    /// Replay a paste burst: a long one routes its text, then its trailing Enter,
+    /// a short one key by key, then the event that ended the burst. Every key goes
+    /// through `dispatch_burst_key`, so a dialog a key opens is painted before the
+    /// next buffered key can answer it.
+    async fn replay_burst<W: Write>(
+        &mut self,
+        burst_str: &str,
+        burst_keys: &[KeyEvent],
+        deferred: Option<Event>,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
+    ) -> Result<()> {
+        if burst_keys.len() >= PASTE_BURST_MIN_LEN && !Self::is_auto_repeat_burst(burst_keys) {
+            let (paste_text, trailing_enter) = Self::split_trailing_enter(burst_str, burst_keys);
+            if !paste_text.is_empty() {
+                tracing::debug!(target: "tui.input",
+                    "paste-burst: routed {} chars via handle_paste (chars={:?})",
+                    paste_text.len(), paste_text
+                );
+                self.route_pasted_text(&paste_text).await;
             }
-            if !self.home.wants_paste_burst() {
-                self.draw(terminal)?;
+            if let Some(enter) = trailing_enter {
+                if !self.should_quit {
+                    self.dispatch_burst_key(enter, terminal).await?;
+                }
+            }
+        } else {
+            for k in burst_keys {
+                self.dispatch_burst_key(*k, terminal).await?;
+                if self.should_quit {
+                    break;
+                }
+            }
+        }
+        if !self.should_quit {
+            if let Some(evt) = deferred {
+                match evt {
+                    Event::Key(k) => self.dispatch_burst_key(k, terminal).await?,
+                    Event::Paste(text) => self.route_pasted_text(&text).await,
+                    Event::Resize(_, _) => {
+                        terminal.autoresize()?;
+                        self.needs_redraw = true;
+                    }
+                    Event::Mouse(mouse) => {
+                        let hit_list = self.home.hit_list(mouse.column, mouse.row);
+                        let hit_preview = self.home.hit_preview(mouse.column, mouse.row);
+                        let hit_diff =
+                            self.home.is_diff_open() && self.home.hit_diff(mouse.column, mouse.row);
+                        let hit_scroll_target =
+                            hit_diff || hit_list || hit_preview || self.home.owns_wheel();
+                        match mouse.kind {
+                            MouseEventKind::ScrollUp if hit_scroll_target => {
+                                self.home.handle_scroll_up(mouse.column, mouse.row);
+                            }
+                            MouseEventKind::ScrollDown if hit_scroll_target => {
+                                self.home.handle_scroll_down(mouse.column, mouse.row);
+                            }
+                            // Mid-burst a click selects and enters or leaves live mode;
+                            // opening a structured view would race the draining keys.
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                let _ = self.home.leave_live_on_click_away(mouse.column, mouse.row);
+                                // As on the normal path, a press on a link is not a focus.
+                                if self.home.preview_link_at(mouse.column, mouse.row).is_none() {
+                                    let _ = self.home.track_pane_press(
+                                        mouse.kind,
+                                        mouse.modifiers,
+                                        mouse.column,
+                                        mouse.row,
+                                    );
+                                }
+                                if self.home.handle_context_menu_click(mouse.column, mouse.row)
+                                    || self.handle_home_overlay_click(mouse.column, mouse.row)
+                                {
+                                } else if self.home.handle_tips_badge_click(mouse.column, mouse.row)
+                                    || self.home.handle_web_link_click(mouse.column, mouse.row)
+                                {
+                                    let _ = self.home.clear_preview_selection();
+                                } else if hit_list {
+                                    if let Some(action @ Action::EnterLiveSend(_)) =
+                                        self.home.handle_click(mouse.column, mouse.row)
+                                    {
+                                        self.execute_action(action, terminal)?;
+                                    }
+                                }
+                            }
+                            MouseEventKind::Drag(_) => {
+                                let _ = self.home.track_pane_press(
+                                    mouse.kind,
+                                    mouse.modifiers,
+                                    mouse.column,
+                                    mouse.row,
+                                );
+                            }
+                            MouseEventKind::Up(MouseButton::Left) => {
+                                self.focus_pressed_pane(mouse.column, mouse.row);
+                            }
+                            MouseEventKind::Down(MouseButton::Right) if hit_list => {
+                                self.home.handle_right_click(mouse.column, mouse.row);
+                            }
+                            MouseEventKind::Moved => {
+                                self.home.handle_hover(mouse.column, mouse.row);
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         Ok(())
@@ -4043,7 +4073,7 @@ impl App {
                 context: check.context,
                 reason: check.reason,
             }),
-            preserve_native_history: false,
+            preserve_native_history: true,
         };
         self.home.pending_switch_view_session = Some(crate::tui::home::PendingViewSwitch {
             session_id: session_id.to_string(),
@@ -4654,7 +4684,7 @@ mod tests {
             &[serde_json::json!({
                 "conversation": "fresh",
                 "expected": { "context": "starts_fresh", "reason": "conversation_not_bound" },
-                "preserve_native_history": false
+                "preserve_native_history": true
             })]
         );
 
@@ -5700,7 +5730,9 @@ mod tests {
             KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE),
             KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
         ];
-        app.replay_short_burst(keys, &mut terminal).await.unwrap();
+        app.replay_burst("", &keys, None, &mut terminal)
+            .await
+            .unwrap();
 
         let captured: Vec<u8> = tap.0.lock().unwrap().clone();
         let captured_text = String::from_utf8_lossy(&captured);
@@ -5718,7 +5750,70 @@ mod tests {
             &[serde_json::json!({
                 "conversation": "fresh",
                 "expected": { "context": "starts_fresh", "reason": "conversation_not_bound" },
-                "preserve_native_history": false
+                "preserve_native_history": true
+            })]
+        );
+        server.abort();
+    }
+
+    /// A long burst ending in Enter opens the switch confirmation from its
+    /// trailing Enter, and the Alt+Y key that ended the burst must neither reach
+    /// the dialog before the warning frame paints nor confirm it afterwards.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn long_burst_switch_confirmation_draws_and_rejects_modified_confirm() {
+        let (mut app, _guard, _id) = app_on_a_structured_row();
+        let (url, posts, server) = mock_terminal_daemon(serde_json::json!({
+            "context": "starts_fresh",
+            "reason": "conversation_not_bound",
+            "agent": "claude",
+            "container": null
+        }))
+        .await;
+        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_DAEMON_URL", url.as_str())])
+            .and_unset(&["AOE_DAEMON_TOKEN", "AOE_DAEMON_PASSPHRASE"]);
+        let tap = Tap::default();
+        let backend = crate::tui::hyperlink::HyperlinkBackend::new(tap.clone(), Default::default());
+        let options = ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 40)),
+        };
+        let mut terminal = Terminal::with_options(backend, options).unwrap();
+        let keys = vec![
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        ];
+        let alt_y = Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT));
+        app.replay_burst("abc\n", &keys, Some(alt_y), &mut terminal)
+            .await
+            .unwrap();
+
+        let captured: Vec<u8> = tap.0.lock().unwrap().clone();
+        let captured_text = String::from_utf8_lossy(&captured);
+        assert!(
+            captured_text.contains("Switch to terminal"),
+            "the warning frame must be drawn before the deferred key, got: {:?}",
+            captured_text
+        );
+        assert!(
+            app.home.confirm_dialog.is_some(),
+            "Alt+Y must not answer the warning"
+        );
+        assert!(posts.lock().unwrap().is_empty());
+
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &mut terminal,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            posts.lock().unwrap().as_slice(),
+            &[serde_json::json!({
+                "conversation": "fresh",
+                "expected": { "context": "starts_fresh", "reason": "conversation_not_bound" },
+                "preserve_native_history": true
             })]
         );
         server.abort();

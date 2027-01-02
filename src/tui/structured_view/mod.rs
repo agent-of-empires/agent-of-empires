@@ -2661,7 +2661,7 @@ fn redraw(
         // attach view always has the keyboard, so `active` is true.
         state.layout = Some(render::compute_layout(f.area(), state));
         // The geometry return only matters to the embedded caller.
-        let _ = render::render(f, f.area(), theme, state, true, false);
+        let _ = render::render(f, f.area(), theme, state, true, false, false);
     })?;
     Ok(())
 }
@@ -3125,7 +3125,15 @@ mod tests {
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(200, 30)).unwrap();
         terminal
             .draw(|frame| {
-                render::render(frame, frame.area(), &Theme::default(), view, true, false);
+                render::render(
+                    frame,
+                    frame.area(),
+                    &Theme::default(),
+                    view,
+                    true,
+                    false,
+                    false,
+                );
             })
             .unwrap();
         terminal
@@ -4264,7 +4272,7 @@ mod tests {
         terminal
             .draw(|f| {
                 state.layout = Some(render::compute_layout(f.area(), state));
-                render::render(f, f.area(), &theme, state, true, false);
+                render::render(f, f.area(), &theme, state, true, false, false);
             })
             .expect("draw");
     }

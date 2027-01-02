@@ -193,6 +193,47 @@ pub(super) struct TerminalResolveKey {
     pub(super) repo_path: std::path::PathBuf,
 }
 
+/// Whether this build and plugin can open the Web dashboard.
+pub(in crate::tui) fn dashboard_available() -> bool {
+    cfg!(feature = "web") && !web_plugin_disabled()
+}
+
+/// How a preview names the way to answer a choice request: the Web dashboard
+/// when this build and plugin can open it, otherwise the standalone option
+/// picker via `aoe acp attach <id>`.
+pub(in crate::tui) fn choice_answer_hint_for(
+    session_id: &str,
+    dashboard_available: bool,
+) -> String {
+    if dashboard_available {
+        "Answer in the Web dashboard".to_string()
+    } else {
+        format!("Run `aoe acp attach {session_id}` to answer")
+    }
+}
+
+/// Title and body for a choice request's dialog: the Web dashboard when this
+/// build and plugin can open it, otherwise the TUI's standalone option picker
+/// via `aoe acp attach <id>`.
+pub(in crate::tui) fn choice_request_dialog_for(
+    session_id: &str,
+    dashboard_available: bool,
+) -> (&'static str, String) {
+    if dashboard_available {
+        (
+            "Answer in the Web dashboard",
+            "This request offers several answers. Open this Session in the Web dashboard to pick one.".to_string(),
+        )
+    } else {
+        (
+            "Answer in the option picker",
+            format!(
+                "This request offers several answers. Run `aoe acp attach {session_id}` to open the standalone option picker and pick one."
+            ),
+        )
+    }
+}
+
 /// The way to a Structured conversation the TUI cannot open: the Web dashboard
 /// when this build and plugin can open it, otherwise the CLI attach route.
 pub(in crate::tui) fn structured_open_hint_for(
@@ -4502,7 +4543,7 @@ impl HomeView {
     pub(in crate::tui) fn structured_open_hint(&self, session_id: &str) -> String {
         structured_open_hint_for(
             session_id,
-            cfg!(feature = "web") && !web_plugin_disabled(),
+            dashboard_available(),
             &self.key_label(ActionId::Serve),
         )
     }
@@ -8785,10 +8826,8 @@ impl HomeView {
             // to show and its Allow would answer the agent's first option. Send the user
             // where the choices are rendered.
             if approval.choice {
-                self.info_dialog = Some(InfoDialog::new(
-                    "Answer in the Web dashboard",
-                    "This request offers several answers. Open this Session in the Web dashboard to pick one.",
-                ));
+                let (title, body) = choice_request_dialog_for(&id, dashboard_available());
+                self.info_dialog = Some(InfoDialog::new(title, &body));
                 return;
             }
             self.session_dialog_target = self.selected_dialog_target();
@@ -9675,6 +9714,30 @@ mod tests {
         ] {
             assert_eq!(wheel_forward_key(&normal_screen, true, view, 10, 10), None);
         }
+    }
+
+    #[test]
+    fn choice_request_dialog_names_the_available_destination() {
+        let (title, body) = choice_request_dialog_for("abc123", true);
+        assert_eq!(title, "Answer in the Web dashboard");
+        assert!(body.contains("Web dashboard"), "{body}");
+        assert!(!body.contains("aoe acp attach"), "{body}");
+        assert_eq!(
+            choice_answer_hint_for("abc123", true),
+            "Answer in the Web dashboard"
+        );
+        assert_eq!(
+            choice_answer_hint_for("abc123", false),
+            "Run `aoe acp attach abc123` to answer"
+        );
+
+        let (title, body) = choice_request_dialog_for("abc123", false);
+        assert_eq!(title, "Answer in the option picker");
+        assert!(
+            body.contains("`aoe acp attach abc123`"),
+            "the unavailable-Web path needs the complete attach command: {body}"
+        );
+        assert!(!body.contains("Web dashboard"), "{body}");
     }
 
     /// The fix for #2407: a full-screen pane with no mouse tracking must forward

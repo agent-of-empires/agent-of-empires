@@ -11,7 +11,9 @@ mod dialogs;
 mod file_watch_tests;
 mod hover_preview;
 pub(crate) use icons::get_indent;
-pub(in crate::tui) use input::{terminal_switch_plan, WorkerOpen};
+pub(in crate::tui) use input::{
+    choice_answer_hint_for, dashboard_available, terminal_switch_plan, WorkerOpen,
+};
 
 /// The open Switch view dialog: the Session, its intended direction and, for a
 /// terminal switch, the plan choice the confirmation submits.

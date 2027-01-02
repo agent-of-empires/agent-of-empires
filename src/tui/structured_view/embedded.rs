@@ -728,6 +728,7 @@ impl EmbeddedView {
             &self.state,
             self.active,
             strict_hotkeys,
+            crate::tui::home::dashboard_available(),
         ))
     }
 

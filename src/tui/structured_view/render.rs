@@ -48,6 +48,7 @@ pub fn render(
     state: &StructuredViewState,
     active: bool,
     strict_hotkeys: bool,
+    dashboard_available: bool,
 ) -> TranscriptGeometry {
     let layout = compute_layout(area, state);
     // Keep the previous window start so hover cannot scroll rows away.
@@ -65,7 +66,15 @@ pub fn render(
     let geometry = render_transcript(frame, layout.transcript, theme, state, active);
     render_status(frame, layout.status, theme, state, active);
     if layout.approval.height > 0 {
-        render_approval_shelf(frame, layout.approval, theme, state, active, strict_hotkeys);
+        render_approval_shelf(
+            frame,
+            layout.approval,
+            theme,
+            state,
+            active,
+            strict_hotkeys,
+            dashboard_available,
+        );
     }
     // After the approval shelf, which replaces the button list wholesale.
     if layout.notices.height > 0 {
@@ -706,6 +715,7 @@ fn render_approval_shelf(
     state: &StructuredViewState,
     active: bool,
     strict_hotkeys: bool,
+    dashboard_available: bool,
 ) {
     let Some(row) = selected_pending_approval(state) else {
         return;
@@ -767,6 +777,8 @@ fn render_approval_shelf(
         row.choice && !row.options.is_empty(),
         strict_hotkeys,
         state.can_decide(&row.nonce),
+        &state.session_id,
+        dashboard_available,
     );
     frame.render_widget(Paragraph::new(actions), actions_area);
     // An open choice picker owns the keyboard, so the decision buttons go
@@ -972,6 +984,8 @@ fn approval_actions_line(
     choice: bool,
     strict_hotkeys: bool,
     native_available: bool,
+    session_id: &str,
+    dashboard_available: bool,
 ) -> (Line<'static>, Vec<(u16, u16, Intent)>) {
     use crate::acp::protocol::ApprovalDecisionWire as Decision;
 
@@ -986,16 +1000,17 @@ fn approval_actions_line(
     }
     if !active {
         // The preview takes Home's keys, not this view's. Choice requests are
-        // answered in the Web dashboard, where the options render.
+        // answered in the Web dashboard, or the standalone option picker when
+        // this build and plugin cannot open it.
         let hint = if choice {
-            "Answer in the Web dashboard".to_string()
+            crate::tui::home::choice_answer_hint_for(session_id, dashboard_available)
         } else {
             let key = crate::tui::home::bindings::label(
                 crate::tui::home::bindings::ActionId::RespondToPermission,
                 strict_hotkeys,
             );
             if key.is_empty() {
-                "Answer in the Web dashboard".to_string()
+                crate::tui::home::choice_answer_hint_for(session_id, dashboard_available)
             } else {
                 format!("{key} to respond")
             }
@@ -3665,7 +3680,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("terminal");
         terminal
             .draw(|f| {
-                render(f, f.area(), &theme, state, active, false);
+                render(f, f.area(), &theme, state, active, false, true);
             })
             .expect("draw");
         terminal
@@ -3689,7 +3704,7 @@ mod tests {
         let mut geometry = None;
         terminal
             .draw(|f| {
-                geometry = Some(render(f, f.area(), &theme, state, true, false));
+                geometry = Some(render(f, f.area(), &theme, state, true, false, true));
             })
             .expect("draw");
         geometry.expect("geometry")
@@ -3921,7 +3936,7 @@ mod tests {
             ),
         ] {
             let (line, buttons) =
-                approval_actions_line(&Theme::default(), true, choice, false, true);
+                approval_actions_line(&Theme::default(), true, choice, false, true, "sess-1", true);
             let text = line_text(&line);
             assert!(
                 !text.contains('[') && !text.contains(']'),
@@ -3943,18 +3958,27 @@ mod tests {
             assert_eq!(got, want, "choice={choice}");
         }
         // The preview shelf has no keyboard, so nothing is clickable; it names
-        // Home's real approval binding and sends choice requests to the Web dashboard.
-        for (strict, choice, want) in [
-            (false, false, "a to respond"),
-            (true, false, "A to respond"),
-            (false, true, "Answer in the Web dashboard"),
+        // Home's real approval binding and sends choice requests to the available
+        // destination.
+        for (strict, choice, dashboard, want) in [
+            (false, false, true, "a to respond"),
+            (true, false, true, "A to respond"),
+            (false, true, true, "Answer in the Web dashboard"),
+            (false, true, false, "Run `aoe acp attach sess-1` to answer"),
         ] {
-            let (line, buttons) =
-                approval_actions_line(&Theme::default(), false, choice, strict, true);
+            let (line, buttons) = approval_actions_line(
+                &Theme::default(),
+                false,
+                choice,
+                strict,
+                true,
+                "sess-1",
+                dashboard,
+            );
             assert!(buttons.is_empty());
             assert!(
                 line_text(&line).contains(want),
-                "{strict} {choice}: {line:?}"
+                "{strict} {choice} {dashboard}: {line:?}"
             );
         }
         assert!(help_hint(Focus::Approval, true, false, true, true, false).contains("a answer"));
@@ -4968,7 +4992,7 @@ mod tests {
                 let start = std::time::Instant::now();
                 terminal
                     .draw(|f| {
-                        render(f, f.area(), theme, state, true, false);
+                        render(f, f.area(), theme, state, true, false, true);
                     })
                     .expect("draw");
                 start.elapsed()
@@ -4992,7 +5016,7 @@ mod tests {
             let mut draw = || {
                 terminal
                     .draw(|f| {
-                        render(f, f.area(), &theme, &state, true, false);
+                        render(f, f.area(), &theme, &state, true, false, true);
                     })
                     .expect("draw");
             };

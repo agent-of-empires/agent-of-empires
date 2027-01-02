@@ -1,6 +1,6 @@
 //! Confirmation dialog
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 
@@ -217,6 +217,11 @@ impl ConfirmDialog {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<()> {
+        // A modified key (Alt+Y from a paste burst, say) is never a dialog
+        // choice. Only unmodified keys, and Shift for capitals, decide here.
+        if !(key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) {
+            return DialogResult::Continue;
+        }
         match key.code {
             KeyCode::PageUp => {
                 self.message_scroll = self.message_scroll.saturating_sub(self.message_page);
@@ -512,6 +517,28 @@ mod tests {
             d.handle_key(key(code));
             assert_eq!(d.focus, want, "{code:?}");
         }
+    }
+
+    #[test]
+    fn modified_keys_never_answer_the_dialog() {
+        let mut d = dialog();
+        for (code, modifiers) in [
+            (KeyCode::Char('y'), KeyModifiers::ALT),
+            (KeyCode::Char('Y'), KeyModifiers::ALT),
+            (KeyCode::Char('y'), KeyModifiers::CONTROL),
+            (KeyCode::Enter, KeyModifiers::ALT),
+        ] {
+            let key = KeyEvent::new(code, modifiers);
+            assert!(
+                matches!(d.handle_key(key), DialogResult::Continue),
+                "{code:?} {modifiers:?}"
+            );
+        }
+        assert_eq!(d.focus, Focus::No);
+        assert!(matches!(
+            d.handle_key(KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT)),
+            DialogResult::Submit(())
+        ));
     }
 
     #[test]
