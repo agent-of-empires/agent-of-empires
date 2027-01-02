@@ -461,14 +461,12 @@ fn admin_dir(
 /// may be gone.
 const AS_GIT_DIR: &[&str] = &["--git-dir=.", "--work-tree=."];
 
-const MAX_HISTORY_COMMITS: usize = 20_000;
 const MAX_GITLINKS: usize = 2_048;
 
 struct SubmoduleInspection {
     deadline: Instant,
     bytes: Cell<usize>,
     steps: Cell<usize>,
-    commits: Cell<usize>,
 }
 
 impl SubmoduleInspection {
@@ -477,7 +475,6 @@ impl SubmoduleInspection {
             deadline: Instant::now() + Duration::from_secs(15),
             bytes: Cell::new(8 * 1024 * 1024),
             steps: Cell::new(2_048),
-            commits: Cell::new(MAX_HISTORY_COMMITS),
         }
     }
 
@@ -516,9 +513,8 @@ impl SubmoduleInspection {
         }
     }
 
-    /// Walk ancestry from the refs and reflogs, even when the parent pushed those commits.
-    /// A path allowlist would miss old renames and removed modules. Keep only gitlink OIDs
-    /// and let each module's own object store determine which of them it can lose.
+    /// Scan raw tree changes across refs and reflogs, including pushed history and old paths.
+    /// Bound time, output bytes and distinct gitlinks, not the number of parent commits.
     fn recorded_gitlinks(&self, repo: &Path, location: &[&str]) -> Option<BTreeSet<String>> {
         if self
             .git(
@@ -533,7 +529,6 @@ impl SubmoduleInspection {
         {
             return None;
         }
-        let limit = format!("--max-count={}", self.commits.get() + 1);
         let output = self.git(
             repo,
             location.iter().copied().chain([
@@ -547,11 +542,10 @@ impl SubmoduleInspection {
                 "--reflog",
                 "--single-worktree",
                 "--full-history",
-                &limit,
                 "--root",
                 "-m",
                 "--no-show-signature",
-                "--format=commit %H",
+                "--format=",
                 "--raw",
                 "--no-abbrev",
                 "--no-renames",
@@ -561,19 +555,8 @@ impl SubmoduleInspection {
                 "--",
             ]),
         )?;
-        self.parse_history(&output)
-    }
-
-    fn parse_history(&self, raw: &str) -> Option<BTreeSet<String>> {
         let mut ids = BTreeSet::new();
-        for line in raw.lines().filter(|line| !line.is_empty()) {
-            if let Some(oid) = line.strip_prefix("commit ") {
-                if !valid_oid(oid) {
-                    return None;
-                }
-                self.commits.set(self.commits.get().checked_sub(1)?);
-                continue;
-            }
+        for line in output.lines().filter(|line| !line.is_empty()) {
             let (fields, _) = line.strip_prefix(':')?.split_once('\t')?;
             let mut fields = fields.split(' ');
             let (old_mode, new_mode, old, new) = (
@@ -1576,6 +1559,33 @@ mod tests {
     }
 
     #[test]
+    fn clean_submodule_does_not_block_deletion_in_a_large_parent_history() {
+        let dirs = repo_with_nested_submodules("feature", Path::new("sub"));
+        let path = dirs[0].path();
+        let repo = git2::Repository::open(path).unwrap();
+        let mut tip = repo.head().unwrap().target().unwrap();
+        for seq in 0..20_001 {
+            tip = crate::git::test_support::commit(
+                &repo,
+                None,
+                &[("history.txt", seq.to_string().as_bytes())],
+                &[tip],
+                Some(1_000_000 + i64::from(seq)),
+            );
+        }
+        let tip = tip.to_string();
+        run_git(path, &["update-ref", "refs/heads/feature", &tip]);
+        run_git(path, &["update-ref", "refs/remotes/origin/feature", &tip]);
+        let wt = submodule_worktree(path);
+
+        let refusal = unsaved_work_message(path, wt.path());
+        assert!(
+            refusal.is_none(),
+            "clean submodule was retained: {refusal:?}"
+        );
+    }
+
+    #[test]
     fn incomplete_history_budget_keeps_even_a_clean_module_store() {
         let dirs = repo_with_nested_submodules("feature", Path::new("sub"));
         let repo = dirs[0].path();
@@ -1584,7 +1594,7 @@ mod tests {
         let initial = initial_head(&admin).unwrap();
         let mut found = Vec::new();
         let inspection = SubmoduleInspection::new();
-        inspection.commits.set(1);
+        inspection.bytes.set(64);
         check_nested_modules(&inspection, &admin, "", Some(&initial), &mut found);
         assert_eq!(found, ["fixture"]);
         assert!(unpushed_submodule_message(repo, wt.path()).is_none());
