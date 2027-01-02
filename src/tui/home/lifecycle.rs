@@ -219,7 +219,8 @@ impl HomeView {
             permission_response_dialog: None,
             agent_question_dialog: None,
             pending_permission_response: None,
-            pending_send_session: None,
+            pending_message: None,
+            operation_retry_drafts: Default::default(),
             pending_send_target: live_send::LiveSendTarget::Agent,
             pending_live_send_target: live_send::LiveSendTarget::Agent,
             pending_native_attachment: None,
@@ -264,6 +265,8 @@ impl HomeView {
             pending_switch_view_session: None,
             structured_preview: None,
             structured_preview_pending: false,
+            structured_mount_activate: None,
+            structured_paste_drain: None,
             retained_preview: None,
             retained_focus: None,
             retained_scroll_offset: 0,
@@ -305,10 +308,19 @@ impl HomeView {
             pending_namespace_intent: None,
             namespace_unknown_message: None,
             runtime_outcome_messages: Vec::new(),
+            defer_runtime_dialogs: false,
+            deferred_refusal_dialog: Vec::new(),
+            runtime_command_diagnostics: Vec::new(),
+            runtime_command_prompts: Vec::new(),
+            namespace_dialog_pending: false,
+            retained_reveal_dialog_pending: false,
+            attach_project_progress: None,
+            attach_project_failed: false,
             sidebar_source: crate::tui::session_feed::SidebarSource::Disconnected,
             runtime_failure_reason: None,
             offline_attention: crate::tui::dialogs::DaemonAttention::Offline,
             restart_in_flight: std::collections::HashSet::new(),
+            fresh_restart_in_flight: HashMap::new(),
             pending_creation: None,
             structured_transcript_painted: false,
             creating_hook_progress: HashMap::new(),
@@ -727,6 +739,10 @@ impl HomeView {
             self.info_dialog = None;
             // A refusal waiting under this dialog was never shown. Without a draft holding its
             // text, such as for a trashed row, the refusal itself is shown.
+            if !self.deferred_refusal_dialog.is_empty() {
+                // The old dialog recovered before the newly deferred refusal was drawn.
+                return true;
+            }
             if let Some((session_id, target, title, _, refusal)) = self.refused_send.take() {
                 if self.send_drafts.contains_key(&(session_id, target)) {
                     self.flash_status(format!(

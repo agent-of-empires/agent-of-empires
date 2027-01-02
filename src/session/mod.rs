@@ -152,6 +152,11 @@ pub use instance::{
 pub use instance::{TmuxAbsence, TMUX_SESSION_GONE_LEAD};
 #[cfg(any(test, debug_assertions))]
 pub use move_journal::{record as record_move_journal, MoveJournalEntry, MOVE_JOURNAL_VERSION};
+pub use projection::project_recovery;
+pub use projection::{
+    RecoveryActions, SessionRecovery, SessionRecoveryAction, SessionRecoveryReason,
+    SessionRecoveryRequest,
+};
 #[cfg(any(test, debug_assertions))]
 pub use storage::observe_lock_contention_for_test;
 #[cfg(unix)]
