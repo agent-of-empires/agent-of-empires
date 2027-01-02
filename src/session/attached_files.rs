@@ -340,7 +340,7 @@ fn is_unchanged(
 }
 
 /// The files in `folder` that were changed, whichever Session saved them and wherever an agent
-/// moved them with their marker. Git hides them until the marker is deleted.
+/// moved them with their marker. Git hides them. One that can't be read counts as changed.
 pub(crate) fn changed(folder: &Path) -> Result<Vec<PathBuf>> {
     let mut changed = Vec::new();
     let Some(worktree) = AnchoredDir::find(folder)? else {
@@ -353,23 +353,24 @@ pub(crate) fn changed(folder: &Path) -> Result<Vec<PathBuf>> {
     let mut dirs = directories(&worktree)?;
     dirs.extend(moved);
     for dir in dirs {
-        let (name, marker) = match saved_file(&worktree, &dir)? {
-            Saved::File(name, marker) => (name, marker),
-            Saved::Altered(marker) => {
-                // Any other directory can have a `.gitignore` of its own.
-                let numbered = number(&dir).is_some() && dir.parent() == Some(DIR.as_ref());
-                if numbered || marked_session(&marker).is_some() {
+        let ours = dir.parent() == Some(DIR.as_ref());
+        let (name, marker) = match saved_file(&worktree, &dir) {
+            Ok(Saved::File(name, marker)) => (name, marker),
+            // Any other directory can have a `.gitignore` of its own.
+            Ok(Saved::Altered(marker)) => {
+                if (ours && number(&dir).is_some()) || marked_session(&marker).is_some() {
                     changed.push(dir.join(MARKER));
                 }
                 continue;
             }
-            Saved::Unmarked => continue,
+            Err(error) if ours => return Err(error),
+            Ok(Saved::Unmarked) | Err(_) => continue,
         };
         let session_id = marked_session(&marker).unwrap_or_default();
         let file = dir.join(name);
         // One that is gone is nothing to lose.
         if worktree.regular_lookup(&file)?.is_some()
-            && !is_unchanged(&worktree, &file, session_id, &marker)?
+            && !is_unchanged(&worktree, &file, session_id, &marker).unwrap_or(false)
         {
             changed.push(file);
         }
@@ -603,12 +604,24 @@ pub(crate) mod tests {
         let others = save_in(repo.path(), "other", None);
         assert!(others.starts_with(&first));
         set_mode(&first, 0);
-        let (path, _) = root.remove("session").unwrap_err();
-        assert!(path.ends_with("2/.gitignore"), "its own still counts");
+        let worktree = AnchoredDir::find(repo.path()).unwrap().unwrap();
+        // Where the file system keeps no creation time, only the number counts.
+        let dated = created(&worktree, &first).is_some();
+        if dated {
+            root.numbers.insert(1, Some(SystemTime::UNIX_EPOCH));
+            let (path, _) = root.remove("session").unwrap_err();
+            assert!(path.ends_with("2/.gitignore"), "its own still counts");
+        }
         set_mode(&second, 0o700);
-        root.remove("session").unwrap();
+        if dated {
+            root.remove("session").unwrap();
+            assert!(!second.exists());
+        }
+        root.numbers.insert(1, None);
+        let (path, _) = root.remove("session").unwrap_err();
+        assert!(path.ends_with("1/.gitignore"));
         set_mode(&first, 0o700);
-        assert!(others.exists() && !second.exists());
+        assert!(others.exists());
     }
 
     #[test]

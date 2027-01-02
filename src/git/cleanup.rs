@@ -234,13 +234,12 @@ fn edited_attachments(worktree_path: &Path) -> Vec<String> {
     match attached_files::changed(worktree_path) {
         Ok(files) => {
             let entry = |file: &PathBuf| {
-                let marker = file.with_file_name(attached_files::MARKER);
                 let shown = file.display();
-                if *file == marker {
-                    return format!("modified {shown} (it can hide files; delete it to see them)");
+                // Not to delete the marker: something else can hide the file from git too.
+                if file.ends_with(attached_files::MARKER) {
+                    return format!("modified {shown} (it can hide files; look beside it first)");
                 }
-                let marker = marker.display();
-                format!("modified {shown} (hidden from git; delete {marker} to commit or stash it)")
+                format!("modified {shown} (hidden from git; to keep it, copy it elsewhere first)")
             };
             files.iter().map(entry).collect()
         }

@@ -6103,7 +6103,7 @@ mod tests {
                 assert!(errors.contains(named), "{errors}");
                 assert!(errors.contains("(1;"), "only what changed: {errors}");
             };
-            refused("q3.xlsx (hidden from git; delete .aoe-attachments/3/.gitignore to commit");
+            refused("3/q3.xlsx (hidden from git; to keep it, copy it elsewhere first)");
             // The marker moves with its directory, and so git hides the file there too.
             let dir = edited.parent().unwrap();
             let marker = edited.with_file_name(".gitignore");
@@ -6112,6 +6112,11 @@ mod tests {
             std::fs::write(main_repo.join(".git/info/exclude"), "/build\n").unwrap();
             git2::Repository::init(worktree.join("build/repo")).unwrap();
             std::os::unix::fs::symlink("none", worktree.join("build/.gitignore")).unwrap();
+            // One that AoE can't read, and that isn't AoE's, doesn't stop anything.
+            let unreadable = worktree.join("build/repo/.gitignore");
+            std::fs::write(&unreadable, "*.log\n").unwrap();
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0);
+            std::fs::set_permissions(&unreadable, mode).unwrap();
             let within = [".aoe-attachments/final", ".aoe-attachments/a/3", "a/b"];
             let ignored = ["build/b", "build/deep/3", "build/repo/b"];
             for moved in within.into_iter().chain(ignored) {
