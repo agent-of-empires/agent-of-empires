@@ -8,6 +8,12 @@ use anyhow::bail;
 #[error("agent hook paths have not been approved; run `aoe hooks approve` on the Daemon host before launching this host session")]
 pub struct HostHookApprovalRequired;
 
+pub(super) fn require_available_recorded_store(root: &Path, sid: &str) -> Result<()> {
+    std::fs::read_dir(root).map(|_| ()).with_context(|| {
+        format!("recorded conversation store {} is unavailable; restore access before launching conversation {sid}", root.display())
+    }).context(ManagedResumeRefused(ManagedResumeCause::ExecutionContextUnattested))
+}
+
 /// `program` is the basename of the executable the launch runs. A bare-token wrapper such as
 /// `company-codex` can be the agent itself under another name (a symlink or copy), so the identity
 /// hook's ancestor walk must count that name too: otherwise a nested `codex exec` is the only
@@ -419,6 +425,8 @@ impl Instance {
             ))?;
         }
         self.with_hook_agent(|this, agent| {
+            // A Default target may be cleared by the launch policy after hooks.
+            // Its resolved execution is checked at preflight and again at pane birth.
             this.ensure_disclosed_host_hook_path(agent)?;
             if this.is_sandboxed() {
                 this.install_agent_hooks(agent, None);
@@ -595,7 +603,7 @@ impl Instance {
     /// conflicting skill is logged and never blocks the launch. A sandboxed
     /// session never reads these folders: `build_container_config` reconciles
     /// into its own store instead.
-    fn propagate_managed_skills(&self) {
+    pub(super) fn propagate_managed_skills(&self) {
         if self.is_sandboxed() {
             return;
         }
@@ -611,10 +619,27 @@ impl Instance {
             tracing::warn!(target: "session.skills", "skipping skill propagation: no home or app dir");
             return;
         };
+        // While a recorded route is pending, create at most the skills directory:
+        // a missing store (or an alias into it) must not be recreated by propagation.
+        let protect_recorded = self.resume_intent != ResumeIntent::Cleared
+            && self
+                .conversation_target()
+                .and_then(|(_, binding, _)| binding)
+                .is_some_and(|binding| {
+                    binding.execution.as_ref().is_some_and(|execution| {
+                        execution.filesystem == "host"
+                            && crate::session::capture::store::declared_store(&execution.agent)
+                                .and_then(crate::session::capture::store::pinned_transcript_layout)
+                                .is_some()
+                    }) && self.recorded_store_decides(binding)
+                });
         let roots = self.host_skill_roots(&home, &environment);
-        let Some(outcomes) =
-            crate::session::skills_model::sync_for_agent(&roots, &app_dir, &self.tool)
-        else {
+        let Some(outcomes) = crate::session::skills_model::sync_for_agent_with_parent_policy(
+            &roots,
+            &app_dir,
+            &self.tool,
+            !protect_recorded,
+        ) else {
             tracing::debug!(target: "session.skills", agent = %self.tool, "no skills location known for agent");
             return;
         };
@@ -829,11 +854,46 @@ impl Instance {
         agent: &crate::agents::AgentDef,
     ) -> Option<std::path::PathBuf> {
         let (_, binding, _) = self.conversation_target()?;
-        let binding = binding.filter(|binding| self.recorded_store_decides(binding))?;
+        let binding =
+            binding.filter(|binding| self.recorded_store_decides_for(binding, agent.name))?;
         let execution = binding.execution.as_ref()?;
-        (agent.name == "claude" && execution.agent == agent.name && execution.filesystem == "host")
+        (agent
+            .native_store
+            .and_then(crate::session::capture::store::pinned_transcript_layout)
+            .is_some()
+            && execution.agent == agent.name
+            && execution.filesystem == "host")
             .then(|| execution.stores.first().cloned())
             .flatten()
+    }
+
+    /// A config write into a recorded root must never create that root, even
+    /// if it disappeared between the launch check and the installer. Compare
+    /// both the named parent and the destination of a possibly dangling link.
+    fn recorded_hook_parent(&self, agent: &crate::agents::AgentDef<'_>, path: &Path) -> bool {
+        if agent
+            .native_store
+            .and_then(crate::session::capture::store::pinned_transcript_layout)
+            .is_none()
+            || self.resume_intent == ResumeIntent::Cleared
+        {
+            return false;
+        }
+        let target = crate::hooks::resolved_config_target(path);
+        let matches = |root: &Path| {
+            let root = crate::hooks::resolved_config_target(root);
+            [path.parent(), target.parent()]
+                .into_iter()
+                .flatten()
+                .any(|parent| {
+                    let parent = crate::hooks::resolved_config_target(parent);
+                    parent
+                        .ancestors()
+                        .any(|ancestor| ancestor.as_os_str().eq_ignore_ascii_case(root.as_os_str()))
+                })
+        };
+        self.checked_hook_root.as_deref().is_some_and(matches)
+            || self.routed_hook_root(agent).as_deref().is_some_and(matches)
     }
 
     /// Install optional status-reporting agent hooks and mandatory authoritative identity hooks.
@@ -842,6 +902,33 @@ impl Instance {
         &mut self,
         agent: Option<&crate::agents::AgentDef<'_>>,
         launch: Option<&crate::session::ExecutionBinding>,
+    ) {
+        self.install_agent_hooks_with_recorded_root(agent, launch.map(|binding| (binding, None)));
+    }
+
+    pub(super) fn install_agent_hooks_for_prepared(
+        &mut self,
+        agent: Option<&crate::agents::AgentDef<'_>>,
+        launch: Option<&super::execution::NativeExecution>,
+    ) {
+        self.install_agent_hooks_with_recorded_root(
+            agent,
+            launch.map(|execution| {
+                (
+                    &execution.binding,
+                    execution
+                        .required_recorded_store
+                        .as_ref()
+                        .map(|(root, _)| root.as_path()),
+                )
+            }),
+        );
+    }
+
+    fn install_agent_hooks_with_recorded_root(
+        &mut self,
+        agent: Option<&crate::agents::AgentDef<'_>>,
+        launch: Option<(&crate::session::ExecutionBinding, Option<&Path>)>,
     ) {
         self.identity_publisher_launched = false;
         let config = crate::session::config::profile_config::resolve_config_or_warn(
@@ -899,7 +986,7 @@ impl Instance {
         session_cfg: &crate::session::config::SessionConfig,
         host_environment: &[String],
         events: &[crate::agents::ResolvedHookEvent],
-        launch: Option<&crate::session::ExecutionBinding>,
+        launch: Option<(&crate::session::ExecutionBinding, Option<&Path>)>,
     ) -> bool {
         if let Some(sidecar) = agent.sidecar_hooks.as_ref() {
             return self.install_sidecar_host_hooks(
@@ -916,10 +1003,15 @@ impl Instance {
         // An empty event set installs nothing, so it keeps the profile's own
         // target; a real install follows the store the prepared launch opens, if the approval
         // check compared it.
+        let pinned_root = launch.and_then(|(_, root)| root);
         let opened = launch
+            .map(|(binding, _)| binding)
             .filter(|launch| {
                 !events.is_empty()
-                    && agent.name == "claude"
+                    && agent
+                        .native_store
+                        .and_then(crate::session::capture::store::pinned_transcript_layout)
+                        .is_some()
                     && launch.agent == agent.name
                     && launch.filesystem == "host"
             })
@@ -982,7 +1074,14 @@ impl Instance {
                         agent.name, path.display());
                     return false;
                 }
-                self.install_json_host_hooks(hook_cfg, &path, events)
+                self.install_json_host_hooks(
+                    hook_cfg,
+                    &path,
+                    events,
+                    pinned_root.is_some()
+                        || (self.resume_intent != ResumeIntent::Cleared
+                            && (routed_root.is_some() || self.recorded_hook_parent(agent, &path))),
+                )
             }
         };
         // The fallback write stays, but the command reads no publisher from another store.
@@ -1001,7 +1100,7 @@ impl Instance {
     /// `session.pre_trust_agent_folders`. The path is canonicalized because
     /// agents key trust on the resolved directory, not the symlink used to
     /// reach it.
-    fn ensure_host_folder_trust(&self, agent: Option<&crate::agents::AgentDef<'_>>) {
+    pub(super) fn ensure_host_folder_trust(&self, agent: Option<&crate::agents::AgentDef<'_>>) {
         if self.is_sandboxed() {
             return;
         }
@@ -1071,12 +1170,18 @@ impl Instance {
                     project_path, agent.name, path.display());
                 return;
             }
-            if let Err(e) = crate::hooks::write_declared_trust(
-                &path,
-                trust,
-                &project_path,
-                crate::hooks::SymlinkPolicy::Follow,
-            ) {
+            // A recorded-root launch must not create a directory through a trust
+            // file that is retargeted after this check. A fresh launch may retry
+            // trust once its effective intent is known.
+            let policy = if self.routed_hook_root(agent).is_some()
+                || self.recorded_hook_parent(agent, &path)
+            {
+                crate::hooks::SymlinkPolicy::FollowExisting
+            } else {
+                crate::hooks::SymlinkPolicy::Follow
+            };
+            if let Err(e) = crate::hooks::write_declared_trust(&path, trust, &project_path, policy)
+            {
                 tracing::warn!(target: "session.store",
                     "Failed to pre-trust {} in {}: {}", project_path, path.display(), e);
             }
@@ -1183,13 +1288,19 @@ impl Instance {
         hook_cfg: &crate::agents::AgentHookConfig<'_>,
         settings_path: &Path,
         events: &[crate::agents::ResolvedHookEvent],
+        existing_parent: bool,
     ) -> bool {
-        match crate::hooks::install_json_hooks(
-            hook_cfg,
-            settings_path,
-            events,
-            crate::hooks::HookInstallTarget::Host,
-        ) {
+        let installed = if existing_parent {
+            crate::hooks::install_json_hooks_existing_parent(hook_cfg, settings_path, events)
+        } else {
+            crate::hooks::install_json_hooks(
+                hook_cfg,
+                settings_path,
+                events,
+                crate::hooks::HookInstallTarget::Host,
+            )
+        };
+        match installed {
             Ok(()) => true,
             Err(error) => {
                 if is_read_only_filesystem(&error) {

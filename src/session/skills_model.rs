@@ -1533,15 +1533,38 @@ pub fn sync_skills_into(
     options: &SyncOptions,
 ) -> Vec<SyncOutcome> {
     sync_into(target_dir, app_dir, markers, options, &[], || {
-        open_sync_target(target_dir, options.existing_only)
+        open_sync_target(target_dir, options.existing_only, true)
     })
 }
 
-fn open_sync_target(target_dir: &Path, existing_only: bool) -> Result<AnchoredDir> {
-    if !existing_only {
-        Work::change(|| std::fs::create_dir_all(target_dir)).context("given up")??;
+fn open_sync_target(
+    target_dir: &Path,
+    existing_only: bool,
+    create_parents: bool,
+) -> Result<AnchoredDir> {
+    if existing_only {
+        return open_located(target_dir);
     }
-    open_located(target_dir)
+    if create_parents {
+        Work::change(|| std::fs::create_dir_all(target_dir)).context("given up")??;
+        return open_located(target_dir);
+    }
+
+    match open_located(target_dir) {
+        Err(error) if is_missing(&error) => {}
+        opened => return opened,
+    }
+    // Open the existing parent before making any change. Only the skills leaf may be
+    // created, and a renamed or removed parent must not be recreated by this sync.
+    let leaf = target_dir
+        .file_name()
+        .context("skills folder has no name")?;
+    let parent = target_dir
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = open_located(parent)?;
+    Work::change(|| parent.create_child(Path::new(leaf))).context("given up")?
 }
 
 /// [`sync_skills_into`] for a sandboxed session's store in `config_dir`, the agent's config folder.
@@ -2134,7 +2157,7 @@ pub fn sync_roots(
             continue;
         }
         let store = opened.remove(root.id.as_ref());
-        out.extend(sync_into_root(root, app_dir, options, store));
+        out.extend(sync_into_root(root, app_dir, options, store, true));
     }
     Ok(out)
 }
@@ -2151,12 +2174,13 @@ fn unanswered_outcome(root: &SkillRoot, error: SkillError) -> SyncOutcome {
     }
 }
 
-/// `store` is the root's folder when it is open already.
+/// `store` is the root's folder when it is open already; the creation policy does not apply to it.
 fn sync_into_root(
     root: &SkillRoot,
     app_dir: &Path,
     options: &SyncOptions,
     store: Option<AnchoredDir>,
+    create_parents: bool,
 ) -> Vec<SyncOutcome> {
     if let Err(error) = root.answered() {
         return vec![unanswered_outcome(root, error)];
@@ -2172,7 +2196,7 @@ fn sync_into_root(
             &target.compatibility_selectors,
             || match store {
                 Some(store) => Ok(store),
-                None => open_sync_target(&target.selector, options.existing_only),
+                None => open_sync_target(&target.selector, options.existing_only, create_parents),
             },
         )
     });
@@ -2215,7 +2239,7 @@ pub fn sync_all_roots(
     roots
         .iter()
         .filter(|root| seen.insert(root.dir.clone()))
-        .flat_map(|root| sync_into_root(root, app_dir, options, None))
+        .flat_map(|root| sync_into_root(root, app_dir, options, None, true))
         .collect()
 }
 
@@ -2224,6 +2248,16 @@ pub fn sync_for_agent(
     roots: &[SkillRoot],
     app_dir: &Path,
     agent: &str,
+) -> Option<Vec<SyncOutcome>> {
+    sync_for_agent_with_parent_policy(roots, app_dir, agent, true)
+}
+
+/// A pending recorded-store launch may create a skills child, but never its parent or ancestors.
+pub(crate) fn sync_for_agent_with_parent_policy(
+    roots: &[SkillRoot],
+    app_dir: &Path,
+    agent: &str,
+    create_parents: bool,
 ) -> Option<Vec<SyncOutcome>> {
     let primary = primary_root_for_agent(roots, agent);
     let mut seen = HashSet::new();
@@ -2241,8 +2275,13 @@ pub fn sync_for_agent(
             existing_only: root.refresh_agents.contains(&agent),
             ..SyncOptions::default()
         };
-        out.get_or_insert_with(Vec::new)
-            .extend(sync_into_root(root, app_dir, &options, None));
+        out.get_or_insert_with(Vec::new).extend(sync_into_root(
+            root,
+            app_dir,
+            &options,
+            None,
+            create_parents,
+        ));
     }
     out
 }
@@ -2576,7 +2615,7 @@ mod tests {
             existing_only: true,
             ..SyncOptions::default()
         };
-        sync_into_root(root, app, &options, None)
+        sync_into_root(root, app, &options, None, true)
     }
 
     struct IdentityGate {
@@ -3584,6 +3623,42 @@ mod tests {
     }
 
     #[test]
+    fn launch_sync_without_parent_creation_requires_an_existing_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let app = tmp.path().join("app");
+        std::fs::create_dir(&home).unwrap();
+        create_skill(&app, "shared", None).unwrap();
+        let selected = |store: &Path| {
+            launch_skill_roots(
+                &home,
+                "claude",
+                |tool| (tool == "claude").then(|| store.to_path_buf()),
+                |_| None,
+            )
+        };
+        let store = home.join("missing/store");
+        let roots = selected(&store);
+
+        let outcomes = sync_for_agent_with_parent_policy(&roots, &app, "claude", false).unwrap();
+        assert_eq!(status_of(&outcomes, "shared"), SyncStatus::Error);
+        assert!(std::fs::read_dir(&home).unwrap().next().is_none());
+        assert_eq!(std::fs::read_dir(&app).unwrap().count(), 1); // No sync lock was created.
+
+        std::fs::create_dir_all(&store).unwrap();
+        let outcomes = sync_for_agent_with_parent_policy(&roots, &app, "claude", false).unwrap();
+        assert_eq!(status_of(&outcomes, "shared"), SyncStatus::Created);
+        assert!(store.join("skills/shared/SKILL.md").is_file());
+        let outcomes = sync_for_agent_with_parent_policy(&roots, &app, "claude", false).unwrap();
+        assert_eq!(status_of(&outcomes, "shared"), SyncStatus::Unchanged);
+
+        let ordinary_store = home.join("ordinary/store");
+        let outcomes = sync_for_agent(&selected(&ordinary_store), &app, "claude").unwrap();
+        assert_eq!(status_of(&outcomes, "shared"), SyncStatus::Created);
+        assert!(ordinary_store.join("skills/shared/SKILL.md").is_file());
+    }
+
+    #[test]
     fn sync_creates_updates_and_leaves_unchanged() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
@@ -3842,7 +3917,7 @@ mod tests {
         std::os::unix::fs::symlink(base.join("b"), home.join(".claude")).unwrap();
         std::fs::create_dir(base.join("b")).unwrap();
         let root = skill_root(&roots, "claude-user").unwrap();
-        let outcomes = sync_into_root(root, &app, &options, None);
+        let outcomes = sync_into_root(root, &app, &options, None, true);
         assert_eq!(
             outcomes[0].location,
             base.join("b/skills").to_string_lossy()
