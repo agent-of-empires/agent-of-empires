@@ -304,7 +304,8 @@ pub mod service {
             }
             let active = active
                 .ok_or_else(|| anyhow::anyhow!("systemd did not report ActiveState for {name}"))?;
-            let job = job.ok_or_else(|| anyhow::anyhow!("systemd did not report Job for {name}"))?;
+            let job =
+                job.ok_or_else(|| anyhow::anyhow!("systemd did not report Job for {name}"))?;
             if !matches!(active, "inactive" | "failed") {
                 return Ok(true);
             }
