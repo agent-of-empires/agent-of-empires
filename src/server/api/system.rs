@@ -3340,6 +3340,13 @@ pub async fn rename_profile(
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };
+    if let Err(error) = crate::cli::service::ensure_profile_rename_allowed(&name, &body.new_name) {
+        return api_error(
+            StatusCode::CONFLICT,
+            "profile_managed_by_service",
+            error.to_string(),
+        );
+    }
     commit_profile(state, crate::daemon::ProfileMutation::Rename { name, body }).await
 }
 

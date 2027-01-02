@@ -109,13 +109,21 @@ aoe service status        # show the service file and whether it is running
 aoe service uninstall     # stop and remove the service
 ```
 
-`aoe service install --no-start` writes the file without loading it, and
-`--binary PATH` points the service at another `aoe` executable. Run the command
+`aoe service install --no-start` writes the file without loading or starting it.
+While the definition exists, Clients wait for the service instead of starting
+a separate Daemon; run `aoe service install` again to activate it.
+It also accepts
+`--binary PATH` to point the service at another `aoe` executable. Run the command
 with the binary you want the service to use. A Homebrew Cellar path is replaced
 by the stable `bin/aoe` link when that link exists. The macOS agent loads at
-login, so `aoe serve --stop` leaves it stopped. The systemd unit uses
-`Type=notify` and sets `KillMode=process` so a stop keeps the tmux server and
-its panes alive.
+login. The systemd unit uses `Type=notify` and sets `KillMode=process` so a
+stop keeps the tmux server and its panes alive.
+
+Stop a service-owned Daemon with your service manager (or `aoe service
+uninstall`). `aoe serve --stop` and `aoe killall` refuse while the service
+manager owns the job. After you stop the manager job, `aoe serve` can start a
+manual Daemon and `aoe serve --stop` or `aoe killall` can stop it; the service
+definition and record stay until you reinstall or uninstall the service.
 
 Run `aoe service install` again after an update to restart a running service
 with the new binary; for a non-default profile pass it too, as in
