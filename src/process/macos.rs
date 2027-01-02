@@ -399,6 +399,11 @@ pub mod service {
             })
         }
 
+        fn job_owned_by_manager(&self, name: &str) -> Result<bool> {
+            let target = self.target(name);
+            Ok(matches!(self.job_state(&target)?, JobState::Loaded(_)))
+        }
+
         fn scheduled_at_login(&self, _name: &str, unit_path: &Path) -> Result<bool> {
             match std::fs::read_to_string(unit_path) {
                 Ok(text) => Ok(text.contains("<key>RunAtLoad</key>")),

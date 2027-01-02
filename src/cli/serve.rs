@@ -784,7 +784,7 @@ pub async fn lock_for_startup(
     let status = tokio::task::spawn_blocking(daemon_status).await?;
     if args.attach_if_running
         && !matches!(status, DaemonStatus::Verified(pid) if pid != std::process::id())
-        && crate::cli::service::service_installed()?
+        && crate::cli::service::service_blocks_unmanaged_start()?
     {
         bail!(SERVICE_OWNS_DAEMON);
     }
@@ -1819,7 +1819,7 @@ fn web_start_guard_skips_core_and_lifecycle_commands() {
 #[error("Local daemon autostart is disabled; start one with `aoe serve --core-only`")]
 pub(crate) struct LocalAutostartDisabled;
 
-const SERVICE_OWNS_DAEMON: &str = "The aoe login service is installed, so aoe did not start a separate Daemon. Its Daemon is not running; check `aoe service status` and `aoe logs`.";
+const SERVICE_OWNS_DAEMON: &str = "The aoe login service is installed, so aoe did not start a separate Daemon. Its Daemon is not running. Run `aoe service install` to activate a staged install, or check `aoe service status` and `aoe logs`.";
 
 async fn wait_for_service_daemon() -> Result<u32> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -1870,14 +1870,23 @@ pub(crate) async fn ensure_local_daemon(
     // A verified owner is attachable even when the service record is damaged;
     // only the spawn path consults the record and its supervision reservation.
     let mut existing = existing_daemon_for_attachment(&transaction).await?;
+    // Hold service admission across the record read and any unmanaged spawn,
+    // so a manager child starting at the same time cannot publish supervision
+    // while this Client is taking the unmanaged path.
+    let mut admission = if existing.is_none() {
+        Some(crate::cli::service::ServiceAdmissionLock::acquire()?)
+    } else {
+        None
+    };
     let service_installed = if existing.is_none() {
-        crate::cli::service::service_installed()?
+        crate::cli::service::service_blocks_unmanaged_start()?
     } else {
         false
     };
     if service_installed && allow_start {
-        // Release the lifecycle lock so the manager's Daemon can acquire it
-        // and become the verified owner.
+        // Release admission and the lifecycle lock so the manager's Daemon can
+        // publish supervision, acquire the lock and become the verified owner.
+        drop(admission.take());
         drop(transaction);
         wait_for_service_daemon().await?;
         transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
@@ -1915,13 +1924,15 @@ pub(crate) async fn ensure_local_daemon(
             unreachable!()
         };
         args.read_acquisition = native_profile.is_none();
-        async {
+        let result = async {
             args.resolve_launch(None)?;
             validate_launch_args(profile, &args).await?;
             start_daemon(profile, &args, &transaction, false).await
         }
-        .await
-        .map_err(|error| {
+        .await;
+        drop(transaction);
+        drop(admission.take());
+        result.map_err(|error| {
             if args.core_only {
                 error
             } else {
@@ -1933,6 +1944,7 @@ pub(crate) async fn ensure_local_daemon(
         })?;
         daemon_pid()
     } else {
+        drop(admission.take());
         None
     };
     let endpoint = crate::acp::client::discovery::local_unix_endpoint(
@@ -3537,7 +3549,7 @@ fn bail_foreign_pid(pid: i32) -> Result<()> {
 #[tracing::instrument(target = "serve.shutdown", skip_all)]
 pub(crate) async fn stop_daemon() -> Result<()> {
     let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
-    match crate::cli::service::service_installed() {
+    match crate::cli::service::service_owns_running_daemon() {
         Ok(true) => bail!(
             "This Daemon is managed by the aoe login service. Stop it with `aoe service uninstall` or your service manager."
         ),
@@ -6000,7 +6012,7 @@ mod tests {
                 "name": "aoe.service",
                 "unit_path": "/tmp/aoe.service",
                 "binary": "/tmp/aoe",
-                "supervised": true,
+                "supervised": false,
             })
             .to_string(),
         )?;
