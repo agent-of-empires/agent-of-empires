@@ -1008,25 +1008,12 @@ struct Shown {
     cleared: Option<i64>,
     /// When the last clear came. Only some kinds count their `seq` in milliseconds.
     cleared_at: i64,
-    /// When a device was last added.
-    noted_at: i64,
 }
 
 impl Shown {
     fn add(&mut self, endpoint: &str, seq: i64) {
-        self.noted_at = Timestamp::now().as_millis();
         let latest = self.devices.entry(endpoint.to_string()).or_insert(seq);
         *latest = seq.max(*latest);
-    }
-
-    /// Whether the tag is still needed at `now`. Browsers stay for a later clear. The phone app
-    /// gets none, so it goes once no older message can still wait for a try.
-    fn keep(&mut self, now: i64) -> bool {
-        if self.noted_at <= now - i64::from(PUSH_TTL_SECS) * 1000 {
-            self.devices
-                .retain(|endpoint, _| super::push_expo::token(endpoint).is_none());
-        }
-        !self.devices.is_empty() || self.cleared_at > now - CLEAR_REMEMBERED_MS
     }
 }
 
@@ -1271,7 +1258,8 @@ impl PushState {
     pub(super) fn take_shown(&self, tag: &str, seq: i64) -> HashMap<String, i64> {
         let now = Timestamp::now().as_millis();
         let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
-        shown.retain(|_, tag| tag.keep(now));
+        shown
+            .retain(|_, tag| !tag.devices.is_empty() || tag.cleared_at > now - CLEAR_REMEMBERED_MS);
         let tag = shown.entry(tag.to_string()).or_default();
         tag.cleared = tag.cleared.max(Some(seq));
         tag.cleared_at = now;
@@ -4942,27 +4930,6 @@ mod tests {
         // A stop withdraws it, also when the sender notes it after the clear.
         assert_eq!(push.take_shown(&tag, wake + 1).len(), 1);
         assert!(!push.note_shown(&tag, wake, &phone));
-    }
-
-    #[test]
-    fn a_day_later_only_browsers_are_kept_for_a_clear() {
-        let (_dir, push) = push_state();
-        let phone = "expo:ExponentPushToken[example]";
-        let message = |tag: &str| serde_json::json!({ "tag": tag, "seq": 7 });
-        assert!(push.note_shown("both", 7, &[subscription("https://p/a", None)]));
-        assert!(push.note_for_app(phone, &message("both")));
-        assert!(push.note_for_app(phone, &message("phone")));
-        for tag in push.shown.lock().unwrap().values_mut() {
-            tag.noted_at -= i64::from(PUSH_TTL_SECS) * 1000;
-        }
-
-        assert!(push.note_for_app(phone, &message("new")));
-        assert!(push.take_shown("other", 7).is_empty());
-        let shown = push.shown.lock().unwrap();
-        assert!(!shown.contains_key("phone"));
-        assert!(shown["new"].devices.contains_key(phone));
-        let browser = HashMap::from([("https://p/a".to_string(), 7)]);
-        assert_eq!(shown["both"].devices, browser);
     }
 
     #[test]

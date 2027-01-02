@@ -718,8 +718,8 @@ pub async fn plugin_ui_state(
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
-    let registry = plugin::registry();
     let mut tracker = state.needs_you.lock().await;
+    let registry = plugin::registry();
     let config = page_config(&registry).await;
     let mut pages: Vec<_> = registry
         .active()

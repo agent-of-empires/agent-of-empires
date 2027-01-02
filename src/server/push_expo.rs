@@ -241,7 +241,7 @@ pub(super) fn spawn_numbers(state: &Arc<super::AppState>) {
     let Some(push) = state.push.clone() else {
         return;
     };
-    let _ = push.expo.state.set(Arc::downgrade(state));
+    _ = push.expo.state.set(Arc::downgrade(state));
     let work = state.runtime.work.clone();
     let state = state.clone();
     work.spawn("server.push_numbers", async move {
@@ -650,36 +650,79 @@ mod tests {
         assert!(kept.contains("actions") && !kept.contains("badge"));
     }
 
+    /// A signed-in phone on a running Daemon with one waiting Session.
+    struct NumberedPhone {
+        expo: FakeExpo,
+        state: Arc<crate::server::AppState>,
+        push: Arc<PushState>,
+        client: reqwest::Client,
+        _dir: tempfile::TempDir,
+        _home: crate::session::test_support::AppDirGuard,
+    }
+
+    fn taken() -> Value {
+        json!({"data": {"status": "ok", "id": "ticket"}})
+    }
+
+    impl NumberedPhone {
+        async fn start(takes_silent: bool) -> Self {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let (_dir, push, logins, _login, expo) = signed_in_phone().await;
+            let mut phone = push.store.get(PHONE).await.unwrap();
+            phone.silent = Some(takes_silent);
+            push.store.upsert(phone).await.unwrap();
+            let push = Arc::new(push);
+            let mut waits = crate::session::Instance::new("s", "/tmp");
+            waits.status = crate::session::Status::Waiting;
+            let state = crate::server::test_support::build_test_app_state_configured(
+                vec![waits],
+                |state| {
+                    state.push = Some(push.clone());
+                    state.login_manager = Arc::new(logins);
+                },
+            );
+            push.expo.state.set(Arc::downgrade(&state)).unwrap();
+            Self {
+                expo,
+                state,
+                push,
+                client: super::super::push_send::build_client().unwrap(),
+                _dir,
+                _home,
+            }
+        }
+
+        fn minute(&self, minute: u64) -> Instant {
+            self.push.expo.started + Duration::from_secs(minute * 60)
+        }
+
+        /// The silent message that goes out so many minutes after the start, if one does.
+        async fn silent_message(&mut self, minute: u64) -> Option<Value> {
+            let now = self.minute(minute);
+            let round = send_numbers(&self.state, &self.push, &self.client, now);
+            tokio::pin!(round);
+            tokio::select! {
+                () = &mut round => None,
+                (_, message) = self.expo.answer(200, taken()) => {
+                    round.await;
+                    Some(message)
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn a_phone_that_takes_silent_messages_learns_the_number_but_not_too_often() {
-        use crate::session::{Instance, Status};
+        use crate::session::Status;
         for takes in [true, false] {
-            let _home = crate::session::test_support::isolate_app_dir();
-            let (_dir, push, logins, _login, mut expo) = signed_in_phone().await;
-            let mut phone = push.store.get(PHONE).await.unwrap();
-            phone.silent = Some(takes);
-            push.store.upsert(phone).await.unwrap();
-            let phone = push.store.get(PHONE).await.unwrap();
-            let mut waits = Instance::new("s", "/tmp");
-            waits.status = Status::Waiting;
-            let push = Arc::new(push);
-            let configure = |state: &mut crate::server::AppState| {
-                state.push = Some(push.clone());
-                state.login_manager = Arc::new(logins);
-            };
-            let state = crate::server::test_support::build_test_app_state_configured(
-                vec![waits],
-                configure,
-            );
-            push.expo.state.set(Arc::downgrade(&state)).unwrap();
-            let client = super::super::push_send::build_client().unwrap();
-            let ok = || json!({"data": {"status": "ok", "id": "ticket"}});
-
+            let mut phone = NumberedPhone::start(takes).await;
+            let row = phone.push.store.get(PHONE).await.unwrap();
+            let logins = &phone.state.login_manager;
             let payload = json!({"title": "Waiting", "tag": "session-s"});
             let (_, (_, message)) = tokio::join!(
-                deliver(&push, &state.login_manager, &client, &phone, &payload, 60),
-                expo.answer(200, ok())
+                deliver(&phone.push, logins, &phone.client, &row, &payload, 60),
+                phone.expo.answer(200, taken())
             );
             let badge = open(&message["data"]["message"])["badge"].clone();
             assert_eq!(badge, if takes { json!(1) } else { Value::Null });
@@ -697,39 +740,37 @@ mod tests {
                 (Status::Running, 91, None),
                 (Status::Waiting, 92, Some(1)),
             ] {
-                state.instances.write().await[0].status = status;
-                state.runtime.publish(&state).await.unwrap();
-                let now = push.expo.started + Duration::from_secs(minute * 60);
-                let round = send_numbers(&state, &push, &client, now);
-                let Some(sent) = sent.filter(|_| takes) else {
-                    round.await;
-                    assert!(expo.0.try_recv().is_err(), "sent at {minute}");
-                    continue;
-                };
-                let (_, (_, message)) = tokio::join!(round, expo.answer(200, ok()));
-                assert_eq!(message["contentAvailable"], true);
-                assert!(message.get("title").is_none(), "{message}");
-                assert_eq!(open(&message["data"]["message"])["badge"], sent);
-            }
-
-            // Apple refused the last one, so the phone does not know its number.
-            let at = |minute: u64| push.expo.started + Duration::from_secs(minute * 60);
-            let refused = json!({"status": "error", "details": {"error": "MessageRateExceeded"}});
-            let (checked, _) = tokio::join!(
-                check_receipts(&push, &client, at(120)),
-                expo.answer(200, json!({"data": {"ticket": refused}}))
-            );
-            checked.unwrap();
-            send_numbers(&state, &push, &client, at(121)).await;
-            assert!(expo.0.try_recv().is_err());
-            let again = send_numbers(&state, &push, &client, at(122));
-            if takes {
-                tokio::join!(again, expo.answer(200, ok()));
-            } else {
-                again.await;
-                assert!(expo.0.try_recv().is_err());
+                phone.state.instances.write().await[0].status = status;
+                phone.state.runtime.publish(&phone.state).await.unwrap();
+                let message = phone.silent_message(minute).await;
+                let badge = message.as_ref().map(|message| {
+                    assert_eq!(message["contentAvailable"], true);
+                    assert!(message.get("title").is_none(), "{message}");
+                    open(&message["data"]["message"])["badge"].clone()
+                });
+                let sent = sent.filter(|_| takes).map(|count: u64| json!(count));
+                assert_eq!(badge, sent, "at {minute}");
             }
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_number_that_apple_refused_goes_out_again() {
+        let mut phone = NumberedPhone::start(true).await;
+        assert!(phone.silent_message(20).await.is_none());
+        assert!(phone.silent_message(21).await.is_some());
+        assert!(phone.silent_message(50).await.is_none(), "it is known");
+
+        let refused = json!({"status": "error", "details": {"error": "MessageRateExceeded"}});
+        let now = phone.minute(60);
+        let (checked, _) = tokio::join!(
+            check_receipts(&phone.push, &phone.client, now),
+            phone.expo.answer(200, json!({"data": {"ticket": refused}}))
+        );
+        checked.unwrap();
+        assert!(phone.silent_message(61).await.is_none());
+        assert!(phone.silent_message(62).await.is_some());
     }
 
     #[test]
