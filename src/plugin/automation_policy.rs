@@ -119,7 +119,12 @@ pub fn classify_mode(
     let inherited = registry
         .inherited_base(agent_key, &session.agent_detect_as)
         .is_some_and(|base| base != agent_key && own.as_deref() == Some(base.as_str()));
-    let reviewed = own.is_some() && !inherited && resolved.reviewed();
+    let reviewed = own.is_some()
+        && !inherited
+        && (resolved.reviewed()
+            || (mode_id.is_none()
+                && !declared.is_empty()
+                && row.is_some_and(|agent| resolved.reviewed_declared_modes(&agent.id))));
     classify_mode_with(
         declared,
         initial_mode,
@@ -618,6 +623,134 @@ mod tests {
                 ModeDecision::Class(expected),
                 "case {index}"
             );
+        }
+    }
+
+    #[test]
+    fn only_featured_new_agents_relax_interactive_declared_mode_omission() {
+        use crate::plugin::registry::ValidationState::{Community, Dev, Featured, Local};
+        use ApprovalClass::*;
+        let dir = tempfile::tempdir().unwrap();
+        let plain = Default::default();
+        let own = crate::session::config::SessionConfig {
+            agent_acp_cmd: [
+                ("zeta".to_string(), "my-zeta".to_string()),
+                ("omp".to_string(), "my-omp".to_string()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let inherited = crate::session::config::SessionConfig {
+            agent_detect_as: [("alias".to_string(), "zeta".to_string())].into(),
+            ..Default::default()
+        };
+        let interactive = &[("review", "interactive")][..];
+        let guarded = &[("review", "interactive"), ("readonly", "guarded")][..];
+        let unattended = &[("review", "interactive"), ("auto", "unattended")][..];
+        for validation in [Featured, Dev, Community, Local] {
+            // tool, requested agent, session, declarations, mode, featured result
+            for (tool, agent, session, modes, mode, expected) in [
+                ("zeta", "zeta", &plain, interactive, None, Interactive),
+                (
+                    "zeta",
+                    "zeta",
+                    &plain,
+                    interactive,
+                    Some("review"),
+                    Interactive,
+                ),
+                ("zeta", "zeta", &plain, &[][..], None, Unattended),
+                ("omp", "omp", &plain, interactive, None, Unattended),
+                ("omp", "omp-alt", &own, interactive, None, Unattended),
+                (
+                    "zeta",
+                    "zeta",
+                    &plain,
+                    interactive,
+                    Some("default"),
+                    Unattended,
+                ),
+                (
+                    "zeta",
+                    "zeta",
+                    &plain,
+                    interactive,
+                    Some("plan"),
+                    Unattended,
+                ),
+                ("zeta", "zeta", &own, interactive, None, Unattended),
+                ("zeta", "alias", &inherited, interactive, None, Unattended),
+                ("zeta", "zeta", &plain, guarded, None, Guarded),
+                ("zeta", "zeta", &plain, unattended, None, Unattended),
+                (
+                    "zeta",
+                    "zeta",
+                    &plain,
+                    &[("yolo", "interactive")],
+                    None,
+                    Unattended,
+                ),
+                (
+                    "zeta",
+                    "zeta",
+                    &plain,
+                    &[("bypassPermissions", "guarded")],
+                    None,
+                    Unattended,
+                ),
+                (
+                    "zeta",
+                    "zeta",
+                    &plain,
+                    &[("acceptEdits", "interactive")],
+                    None,
+                    Unattended,
+                ),
+                (
+                    "zeta",
+                    "zeta",
+                    &plain,
+                    &[("agent-full-access", "interactive")],
+                    None,
+                    Unattended,
+                ),
+                (
+                    "zeta",
+                    "zeta",
+                    &plain,
+                    &[("plugin-yolo", "interactive")],
+                    None,
+                    Unattended,
+                ),
+            ] {
+                let mut profile =
+                    String::from("[agent_integrations.profile]\nyolo_mode_id = \"plugin-yolo\"\n");
+                for (id, class) in modes {
+                    profile.push_str(&format!(
+                        "[[agent_integrations.acp.profile.modes]]\nid = \"{id}\"\n\
+                         approval_class = \"{class}\"\n"
+                    ));
+                }
+                let mut plugin = acp_plugin("aoe.omission", tool, tool, &profile, dir.path());
+                plugin.manifest.agent_integrations[0]
+                    .acp
+                    .as_mut()
+                    .unwrap()
+                    .aliases
+                    .push(format!("{tool}-alt"));
+                let registry = registry_of(vec![with_validation(plugin, validation)]);
+                let expected =
+                    if validation != Featured && mode.is_none() && expected == Interactive {
+                        Unattended
+                    } else {
+                        expected
+                    };
+                assert_eq!(
+                    classify_mode(agent, mode, None, &registry, session, "claude"),
+                    ModeDecision::Class(expected),
+                    "{validation:?} {agent} {modes:?} {mode:?}"
+                );
+            }
         }
     }
 
