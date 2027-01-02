@@ -402,16 +402,17 @@ impl EventStore {
         // One read snapshot, so a reset, a tool start and its title all come from the same log.
         let snapshot = conn.unchecked_transaction().ok()?;
         let one = |sql: &str| {
-            snapshot.query_row(sql, params![session_id], |row| {
-                Ok((
-                    row.get::<_, i64>(0)? as u64,
-                    row.get::<_, Option<String>>(1)?,
-                ))
-            })
-            .optional()
-            .ok()
-            .flatten()
-            .and_then(|(seq, title)| title.map(|title| (seq, title)))
+            snapshot
+                .query_row(sql, params![session_id], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)? as u64,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                })
+                .optional()
+                .ok()
+                .flatten()
+                .and_then(|(seq, title)| title.map(|title| (seq, title)))
         };
         let reset_seq = snapshot
             .query_row(
