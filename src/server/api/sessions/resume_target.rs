@@ -754,7 +754,6 @@ mod session_mutation_tests {
                         "prior": conversation,
                         "launched": conversation,
                         "capture_started_at": null,
-                        "omp_capture_metadata": null,
                         "confirm_desired_conversation": false,
                     }))?);
                     Ok(())

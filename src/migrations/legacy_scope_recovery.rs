@@ -72,9 +72,10 @@ fn recover_components() -> Result<()> {
         let file = ResolvedDataFile::open(&path)?;
         let original = file.read()?;
         let rows: Vec<Value> = match original.as_deref() {
-            Some(raw) => serde_json::from_str(raw).with_context(|| {
-                format!("Reading complete session component {}", path.display())
-            })?,
+            Some(raw) => crate::session::serde_helpers::parse_unique_rows(raw.as_bytes())
+                .with_context(|| {
+                    format!("Reading complete session component {}", path.display())
+                })?,
             None => Vec::new(),
         };
         let mut local_ids = BTreeSet::new();

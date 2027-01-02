@@ -4870,33 +4870,7 @@ fn backup_target(path: &Path, marker: &str) -> Result<BackupTarget> {
         .ok_or_else(|| anyhow!("a file to back up needs a name: {}", path.display()))?;
     let backups = backups_beside(path, marker)
         .with_context(|| format!("failed listing backups beside {}", path.display()))?;
-    // Above every sibling while the stamp space leaves room, so a copy taken in
-    // the same millisecond as the last one cannot land on it. Only `u128::MAX`
-    // leaves no room above; the search then takes a free stamp at the clock,
-    // which sorts below that sibling.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or_default();
-    let newest = backups.last().map_or(0, |(stamp, _)| *stamp);
-    let mut stamp = now.max(newest.saturating_add(1));
-    if stamp <= newest {
-        stamp = now;
-        // n entries can cover the n candidates now..now+n, so the next one is
-        // free, unless the counter saturates and stops making progress.
-        for _ in 0..backups.len() {
-            if !backups.iter().any(|(taken, _)| *taken == stamp) {
-                break;
-            }
-            let Some(next) = stamp.checked_add(1) else {
-                return Err(anyhow!("recovery backup stamp space exhausted"));
-            };
-            stamp = next;
-        }
-    }
-    // Not `atomic_write_verified`: that resolves the name first, so a link
-    // planted at it between the scan and the write sends the copy outside the
-    // profile directory. This renames inside the directory it already opened.
+    let stamp = next_backup_stamp(&backups)?;
     let mut name = file_name.to_os_string();
     name.push(format!("{marker}{stamp}"));
     let backup = path.with_file_name(&name);
@@ -4921,6 +4895,7 @@ fn backup_beside(path: &Path, marker: &str) -> Result<Option<PathBuf>> {
         path: backup,
         previous: backups,
     } = backup_target(path, marker)?;
+    // Keep the write inside the opened directory even if the backup name becomes a link.
     let name = backup.file_name().expect("backup target has a file name");
     let parent = path
         .parent()
@@ -4939,6 +4914,79 @@ fn backup_beside(path: &Path, marker: &str) -> Result<Option<PathBuf>> {
     Ok(Some(backup))
 }
 
+/// A free stamp for the next copy beside `backups`, which are sorted.
+fn next_backup_stamp<T>(backups: &[(u128, T)]) -> Result<u128> {
+    // Above every sibling while the stamp space leaves room, so a copy taken in
+    // the same millisecond as the last one cannot land on it. Only `u128::MAX`
+    // leaves no room above; the search then takes a free stamp at the clock,
+    // which sorts below that sibling.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or_default();
+    let newest = backups.last().map_or(0, |(stamp, _)| *stamp);
+    let mut stamp = now.max(newest.saturating_add(1));
+    if stamp <= newest {
+        stamp = now;
+        // n entries can cover the n candidates now..now+n, so the next one is
+        // free, unless the counter saturates and stops making progress.
+        for _ in 0..backups.len() {
+            if !backups.iter().any(|(taken, _)| *taken == stamp) {
+                break;
+            }
+            let Some(next) = stamp.checked_add(1) else {
+                return Err(anyhow!("recovery backup stamp space exhausted"));
+            };
+            stamp = next;
+        }
+    }
+    Ok(stamp)
+}
+
+/// The stamp of a backup called `name`. Matched on the raw bytes the writer will use, so a
+/// non-UTF-8 name scans the copies it actually made instead of silently finding none.
+fn backup_stamp(name: &std::ffi::OsStr, prefix: &std::ffi::OsStr) -> Option<u128> {
+    let stamp = name
+        .as_encoded_bytes()
+        .strip_prefix(prefix.as_encoded_bytes())?;
+    std::str::from_utf8(stamp).ok()?.parse().ok()
+}
+
+/// [`backup_before_migration`] for a caller that holds the directory open and has read `bytes`
+/// from the file it will replace, so a link that moves meanwhile cannot redirect the copy.
+pub(crate) fn backup_pinned_before_migration(
+    directory: &super::anchored_fs::AnchoredDir,
+    file_name: &std::ffi::OsStr,
+    bytes: &[u8],
+) -> Result<()> {
+    let mut name = file_name.to_os_string();
+    name.push(MIGRATION_BACKUP_MARKER);
+    let mut backups: Vec<_> = directory
+        .read_dir_complete(Path::new(""), usize::MAX)?
+        .into_iter()
+        .filter_map(|entry| Some((backup_stamp(&entry, &name)?, entry)))
+        .collect();
+    backups.sort();
+    // A rerun over the same bytes must not push older copies out.
+    if let Some((_, newest)) = backups.last() {
+        let mut saved = Vec::new();
+        if let Ok(Some((mut file, _))) = directory.bind_file(newest)?.open_read_snapshot() {
+            if std::io::Read::read_to_end(&mut file, &mut saved).is_ok() && saved == bytes {
+                return directory.sync().context("syncing the migration backup");
+            }
+        }
+    }
+    name.push(next_backup_stamp(&backups)?.to_string());
+    directory.bind_file(&name)?.replace(bytes)?;
+    let excess = (backups.len() + 1).saturating_sub(BACKUPS_TO_KEEP);
+    for (_, oldest) in &backups[..excess] {
+        if let Err(error) = directory.remove_file(Path::new(oldest)) {
+            tracing::warn!(target: "session.store", %error, path = %directory.path().join(oldest).display(), "old backup not pruned");
+        }
+    }
+    directory.sync().context("syncing the migration backup")
+}
+
 /// The timestamped backups `backup_beside` would write beside `path`, oldest
 /// first. Entries that are not regular files stay in: their name must stay
 /// unchoosable, and the prune skips what it cannot remove.
@@ -4949,20 +4997,11 @@ fn backups_beside(path: &Path, marker: &str) -> Result<Vec<(u128, PathBuf)>> {
     let file_name = path
         .file_name()
         .ok_or_else(|| anyhow!("a file to back up needs a name: {}", path.display()))?;
-    // Matched on the raw bytes the writer will use, so a non-UTF-8 name scans
-    // the copies it actually made instead of silently finding none.
     let mut prefix = file_name.to_os_string();
     prefix.push(marker);
     let mut backups: Vec<(u128, PathBuf)> = fs::read_dir(parent)?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter_map(|candidate| {
-            let name = candidate.file_name()?;
-            let stamp = name
-                .as_encoded_bytes()
-                .strip_prefix(prefix.as_encoded_bytes())?;
-            let timestamp = std::str::from_utf8(stamp).ok()?.parse::<u128>().ok()?;
-            Some((timestamp, candidate))
-        })
+        .filter_map(|candidate| Some((backup_stamp(candidate.file_name()?, &prefix)?, candidate)))
         .collect();
     backups.sort_by_key(|(timestamp, _)| *timestamp);
     Ok(backups)

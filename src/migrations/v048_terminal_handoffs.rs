@@ -1,24 +1,21 @@
+use super::sessions_file::{parse_rows, MigratedSessions, PinnedSessions, SessionsTarget};
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::path::Path;
 
 pub fn run() -> Result<()> {
-    for path in super::sessions_file::session_files(&crate::session::get_app_dir()?)? {
-        migrate_file(&path)?;
-    }
+    MigratedSessions::run(&crate::session::get_app_dir()?, migrate_file)?.verify_current()?;
     tracing::info!(target: "migrations.v048", "Validated retained terminal handoff authority");
     Ok(())
 }
 
-fn migrate_file(path: &Path) -> Result<()> {
-    // Follows links, so a dangling link (missing leaf or directory) is skipped like v045.
-    if !path.try_exists()? {
-        return Ok(());
-    }
-    let parent = path.parent().context("sessions file has no parent")?;
-    let _lock =
-        crate::session::acquire_storage_flock(parent, crate::session::STORAGE_LOCK_FILENAME)?;
-    let Some((mut file, _)) = crate::session::ResolvedDataFile::open(path)?
+fn migrate_file(path: &Path) -> Result<Option<SessionsTarget>> {
+    PinnedSessions::migrate(path, |pinned| validate(path, pinned))
+}
+
+fn validate(path: &Path, pinned: &PinnedSessions) -> Result<()> {
+    let Some((mut file, _)) = pinned
+        .file
         .open_read_snapshot()
         .with_context(|| format!("terminal handoff migration cannot read {}", path.display()))?
     else {
@@ -26,20 +23,16 @@ fn migrate_file(path: &Path) -> Result<()> {
     };
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut file, &mut bytes)?;
-    let value: Value = match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
+    let rows = match parse_rows(&bytes) {
+        Ok(rows) => rows,
         Err(error) => {
             tracing::warn!(target: "migrations.v048", path = %path.display(), %error, "Preserved unreadable session component; repair it and run aoe migrate");
             return Ok(());
         }
     };
-    let Some(rows) = value.as_array() else {
-        tracing::warn!(target: "migrations.v048", path = %path.display(), "Preserved invalid session component; repair it and run aoe migrate");
-        return Ok(());
-    };
     let mut invalid_rows = false;
     for (index, row) in rows.iter().enumerate() {
-        let Some(object) = row.as_object() else {
+        let Some(object) = row.value().and_then(Value::as_object) else {
             invalid_rows = true;
             continue;
         };
@@ -51,6 +44,7 @@ fn migrate_file(path: &Path) -> Result<()> {
                 // v060 records the outcome; these relationships don't read it.
                 let mut intent = intent.clone();
                 if let Some(fields) = intent.as_object_mut() {
+                    super::v095_retire_omp_capture_state::strip_handoff(fields);
                     fields.entry("outcome").or_insert_with(|| "fresh".into());
                 }
                 let intent: crate::session::TerminalHandoffIntent =

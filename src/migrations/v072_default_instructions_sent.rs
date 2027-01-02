@@ -16,7 +16,8 @@ pub fn run() -> Result<()> {
 
 fn run_in(app_dir: &Path) -> Result<()> {
     for path in sessions_file::session_files(app_dir)? {
-        let SessionList::Rows(content, rows) = sessions_file::read_rows(&path, "v072") else {
+        let SessionList::Rows { content, rows, .. } = sessions_file::read_rows(&path, "v072")
+        else {
             continue;
         };
         // A damaged list keeps its bytes for repair.

@@ -104,8 +104,9 @@ mod v089_push_login_ids;
 mod v090_drop_event_sequence_index;
 mod v091_mcp_drift_stores;
 mod v092_reconcile_acp;
-mod v093_instance_runtime;
+pub(crate) mod v093_instance_runtime;
 mod v094_handoff_native_history;
+pub(crate) mod v095_retire_omp_capture_state;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -140,7 +141,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 94;
+const CURRENT_VERSION: u32 = 95;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -437,6 +438,11 @@ const MIGRATIONS: &[Migration] = &[
         "handoff_native_history",
         v094_handoff_native_history::run,
     ),
+    (
+        95,
+        "retire_omp_capture_state",
+        v095_retire_omp_capture_state::run,
+    ),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
@@ -717,7 +723,8 @@ fn run_explicit_recovery(
         recovery::reconcile_repaired_components()?;
         v069_shared_custom_order::recover()?;
         v070_favorite_to_pin::recover()?;
-        v081_cursor_agent_command::recover()
+        v081_cursor_agent_command::recover()?;
+        v095_retire_omp_capture_state::run()
     })?;
     legacy_scope_recovery::run_under_exclusion(transaction, serve)
 }

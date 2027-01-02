@@ -7,6 +7,7 @@ use std::fmt;
 use std::io::Read;
 use std::path::Path;
 
+use super::sessions_file::{raw_fields, MigratedSessions, PinnedSessions};
 use crate::session::{ResumeIntent, TerminalHandoffIntent, TerminalHandoffOutcome};
 
 pub fn run() -> Result<()> {
@@ -14,32 +15,47 @@ pub fn run() -> Result<()> {
 }
 
 fn run_in(app: &Path) -> Result<()> {
-    for path in super::sessions_file::session_files(app)? {
-        migrate_sessions(&path)?;
-    }
-    migrate_purge_snapshots(app)
+    visit_components(app, Mode::RecordLegacy).map(|_| ())
 }
 
-fn migrate_sessions(path: &Path) -> Result<()> {
-    if !path.try_exists()? {
-        return Ok(());
-    }
-    let directory = path.parent().context("sessions file has no parent")?;
-    let _lock =
-        crate::session::acquire_storage_flock(directory, crate::session::STORAGE_LOCK_FILENAME)?;
-    let file = crate::session::ResolvedDataFile::open(path)?;
+/// The OMP preview and the handoff migration both published schema 94. Only an explicit
+/// decision proves what recovery may do. Check every component before v095 writes anything.
+pub(super) fn preflight(app: &Path) -> Result<MigratedSessions<'_>> {
+    visit_components(app, Mode::RequireRecorded)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    RecordLegacy,
+    RequireRecorded,
+}
+
+fn visit_components(app: &Path, mode: Mode) -> Result<MigratedSessions<'_>> {
+    let sessions = MigratedSessions::run(app, |path| {
+        PinnedSessions::migrate(path, |pinned| migrate_sessions(path, pinned, mode))
+    })?;
+    migrate_purge_snapshots(app, mode)?;
+    sessions.verify_current()?;
+    Ok(sessions)
+}
+
+fn migrate_sessions(path: &Path, pinned: &PinnedSessions, mode: Mode) -> Result<()> {
+    let file = &pinned.file;
     let Some((mut snapshot, _)) = file.open_read_snapshot()? else {
         return Ok(());
     };
     let mut raw = Vec::new();
     snapshot.read_to_end(&mut raw)?;
+    if mode == Mode::RequireRecorded {
+        return check_recorded_rows(&raw, path);
+    }
     let Some(mut rows) = read_sessions(&raw, path, "v094")? else {
         return Ok(());
     };
     let mut changed = 0;
     let mut handoffs = false;
     for (index, row) in rows.iter_mut().enumerate() {
-        if let Some(recorded) = record_preservation(row).with_context(|| {
+        if let Some(recorded) = record_preservation(row, mode).with_context(|| {
             format!(
                 "invalid terminal handoff at session row {index} in {}",
                 path.display()
@@ -50,18 +66,74 @@ fn migrate_sessions(path: &Path) -> Result<()> {
         }
     }
     if changed > 0 {
-        crate::session::backup_before_migration(path)?;
+        pinned.backup(path, &raw)?;
         file.replace_preserving_permissions(&serde_json::to_vec_pretty(&rows)?)?;
         tracing::info!(target: "migrations.v094", path = %path.display(), changed, "Recorded terminal handoff native history decisions");
     }
-    if handoffs {
+    if handoffs && mode == Mode::RecordLegacy {
         // Retry the directory sync even if a prior attempt already wrote the values.
         file.sync_parent()?;
     }
     Ok(())
 }
 
-fn migrate_purge_snapshots(app: &Path) -> Result<()> {
+// This pass never rewrites the list. A duplicate in a different row cannot change a decision.
+pub(super) fn check_recorded_rows(bytes: &[u8], path: &Path) -> Result<()> {
+    let Ok(rows) = serde_json::from_slice::<Vec<&serde_json::value::RawValue>>(bytes) else {
+        return check_ambiguous_rows(bytes, path);
+    };
+    for (index, raw) in rows.into_iter().enumerate() {
+        let handoffs = raw_fields(raw, "terminal_handoff")?;
+        if handoffs.is_empty() || matches!(handoffs.as_slice(), [one] if one.get() == "null") {
+            continue;
+        }
+        let mut value = session_projection(raw.get()).with_context(|| {
+            format!(
+                "ambiguous terminal handoff in {} row {index}",
+                path.display()
+            )
+        })?;
+        record_preservation(&mut value, Mode::RequireRecorded).with_context(|| {
+            format!("invalid terminal handoff in {} row {index}", path.display())
+        })?;
+    }
+    Ok(())
+}
+
+pub(super) const SESSION_DISPLAY_FIELDS: [&str; 3] = ["title", "last_auto_title", "group_path"];
+
+// Validation only. Storage can recover repeated display fields, but a rewrite through Value
+// would silently settle conflicting keys. Keep nested data and every other field strict.
+fn session_projection(raw: &str) -> serde_json::Result<Value> {
+    struct SessionFields;
+    impl<'de> de::Visitor<'de> for SessionFields {
+        type Value = Value;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a session object")
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+            let mut fields = Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                let UniqueJson(value) = map.next_value()?;
+                if let Some(previous) = fields.get(&key) {
+                    if SESSION_DISPLAY_FIELDS.contains(&key.as_str()) && previous == &value {
+                        continue;
+                    }
+                    return Err(de::Error::custom(format_args!(
+                        "duplicate object key {key:?}"
+                    )));
+                }
+                fields.insert(key, value);
+            }
+            Ok(Value::Object(fields))
+        }
+    }
+    serde_json::Deserializer::from_str(raw).deserialize_map(SessionFields)
+}
+
+fn migrate_purge_snapshots(app: &Path, mode: Mode) -> Result<()> {
     let path = app.join(crate::session::purge_owners::FILE_NAME);
     if !path.try_exists()? {
         return Ok(());
@@ -70,13 +142,15 @@ fn migrate_purge_snapshots(app: &Path) -> Result<()> {
     let file = root.bind_file(crate::session::purge_owners::FILE_NAME.as_ref())?;
     let (lock, lock_path) = file.open_sidecar()?;
     let _guard = crate::session::acquire_open_storage_flock(lock, &lock_path)?;
-    let Some(raw) = file
-        .read()
-        .with_context(|| format!("could not read purge journal {}", path.display()))?
-    else {
+    let Some((mut snapshot, _)) = file.open_read_snapshot()? else {
         return Ok(());
     };
-    let UniqueJson(mut journal) = read_component(raw.as_bytes(), &path)?;
+    let mut raw = Vec::new();
+    snapshot.read_to_end(&mut raw)?;
+    if mode == Mode::RequireRecorded && !has_frozen_handoff(&raw)? {
+        return Ok(());
+    }
+    let UniqueJson(mut journal) = read_component(&raw, &path)?;
     anyhow::ensure!(
         journal.get("version").and_then(Value::as_u64) == Some(3),
         "unsupported pending purge journal version"
@@ -94,7 +168,7 @@ fn migrate_purge_snapshots(app: &Path) -> Result<()> {
         else {
             continue;
         };
-        if let Some(recorded) = record_preservation(row)
+        if let Some(recorded) = record_preservation(row, mode)
             .with_context(|| format!("invalid terminal handoff in purge journal owner {index}"))?
         {
             changed += recorded as usize;
@@ -102,13 +176,54 @@ fn migrate_purge_snapshots(app: &Path) -> Result<()> {
         }
     }
     if changed > 0 {
-        crate::session::backup_before_migration(&path)?;
+        crate::session::backup_pinned_before_migration(
+            &root,
+            crate::session::purge_owners::FILE_NAME.as_ref(),
+            &raw,
+        )?;
         file.replace(&serde_json::to_vec(&journal)?)?;
         tracing::info!(target: "migrations.v094", path = %path.display(), changed, "Recorded terminal handoff native history decisions in purge snapshots");
     }
-    if handoffs {
+    if handoffs && mode == Mode::RecordLegacy {
         file.sync_parent()?;
     }
+    Ok(())
+}
+
+// A projection, not Value: duplicate path components must not hide a handoff.
+#[derive(Deserialize)]
+struct HandoffProbe {
+    terminal_handoff: Option<de::IgnoredAny>,
+}
+
+// A damaged sibling must neither block startup by itself nor hide a handoff in another owner.
+fn has_frozen_handoff(bytes: &[u8]) -> serde_json::Result<bool> {
+    use serde_json::value::RawValue;
+    let Ok(document) = serde_json::from_slice::<&RawValue>(bytes) else {
+        return Ok(false);
+    };
+    for list in raw_fields(document, "owners")? {
+        if !list.get().starts_with('[') {
+            continue;
+        }
+        for owner in serde_json::from_str::<Vec<&RawValue>>(list.get())? {
+            for request in raw_fields(owner, "request")? {
+                for instance in raw_fields(request, "instance")? {
+                    if raw_fields(instance, "terminal_handoff")?
+                        .iter()
+                        .any(|value| value.get() != "null")
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn check_ambiguous_rows(bytes: &[u8], path: &Path) -> Result<()> {
+    read_sessions(bytes, path, "handoff")?;
     Ok(())
 }
 
@@ -127,6 +242,13 @@ pub(super) fn read_sessions(
         Err(error) => {
             // Runtime's recovery reader decodes Vec<Value> and accepts duplicate keys.
             // Check the whole document: a duplicate before a syntax error is still unreadable.
+            // Row-wise writers preserve duplicate keys verbatim. Without a handoff there is
+            // no history decision to record, so healthy neighbors can still migrate.
+            if serde_json::from_slice::<Vec<HandoffProbe>>(bytes)
+                .is_ok_and(|rows| rows.iter().all(|row| row.terminal_handoff.is_none()))
+            {
+                return Ok(None);
+            }
             if serde_json::from_slice::<Vec<Value>>(bytes).is_ok() {
                 return Err(error).with_context(|| {
                     format!(
@@ -226,16 +348,23 @@ impl<'de> Deserialize<'de> for UniqueJson {
 }
 
 /// None means no handoff; Some reports whether the existing handoff changed.
-fn record_preservation(row: &mut Value) -> Result<Option<bool>> {
+fn record_preservation(row: &mut Value, mode: Mode) -> Result<Option<bool>> {
     let Some(handoff) = row.get("terminal_handoff").filter(|value| !value.is_null()) else {
         return Ok(None);
     };
-    let intent = TerminalHandoffIntent::deserialize(handoff)
+    let mut fields = handoff
+        .as_object()
+        .context("expected a terminal handoff")?
+        .clone();
+    super::v095_retire_omp_capture_state::strip_handoff(&mut fields);
+    let intent: TerminalHandoffIntent = serde_json::from_value(Value::Object(fields))
         .context("existing terminal handoff authority is malformed")?;
     intent.validate_relationships()?;
     if handoff.get("preserve_native_history").is_some() {
         return Ok(Some(false));
     }
+    anyhow::ensure!(mode == Mode::RecordLegacy,
+        "The terminal handoff has no saved history decision. Restore a backup from before the preview and retry the upgrade.");
     let preserve = intent.outcome == TerminalHandoffOutcome::Fresh
         && LegacyTargets::deserialize(&*row)?.matches_failed_target();
     row["terminal_handoff"]["preserve_native_history"] = Value::Bool(preserve);
@@ -288,6 +417,137 @@ mod tests {
         value["terminal_handoff"] = handoff;
         value["resume_probe_failed_sid"] = json!("failed");
         Ok(value)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn ambiguous_preview_refuses_before_any_profile_or_purge_rewrite() -> Result<()> {
+        for frozen in [false, true] {
+            let home = tempfile::tempdir()?;
+            let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+            let app = crate::session::get_app_dir()?;
+            let store = crate::session::Storage::new_unwatched("first")?;
+            let first = store.sessions_path();
+            let last = app.join("sessions.json");
+            let purge = app.join(crate::session::purge_owners::FILE_NAME);
+            let old = old_row()?;
+            let mut good = old.clone();
+            good["terminal_handoff"]["preserve_native_history"] = json!(false);
+            good["omp_capture_generation"] = json!("stale");
+            let frozen_row = if frozen { &old } else { &good };
+            let journal = json!({"version":3, "owners":[{"request":{"instance":frozen_row}}]});
+            let files = [
+                (first, json!([good]).to_string()),
+                (
+                    last.as_path(),
+                    json!([if frozen { &good } else { &old }]).to_string(),
+                ),
+                (purge.as_path(), journal.to_string()),
+            ];
+            for (file, raw) in &files {
+                fs::write(file, raw)?;
+            }
+            super::super::set_version(94)?;
+            for announced in [false, true] {
+                let error = if announced {
+                    crate::migrations::run_migrations_announced(None)
+                } else {
+                    crate::migrations::run_migrations()
+                }
+                .unwrap_err();
+                assert!(format!("{error:#}").contains("no saved history decision"));
+                assert_eq!(super::super::get_current_version(), 94);
+                for (file, raw) in &files {
+                    assert_eq!(fs::read(file)?, raw.as_bytes());
+                    assert!(crate::session::migration_backups(file)?.is_empty());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn mixed_rows_refuse_ambiguous_history_before_cleanup() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let store = crate::session::Storage::new_unwatched("default")?;
+        let mut row = old_row()?;
+        let missing = row.to_string();
+        row["terminal_handoff"]["preserve_native_history"] = json!(false);
+        let good = row.to_string();
+        let decision = r#""preserve_native_history":false"#;
+        let neighbor = serde_json::to_string(&Instance::new("plain", "/tmp/repo"))?.replacen(
+            '{',
+            r#"{"title":"plain","omp_capture_generation":"stale","#,
+            1,
+        );
+        for bad in [
+            missing,
+            good.replace(decision, r#""preserve_native_history":null"#),
+            good.replace(
+                decision,
+                r#""preserve_native_history":true,"preserve_native_hist\u006fry":false"#,
+            ),
+            good.replacen('{', r#"{"terminal_hand\u006fff":null,"#, 1),
+            good.replacen('{', r#"{"id":"other","#, 1),
+        ] {
+            // Allowing equal display fields in this very row cannot excuse ambiguous authority.
+            let bad = bad.replacen('{', r#"{"tit\u006ce":"pending","#, 1);
+            let original = format!("[{neighbor},{bad}]");
+            fs::write(store.sessions_path(), &original)?;
+            super::super::set_version(94)?;
+            assert!(crate::migrations::run_migrations().is_err());
+            assert_eq!(super::super::get_current_version(), 94);
+            assert_eq!(fs::read_to_string(store.sessions_path())?, original);
+            assert!(crate::session::migration_backups(store.sessions_path())?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_preview_rejects_malformed_and_repeated_history_evidence() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut row = old_row()?;
+        row["terminal_handoff"]["preserve_native_history"] = json!(false);
+        let text = row.to_string();
+        for decision in [
+            r#""preserve_native_history":null"#,
+            r#""preserve_native_history":true,"preserve_native_history":false"#,
+        ] {
+            let bad = text.replace(r#""preserve_native_history":false"#, decision);
+            let sessions = root.path().join("sessions.json");
+            fs::write(&sessions, format!("[{bad}]"))?;
+            assert!(preflight(root.path()).is_err());
+            fs::remove_file(sessions)?;
+            let journal = root.path().join(crate::session::purge_owners::FILE_NAME);
+            fs::write(
+                &journal,
+                format!(r#"{{"version":3,"owners":[{{"request":{{"instance":{bad}}}}}]}}"#),
+            )?;
+            assert!(preflight(root.path()).is_err());
+            fs::remove_file(journal)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_bad_owner_cannot_hide_a_frozen_handoff_during_preflight() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join(crate::session::purge_owners::FILE_NAME);
+        let old = old_row()?;
+        for bytes in [
+            format!(r#"{{"\uDEAD":1,"version":3,"owners":[{{"request":{{"instance":{old}}}}}]}}"#),
+            format!(r#"{{"version":3,"owners":[null,{{"request":{{"instance":{old}}}}}]}}"#),
+            format!(
+                r#"{{"version":3,"owners":[{{"request":{{"instance":{old}}}}}],"own\u0065rs":null}}"#
+            ),
+        ] {
+            fs::write(&path, &bytes)?;
+            assert!(preflight(root.path()).is_err());
+            assert_eq!(fs::read_to_string(&path)?, bytes);
+        }
+        Ok(())
     }
 
     #[test]

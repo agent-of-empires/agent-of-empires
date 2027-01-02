@@ -516,8 +516,23 @@ fn open_for(storage: &Storage) -> Result<ResolvedDataFile> {
 
 fn decode(content: Option<&str>) -> Result<Journal> {
     let content = content.context("Pending purge ownership journal is missing")?;
+    // Unknown fields include retired ownership evidence. Reject duplicates there too.
+    let document = super::serde_helpers::parse_unique(content.as_bytes())
+        .context("reading pending purge ownership")?;
+    // Serde accepts positional structs, but handoff preflight follows named fields only.
+    let owners = document["owners"]
+        .as_array()
+        .context("Invalid pending purge journal")?;
+    for owner in owners {
+        anyhow::ensure!(owner.is_object(), "Invalid pending purge owner");
+        let request = &owner["request"];
+        anyhow::ensure!(
+            request.is_null() || request["instance"].is_object(),
+            "Invalid pending purge request"
+        );
+    }
     let mut journal =
-        serde_json::from_str::<Journal>(content).context("reading pending purge ownership")?;
+        serde_json::from_value::<Journal>(document).context("reading pending purge ownership")?;
     anyhow::ensure!(
         journal.version == 3,
         "Unsupported pending purge ownership version"
@@ -720,8 +735,13 @@ pub(crate) fn upcast_journal(
     content: &str,
     input: JournalInput,
 ) -> Result<std::borrow::Cow<'_, [u8]>> {
-    let mut value: serde_json::Value =
-        serde_json::from_str(content).context("Reading pending purge ownership backup")?;
+    // Before the cleanup, which would otherwise hide a repeated field from `decode`.
+    let mut value = super::serde_helpers::parse_unique(content.as_bytes())
+        .context("Reading pending purge ownership backup")?;
+    // Restore can bypass the numbered migrations.
+    let renamed = crate::migrations::v093_instance_runtime::rename_journal_owner_views(&mut value);
+    let stripped =
+        crate::migrations::v095_retire_omp_capture_state::strip_purge_journal(&mut value);
     match value.get("version").and_then(serde_json::Value::as_u64) {
         Some(3) => {
             if matches!(input, JournalInput::CompleteBackup) {
@@ -734,6 +754,11 @@ pub(crate) fn upcast_journal(
                         && owner.get("additional_protection").is_some()),
                     "Incomplete purge backup omits frozen cleanup request or protection"
                 );
+            }
+            if stripped || renamed > 0 {
+                let cleaned = serde_json::to_string(&value)?;
+                decode(Some(&cleaned))?;
+                return Ok(std::borrow::Cow::Owned(cleaned.into_bytes()));
             }
             decode(Some(content))?;
             return Ok(std::borrow::Cow::Borrowed(content.as_bytes()));

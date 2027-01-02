@@ -1,5 +1,5 @@
 {
-  "current_version": 94,
+  "current_version": 95,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -467,18 +467,9 @@
           ]
         },
         "capture": {
-          "Omp": {
-            "container_runtime": "string",
-            "launch_id": "string",
-            "launch_marker": "string",
-            "launched_at_ms": "number",
-            "layout": {
-              "kind": "string",
-              "managed_sessions": "string",
-              "sessions": "string",
-              "terminal_sessions": "string"
-            },
-            "routing_fingerprint": "string"
+          "Store": {
+            "cwd": "string",
+            "root": "string"
           }
         },
         "capture_plugin": "string",
@@ -636,18 +627,9 @@
               ]
             },
             "capture": {
-              "Omp": {
-                "container_runtime": "string",
-                "launch_id": "string",
-                "launch_marker": "string",
-                "launched_at_ms": "number",
-                "layout": {
-                  "kind": "string",
-                  "managed_sessions": "string",
-                  "sessions": "string",
-                  "terminal_sessions": "string"
-                },
-                "routing_fingerprint": "string"
+              "Store": {
+                "cwd": "string",
+                "root": "string"
               }
             },
             "capture_plugin": "string",
@@ -738,19 +720,6 @@
           "session_id": "string",
           "tool": "string"
         },
-        "omp_capture_metadata": {
-          "container_runtime": "string",
-          "launch_id": "string",
-          "launch_marker": "string",
-          "launched_at_ms": "number",
-          "layout": {
-            "kind": "string",
-            "managed_sessions": "string",
-            "sessions": "string",
-            "terminal_sessions": "string"
-          },
-          "routing_fingerprint": "string"
-        },
         "prior": {
           "active": {
             "binding": {
@@ -770,18 +739,9 @@
               ]
             },
             "capture": {
-              "Omp": {
-                "container_runtime": "string",
-                "launch_id": "string",
-                "launch_marker": "string",
-                "launched_at_ms": "number",
-                "layout": {
-                  "kind": "string",
-                  "managed_sessions": "string",
-                  "sessions": "string",
-                  "terminal_sessions": "string"
-                },
-                "routing_fingerprint": "string"
+              "Store": {
+                "cwd": "string",
+                "root": "string"
               }
             },
             "capture_plugin": "string",
@@ -892,7 +852,6 @@
       "notify_on_error": "boolean",
       "notify_on_idle": "boolean",
       "notify_on_waiting": "boolean",
-      "omp_capture_generation": "string",
       "parent_session_id": "string",
       "pending_attach_move": {
         "from": "string",
@@ -1300,18 +1259,9 @@
                 ]
               },
               "capture": {
-                "Omp": {
-                  "container_runtime": "string",
-                  "launch_id": "string",
-                  "launch_marker": "string",
-                  "launched_at_ms": "number",
-                  "layout": {
-                    "kind": "string",
-                    "managed_sessions": "string",
-                    "sessions": "string",
-                    "terminal_sessions": "string"
-                  },
-                  "routing_fingerprint": "string"
+                "Store": {
+                  "cwd": "string",
+                  "root": "string"
                 }
               },
               "capture_plugin": "string",
@@ -1402,19 +1352,6 @@
             "session_id": "string",
             "tool": "string"
           },
-          "omp_capture_metadata": {
-            "container_runtime": "string",
-            "launch_id": "string",
-            "launch_marker": "string",
-            "launched_at_ms": "number",
-            "layout": {
-              "kind": "string",
-              "managed_sessions": "string",
-              "sessions": "string",
-              "terminal_sessions": "string"
-            },
-            "routing_fingerprint": "string"
-          },
           "prior": {
             "active": {
               "binding": {
@@ -1434,18 +1371,9 @@
                 ]
               },
               "capture": {
-                "Omp": {
-                  "container_runtime": "string",
-                  "launch_id": "string",
-                  "launch_marker": "string",
-                  "launched_at_ms": "number",
-                  "layout": {
-                    "kind": "string",
-                    "managed_sessions": "string",
-                    "sessions": "string",
-                    "terminal_sessions": "string"
-                  },
-                  "routing_fingerprint": "string"
+                "Store": {
+                  "cwd": "string",
+                  "root": "string"
                 }
               },
               "capture_plugin": "string",
@@ -1631,18 +1559,9 @@
               ]
             },
             "capture": {
-              "Omp": {
-                "container_runtime": "string",
-                "launch_id": "string",
-                "launch_marker": "string",
-                "launched_at_ms": "number",
-                "layout": {
-                  "kind": "string",
-                  "managed_sessions": "string",
-                  "sessions": "string",
-                  "terminal_sessions": "string"
-                },
-                "routing_fingerprint": "string"
+              "Store": {
+                "cwd": "string",
+                "root": "string"
               }
             },
             "capture_plugin": "string",
@@ -1755,18 +1674,9 @@
               ]
             },
             "capture": {
-              "Omp": {
-                "container_runtime": "string",
-                "launch_id": "string",
-                "launch_marker": "string",
-                "launched_at_ms": "number",
-                "layout": {
-                  "kind": "string",
-                  "managed_sessions": "string",
-                  "sessions": "string",
-                  "terminal_sessions": "string"
-                },
-                "routing_fingerprint": "string"
+              "Store": {
+                "cwd": "string",
+                "root": "string"
               }
             },
             "capture_plugin": "string",

@@ -1,5 +1,6 @@
 //! Retire Prime's JavaScript publication without inventing native ownership.
 
+use super::sessions_file::{parse_rows, warn_ambiguous, Row};
 use anyhow::Result;
 use serde_json::Value;
 use std::{fs, path::Path};
@@ -18,16 +19,16 @@ fn run_in(app_dir: &Path) -> Result<()> {
             directory,
             crate::session::STORAGE_LOCK_FILENAME,
         )?;
-        let content = fs::read_to_string(&path)?;
-        let mut rows: Value = match serde_json::from_str(&content) {
+        let mut rows = match parse_rows(&fs::read(&path)?) {
             Ok(rows) => rows,
             Err(error) => {
                 tracing::warn!(target: "migrations.v038", path = %path.display(), %error, "skipping unreadable sessions");
                 continue;
             }
         };
+        warn_ambiguous(&path, "v038", &rows);
         let mut changed = false;
-        for row in rows.as_array_mut().into_iter().flatten() {
+        for row in rows.iter_mut().filter_map(Row::value_mut) {
             let Some(prime) = row
                 .get_mut("active_execution")
                 .and_then(|active| active.get_mut("capture"))
@@ -53,6 +54,31 @@ fn run_in(app_dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_fields_survive_retiring_a_neighboring_sidecar() -> Result<()> {
+        let app = tempfile::tempdir()?;
+        let path = app.path().join("sessions.json");
+        let repeated = r#"{"active_execution":{"capture":{"Prime":{"sidecar":1, "sidecar":2}}}}"#;
+        let healthy = r#"{"active_execution":{"capture":{"Prime":{"sidecar":{}}}}}"#;
+        let original = format!("[{repeated},{healthy}]");
+        fs::write(&path, &original)?;
+        run_in(app.path())?;
+        let first = fs::read(&path)?;
+        let rows: Vec<&serde_json::value::RawValue> = serde_json::from_slice(&first)?;
+        assert_eq!(rows[0].get(), repeated);
+        let neighbor: Value = serde_json::from_str(rows[1].get())?;
+        assert_eq!(
+            neighbor["active_execution"]["capture"]["Prime"],
+            serde_json::json!({"runtime": null})
+        );
+        run_in(app.path())?;
+        assert_eq!(fs::read(&path)?, first);
+        let backups = crate::session::migration_backups(&path)?;
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(&backups[0].1)?, original);
+        Ok(())
+    }
 
     #[test]
     fn upgrade_retains_conversation_and_other_publishers_without_fabricating_a_runtime() {

@@ -575,9 +575,9 @@ impl Session {
     /// The short pane command runs the file as a POSIX script; that script
     /// applies shell-escaped exports and explicit unsets, then unlinks itself
     /// before executing the requested command.
-    /// The non-secret OMP launch ID remains a tmux `-e` value so capture can
-    /// query it. Desktop/session values retain the existing tmux environment
-    /// behavior used by later panes.
+    /// The non-secret terminal handoff id and generation remain tmux `-e` values
+    /// so recovery can query them. Desktop/session values retain the existing
+    /// tmux environment behavior used by later panes.
     pub fn create_with_size_env(
         &self,
         working_dir: &str,
@@ -696,8 +696,7 @@ impl Session {
                 PaneEnvMutation::Set { key, value }
                     if matches!(
                         key.as_str(),
-                        crate::tmux::env::AOE_OMP_LAUNCH_ID_KEY
-                            | crate::tmux::env::AOE_TERMINAL_HANDOFF_ID_KEY
+                        crate::tmux::env::AOE_TERMINAL_HANDOFF_ID_KEY
                             | crate::tmux::env::AOE_TERMINAL_HANDOFF_GENERATION_KEY
                     ) =>
                 {

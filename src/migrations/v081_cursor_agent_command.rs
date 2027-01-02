@@ -144,14 +144,24 @@ fn run_in(app_dir: &Path, pass: Pass) -> Result<()> {
             continue;
         }
         let (content, rows) = match sessions_file::read_rows(&path, "v081") {
-            SessionList::Rows(content, rows) => (content, rows),
+            SessionList::Rows {
+                content,
+                rows,
+                ambiguous,
+            } => {
+                if ambiguous {
+                    owed.insert(name);
+                } else {
+                    owed.remove(&name);
+                }
+                (content, rows)
+            }
             SessionList::Missing => continue,
             SessionList::Unreadable => {
                 owed.insert(name);
                 continue;
             }
         };
-        owed.remove(&name);
         if !rows
             .iter()
             .filter_map(Value::as_object)
@@ -596,13 +606,15 @@ mod tests {
         const CONFIG: &str = "[session.custom_agents]\ncursor = \"agent\"\n";
         let app = tempfile::tempdir().unwrap();
         let path = |name: &str| app.path().join(name);
-        for profile in ["broken", "healthy"] {
+        for profile in ["broken", "healthy", "repeated"] {
             std::fs::create_dir_all(path("profiles").join(profile)).unwrap();
         }
         let (owed, healthy) = (
             "profiles/broken/sessions.json",
             "profiles/healthy/sessions.json",
         );
+        let repeated = "profiles/repeated/sessions.json";
+        std::fs::write(path(repeated), r#"[{"id":"a","id":"b"}]"#).unwrap();
         std::fs::write(path(owed), "[{").unwrap();
         std::fs::write(path("profiles/broken/config.toml"), "[session").unwrap();
         std::fs::write(path(healthy), "[]").unwrap();
@@ -617,9 +629,12 @@ mod tests {
         recover();
         assert_eq!(read(owed), "[{", "still unreadable");
         std::fs::write(path(owed), CHOSEN).unwrap();
+        std::fs::write(path(repeated), CHOSEN).unwrap();
         recover();
-        let rows: Value = serde_json::from_str(&read(owed)).unwrap();
-        assert_eq!(rows, json!([{"tool": "cursor", "command": ""}]));
+        for name in [owed, repeated] {
+            let rows: Value = serde_json::from_str(&read(name)).unwrap();
+            assert_eq!(rows, json!([{"tool": "cursor", "command": ""}]), "{name}");
+        }
         assert_eq!(read("profiles/broken/config.toml"), "[session");
 
         std::fs::write(path(owed), CHOSEN).unwrap();

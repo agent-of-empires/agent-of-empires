@@ -1,5 +1,6 @@
 //! Pin only control ledgers that attest the persisted native route.
 
+use super::sessions_file::{parse_rows, warn_ambiguous, Row};
 use anyhow::Result;
 use serde_json::Value;
 use std::{fs, path::Path};
@@ -42,7 +43,7 @@ fn read_json(path: &Path) -> Result<Option<Value>> {
     }
 }
 
-fn persist(path: &Path, value: &Value) -> Result<()> {
+fn persist(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     crate::session::backup_before_migration(path)?;
     crate::session::atomic_write(path, &serde_json::to_vec_pretty(value)?)
 }
@@ -57,11 +58,16 @@ fn run_in(app_dir: &Path) -> Result<()> {
             path.parent().unwrap(),
             crate::session::STORAGE_LOCK_FILENAME,
         )?;
-        let Some(mut rows) = read_json(&path)? else {
-            continue;
+        let mut rows = match parse_rows(&fs::read(&path)?) {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(target: "migrations.v039", path = %path.display(), %error, "v039: preserving unreadable sessions");
+                continue;
+            }
         };
+        warn_ambiguous(&path, "v039", &rows);
         let mut changed = false;
-        for row in rows.as_array_mut().into_iter().flatten() {
+        for row in rows.iter_mut().filter_map(Row::value_mut) {
             let Some(capture) = row.pointer_mut("/active_execution/capture") else {
                 continue;
             };
@@ -114,6 +120,32 @@ fn run_in(app_dir: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn repeated_fields_survive_pinning_a_neighboring_route() -> Result<()> {
+        let app = tempfile::tempdir()?;
+        let path = app.path().join("sessions.json");
+        let route = json!({"program":"/bin/false", "directory":"/tmp", "agent_dir":"/store"});
+        let healthy = json!({"active_execution":{"capture":{"PrimeStatus":route}}});
+        let repeated = r#"{"id":"first", "\u0069d":"second"}"#;
+        let original = format!("[{healthy},{repeated}]");
+        fs::write(&path, &original)?;
+        run_in(app.path())?;
+        let first = fs::read(&path)?;
+        let rows: Vec<&serde_json::value::RawValue> = serde_json::from_slice(&first)?;
+        assert_eq!(rows[1].get(), repeated);
+        let neighbor: Value = serde_json::from_str(rows[0].get())?;
+        assert_eq!(
+            neighbor.pointer("/active_execution/capture/PrimeStatus/proof_path"),
+            Some(&Value::Null)
+        );
+        run_in(app.path())?;
+        assert_eq!(fs::read(&path)?, first);
+        let backups = crate::session::migration_backups(&path)?;
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(&backups[0].1)?, original);
+        Ok(())
+    }
 
     #[test]
     #[serial_test::serial]

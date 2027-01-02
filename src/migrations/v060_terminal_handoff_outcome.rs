@@ -1,5 +1,8 @@
 //! Record each pending terminal handoff's outcome, which readers used to infer from its target.
 
+use super::sessions_file::{
+    parse_rows, warn_ambiguous, MigratedSessions, PinnedSessions, SessionsTarget,
+};
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::path::Path;
@@ -9,44 +12,44 @@ pub fn run() -> Result<()> {
 }
 
 fn run_in(app_dir: &Path) -> Result<()> {
-    for path in super::sessions_file::session_files(app_dir)? {
-        migrate_file(&path)?;
-    }
-    Ok(())
+    MigratedSessions::run(app_dir, migrate_file)?.verify_current()
 }
 
 /// A linked `sessions.json` is read and rewritten at its target, as storage does, under the
 /// profile directory's storage lock.
-fn migrate_file(path: &Path) -> Result<()> {
-    // Follows links, so a dangling link (missing leaf or directory) is skipped like v045.
-    if !path.try_exists()? {
-        return Ok(());
-    }
+fn migrate_file(path: &Path) -> Result<Option<SessionsTarget>> {
+    PinnedSessions::migrate(path, |pinned| migrate_pinned(path, pinned))
+}
+
+fn migrate_pinned(path: &Path, pinned: &PinnedSessions) -> Result<()> {
     let not_regular = || {
         format!(
             "terminal handoff migration requires a regular sessions file: {}",
             path.display()
         )
     };
-    let directory = path.parent().context("sessions file has no parent")?;
-    let _lock =
-        crate::session::acquire_storage_flock(directory, crate::session::STORAGE_LOCK_FILENAME)?;
-    let file =
-        crate::session::anchored_fs::ResolvedDataFile::open(path).with_context(not_regular)?;
+    let file = &pinned.file;
     let Some((mut snapshot, _)) = file.open_read_snapshot().with_context(not_regular)? else {
         return Ok(());
     };
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut snapshot, &mut bytes)?;
-    let Some(mut rows) = super::v094_handoff_native_history::read_sessions(&bytes, path, "v060")?
-    else {
-        return Ok(());
+    let mut rows = match parse_rows(&bytes) {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(target: "migrations.v060", path = %path.display(), %error, "Preserved unreadable session component; repair it and run aoe migrate");
+            return Ok(());
+        }
     };
+    if warn_ambiguous(path, "v060", &rows) {
+        super::v094_handoff_native_history::check_ambiguous_rows(&bytes, path)?;
+    }
     let mut recorded = 0;
     let mut handoffs = 0;
     for (index, row) in rows.iter_mut().enumerate() {
         let Some(intent) = row
-            .get_mut("terminal_handoff")
+            .value_mut()
+            .and_then(|row| row.get_mut("terminal_handoff"))
             .filter(|value| !value.is_null())
         else {
             continue;
@@ -60,13 +63,14 @@ fn migrate_file(path: &Path) -> Result<()> {
         })?;
         let recorded_already = fields.get("outcome").cloned();
         let outcome = (|| -> Result<Value> {
-            let outcome = match recorded_already.clone() {
-                Some(outcome) => outcome,
-                None => serde_json::to_value(outcome_of(fields)?)?,
-            };
             // Validate a copy of every handoff, as v048 does, so a malformed one is refused before
             // any other row is rewritten.
             let mut copy = fields.clone();
+            super::v095_retire_omp_capture_state::strip_handoff(&mut copy);
+            let outcome = match recorded_already.clone() {
+                Some(outcome) => outcome,
+                None => serde_json::to_value(outcome_of(&copy)?)?,
+            };
             copy.insert("outcome".into(), outcome.clone());
             let intent: crate::session::TerminalHandoffIntent =
                 serde_json::from_value(Value::Object(copy))
@@ -86,7 +90,7 @@ fn migrate_file(path: &Path) -> Result<()> {
         }
     }
     if recorded > 0 {
-        crate::session::backup_before_migration(path)?;
+        pinned.backup(path, &bytes)?;
         file.replace_preserving_permissions(serde_json::to_vec_pretty(&rows)?.as_slice())?;
         tracing::info!(target: "migrations.v060", path = %path.display(), recorded, "Recorded terminal handoff outcomes");
     }
@@ -142,6 +146,73 @@ mod tests {
         value["terminal_handoff"] = handoff;
         value["opaque"] = json!({"keep": 17});
         Ok(value)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_repeated_field_fences_handoff_rewrites_until_repaired() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let app = crate::session::get_app_dir()?;
+        let old = |title: &str| -> Result<String> {
+            let row = Instance::new(title, "/tmp/repo");
+            let intent = pending(&row, TerminalHandoffContext::Discard);
+            let mut old = written_before(&row, &intent)?;
+            old.as_object_mut()
+                .unwrap()
+                .remove("default_instructions_sent");
+            Ok(old.to_string())
+        };
+        let repeated = old("repeated")?.replacen('{', r#"{"id":"other","#, 1);
+        let path = app.join("sessions.json");
+        let original = format!("[{repeated},{}]", old("neighbor")?);
+        std::fs::write(&path, &original)?;
+        std::fs::write(app.join(".schema_version"), "59")?;
+        assert!(crate::migrations::run_migrations().is_err());
+        assert_eq!(std::fs::read_to_string(&path)?, original);
+        std::fs::write(&path, format!("[{}]", old("neighbor")?))?;
+        crate::migrations::run_migrations()?;
+        let rows: Vec<Value> = serde_json::from_slice(&std::fs::read(path)?)?;
+        let neighbor = &rows[0];
+        assert_eq!(neighbor["terminal_handoff"]["outcome"], "fresh", "v060");
+        assert_eq!(neighbor["default_instructions_sent"], true, "v072");
+        Ok(())
+    }
+
+    #[test]
+    fn switching_away_from_a_damaged_profile_still_requires_a_retry() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let [first, second, alias] =
+            ["first", "second", "profiles/alias"].map(|name| root.path().join(name));
+        std::fs::create_dir(root.path().join("profiles"))?;
+        std::fs::create_dir(&first)?;
+        std::fs::create_dir(&second)?;
+        std::fs::write(first.join("sessions.json"), b"{")?;
+        let row = Instance::new("pending", "/tmp/repo");
+        let intent = pending(&row, TerminalHandoffContext::Discard);
+        let raw = json!([written_before(&row, &intent)?]).to_string();
+        let target = second.join("sessions.json");
+        std::fs::write(&target, &raw)?;
+        std::os::unix::fs::symlink(&first, &alias)?;
+        let held =
+            crate::session::acquire_storage_flock(&first, crate::session::STORAGE_LOCK_FILENAME)?;
+        let app = root.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let migration = std::thread::spawn(move || {
+            let _observer = crate::session::observe_lock_contention_for_test(tx);
+            run_in(&app)
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))?;
+        std::fs::remove_file(&alias)?;
+        std::os::unix::fs::symlink(&second, &alias)?;
+        drop(held);
+        assert!(migration.join().unwrap().is_err());
+        assert_eq!(std::fs::read(first.join("sessions.json"))?, b"{");
+        assert_eq!(std::fs::read_to_string(&target)?, raw);
+        migrate_file(&target)?;
+        let rows: Value = serde_json::from_slice(&std::fs::read(target)?)?;
+        assert_eq!(rows[0]["terminal_handoff"]["outcome"], "fresh");
+        Ok(())
     }
 
     #[test]
@@ -307,7 +378,7 @@ mod tests {
                     refused && format!("{error:#}").contains("requires a regular sessions file"),
                     "{name}: {error:#}"
                 ),
-                Ok(()) => assert!(!refused, "{name}: accepted"),
+                Ok(_) => assert!(!refused, "{name}: accepted"),
             }
             assert_eq!(std::fs::read_link(&path)?, target, "{name}");
             assert_eq!(target.exists(), refused, "{name}");

@@ -52,12 +52,18 @@ fn run_in(app_dir: &Path, pass: Pass) -> Result<()> {
     let mut skipped = false;
     for path in sessions_file::session_files(app_dir)? {
         let content = match sessions_file::read_rows(&path, "v070") {
-            SessionList::Rows(content, rows)
-                if rows.iter().any(|row| row.get(FAVORITED_AT).is_some()) =>
-            {
+            SessionList::Rows {
+                content,
+                rows,
+                ambiguous,
+            } => {
+                skipped |= ambiguous;
+                if !rows.iter().any(|row| row.get(FAVORITED_AT).is_some()) {
+                    continue;
+                }
                 content
             }
-            SessionList::Rows(..) | SessionList::Missing => continue,
+            SessionList::Missing => continue,
             SessionList::Unreadable => {
                 skipped = true;
                 continue;
@@ -266,6 +272,11 @@ mod tests {
             ("", "true", Some(FAV)),
             ("not json", "false", None),
             ("{}", "true", Some(FAV)),
+            (
+                r#"[{"id":"b","id":"c","favorited_at":null}]"#,
+                "true",
+                Some(FAV),
+            ),
         ] {
             let dir = tempfile::tempdir().unwrap();
             seed(dir.path(), &json!([{"id": "a", "favorited_at": FAV}]));
