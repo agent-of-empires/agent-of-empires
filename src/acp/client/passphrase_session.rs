@@ -765,6 +765,7 @@ pub mod test_daemon {
                 cli_set_session_id: false,
                 cli_worktree_cleanup_guarded: false,
                 cli_acp_prune: false,
+                browser_pairing: false,
                 epoch: "epoch".into(),
                 namespace: "ns".into(),
                 tmux_socket: None,

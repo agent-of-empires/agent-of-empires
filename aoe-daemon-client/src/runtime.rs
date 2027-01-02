@@ -179,6 +179,9 @@ pub struct RuntimeInfo {
     pub cli_worktree_cleanup_guarded: bool,
     #[serde(default)]
     pub cli_acp_prune: bool,
+    /// Serves the Web dashboard, including the browser login route pairing links open.
+    #[serde(default)]
+    pub browser_pairing: bool,
     pub epoch: String,
     pub namespace: String,
     pub tmux_socket: Option<String>,
