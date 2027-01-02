@@ -78,6 +78,7 @@ import { UsageLimitSection } from "./UsageLimitBanner";
 import { ToolExpansionProvider } from "./ToolExpansion";
 import { ToolDensityToggle, ToolDisplayModeProvider, useToolDensityPref } from "./ToolDisplayMode";
 import { unansweredPromptId } from "./signInSteps";
+import { TranscriptShownContext } from "./transcriptShown";
 import { useTranscriptScroll } from "./useTranscriptScroll";
 import { WorkingSpinner } from "./WorkingSpinner";
 import type { ShellMode } from "../PairedTerminal";
@@ -91,6 +92,9 @@ interface Props {
   active?: boolean;
   /** False for a non-selected retained view: no chime. Stays true while the stack is covered. */
   selected?: boolean;
+  /** False while none of the transcript can be seen, so it loads no media. `active` can be false with part of it still
+   *  in sight. */
+  transcriptShown?: boolean;
   /** `SessionResponse.acp_worker_state`, polled. */
   acpWorkerState: WorkerState;
   /** Whether rate-limit auto-resume is on for this session's profile. */
@@ -228,14 +232,16 @@ export function StructuredView(props: Props) {
                     readOnly: !!props.serverReadOnly || !!props.trashedAt || !!props.archivedAt,
                   }}
                 >
-                  <AcpChrome
-                    view={props}
-                    ctx={ctx}
-                    showClearedTurns={showClearedTurns}
-                    onToggleClearedTurns={() => setShowClearedTurns((v) => !v)}
-                    toolDensity={toolDensity}
-                    onToggleToolDensity={toggleToolDensity}
-                  />
+                  <TranscriptShownContext.Provider value={props.transcriptShown ?? true}>
+                    <AcpChrome
+                      view={props}
+                      ctx={ctx}
+                      showClearedTurns={showClearedTurns}
+                      onToggleClearedTurns={() => setShowClearedTurns((v) => !v)}
+                      toolDensity={toolDensity}
+                      onToggleToolDensity={toggleToolDensity}
+                    />
+                  </TranscriptShownContext.Provider>
                 </BackgroundAgentsContext.Provider>
               )}
             </AcpRuntime>

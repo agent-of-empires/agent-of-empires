@@ -50,6 +50,13 @@ const TAIL = String(Number.MAX_SAFE_INTEGER);
 
 afterEach(() => vi.unstubAllGlobals());
 
+it("asks for replay without media bytes", async () => {
+  const requests = mockReplay({});
+  await coldOpen();
+  expect(requests).not.toHaveLength(0);
+  expect(requests.filter((u) => !u.includes("&media=0"))).toEqual([]);
+});
+
 describe("rows recovery for a cached cursor without history", () => {
   it("keeps older forward rows out of the recovered transcript, but takes rows newer than the tail", async () => {
     // The tail ends at seq 3000; rows from the cached cursor, or from inside the 50-seq overlap before the tail, would append older rows after it.

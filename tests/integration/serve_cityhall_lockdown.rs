@@ -248,6 +248,11 @@ async fn sensitive_routes_are_blocked() {
             "",
         ),
         (Method::GET, "/api/sessions/x/acp/attachments/att-1", ""),
+        (
+            Method::GET,
+            "/api/sessions/x/acp/media/1/0/0000000000000000",
+            "",
+        ),
         (Method::GET, "/api/sessions/x/artifacts/shot.png", ""),
         (Method::GET, "/api/sessions/x/queue", ""),
         (Method::POST, "/api/sessions/x/queue", r#"{"text":"hi"}"#),

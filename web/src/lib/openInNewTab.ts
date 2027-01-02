@@ -21,7 +21,7 @@ const REVOKE_DOWNLOAD_URL_MS = 40_000;
 // Open a same-origin file through the token-injecting fetch, since a bare navigation lacks the Authorization header. The blob URL is left to the new tab.
 export async function openInNewTab(url: string, downloadName?: string, forceDownload = false): Promise<OpenResult> {
   // Open synchronously while the click's activation is live, or the popup is blocked. `noopener` would make window.open return null.
-  const tab = window.open("about:blank", "_blank");
+  const tab = forceDownload ? null : window.open("about:blank", "_blank");
   try {
     const r = await fetch(url);
     if (!r.ok) {

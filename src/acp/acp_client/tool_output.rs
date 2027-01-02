@@ -124,6 +124,7 @@ pub(super) fn extract_tool_output_blocks(
                         mime_type: img.mime_type.clone(),
                         data: cap(img.data.clone()),
                         uri: img.uri.clone(),
+                        stored: None,
                     });
                 }
                 ContentBlock::Audio(audio) => {
@@ -131,6 +132,7 @@ pub(super) fn extract_tool_output_blocks(
                     out.push(ToolOutputBlock::Audio {
                         mime_type: audio.mime_type.clone(),
                         data: cap(audio.data.clone()),
+                        stored: None,
                     });
                 }
                 ContentBlock::ResourceLink(link) => {
@@ -150,6 +152,7 @@ pub(super) fn extract_tool_output_blocks(
                                 mime_type: t.mime_type.clone(),
                                 text: Some(t.text.clone()),
                                 data: None,
+                                stored: None,
                             }
                         }
                         // Keep the capped bytes so a blob with no fetchable
@@ -160,6 +163,7 @@ pub(super) fn extract_tool_output_blocks(
                                 mime_type: b.mime_type.clone(),
                                 text: None,
                                 data: cap(b.blob.clone()),
+                                stored: None,
                             }
                         }
                         _ => continue,
@@ -437,7 +441,7 @@ mod tests {
         assert!(matches!(&out[0], ToolOutputBlock::Text { text } if text == "a caption"));
         assert!(matches!(
             &out[1],
-            ToolOutputBlock::Image { mime_type, data: Some(data), uri: Some(uri) }
+            ToolOutputBlock::Image { mime_type, data: Some(data), uri: Some(uri), stored: None }
                 if mime_type == "image/png" && data == "BASE64IMG" && uri == "file:///shot.png"
         ));
         assert!(
@@ -451,7 +455,7 @@ mod tests {
         );
         assert!(matches!(
             &out[5],
-            ToolOutputBlock::Resource { uri, data: Some(data), text: None, mime_type: Some(mime) }
+            ToolOutputBlock::Resource { uri, data: Some(data), text: None, mime_type: Some(mime), stored: None }
                 if uri == "file:///out.bin" && data == "QkxPQg==" && mime == "application/octet-stream"
         ));
         assert!(matches!(

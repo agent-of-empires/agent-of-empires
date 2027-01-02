@@ -1274,7 +1274,13 @@ pub async fn auth_middleware(
 
     // Bootstrap routes and token-only mode have no passphrase session requirement.
     let mut response = next.run(request).await;
-    if should_attach_token {
+    // The browser replays a cached answer's headers, so its token could replace a newer one.
+    let immutable = response
+        .headers()
+        .get(header::CACHE_CONTROL)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("immutable"));
+    if should_attach_token && !immutable {
         attach_token_headers(&mut response, &state).await;
     }
     response
@@ -1489,7 +1495,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn static_assets_do_not_attach_token_headers() {
+    async fn static_assets_and_immutable_answers_do_not_attach_token_headers() {
         use tower::ServiceExt;
 
         let home = tempfile::tempdir().unwrap();
@@ -1506,32 +1512,41 @@ mod tests {
                 "/assets/index-abc123.js",
                 axum::routing::get(|| async { "js" }),
             )
+            .route(
+                "/api/media",
+                axum::routing::get(|| async {
+                    let cache = "private, max-age=31536000, immutable";
+                    ([(header::CACHE_CONTROL, cache)], "png")
+                }),
+            )
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 auth_middleware,
             ));
-        let mut request = Request::builder()
-            .uri("/assets/index-abc123.js")
-            .header("host", "localhost")
-            .header("cookie", "aoe_token=secret-token")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        request
-            .extensions_mut()
-            .insert(ConnectInfo(super::super::peer::ConnectionPeer::Tcp(
-                "127.0.0.1:1234".parse().unwrap(),
-            )));
-        let response = app.oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert!(response.headers().get("x-aoe-token").is_none());
-        assert_eq!(
-            response
-                .headers()
-                .get_all(header::SET_COOKIE)
-                .iter()
-                .count(),
-            0
-        );
+        for path in ["/assets/index-abc123.js", "/api/media"] {
+            let mut request = Request::builder()
+                .uri(path)
+                .header("host", "localhost")
+                .header("cookie", "aoe_token=secret-token")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(super::super::peer::ConnectionPeer::Tcp(
+                    "127.0.0.1:1234".parse().unwrap(),
+                )));
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(response.headers().get("x-aoe-token").is_none(), "{path}");
+            assert_eq!(
+                response
+                    .headers()
+                    .get_all(header::SET_COOKIE)
+                    .iter()
+                    .count(),
+                0
+            );
+        }
     }
 
     #[tokio::test]

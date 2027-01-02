@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::session::Status;
 
-fn sha256_prefix(input: &[u8], bytes: usize) -> String {
+pub(crate) fn sha256_prefix(input: &[u8], bytes: usize) -> String {
     use sha2::{Digest as _, Sha256};
     use std::fmt::Write as _;
     let digest = Sha256::digest(input);

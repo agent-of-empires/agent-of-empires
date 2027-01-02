@@ -140,11 +140,15 @@ pub enum ToolOutputBlock {
         data: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         uri: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stored: Option<StoredMedia>,
     },
     Audio {
         mime_type: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         data: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stored: Option<StoredMedia>,
     },
     ResourceLink {
         uri: String,
@@ -160,7 +164,110 @@ pub enum ToolOutputBlock {
         text: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         data: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stored: Option<StoredMedia>,
     },
+}
+
+/// Where the log keeps the bytes a transcript row leaves out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredMedia {
+    pub seq: u64,
+    /// Position in the event's `output`.
+    pub index: usize,
+    /// [`media_hash`] of the base64. A cleared log restarts `seq`.
+    pub hash: String,
+    /// An image's `(width, height)` in pixels, so a client can keep its space while it loads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<(usize, usize)>,
+}
+
+/// First 16 hex digits of the SHA-256 of a block's base64.
+pub fn media_hash(data: &str) -> String {
+    crate::process::prime::sha256_prefix(data.as_bytes(), 8)
+}
+
+/// Decodes what a browser accepts in a `data:` URL: line breaks and missing padding are fine.
+pub fn decode_media(data: &str) -> Option<Vec<u8>> {
+    use base64::engine::{general_purpose, DecodePaddingMode, Engine, GeneralPurpose};
+    const LENIENT: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        general_purpose::PAD
+            .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+            .with_decode_allow_trailing_bits(true),
+    );
+    if !data.bytes().any(|b| b.is_ascii_whitespace()) {
+        return LENIENT.decode(data).ok();
+    }
+    let packed: Vec<u8> = data.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    LENIENT.decode(packed).ok()
+}
+
+/// Reads only the start, where all but unusually large metadata leaves the dimensions.
+fn image_size(data: &str) -> Option<(usize, usize)> {
+    const HEAD: usize = 256 * 1024;
+    let head: String = data
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .take(HEAD)
+        .collect();
+    let size = imagesize::blob_size(&decode_media(&head)?).ok()?;
+    let sides = 1..=usize::from(u16::MAX);
+    (sides.contains(&size.width) && sides.contains(&size.height))
+        .then_some((size.width, size.height))
+}
+
+impl ToolOutputBlock {
+    /// The MIME type and base64 of a block that carries bytes.
+    pub fn media(&self) -> Option<(Option<&str>, &str)> {
+        let (mime, data) = match self {
+            Self::Image {
+                mime_type, data, ..
+            }
+            | Self::Audio {
+                mime_type, data, ..
+            } => (Some(mime_type.as_str()), data),
+            Self::Resource {
+                mime_type, data, ..
+            } => (mime_type.as_deref(), data),
+            Self::Text { .. } | Self::ResourceLink { .. } => return None,
+        };
+        let data = data.as_deref().filter(|data| !data.is_empty())?;
+        Some((mime, data))
+    }
+
+    /// This block, naming its bytes in event `seq` instead of carrying them.
+    fn referenced(&self, seq: u64, index: usize) -> Self {
+        let mut block = self.clone();
+        let Some((_, bytes)) = self.media() else {
+            return block;
+        };
+        let size = matches!(self, Self::Image { .. })
+            .then(|| image_size(bytes))
+            .flatten();
+        if let Self::Image { data, stored, .. }
+        | Self::Audio { data, stored, .. }
+        | Self::Resource { data, stored, .. } = &mut block
+        {
+            *data = None;
+            *stored = Some(StoredMedia {
+                seq,
+                index,
+                hash: media_hash(bytes),
+                size,
+            });
+        }
+        block
+    }
+}
+
+/// The `output` of event `seq` as transcript rows carry it.
+pub fn media_refs(seq: u64, output: &[ToolOutputBlock]) -> Vec<ToolOutputBlock> {
+    output
+        .iter()
+        .enumerate()
+        .map(|(index, block)| block.referenced(seq, index))
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3944,6 +4051,36 @@ pub mod test_support {
                 tool_presentation: None,
                 diffs: Vec::new(),
             },
+        }
+    }
+
+    pub fn tool_completed(id: &str, output: Vec<super::ToolOutputBlock>) -> Event {
+        Event::ToolCallCompleted {
+            tool_call_id: id.into(),
+            is_error: false,
+            content: String::new(),
+            output,
+            completed_at: crate::time::Timestamp::default(),
+            async_subagent: false,
+            output_redacted: false,
+        }
+    }
+
+    pub fn image_block(mime_type: &str, data: &str) -> super::ToolOutputBlock {
+        super::ToolOutputBlock::Image {
+            mime_type: mime_type.into(),
+            data: Some(data.into()),
+            uri: None,
+            stored: None,
+        }
+    }
+
+    pub fn raw_image_update(data: &str) -> Event {
+        Event::RawAgentUpdate {
+            payload: serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "image", "mimeType": "image/png", "data": data},
+            }),
         }
     }
 

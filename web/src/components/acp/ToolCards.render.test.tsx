@@ -2,7 +2,7 @@
 // Shiki is mocked so HighlightedBlock renders a plain <pre> synchronously.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 
 vi.mock("../../lib/snippetHighlighter", () => ({
   peekHighlight: () => undefined,
@@ -26,6 +26,7 @@ import {
   type ToolCall,
   type ToolOutputBlock,
 } from "../../lib/acpTypes";
+import * as openInNewTabModule from "../../lib/openInNewTab";
 import { highlightSnippet } from "../../lib/snippetHighlighter";
 import { AgentProfileProvider } from "../../lib/agentProfileContext";
 import { profileFor } from "../../lib/__tests__/agentProfileFixtures";
@@ -39,6 +40,7 @@ import { fixtures, makeCompletion, makeError, makeStopped, makeToolCall } from "
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
 });
 
 interface RenderOpts {
@@ -587,6 +589,123 @@ describe("structured output media", () => {
     const { container, text } = withOutput([block]);
     expect(container.querySelector(selector)).toBeNull();
     expect(text()).toContain(label);
+  });
+
+  const url = "/api/sessions/s/acp/media/7/0/0123456789abcdef";
+  const stored = (kind: string, mime_type: string, extra: Record<string, string> = {}) =>
+    ({
+      kind,
+      mime_type,
+      stored: { seq: 7, index: 0, hash: "0123456789abcdef" },
+      url,
+      ...extra,
+    }) as unknown as ToolOutputBlock;
+  // jsdom's FileReader rejects the Blob that Node's Response returns.
+  const bytes = () =>
+    Object.assign(new Response("<svg/>", { headers: { "Content-Type": "application/octet-stream" } }), {
+      blob: async () => new Blob(["<svg/>"], { type: "application/octet-stream" }),
+    });
+  const dataUrl = (mime: string) => `data:${mime};base64,${btoa("<svg/>")}`;
+  const stubFetch = () => {
+    const fetch = vi.fn<(input: string) => Promise<Response>>(async () => bytes());
+    vi.stubGlobal("fetch", fetch);
+    return fetch;
+  };
+
+  it("loads stored media only once scrolled near, and still enlarges the image", async () => {
+    const approach: ((near: boolean) => void)[] = [];
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        constructor(private report: IntersectionObserverCallback) {}
+        observe(target: Element) {
+          approach.push((isIntersecting) =>
+            this.report([{ isIntersecting, target } as IntersectionObserverEntry], this as never),
+          );
+        }
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const fetch = stubFetch();
+    const { container, getByTestId } = withOutput([stored("image", "image/svg+xml"), stored("audio", "audio/wav")]);
+    act(() => approach.forEach((report) => report(false)));
+    expect(fetch).not.toHaveBeenCalled();
+    expect(approach).not.toHaveLength(0);
+
+    act(() => approach.forEach((report) => report(true)));
+    const img = await waitFor(() => {
+      expect(container.querySelector("audio")?.getAttribute("src")).toBe(dataUrl("audio/wav"));
+      return container.querySelector("img")!;
+    });
+    expect(img.getAttribute("src")).toBe(dataUrl("image/svg+xml"));
+    fireEvent.click(img);
+    expect(getByTestId("image-lightbox").querySelector("img")?.getAttribute("src")).toBe(dataUrl("image/svg+xml"));
+  });
+
+  it("loads a stored image that has a uri at once without IntersectionObserver", async () => {
+    const fetch = stubFetch();
+    const { container } = withOutput([stored("image", "image/png", { uri: "https://example.com/other.png" })]);
+    await waitFor(() => expect(container.querySelector("img")?.getAttribute("src")).toBe(dataUrl("image/png")));
+    expect(fetch.mock.calls[0]![0]).toBe(url);
+  });
+
+  it.each<[string, () => Promise<Response>]>([
+    ["a network error", () => Promise.reject(new TypeError("offline"))],
+    ["a server error", async () => new Response(null, { status: 500 })],
+  ])("retries a stored image on click after %s", async (_failure, fail) => {
+    const fetch = stubFetch().mockImplementationOnce(fail);
+    const { container, findByRole } = withOutput([stored("image", "image/png")]);
+    const retry = await findByRole("button", { name: /^image \(image\/png\)/ });
+    expect(container.querySelector("img")).toBeNull();
+    fireEvent.click(retry);
+    await waitFor(() => expect(container.querySelector("img")?.getAttribute("src")).toBe(dataUrl("image/png")));
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("holds a sized image's space from before it loads", async () => {
+    stubFetch();
+    const { container } = withOutput([
+      {
+        ...stored("image", "image/png"),
+        stored: { seq: 7, index: 0, hash: "0", size: [1000, 700] },
+      } as ToolOutputBlock,
+    ]);
+    const box = () => container.querySelector('[style*="aspect-ratio: 1002 / 702"]');
+    expect(box()).not.toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+    await waitFor(() => expect(box()?.querySelector("img")).toBeTruthy());
+  });
+
+  it("keeps a placeholder with no retry after a 404", async () => {
+    const fetch = stubFetch().mockImplementation(async () => new Response(null, { status: 404 }));
+    const { container, text, queryByRole } = withOutput([stored("image", "image/png")]);
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+    await act(async () => {});
+    expect(text()).toContain("image (image/png)");
+    expect(container.querySelector("img")).toBeNull();
+    expect(queryByRole("button", { name: /^image \(image\/png\)/ })).toBeNull();
+  });
+
+  it("downloads a stored file under its own name on click, and says when that is refused", async () => {
+    const open = vi
+      .spyOn(openInNewTabModule, "openInNewTab")
+      .mockResolvedValueOnce({ ok: true })
+      .mockResolvedValueOnce({ ok: false, status: 500 });
+    const fetch = stubFetch();
+    const { text, getByText } = withOutput([stored("resource", "application/pdf", { uri: "file:///tmp/out.pdf" })]);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+
+    fireEvent.click(getByText("out.pdf"));
+    expect(open).toHaveBeenLastCalledWith(url, "out.pdf", true);
+    await act(async () => {});
+    const failed = /couldn't|could not|failed|can't|cannot/i;
+    expect(text()).not.toMatch(failed);
+
+    fireEvent.click(getByText("out.pdf"));
+    await waitFor(() => expect(text()).toMatch(failed));
+    open.mockRestore();
   });
 });
 

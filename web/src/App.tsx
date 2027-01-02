@@ -2869,6 +2869,8 @@ function AppContent({
     // A maximized or sheeted dock covers the conversation, so a structured view
     // there is not on screen.
     const conversationShown = !rightSheetOpen && !(rightMaximized && !rightDockCollapsed);
+    // A sheet leaves part of the transcript in sight.
+    const transcriptShown = !fileShown && (rightSheetOpen || conversationShown);
     return (
       <div className="flex-1 flex flex-col min-h-0">
         <PaneDndController groupsByDock={groupsByDock} descriptorFor={dockDescriptor} onPlaceTab={placeVisibleTab}>
@@ -2908,6 +2910,7 @@ function AppContent({
                         <StructuredView
                           active={active}
                           selected={selected}
+                          transcriptShown={selected && transcriptShown}
                           feedOnly={session.view !== "structured"}
                           paneApprovals={session.pending_approvals}
                           sessionId={session.id}

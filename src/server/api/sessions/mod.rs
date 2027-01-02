@@ -61,6 +61,7 @@ mod worktree_cleanup;
 pub(crate) use archive_unused::archive_unused;
 pub use archive_unused::archive_unused_sessions;
 pub use artifacts::*;
+pub(in crate::server::api) use artifacts::{raw_file_response, renders_inline};
 pub(crate) use cli_create::{
     custom_agent_named_retired, default_sandbox, resolve_cli_parent, resolve_offer_tool,
     unknown_agent_message,

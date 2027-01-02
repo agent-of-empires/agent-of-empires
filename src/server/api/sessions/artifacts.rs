@@ -53,7 +53,7 @@ pub async fn serve_session_artifact(
 
 /// True for a type a browser renders inline in a tab, so it needs no forced
 /// download. Everything else (notably every scriptable type) is an attachment.
-pub(super) fn renders_inline(ty: &mime_guess::Mime) -> bool {
+pub(in crate::server::api) fn renders_inline(ty: &mime_guess::Mime) -> bool {
     use mime_guess::mime;
     let top = ty.type_();
     top == mime::IMAGE
@@ -89,7 +89,7 @@ pub(super) fn is_scriptable(essence: &str) -> bool {
 /// through a blob URL, which inherits the dashboard's authenticated origin, so
 /// a scriptable type is sent as an opaque attachment and never renders there
 /// (#2587).
-pub(super) fn raw_file_response(
+pub(in crate::server::api) fn raw_file_response(
     mime: &mime_guess::Mime,
     attachment: bool,
     cache_control: &'static str,
