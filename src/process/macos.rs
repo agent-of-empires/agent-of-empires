@@ -136,12 +136,31 @@ pub mod service {
             definition.profile.clone(),
             "serve".to_string(),
             "--foreground".to_string(),
-            "--no-open".to_string(),
         ];
+        // `--no-open` conflicts with `--core-only`, which never opens a browser.
         if definition.core_only {
             args.push("--core-only".to_string());
+        } else {
+            args.push("--no-open".to_string());
         }
         args
+    }
+
+    /// Reads a string value rendered by `render_plist`, undoing its XML escapes.
+    fn plist_string_value(contents: &str, key: &str) -> Option<String> {
+        let after_key = contents
+            .split_once(&format!("<key>{key}</key>"))
+            .map(|(_, rest)| rest)?;
+        let (_, after_open) = after_key.split_once("<string>")?;
+        let (value, _) = after_open.split_once("</string>")?;
+        Some(
+            value
+                .replace("&apos;", "'")
+                .replace("&quot;", "\"")
+                .replace("&gt;", ">")
+                .replace("&lt;", "<")
+                .replace("&amp;", "&"),
+        )
     }
 
     fn xml_escape(value: &str) -> String {
@@ -268,6 +287,11 @@ pub mod service {
 
         fn managed_marker(&self) -> &'static str {
             MANAGED_MARKER
+        }
+
+        fn managed_app_dir(&self, contents: &str) -> Option<PathBuf> {
+            let log = plist_string_value(contents, "StandardOutPath")?;
+            Path::new(&log).parent().map(Path::to_path_buf)
         }
 
         fn check_job_origin(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()> {
@@ -451,6 +475,33 @@ pub mod service {
             assert_ne!(
                 backend.name(BuildNamespace::Debug, "main", true),
                 backend.name(BuildNamespace::Release, "dev", false)
+            );
+        }
+
+        #[test]
+        fn core_only_plist_omits_the_browser_flag() {
+            let mut definition = definition("main", true);
+            definition.core_only = true;
+            let plist = MacosBackend::system().render(&definition);
+            assert!(plist.contains("<string>--core-only</string>"), "{plist}");
+            assert!(!plist.contains("--no-open"), "{plist}");
+        }
+
+        #[test]
+        fn managed_plist_records_its_app_dir() {
+            let backend = MacosBackend::system();
+            let definition = definition("main", true);
+            let plist = backend.render(&definition);
+            assert_eq!(
+                backend.managed_app_dir(&plist),
+                Some(PathBuf::from("/Users/ada/.agent-of-empires"))
+            );
+            let mut escaped = definition;
+            escaped.log_path = PathBuf::from("/Users/a&b/.agent-of-empires/service.log");
+            let plist = backend.render(&escaped);
+            assert_eq!(
+                backend.managed_app_dir(&plist),
+                Some(PathBuf::from("/Users/a&b/.agent-of-empires"))
             );
         }
 

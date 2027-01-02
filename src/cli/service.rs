@@ -332,7 +332,7 @@ fn install_with_reserved(
             )
         }
     };
-    match classify_unit(backend, &unit_path)? {
+    match classify_unit(backend, &unit_path, &paths.app_dir)? {
         UnitEntry::Unmanaged if !args.adopt => bail!(
             "Refusing to replace {}: it was not created by `aoe service install`. Remove it or pass --adopt to replace it.",
             unit_path.display()
@@ -504,7 +504,7 @@ fn uninstall_with_reserved(
     // and report the issue.
     backend.stop_and_disable(&identity.name, &identity.unit_path, args.adopt)?;
     if !matches!(
-        classify_unit(backend, &identity.unit_path)?,
+        classify_unit(backend, &identity.unit_path, &paths.app_dir)?,
         UnitEntry::Absent
     ) {
         std::fs::remove_file(&identity.unit_path)
@@ -607,22 +607,24 @@ fn resolve_service(
     let namespace = paths.namespace;
     if let Some(record) = read_record(&paths.record_path(), backend, namespace)? {
         if record.profile == profile {
-            return Ok(match classify_unit(backend, &record.unit_path)? {
-                UnitEntry::Absent => ResolvedService::Managed(InstalledIdentity {
-                    name: record.name,
-                    unit_path: record.unit_path,
-                    file_exists: false,
-                }),
-                UnitEntry::Managed => ResolvedService::Managed(InstalledIdentity {
-                    name: record.name,
-                    unit_path: record.unit_path,
-                    file_exists: true,
-                }),
-                UnitEntry::Unmanaged => ResolvedService::Unmanaged {
-                    name: record.name,
-                    unit_path: record.unit_path,
+            return Ok(
+                match classify_unit(backend, &record.unit_path, &paths.app_dir)? {
+                    UnitEntry::Absent => ResolvedService::Managed(InstalledIdentity {
+                        name: record.name,
+                        unit_path: record.unit_path,
+                        file_exists: false,
+                    }),
+                    UnitEntry::Managed => ResolvedService::Managed(InstalledIdentity {
+                        name: record.name,
+                        unit_path: record.unit_path,
+                        file_exists: true,
+                    }),
+                    UnitEntry::Unmanaged => ResolvedService::Unmanaged {
+                        name: record.name,
+                        unit_path: record.unit_path,
+                    },
                 },
-            });
+            );
         } else {
             // Record exists but for a different profile; reject before discovery.
             return Ok(ResolvedService::None);
@@ -647,7 +649,7 @@ fn resolve_service(
             &paths.home,
             &paths.xdg_config_base,
         );
-        match classify_unit(backend, &unit_path)? {
+        match classify_unit(backend, &unit_path, &paths.app_dir)? {
             UnitEntry::Absent => continue,
             UnitEntry::Managed => {
                 return Ok(ResolvedService::Managed(InstalledIdentity {
@@ -669,6 +671,7 @@ fn resolve_service(
     })
 }
 
+#[derive(Debug, PartialEq)]
 enum UnitEntry {
     Absent,
     Managed,
@@ -677,7 +680,7 @@ enum UnitEntry {
 
 /// Classifies the directory entry at `path` without following a symlink, so a
 /// dangling or hand-managed link counts as an unmanaged definition.
-fn classify_unit(backend: &dyn ServiceBackend, path: &Path) -> Result<UnitEntry> {
+fn classify_unit(backend: &dyn ServiceBackend, path: &Path, app_dir: &Path) -> Result<UnitEntry> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(UnitEntry::Absent),
@@ -688,11 +691,18 @@ fn classify_unit(backend: &dyn ServiceBackend, path: &Path) -> Result<UnitEntry>
     }
     let contents =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    if backend.is_managed(&contents) {
-        Ok(UnitEntry::Managed)
-    } else {
-        Ok(UnitEntry::Unmanaged)
+    if !backend.is_managed(&contents) {
+        return Ok(UnitEntry::Unmanaged);
     }
+    // A managed definition that embeds another app directory belongs to that
+    // installation, not this one.
+    if backend
+        .managed_app_dir(&contents)
+        .is_some_and(|dir| dir != app_dir)
+    {
+        return Ok(UnitEntry::Unmanaged);
+    }
+    Ok(UnitEntry::Managed)
 }
 
 fn ensure_install_profile(app_dir: &Path, profile: &str) -> Result<()> {
@@ -866,6 +876,7 @@ mod tests {
         loads: RefCell<Vec<String>>,
         stops: RefCell<Vec<String>>,
         reloads: Cell<usize>,
+        managed_app_dir: RefCell<Option<PathBuf>>,
     }
 
     impl FakeBackend {
@@ -883,6 +894,7 @@ mod tests {
                 loads: RefCell::new(Vec::new()),
                 stops: RefCell::new(Vec::new()),
                 reloads: Cell::new(0),
+                managed_app_dir: RefCell::new(None),
             }
         }
     }
@@ -931,6 +943,10 @@ mod tests {
 
         fn managed_marker(&self) -> &'static str {
             self.marker
+        }
+
+        fn managed_app_dir(&self, _contents: &str) -> Option<PathBuf> {
+            self.managed_app_dir.borrow().clone()
         }
 
         fn check_job_origin(&self, _name: &str, _unit_path: &Path, _adopt: bool) -> Result<()> {
@@ -1650,5 +1666,37 @@ mod tests {
         let unit = paths.home.join("fake-units/fake-release-default.unit");
         let contents = std::fs::read_to_string(unit).unwrap();
         assert!(contents.contains("core_only=true"), "{contents}");
+    }
+
+    #[test]
+    fn a_managed_definition_from_another_app_dir_is_unmanaged() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, _) = setup(temp.path());
+        let backend = FakeBackend::new();
+        *backend.managed_app_dir.borrow_mut() = Some(paths.app_dir.join("elsewhere"));
+        let unit = paths.home.join("fake-units/fake-release-default.unit");
+        std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+        let definition = ServiceDefinition {
+            namespace: BuildNamespace::Release,
+            profile: "main".to_string(),
+            is_default_profile: true,
+            binary: paths.home.join("aoe"),
+            home: paths.home.clone(),
+            log_path: paths.app_dir.join("service.log"),
+            path_env: None,
+            xdg_config_home: None,
+            run_at_load: true,
+            core_only: false,
+        };
+        std::fs::write(&unit, backend.render(&definition)).unwrap();
+        assert_eq!(
+            classify_unit(&backend, &unit, &paths.app_dir).unwrap(),
+            UnitEntry::Unmanaged
+        );
+        *backend.managed_app_dir.borrow_mut() = Some(paths.app_dir.clone());
+        assert_eq!(
+            classify_unit(&backend, &unit, &paths.app_dir).unwrap(),
+            UnitEntry::Managed
+        );
     }
 }
