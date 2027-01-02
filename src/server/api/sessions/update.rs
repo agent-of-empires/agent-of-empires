@@ -127,11 +127,11 @@ pub async fn update_session_group(
 
 /// Holds the profile namespace and each session's lock in id order, so a caller can re-check its authority
 /// against the committed state and then write with no other write in between.
-pub(crate) async fn lock_sessions_for_write<'a>(
-    state: &'a Arc<AppState>,
+pub(crate) async fn lock_sessions_for_write(
+    state: &Arc<AppState>,
     ids: &[&str],
-) -> impl Sized + use<'a> {
-    let namespace = state.profile_namespace.read().await;
+) -> impl Sized + Send + use<> {
+    let namespace = state.profile_namespace.clone().read_owned().await;
     let mut ordered: Vec<&str> = ids.to_vec();
     ordered.sort_unstable();
     ordered.dedup();

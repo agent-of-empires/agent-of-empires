@@ -5900,14 +5900,14 @@ fn write_hook_leaf(dir: &std::path::Path, leaf: &str, bytes: &[u8]) {
 ///
 /// The report goes to the host's own hook base rather than a test override: the handler
 /// answers on a blocking thread, which cannot see a test's thread-local base override.
-struct PaneApprovalFixture {
-    state: Arc<AppState>,
-    id: String,
+pub(crate) struct PaneApprovalFixture {
+    pub(crate) state: Arc<AppState>,
+    pub(crate) id: String,
     title: String,
     /// The nonce the report's approval is published under.
-    nonce: String,
+    pub(crate) nonce: String,
     /// Where the broker writes its reply.
-    reply_path: std::path::PathBuf,
+    pub(crate) reply_path: std::path::PathBuf,
     /// The pane the broker wakes, started by [`Self::start_pane`].
     pane: Option<KillPane>,
     // Drop order: what reads this guard's HOME goes first.
@@ -5922,7 +5922,7 @@ impl Drop for PaneApprovalFixture {
 }
 
 impl PaneApprovalFixture {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let app_dir = crate::session::test_support::isolate_app_dir();
         let registry = crate::plugin::install_test_registry(vec![crate::plugin::LoadedPlugin {
             manifest: toml::from_str(&format!(
@@ -5990,7 +5990,13 @@ replies = true
         let reply_path = crate::hooks::hook_base_path()
             .join(&id)
             .join(format!("integration-{PANE_APPROVAL_PLUGIN}.reply.json"));
-        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        let state = crate::server::test_support::build_test_app_state_with_policy_configured(
+            vec![inst],
+            vec!["localhost".into()],
+            Vec::new(),
+            None,
+            |state| state.mcp_config.enabled = true,
+        );
         Self {
             state,
             id,
@@ -6004,7 +6010,7 @@ replies = true
     }
 
     /// Start the pane the broker writes its reply for and then wakes.
-    fn start_pane(&mut self) {
+    pub(crate) fn start_pane(&mut self) {
         let tmux = crate::tmux::Session::new(&self.id, &self.title).unwrap();
         tmux.create("/tmp", Some("od -An -tx1"), "default").unwrap();
         self.pane = Some(KillPane(crate::tmux::Session::from_name(tmux.name())));
@@ -6023,7 +6029,7 @@ replies = true
         .into_response()
     }
 
-    fn reply(&self) -> serde_json::Value {
+    pub(crate) fn reply(&self) -> serde_json::Value {
         serde_json::from_slice(&std::fs::read(&self.reply_path).unwrap()).unwrap()
     }
 

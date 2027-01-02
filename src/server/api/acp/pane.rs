@@ -18,7 +18,10 @@ use aoe_plugin_api::agent_integration::{
 use crate::acp::protocol::ApprovalDecisionWire;
 use crate::daemon::PendingApproval;
 use crate::plugin::agent_integration::{self, PANE_NONCE_PREFIX};
-use crate::session::Instance;
+use crate::server::api::sessions::lock_sessions_for_write;
+use crate::server::mcp::reach::reach_for;
+use crate::server::AppState;
+use crate::session::{Instance, StartBlocked};
 
 /// What the Daemon did with an answer posted to the approval endpoint.
 pub(crate) enum PaneAnswer {
@@ -285,6 +288,104 @@ pub(crate) fn published(instance: &Instance, approvals: &PaneApprovals) -> Optio
         choice: false,
         accepted_decision,
         retry,
+    })
+}
+
+fn manager_chain<'a>(instances: &'a [Instance], id: &'a str) -> impl Iterator<Item = &'a str> {
+    std::iter::successors(Some(id), move |id| {
+        instances
+            .iter()
+            .find(|instance| instance.id == *id)
+            .and_then(|instance| instance.parent_session_id.as_deref())
+    })
+    .take(instances.len() + 1)
+}
+
+/// Why an answer never reached the broker.
+pub(crate) enum PaneDispatchError {
+    /// The scoped caller lost its authority over the Session while the answer waited.
+    OutOfScope,
+    Blocked(StartBlocked),
+    Task(tokio::task::JoinError),
+}
+
+/// [`resolve`] for the Session `id` the Daemon serves, `NotPane` when it is structured or gone.
+///
+/// The nonce's prefix decides which broker owns the answer. Only the pane route takes the
+/// Session's instance lock, held across the answer so a restart cannot swap the launch
+/// mid-delivery. A worker approval must not wait behind a same-Session adapter install,
+/// which holds that lock for up to 180 s while the native request's deadline is 15 s.
+///
+/// A scoped caller's manager paths stay locked through publication. If a changed path needs
+/// another lock, refuse rather than acquire it out of order.
+pub(crate) async fn answer(
+    state: &Arc<AppState>,
+    id: &str,
+    nonce: &str,
+    decision: ApprovalDecisionWire,
+    option_id: Option<String>,
+    scoped_caller: Option<&str>,
+) -> Result<PaneAnswer, PaneDispatchError> {
+    if !nonce.starts_with(PANE_NONCE_PREFIX) {
+        return Ok(PaneAnswer::NotPane);
+    }
+    let guards = match scoped_caller {
+        Some(caller) => {
+            let ids = {
+                let instances = state.instances.read().await;
+                let mut ids: Vec<String> = Vec::new();
+                for manager in
+                    manager_chain(&instances, caller).chain(manager_chain(&instances, id))
+                {
+                    if !ids.iter().any(|id| id == manager) {
+                        ids.push(manager.to_owned());
+                    }
+                }
+                ids
+            };
+            let refs: Vec<_> = ids.iter().map(String::as_str).collect();
+            let held = lock_sessions_for_write(state, &refs).await;
+            let reach = reach_for(&state.instances, caller).await;
+            let allowed = {
+                let instances = state.instances.read().await;
+                manager_chain(&instances, caller)
+                    .chain(manager_chain(&instances, id))
+                    .all(|manager| ids.iter().any(|id| id == manager))
+                    && reach.administers(&instances, id)
+            };
+            if !allowed {
+                return Err(PaneDispatchError::OutOfScope);
+            }
+            (Some(held), None)
+        }
+        None => (None, Some(state.instance_lock(id).await.lock_owned().await)),
+    };
+    let Some(instance) = crate::server::api::find_instance(state, id)
+        .await
+        .filter(|instance| !instance.is_structured())
+    else {
+        return Ok(PaneAnswer::NotPane);
+    };
+    instance
+        .ensure_startable()
+        .map_err(PaneDispatchError::Blocked)?;
+    let approvals = state.pane_approvals.clone();
+    let nonce = nonce.to_string();
+    let answer = tokio::task::spawn_blocking(move || {
+        let _guards = guards;
+        resolve(&instance, &approvals, &nonce, decision, option_id)
+    })
+    .await
+    .map_err(PaneDispatchError::Task)?;
+    // Either way the decision is accepted, so the row now carries it and its retry state.
+    if matches!(answer, PaneAnswer::Answered | PaneAnswer::WakeFailed(_)) {
+        state.runtime.bump_projection();
+    }
+    Ok(match answer {
+        PaneAnswer::WakeFailed(error) => PaneAnswer::WakeFailed(format!(
+            "the decision is recorded but the pane was not woken: {error}"
+        )),
+        answer => answer,
     })
 }
 
