@@ -919,6 +919,8 @@ pub struct SpawnRequest {
     /// row before and after the handshake (#4116).
     pub source_profile: Option<String>,
     pub yolo_mode: bool,
+    /// The row records that YOLO was asked for, not only forced by an always-Yolo agent.
+    pub yolo_chosen: bool,
     /// Explicit ACP mode applied after the handshake; wins over `yolo_mode`.
     pub acp_mode_id: Option<String>,
     pub agent_command_override: Option<AgentCommandOverride>,

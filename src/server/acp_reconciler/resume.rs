@@ -797,6 +797,7 @@ async fn build_spawn_request(
     let tool = instance.tool.clone();
     let agent_command_override = command_override_for_spawn(&tool, &instance.command);
     let yolo_mode = instance.yolo_mode;
+    let yolo_chosen = instance.yolo_chosen;
     let agent = supervisor
         .pick_agent_for_tool(
             &tool,
@@ -904,6 +905,7 @@ async fn build_spawn_request(
         workspace_info,
         source_profile: Some(target.source_profile.clone()),
         yolo_mode,
+        yolo_chosen,
         acp_mode_id,
         agent_command_override,
         seed_history_replay,

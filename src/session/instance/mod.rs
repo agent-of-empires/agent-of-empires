@@ -751,6 +751,10 @@ pub struct Instance {
     pub detect_as: String,
     #[serde(default)]
     pub yolo_mode: bool,
+    /// YOLO was asked for, for an agent that does not always run in it. `yolo_mode` alone is
+    /// also `true` for one that does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub yolo_chosen: bool,
     #[serde(default)]
     pub status: Status,
     pub created_at: Timestamp,

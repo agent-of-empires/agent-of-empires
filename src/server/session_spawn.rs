@@ -673,12 +673,15 @@ pub(crate) async fn spawn_structured_session(
             } else {
                 instance.tool.as_str()
             };
-            instance.yolo_mode |= crate::acp::runs_always_yolo(
+            let always_yolo = crate::acp::runs_always_yolo(
                 runs,
                 instance.runtime,
                 &resolved_config.session.agent_acp_cmd,
                 &resolved_config.session.agent_detect_as,
             );
+            instance.yolo_chosen =
+                instance.yolo_mode && !always_yolo && !instance.declares_always_yolo();
+            instance.yolo_mode |= always_yolo;
 
             if !instance.is_structured() {
                 agent_effort = None;
@@ -790,6 +793,7 @@ pub(crate) async fn spawn_structured_session(
                 }
                 row.runtime = instance.runtime;
                 row.yolo_mode = instance.yolo_mode;
+                row.yolo_chosen = instance.yolo_chosen;
                 row.agent_model = instance.agent_model.clone();
                 row.acp_effort = instance.acp_effort.clone();
                 row.fork_pending = instance.fork_pending.clone();
@@ -1127,6 +1131,7 @@ pub(crate) async fn spawn_structured_session(
                 };
                 let admission_row = response_instance.clone();
                 let sandbox_info = response_instance.sandbox_info.clone();
+                let yolo_chosen = response_instance.yolo_chosen;
                 let generation = response_instance.lifecycle_generation;
                 let establishment = response_instance
                     .acp_establishment
@@ -1259,6 +1264,7 @@ pub(crate) async fn spawn_structured_session(
                                     workspace_info,
                                     source_profile: source_profile_for_spawn,
                                     yolo_mode,
+                                    yolo_chosen,
                                     acp_mode_id,
                                     agent_command_override: command_override,
                                     seed_history_replay,
@@ -2607,11 +2613,13 @@ mod tests {
     async fn create_structured(
         state: Arc<crate::server::AppState>,
         title: &str,
+        tool: &str,
+        yolo: bool,
     ) -> axum::response::Response {
         use crate::server::api::sessions::{create_session, CreateSessionQuery};
         use axum::response::IntoResponse;
         let body = serde_json::from_value(serde_json::json!({
-            "title": title, "path": "", "tool": "claude",
+            "title": title, "path": "", "tool": tool, "yolo_mode": yolo,
             "scratch": true, "view": "structured", "profile": "test",
         }))
         .unwrap();
@@ -2633,6 +2641,59 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn create_records_yolo_as_chosen_only_for_an_agent_that_can_ask() {
+        use crate::server::test_support as support;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true;
+        })
+        .expect("acknowledge the agent hook paths");
+        let dir = tempfile::tempdir().unwrap();
+        let _path = crate::session::test_support::install_login_shell_path_command(
+            dir.path(),
+            "omp",
+            "#!/bin/sh\nexit 0\n",
+        );
+        for connector in ["pi", "pi-acp"] {
+            std::fs::copy(
+                dir.path().join("bin/omp"),
+                dir.path().join("bin").join(connector),
+            )
+            .unwrap();
+        }
+        support::seed_instances_on_disk_for_test("test", Vec::new());
+        let (launcher, _) = support::counting_failing_launcher();
+        let state = support::build_test_app_state_with_launcher(Vec::new(), launcher);
+        support::refresh_canonical_metadata_for_test(&state).await;
+
+        for (tool, asked, stored, chosen) in [
+            ("omp", false, false, false),
+            ("omp", true, true, true),
+            ("pi", true, true, false),
+            ("pi", false, true, false),
+        ] {
+            let title = format!("{tool}-{asked}");
+            let response = create_structured(state.clone(), &title, tool, asked).await;
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::CREATED,
+                "{title}"
+            );
+            let row = support::load_instances_from_disk_for_test("test")
+                .into_iter()
+                .find(|row| row.title == title)
+                .expect("created row");
+            assert_eq!(
+                (row.yolo_mode, row.yolo_chosen),
+                (stored, chosen),
+                "{title}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn create_spawn_refuses_a_row_archived_while_the_hook_runs() {
         use crate::server::test_support as support;
 
@@ -2647,7 +2708,12 @@ mod tests {
         let (launcher, launches) = support::counting_failing_launcher();
         let state = support::build_test_app_state_with_launcher(Vec::new(), launcher);
         support::refresh_canonical_metadata_for_test(&state).await;
-        let create = tokio::spawn(create_structured(state.clone(), "created-4116"));
+        let create = tokio::spawn(create_structured(
+            state.clone(),
+            "created-4116",
+            "claude",
+            false,
+        ));
         let archived =
             support::archive_while_hook_waits(&hook, "test", |row| row.title == "created-4116")
                 .await;
@@ -2693,7 +2759,12 @@ mod tests {
         support::seed_instances_on_disk_for_test("test", Vec::new());
         let state = support::build_test_app_state(Vec::new());
         support::refresh_canonical_metadata_for_test(&state).await;
-        let create = tokio::spawn(create_structured(state.clone(), "created-5212"));
+        let create = tokio::spawn(create_structured(
+            state.clone(),
+            "created-5212",
+            "claude",
+            false,
+        ));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !ready.exists() {
             assert!(

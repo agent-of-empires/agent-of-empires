@@ -1664,12 +1664,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         let (
             resolved_cfg,
             LaunchDefinition {
-                spec,
+                mut spec,
                 proxy,
                 command_override,
                 resolved,
                 wrapper_substitution,
                 admitted,
+                yolo_flag,
                 registry,
                 spec_from_registry,
             },
@@ -1720,6 +1721,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         let claude_store_pin = req.claude_store_pin.clone().filter(|_| {
             req.sandbox_info.is_none() && matches!(req.agent.as_str(), "claude" | "claude-code")
         });
+        // Cached with the spec, so a respawn keeps it.
+        if req.yolo_mode && req.yolo_chosen {
+            spec.args.extend(yolo_flag.map(String::from));
+        }
+
         let (target, native) = launch_keys(&req.agent, &wrapper_substitution);
         let claude_config_dir =
             apply_claude_store_pin(&mut host_environment, claude_store_pin.as_ref()).or_else(
@@ -3064,12 +3070,17 @@ async fn launch_definition(
         spec_from_registry,
         &resolved_cfg.session.agent_detect_as,
     );
-    let admitted = registry
-        .launched_row(agent, &resolved_cfg.session)
+    let row = registry.launched_row(agent, &resolved_cfg.session);
+    // Only core's own adapter: a plugin's or an `agent_acp_cmd` may not take the flag.
+    let yolo_flag = row
+        .filter(|row| row.source == AcpAgentSource::Builtin)
+        .and_then(|row| crate::acp::agent_profiles::resolve(&row.id).acp_yolo_flag);
+    let admitted = row
         .filter(|row| row.source != AcpAgentSource::Builtin)
         .map(|row| Box::new(row.clone()));
     let definition = LaunchDefinition {
         spec,
+        yolo_flag,
         proxy: proxy.or(registry_proxy),
         command_override: command_override.cloned().filter(|_| spec_from_registry),
         resolved,
@@ -3196,6 +3207,8 @@ struct LaunchDefinition {
     wrapper_substitution: Option<(String, String)>,
     /// The plugin row the launch runs, which its startup checks again.
     admitted: Option<Box<ResolvedAcpAgent>>,
+    /// What a YOLO launch appends to `spec`'s argv.
+    yolo_flag: Option<&'static str>,
     registry: crate::acp::AgentRegistry,
     spec_from_registry: bool,
 }
@@ -5873,6 +5886,29 @@ time.sleep(60)
         });
         let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
         assert_eq!(exported(&config), Some(recorded));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn omp_launch_auto_approves_only_a_chosen_yolo() {
+        let (_home, temp) = isolate_home();
+        let supervisor = Supervisor::new(VecSink::new());
+        let mut request = spawn_request("omp-yolo");
+        request.agent = "omp".into();
+        request.tool = "omp".into();
+        request.cwd = temp.path().to_path_buf();
+        request.config_path = request.cwd.clone();
+        for (yolo_mode, yolo_chosen, args) in [
+            (false, false, &["acp"][..]),
+            // Older rows, and rows that stored YOLO only because their agent forced it.
+            (true, false, &["acp"]),
+            (true, true, &["acp", "--auto-approve"]),
+        ] {
+            request.yolo_mode = yolo_mode;
+            request.yolo_chosen = yolo_chosen;
+            let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
+            assert_eq!(config.spec.args, args, "{yolo_mode} {yolo_chosen}");
+        }
     }
 
     /// The execution the worker is pinned with comes back with the config, before any worker

@@ -22,6 +22,8 @@ YOLO sessions are unaffected by Auto. To keep Manual, set `mode = "default"` und
 
 `[session] yolo_mode_default`, or the wizard's "Yolo mode" switch, asks the adapter to start in `bypassPermissions`. This is best-effort: if the adapter refuses, an amber notice appears and the session keeps whatever mode it landed in. `claude-agent-acp` offers `bypassPermissions` only when `aoe serve` was launched with `ALLOW_BYPASS=1` in its environment; without it, use `acceptEdits` or approve as you go. An Agent that always runs in yolo mode shows the switch locked on.
 
+`omp` has no such mode, so a Session you created with YOLO (the switch, `--yolo` or `yolo_mode_default`) starts it as `omp acp --auto-approve`. The flag lasts as long as the worker, whichever mode you pick, and omp's own deny and prompt rules still apply. A plugin's omp adapter, and a custom agent with its own `agent_acp_cmd`, get no flag. A Session created with an agent that always runs in yolo mode, such as Pi, records no choice, so switching it to omp in structured view adds no flag. A Session created before AoE recorded the choice also gets no flag, so an older omp Session keeps asking. Terminal view does not read this record.
+
 ## Approvals
 
 An approval card appears when an agent wants to run a tool that needs your consent. What the card shows and how it clears depend on whether the Session runs as a Worker or a pane.

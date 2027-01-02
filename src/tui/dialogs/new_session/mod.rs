@@ -348,6 +348,8 @@ pub struct NewSessionDialog {
     /// provisions the scratch directory. Mutually exclusive with worktree mode.
     pub(super) scratch: bool,
     pub(super) fork_seed: Option<crate::session::ForkSeed>,
+    /// The agent a structured fork runs when it is not the selected tool's, after a switch.
+    pub(super) fork_agent: Option<String>,
     /// The title the dialog was opened with, which the user did not type.
     pub(super) suggested_title: String,
     /// First turn for the agent; `prompt_origin` is set only for a suggestion.
@@ -817,6 +819,7 @@ impl NewSessionDialog {
             confirm_host_fork: None,
             scratch: false,
             fork_seed: None,
+            fork_agent: None,
             suggested_title: String::new(),
             prompt: Input::default(),
             prompt_origin: None,
@@ -921,6 +924,12 @@ impl NewSessionDialog {
             self.seed_defaults_for_path();
         }
         self.apply_structured_default();
+    }
+
+    /// The Daemon gives a structured fork its parent's agent, so Yolo is judged by that one.
+    pub fn set_fork_agent(&mut self, agent: Option<String>) {
+        self.fork_agent = agent;
+        self.reset_yolo();
     }
 
     /// Call after [`Self::set_fork_from`] for a sandboxed source whose sandbox the fork keeps.
@@ -1387,7 +1396,7 @@ impl NewSessionDialog {
             agent
                 .as_ref()
                 .and_then(|agent| agent.contribution().launch.as_ref()),
-            self.selected_tool(),
+            self.fork_agent.as_deref().unwrap_or(self.selected_tool()),
             view,
             &self.agent_acp_cmd,
             &self.agent_detect_as,
@@ -1748,6 +1757,7 @@ impl NewSessionDialog {
             confirm_host_fork: None,
             scratch: false,
             fork_seed: None,
+            fork_agent: None,
             suggested_title: String::new(),
             prompt: Input::default(),
             prompt_origin: None,
@@ -1853,6 +1863,7 @@ impl NewSessionDialog {
             confirm_host_fork: None,
             scratch: false,
             fork_seed: None,
+            fork_agent: None,
             suggested_title: String::new(),
             prompt: Input::default(),
             prompt_origin: None,

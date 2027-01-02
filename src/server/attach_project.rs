@@ -499,6 +499,7 @@ async fn spawn_worker(
             workspace_info: inst.workspace_info.clone(),
             source_profile: Some(inst.source_profile.clone()),
             yolo_mode: inst.yolo_mode,
+            yolo_chosen: inst.yolo_chosen,
             acp_mode_id: inst.acp_mode_id.clone(),
             agent_command_override: crate::acp::supervisor::command_override_for_spawn(
                 &inst.tool,

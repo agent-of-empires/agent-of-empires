@@ -78,6 +78,7 @@ impl Instance {
             tool: "claude".to_string(),
             detect_as: String::new(),
             yolo_mode: false,
+            yolo_chosen: false,
             status: Status::Idle,
             created_at: Timestamp::now(),
             last_accessed_at: None,
@@ -1293,31 +1294,33 @@ impl Instance {
     }
 
     pub fn is_yolo_mode(&self) -> bool {
-        self.yolo_mode
-            || (!self.is_structured()
-                && self.declared_agent().is_some_and(|agent| {
-                    agent
-                        .with_definition(|definition| {
-                            let Some(yolo) = definition.yolo.as_ref() else {
-                                return false;
-                            };
-                            if !yolo.always_on() {
-                                return false;
-                            }
-                            let generation = if definition.spans_agent_generations {
-                                self.host_agent_command(definition, None).map_or(
-                                    crate::agents::AgentGeneration::Unknown,
-                                    |command| {
-                                        crate::agents::agent_generation_for(definition, &command)
-                                    },
-                                )
-                            } else {
-                                crate::agents::AgentGeneration::Current
-                            };
-                            yolo.always_on_in(generation)
-                        })
-                        .unwrap_or(false)
-                }))
+        self.yolo_mode || self.declares_always_yolo()
+    }
+
+    /// The plugin declaration behind this Terminal launch forces YOLO.
+    pub fn declares_always_yolo(&self) -> bool {
+        !self.is_structured()
+            && self.declared_agent().is_some_and(|agent| {
+                agent
+                    .with_definition(|definition| {
+                        let Some(yolo) = definition.yolo.as_ref() else {
+                            return false;
+                        };
+                        if !yolo.always_on() {
+                            return false;
+                        }
+                        let generation = if definition.spans_agent_generations {
+                            self.host_agent_command(definition, None)
+                                .map_or(crate::agents::AgentGeneration::Unknown, |command| {
+                                    crate::agents::agent_generation_for(definition, &command)
+                                })
+                        } else {
+                            crate::agents::AgentGeneration::Current
+                        };
+                        yolo.always_on_in(generation)
+                    })
+                    .unwrap_or(false)
+            })
     }
 
     /// True when this Session's runtime is the worker (the structured view's ACP

@@ -258,6 +258,9 @@ pub struct AgentProfile {
     /// When true, the agent implements the ACP subagents RFD, so aoe declares
     /// the client capability and each subagent arrives as a child session.
     pub supports_subagents: bool,
+    /// Appended to the argv of core's own adapter in a YOLO Session, for an agent whose ACP
+    /// modes cannot express YOLO.
+    pub acp_yolo_flag: Option<&'static str>,
     /// How the agent takes a minted MCP credential from its own process environment, so aoe
     /// can pass credentials by reference and keep the values off the command line. Verified
     /// for `claude-agent-acp` and `omp acp`; other agents get no credentials.
@@ -454,6 +457,7 @@ impl AgentProfile {
             emits_heartbeat_keepalives: false,
             native_config_agent: None,
             supports_subagents: false,
+            acp_yolo_flag: None,
             mcp_env_refs: None,
             ignores_mcp_servers: false,
             loads_native_mcp_servers: false,
@@ -835,6 +839,7 @@ pub static OMP: CoreProfile = LazyLock::new(|| {
     core(|p| {
         p.key = "omp".into();
         p.execution.clear_aliases = strs(&["/new"]);
+        p.acp_yolo_flag = Some("--auto-approve");
         p.execution.clear_requires_driven_reset = true;
         p.native_config_agent = Some("omp");
         // `omp acp` replaces a header or `env` value that is exactly an environment variable
