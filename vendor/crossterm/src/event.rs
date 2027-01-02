@@ -169,6 +169,10 @@ fn try_lock_internal_event_reader_for(
 /// `Ok(true)` guarantees that subsequent call to the [`read`](fn.read.html) function
 /// won't block.
 ///
+/// Returns an error with `io::ErrorKind::UnexpectedEof` if the input reaches
+/// end of file (the terminal went away, or piped/redirected input was
+/// exhausted).
+///
 /// # Arguments
 ///
 /// * `timeout` - maximum waiting time for event availability
@@ -209,6 +213,10 @@ pub fn poll(timeout: Duration) -> std::io::Result<bool> {
 ///
 /// This function blocks until an [`Event`](enum.Event.html) is available. Combine it with the
 /// [`poll`](fn.poll.html) function to get non-blocking reads.
+///
+/// Returns an error with `io::ErrorKind::UnexpectedEof` if the input reaches
+/// end of file (the terminal went away, or piped/redirected input was
+/// exhausted).
 ///
 /// # Examples
 ///
@@ -255,6 +263,8 @@ pub fn read() -> std::io::Result<Event> {
 }
 
 /// Polls to check if there are any `InternalEvent`s that can be read within the given duration.
+///
+/// `None` waits until an event is available, and so does a timeout too long for [`event::timeout::PollTimeout`].
 pub(crate) fn poll_internal<F>(timeout: Option<Duration>, filter: &F) -> std::io::Result<bool>
 where
     F: Filter,
@@ -262,7 +272,7 @@ where
     let (mut reader, timeout) = if let Some(timeout) = timeout {
         let poll_timeout = PollTimeout::new(Some(timeout));
         if let Some(reader) = try_lock_internal_event_reader_for(timeout) {
-            (reader, poll_timeout.leftover())
+            (reader, poll_timeout.leftover().or(Some(timeout)))
         } else {
             return Ok(false);
         }
