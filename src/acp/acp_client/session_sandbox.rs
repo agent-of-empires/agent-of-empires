@@ -394,8 +394,8 @@ fn build_sandbox_docker_argv_with_runtime(
     })
 }
 
-/// Which guest store keys the launch explicitly sets to the verified exact
-/// defaults. The others must still come from the inspected container at use.
+/// Which guest store keys the launch explicitly sets to paths equal to the
+/// managed defaults. The others must still come from the inspected container at use.
 #[derive(Debug, Clone, Copy, Default)]
 struct GuestStoreRoute {
     home_overridden: bool,
@@ -423,7 +423,7 @@ impl GuestStoreRoute {
             || first.map_or(!home, |entry| {
                 entry
                     .split_once('=')
-                    .is_some_and(|(_, value)| value == expected)
+                    .is_some_and(|(_, value)| Path::new(value) == Path::new(expected))
             })
     }
 }
@@ -523,8 +523,9 @@ impl SandboxStoreBinding {
             } else {
                 target
             };
+            // Match managed container validation's Path equality, not host canonicalization.
             match value {
-                Some(value) if value != expected => None,
+                Some(value) if Path::new(value) != Path::new(expected) => None,
                 _ => Some(value.is_some()),
             }
         };
@@ -1137,43 +1138,57 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn ordinary_sandbox_attests_exact_guest_overrides_without_rerouting_client() {
+    fn ordinary_sandbox_attests_equivalent_guest_routes_without_rerouting_client() {
         let fixture = StoreRuntimeFixture::new();
         let actual = fixture.root.path().join("ordinary");
         std::fs::create_dir_all(actual.join("projects")).unwrap();
+        let actual = actual.canonicalize().unwrap();
         fixture.set_visible_store(&actual);
+        fixture.set_mounts(
+            vec![],
+            vec!["HOME=/root/", "CLAUDE_CONFIG_DIR=/root//.claude"],
+        );
+        let inspected = fixture.ordinary(&actual, |_, _| {});
+        let roots = inspected.attested_roots.unwrap();
+        assert_eq!(roots.0.path(), actual);
+        assert_eq!(roots.1.path(), actual.join("projects"));
+        assert_eq!(
+            inspected.conversation_store.as_deref(),
+            Some(actual.as_path())
+        );
+
         fixture.set_mounts(
             vec![],
             vec!["HOME=/image", "CLAUDE_CONFIG_DIR=/image/config"],
         );
-        let argv = fixture.ordinary(&actual, |config, info| {
-            info.extra_env = Some(vec!["CLAUDE_CONFIG_DIR=/root/.claude".into()]);
-            info.before_start_env = vec![("HOME".into(), "/root".into())];
-            config.host_environment = vec![("HOME".into(), "/fixture/client".into())];
-        });
-        let binding = argv.store_binding.as_ref().unwrap();
-        assert_eq!(
-            binding
-                .runtime
-                .command(&[])
-                .get_envs()
-                .find(|(key, _)| *key == "HOME")
-                .and_then(|(_, value)| value),
-            Some(std::ffi::OsStr::new("/fixture/client"))
-        );
-        assert_pairs_delivered_by_env_file(
-            &argv,
-            &[("HOME", "/root"), ("CLAUDE_CONFIG_DIR", "/root/.claude")],
-        );
-        assert!(!argv
-            .docker_args
-            .iter()
-            .any(|arg| matches!(arg.as_str(), "/root" | "/root/.claude")));
-        assert_eq!(argv.attested_roots, binding.attest_source());
-        assert_eq!(
-            argv.conversation_store,
-            Some(actual.canonicalize().unwrap())
-        );
+        for (home, store) in [("/root", "/root/.claude"), ("/root/", "/root//.claude")] {
+            let argv = fixture.ordinary(&actual, |config, info| {
+                info.extra_env = Some(vec![format!("CLAUDE_CONFIG_DIR={store}")]);
+                info.before_start_env = vec![("HOME".into(), home.into())];
+                config.host_environment = vec![("HOME".into(), "/fixture/client".into())];
+            });
+            let binding = argv.store_binding.as_ref().unwrap();
+            assert_eq!(
+                binding
+                    .runtime
+                    .command(&[])
+                    .get_envs()
+                    .find(|(key, _)| *key == "HOME")
+                    .and_then(|(_, value)| value),
+                Some(std::ffi::OsStr::new("/fixture/client"))
+            );
+            assert_pairs_delivered_by_env_file(
+                &argv,
+                &[("HOME", home), ("CLAUDE_CONFIG_DIR", store)],
+            );
+            assert!(!argv
+                .docker_args
+                .iter()
+                .any(|arg| arg == home || arg == store));
+            assert_eq!(argv.attested_roots.as_ref(), Some(&roots));
+            assert_eq!(binding.attest_source().as_ref(), Some(&roots));
+            assert_eq!(argv.conversation_store.as_deref(), Some(actual.as_path()));
+        }
     }
 
     #[test]
@@ -1184,9 +1199,11 @@ mod tests {
         std::fs::create_dir_all(actual.join("projects")).unwrap();
         fixture.set_visible_store(&actual);
         for (env, overrides) in [
-            (vec!["HOME=/root"], vec!["HOME=/root/"]),
-            (vec!["HOME=/root"], vec!["CLAUDE_CONFIG_DIR=/root//.claude"]),
+            (vec!["HOME=/root"], vec!["HOME=/other"]),
+            (vec!["HOME=/root"], vec!["CLAUDE_CONFIG_DIR=/other"]),
             (vec!["HOME=/root"], vec!["CLAUDE_CONFIG_DIR="]),
+            (vec!["HOME=/other"], vec![]),
+            (vec!["HOME=/root", "CLAUDE_CONFIG_DIR=/other"], vec![]),
             (vec!["HOME=/root", "HOME=/other"], vec![]),
             (vec!["HOME=/root", "CLAUDE_CONFIG_DIR"], vec![]),
             (vec![], vec![]),
@@ -1201,7 +1218,11 @@ mod tests {
         }
         // Trusted carrier values affect a key named by -e, but not otherwise.
         fixture.set_mounts(vec![], vec!["HOME=/root"]);
-        for (value, proven) in [("/root", true), ("/fixture/client", false)] {
+        for (value, proven) in [
+            ("/root", true),
+            ("/root/", true),
+            ("/fixture/client", false),
+        ] {
             let argv = fixture.ordinary(&actual, |config, _| {
                 config.host_environment = vec![("HOME".into(), "/fixture/client".into())];
                 config.provider_routing = vec![("HOME".into(), value.into())];
@@ -1274,27 +1295,27 @@ mod tests {
                 ]);
             })
         };
-        let argv = launch("/root", "/root/.claude").unwrap();
         for (home, store) in [("/other", "/root/.claude"), ("/root", "/other")] {
             assert!(matches!(launch(home, store), Err(AcpError::ForkRefused(_))));
         }
-        assert_eq!(
-            argv.conversation_store,
-            Some(std::fs::canonicalize(&fixture.actual).unwrap())
-        );
-        assert_eq!(argv.docker_args[argv.exec_prefix_len - 1], "selected-id");
-        assert_eq!(
-            argv.docker_binary.as_str(),
-            fixture.binding.runtime.program.to_str().unwrap()
-        );
-        let _moved_endpoint = EnvGuard::set(&[("DOCKER_HOST", "tcp://unrelated:2375")]);
-        assert_eq!(
-            argv.store_binding
-                .unwrap()
-                .verify(&fixture.staging)
-                .unwrap(),
-            std::fs::canonicalize(&fixture.actual).unwrap()
-        );
+        let actual = fixture.actual.canonicalize().unwrap();
+        for (home, store) in [("/root", "/root/.claude"), ("/root/", "/root//.claude")] {
+            let argv = launch(home, store).unwrap();
+            assert_eq!(argv.conversation_store.as_deref(), Some(actual.as_path()));
+            assert_eq!(argv.docker_args[argv.exec_prefix_len - 1], "selected-id");
+            assert_eq!(
+                argv.docker_binary.as_str(),
+                fixture.binding.runtime.program.to_str().unwrap()
+            );
+            let _moved_endpoint = EnvGuard::set(&[("DOCKER_HOST", "tcp://unrelated:2375")]);
+            assert_eq!(
+                argv.store_binding
+                    .unwrap()
+                    .verify(&fixture.staging)
+                    .unwrap(),
+                actual
+            );
+        }
     }
 
     #[test]

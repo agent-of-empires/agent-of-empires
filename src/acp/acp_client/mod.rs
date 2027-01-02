@@ -196,6 +196,7 @@ struct ReattachSpec {
     degraded: bool,
     adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
     state: Arc<SessionState>,
+    sandbox_roots: Option<Box<crate::session::fork::SandboxStoreRoots>>,
 }
 
 #[derive(Clone)]
@@ -1398,6 +1399,7 @@ impl AcpClient {
                 degraded: config.degraded.is_some(),
                 adapter_compat: launch.adapter_compat.clone(),
                 state: launch.state.clone(),
+                sandbox_roots: launched_store.sandbox_roots.map(Box::new),
             };
             let mut pending = PendingRunnerConnection::new(
                 socket_path,
@@ -1554,6 +1556,7 @@ impl AcpClient {
         launch_lease: Option<crate::acp::runner_lifecycle::Lease>,
         claude_home: Option<PathBuf>,
         native_store: Option<crate::session::ExecutionBinding>,
+        sandbox_roots: Option<crate::session::fork::SandboxStoreRoots>,
         proxy: Option<ProxySpec>,
         degraded: bool,
         adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
@@ -1592,6 +1595,7 @@ impl AcpClient {
             degraded,
             adapter_compat,
             state,
+            sandbox_roots: sandbox_roots.map(Box::new),
         };
         let mode = ConnectMode::Resume {
             acp_session_id: stored_acp_session_id,
@@ -1617,19 +1621,12 @@ impl AcpClient {
         let projection = Arc::new(crate::acp::event_sender::ProjectionState::read_only(
             original,
         ));
-        // The adopted runner recorded the store it launched on.
-        if let Some(record) = crate::process::worker_registry::load(&session_id.0)
-            .ok()
-            .flatten()
-            .filter(|record| {
-                crate::acp::runner_lifecycle::RunnerIdentity::from_record(record)
-                    == spec.expected_owner
-            })
-        {
-            projection.observe_conversation_store(
-                record.conversation_store,
-                record.store_agent.as_deref().unwrap_or_default(),
-                None,
+        if let Ok(Some(record)) = crate::process::worker_registry::load(&session_id.0) {
+            Self::restore_conversation_store(
+                &projection,
+                record,
+                spec.expected_owner,
+                spec.sandbox_roots.as_deref(),
             );
         }
         if let Some(lease) = &launch_lease {
@@ -1700,6 +1697,29 @@ impl AcpClient {
         .await?;
         client.reattach = Some(Box::new(spec));
         Ok(client)
+    }
+
+    pub(crate) fn restore_conversation_store(
+        projection: &crate::acp::event_sender::ProjectionState,
+        record: crate::process::worker_registry::WorkerRecord,
+        owner: crate::acp::runner_lifecycle::RunnerIdentity,
+        roots: Option<&crate::session::fork::SandboxStoreRoots>,
+    ) {
+        if !owner.owns_record(&record) {
+            return;
+        }
+        // A registered route alone is not proof of the sandbox roots.
+        let roots = roots
+            .filter(|(store, _)| {
+                owner.birth_fingerprint.is_some()
+                    && record.conversation_store.as_deref() == Some(store.path())
+            })
+            .cloned();
+        projection.observe_conversation_store(
+            record.conversation_store,
+            record.store_agent.as_deref().unwrap_or_default(),
+            roots,
+        );
     }
 
     pub fn establishment_projection(

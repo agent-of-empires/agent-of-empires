@@ -2700,13 +2700,9 @@ impl<S: BroadcastSink> Supervisor<S> {
         admit_durable_attach(admission.as_ref(), &session_id).await?;
         reservation.lease().set_admission(admission.clone());
         let identity = RunnerIdentity::from_record(&record);
-        let native_store = capture_attach_store(
-            admission.as_ref(),
-            self.sink.establishment_store(),
-            &session_id,
-            identity,
-        )
-        .await?;
+        let (native_store, sandbox_roots) =
+            capture_attach_store(admission.as_ref(), self.sink.establishment_store(), &record)
+                .await?;
 
         let agent_key = if record.agent_key.is_empty() {
             record.agent_name.clone()
@@ -2852,6 +2848,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 Some(reservation.lease().clone()),
                 claude_home,
                 native_store,
+                sandbox_roots,
                 record.proxy.clone(),
                 record.degraded.is_some(),
                 record.adapter_compat.clone(),
@@ -3969,27 +3966,32 @@ impl super::LaunchAdmission {
 async fn capture_attach_store(
     admission: Option<&super::LaunchAdmission>,
     journal: Option<Arc<crate::acp::event_store::EventStore>>,
-    session_id: &str,
-    owner: RunnerIdentity,
-) -> Result<Option<crate::session::ExecutionBinding>, SupervisorError> {
+    record: &worker_registry::WorkerRecord,
+) -> Result<
+    (
+        Option<crate::session::ExecutionBinding>,
+        Option<crate::session::fork::SandboxStoreRoots>,
+    ),
+    SupervisorError,
+> {
     use crate::acp::establishment::EstablishmentRefusal;
     let admission = admission
         .cloned()
         .ok_or(EstablishmentRefusal::Unconfirmed)?;
     let journal = journal.ok_or(EstablishmentRefusal::Unconfirmed)?;
     let captured = admission.clone();
-    let id = session_id.to_owned();
+    let record = record.clone();
     with_durable_row(
         Some(admission),
-        session_id.to_owned(),
+        record.session_id.clone(),
         DurableRowAdmission::Attach,
         move || {
-            let validate = || -> anyhow::Result<Option<crate::session::ExecutionBinding>> {
+            let validate = || -> anyhow::Result<_> {
                 let row = captured
                     .store
                     .load()?
                     .into_iter()
-                    .find(|row| row.id == id)
+                    .find(|row| row.id == record.session_id)
                     .ok_or(EstablishmentRefusal::Superseded)?;
                 let scope = captured
                     .native_scope
@@ -4007,7 +4009,7 @@ async fn capture_attach_store(
                             .is_some_and(|choice| choice.matches(&row)),
                     EstablishmentRefusal::Superseded
                 );
-                journal.certified_attach_store(&row, captured.store.storage(), &owner)
+                journal.certified_reattach_store(&row, captured.store.storage(), &record)
             };
             validate()
                 .map_err(|error| AcpError::Spawn(format!("attach store certification: {error:#}")))
@@ -6271,8 +6273,8 @@ for line in sys.stdin:
             "rpc initialize",
         ];
         if mutate {
-            // The final inspect runs, but rechecking the staged bytes fails before a new nonce.
-            expected.extend(["child bytes changed", "inspect"]);
+            // The final visibility check reads the nonce before the staged bytes fail verification.
+            expected.extend(["child bytes changed", "inspect", "child nonce read"]);
         } else {
             expected.extend(["stale now visible", "inspect", "stale nonce missing"]);
             assert_eq!(std::fs::read(stale.join(&relative)).unwrap(), b"original\n");
