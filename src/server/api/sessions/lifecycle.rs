@@ -6438,6 +6438,7 @@ async fn prepare_agent_session_inner(
     let explicit_restart = matches!(restart_origin, RestartOrigin::Explicit);
     let worker_state = state.clone();
     let worker_claim = failover_claim.clone();
+    let require_idle_evidence = send_admission.is_some();
     let worker_send = send_admission.clone();
     let check_start_selection =
         preparation == AgentPreparation::Start && resume_reservation.is_none();
@@ -6778,7 +6779,12 @@ async fn prepare_agent_session_inner(
                         };
                         let pane = live.observation();
                         if !terminal_start
-                            && super::ensure::captured_agent_ready(&mut snapshot, pane, false)?
+                            && super::ensure::captured_agent_ready(
+                                &mut snapshot,
+                                pane,
+                                false,
+                                require_idle_evidence,
+                            )?
                         {
                             return Ok((None, true));
                         }
@@ -6791,7 +6797,12 @@ async fn prepare_agent_session_inner(
                             // The preserved shell is never a revival or input target.
                             return Ok((None, false));
                         }
-                        if super::ensure::captured_agent_ready(&mut snapshot, pane, true)? {
+                        if super::ensure::captured_agent_ready(
+                            &mut snapshot,
+                            pane,
+                            true,
+                            require_idle_evidence,
+                        )? {
                             return Ok((None, true));
                         }
                         Err(super::ensure::RestoredShellCollision.into())
@@ -6910,7 +6921,8 @@ async fn prepare_agent_session_inner(
                     let (target, ready) =
                         observed.ok_or(crate::session::LifecycleReservationError::Superseded)??;
                     if ready {
-                        row.sandbox_idle_required_generation = None;
+                        row.sandbox_idle_required_generation =
+                            snapshot.sandbox_idle_required_generation;
                         return Ok(None);
                     }
                     revival = target;
