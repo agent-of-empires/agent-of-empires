@@ -558,6 +558,9 @@ async fn poll_runner_spawn(
     {
         cmd.arg("--adapter-version-dir").arg(dir);
     }
+    let app_dir =
+        crate::session::get_app_dir().map_err(|e| AcpError::Spawn(format!("app dir: {e:#}")))?;
+    cmd.arg("--app-dir").arg(app_dir);
     cmd.arg("--");
     let (command, args) = match &sandbox_argv {
         Some(s) => (s.docker_binary.as_str(), s.docker_args.as_slice()),

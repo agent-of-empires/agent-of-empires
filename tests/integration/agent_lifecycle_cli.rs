@@ -27,7 +27,7 @@ fn stub_dir(names: &[&str]) -> (tempfile::TempDir, PathBuf) {
 fn isolated_dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let home = tmp.path().join("home");
-    let xdg = tmp.path().join("xdg");
+    let xdg = home.join(".config");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&xdg).unwrap();
     (tmp, home, xdg)
@@ -201,4 +201,45 @@ fn cli_builtin_launch_keeps_prompt_and_project_path_literal() {
         );
         std::fs::remove_file(&ready).unwrap();
     }
+}
+
+#[test]
+#[serial_test::parallel]
+fn a_runner_uses_the_app_dir_its_daemon_hands_over() {
+    let (_tmp, home, xdg) = isolated_dirs();
+    // The one aoe would choose by itself.
+    write_config(&xdg, "default_tool = \"claude\"");
+    let given = home.join("given");
+    let unknown = uuid::Uuid::new_v4().to_string();
+
+    // No session is stored in `given`, so the runner opens its log there and refuses to start.
+    let refused = run_aoe(
+        &home,
+        &xdg,
+        &home,
+        &[
+            "__acp-runner",
+            "--socket",
+            home.join("runner.sock").to_str().unwrap(),
+            "--session-id=s8584",
+            "--agent-name=cat",
+            "--cwd",
+            home.to_str().unwrap(),
+            "--source-profile=default",
+            "--lifecycle-generation=5",
+            "--establishment-attempt",
+            &unknown,
+            "--establishment-producer",
+            &unknown,
+            "--app-dir",
+            given.to_str().unwrap(),
+            "--",
+            "cat",
+        ],
+    );
+
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(given.join("acp-workers/s8584.log").exists(), "{refused:?}");
+    let own = std::fs::read_dir(&xdg).unwrap().next().unwrap().unwrap();
+    assert!(!own.path().join("acp-workers").exists());
 }

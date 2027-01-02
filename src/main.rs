@@ -109,6 +109,11 @@ fn main() -> Result<()> {
         return tokio::runtime::Runtime::new()?
             .block_on(agent_of_empires::process::prime::run(args));
     }
+    if let Some(Commands::AcpRunner(args)) = &mut cli.command {
+        if let Some(dir) = args.app_dir.take() {
+            agent_of_empires::session::use_app_dir(dir);
+        }
+    }
     let read_source = cli::runtime_read::read_request_source(&cli);
     if let Some(err) = serve_unavailable_error(&cli) {
         err.exit();
@@ -224,6 +229,9 @@ async fn run_cli(mut cli: Cli, read_source: cli::runtime_read::ReadRequestSource
                 }
                 if let Some(w) = resolution.warning {
                     tracing::warn!(target: "log.runtime", "{}", w);
+                }
+                if ctx != ProcessContext::OneShotCli {
+                    agent_of_empires::session::warn_about_second_app_dir();
                 }
                 (res, path_for_msg)
             }
