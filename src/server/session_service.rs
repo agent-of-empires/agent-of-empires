@@ -3327,13 +3327,14 @@ impl SessionService {
             // process wrote to disk. The lifecycle locks and a reload decide
             // ownership, and stay held until the text is typed.
             let mut _held = None;
+            let mut native = None;
             if let Some(state) = native_state {
-                let native = crate::server::session_store::NativeSessionStore::open(
+                let store = crate::server::session_store::NativeSessionStore::open(
                     state,
                     &target.source_profile,
                     None,
                 )?;
-                match target.acquire_auxiliary_locks_in(&native) {
+                match target.acquire_auxiliary_locks_in(&store) {
                     Ok(locks) => _held = Some(locks),
                     Err(error) => {
                         tracing::debug!(
@@ -3353,9 +3354,26 @@ impl SessionService {
                 {
                     return Ok(false);
                 }
+                native = Some(store);
             }
             let pane = crate::server::api::sessions::ready_agent_pane_for_automatic_input(&target)?
                 .ok_or_else(|| anyhow::anyhow!("the agent is no longer running"))?;
+            if target.sandbox_idle_required_generation.is_some() {
+                target.sandbox_idle_required_generation = None;
+                if let Some(native) = native.as_ref() {
+                    let store: &dyn crate::session::SessionStore = native;
+                    store.update(|rows, _| {
+                        let row = rows
+                            .iter_mut()
+                            .find(|row| row.id == target.id)
+                            .ok_or(crate::session::SessionGone)?;
+                        if row.lifecycle_generation == target.lifecycle_generation {
+                            row.sandbox_idle_required_generation = None;
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
             // The waits ran before these guards; what is on screen now decides.
             // Check, capture and type address the pane the process check saw.
             let tmux = target.tmux_session()?;
