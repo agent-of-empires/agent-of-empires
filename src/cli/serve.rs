@@ -748,6 +748,10 @@ pub async fn lock_for_startup(
     if args.stop || args.status || args.restart || args.rollback {
         return Ok(None);
     }
+    // A manager-started Daemon records supervision before it waits for the
+    // lifecycle lock, so a Client holding the lock never mistakes it for an
+    // unmanaged Daemon.
+    crate::cli::service::bind_running_supervision();
     // Asked before the lifecycle lock, which other launches wait on.
     let mut approve_hooks = false;
     if may_ask_about_hooks(args, announce) {
@@ -777,9 +781,6 @@ pub async fn lock_for_startup(
     } else {
         crate::daemon::lifecycle::Transaction::acquire().await?
     };
-    // A manager-started Daemon owns this profile's lifecycle from its first
-    // start, including when the install was staged with --no-start.
-    crate::cli::service::bind_running_supervision();
     let status = tokio::task::spawn_blocking(daemon_status).await?;
     if args.attach_if_running
         && !matches!(status, DaemonStatus::Verified(pid) if pid != std::process::id())

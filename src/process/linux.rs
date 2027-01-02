@@ -83,9 +83,11 @@ pub mod service {
         args.push(definition.profile.clone());
         args.push("serve".to_string());
         args.push("--foreground".to_string());
-        args.push("--no-open".to_string());
+        // `--no-open` conflicts with `--core-only`, which never opens a browser.
         if definition.core_only {
             args.push("--core-only".to_string());
+        } else {
+            args.push("--no-open".to_string());
         }
         args
     }
@@ -483,6 +485,20 @@ pub mod service {
             assert!(unit.contains("Environment=\"PATH=/usr/local/bin:/usr/bin:/bin\""));
             assert!(unit.contains("Environment=\"XDG_CONFIG_HOME=/home/ada/custom\""));
             assert!(unit.contains("WantedBy=default.target"));
+        }
+
+        #[test]
+        fn core_only_unit_omits_the_browser_flag() {
+            let mut definition = definition("main", true);
+            definition.core_only = true;
+            let unit = LinuxBackend::system().render(&definition);
+            assert!(
+                unit.contains(
+                    "ExecStart=/opt/homebrew/bin/aoe -p main serve --foreground --core-only"
+                ),
+                "unit:\n{unit}"
+            );
+            assert!(!unit.contains("--no-open"), "unit:\n{unit}");
         }
 
         #[test]

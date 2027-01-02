@@ -123,6 +123,12 @@ pub trait ServiceBackend {
             .lines()
             .any(|line| line.trim() == self.managed_marker())
     }
+    /// The app directory a managed definition records, when the platform
+    /// definition embeds one. A definition from another app directory cannot
+    /// own this installation even though it carries the managed marker.
+    fn managed_app_dir(&self, _contents: &str) -> Option<PathBuf> {
+        None
+    }
     /// Verify any loaded job with this name comes from `unit_path` before
     /// replacing it, unless `adopt` explicitly accepts a different origin.
     fn check_job_origin(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()>;
