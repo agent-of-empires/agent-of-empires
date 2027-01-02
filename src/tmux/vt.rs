@@ -856,6 +856,12 @@ pub(crate) fn channel_pane_id(
     .then(|| channel.target.clone())
 }
 
+/// The recorded binding even if the channel can no longer read the pane.
+pub(super) fn channel_binding(session: &str) -> Option<(String, String)> {
+    let channel = lookup(session)?;
+    Some((channel.server_pid.clone(), channel.target.clone()))
+}
+
 fn lookup_osc52(session: &str) -> Option<Arc<Osc52Channel>> {
     OSC52_REGISTRY
         .lock()

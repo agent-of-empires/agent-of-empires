@@ -87,6 +87,8 @@ fn failed_worktree_checkout_releases_branch_and_restores_agent() {
     }
     let mut h = TuiTestHarness::new("add_project_checkout_failure");
     h.use_codex_agent();
+    // A blank `sleep` pane is no proof of idle; this rule reads any screen as idle.
+    h.append_config("[[agents.codex.status_rules]]\nstatus = \"idle\"\nregex = \"^\"");
     let backend = h.home_path().join("backend");
     let frontend = h.home_path().join("frontend");
     init_repo(&backend);

@@ -2076,6 +2076,64 @@ impl Session {
             .ok_or_else(|| anyhow::anyhow!("No agent pane in session {}", self.name))
     }
 
+    /// Pin the pane and process used as evidence for a worktree edit. With no channel,
+    /// only a single pane is unambiguous. A stale binding is not evidence of absence.
+    pub(crate) fn worktree_edit_pane(
+        &self,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Option<(String, u32, u32, bool)> {
+        #[cfg(unix)]
+        let binding = crate::tmux::vt::channel_binding(&self.name);
+        #[cfg(not(unix))]
+        let binding: Option<(String, String)> = None;
+
+        let mut command = crate::tmux::tmux_query_command();
+        command.args([
+            "list-panes",
+            "-s",
+            "-t",
+            &format!("={}:", self.name),
+            "-F",
+            "#{pid} #{pane_id} #{pane_pid} #{pane_dead}",
+        ]);
+        let output = deadline.run(&mut command).ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let mut panes = std::str::from_utf8(&output.stdout).ok()?.lines();
+        let line = match &binding {
+            Some((server, pane)) => panes.find(|line| {
+                line.split_once(' ').is_some_and(|(pid, rest)| {
+                    pid == server && rest.split_once(' ').is_some_and(|(id, _)| id == pane)
+                })
+            })?,
+            None => {
+                let line = panes.next()?;
+                if panes.next().is_some() {
+                    return None;
+                }
+                line
+            }
+        };
+        let mut fields = line.split(' ');
+        let server = fields.next()?.parse().ok()?;
+        let pane = fields.next()?;
+        let pid = fields.next()?.parse().ok()?;
+        let dead = fields.next()?;
+        if !super::utils::is_pane_id(pane) {
+            return None;
+        }
+        let dead = match dead {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        };
+        fields
+            .next()
+            .is_none()
+            .then(|| (pane.to_owned(), server, pid, dead))
+    }
+
     /// Sample the foreground identity of a pane while it belongs to this session.
     pub fn agent_pane_identity(
         &self,

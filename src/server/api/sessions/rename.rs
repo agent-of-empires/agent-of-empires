@@ -250,7 +250,7 @@ fn path_absent(error: &std::io::Error) -> bool {
     )
 }
 
-fn ensure_standalone_worktree_idle(before: &mut Instance, tied: bool) -> anyhow::Result<()> {
+fn ensure_standalone_worktree_idle(before: &Instance, tied: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
         before
             .worktree_info
@@ -259,24 +259,12 @@ fn ensure_standalone_worktree_idle(before: &mut Instance, tied: bool) -> anyhow:
         WorktreeEditError::NotManaged
     );
     anyhow::ensure!(!tied, RenameRefusal::Tied);
-    if !before.status.blocks_worktree_edit()
-        && before.status != Status::Stopped
-        && !before.is_structured()
-    {
-        refresh_terminal_rename_status(before);
-    }
     anyhow::ensure!(
-        !before.status.blocks_worktree_edit(),
+        !before.status.blocks_worktree_edit()
+            && (before.is_structured() || before.terminal_worktree_edit_is_safe()),
         RenameRefusal::Running
     );
     Ok(())
-}
-
-fn refresh_terminal_rename_status(before: &mut Instance) {
-    before.last_error_check = None;
-    before.detection = Default::default();
-    crate::tmux::refresh_session_cache();
-    before.update_status_once(None, None);
 }
 
 impl RecoveredWorktree {
@@ -431,7 +419,7 @@ fn observe_recovered_worktree(
                 .session
                 .tie_workdir_to_name,
         );
-        ensure_standalone_worktree_idle(&mut recorded, tied)?;
+        ensure_standalone_worktree_idle(&recorded, tied)?;
     }
     let path = match inspect_worktree_path(&recorded, &mut Default::default()) {
         Ok(WorktreePathResolution::Moved(path)) => path,
@@ -779,7 +767,7 @@ async fn edit_session(
                 (name, body.rename_branch, true)
             }
             SessionEdit::Worktree(body) => {
-                ensure_standalone_worktree_idle(&mut before, tied)?;
+                ensure_standalone_worktree_idle(&before, tied)?;
                 (Some(body.name.trim().to_owned()), body.rename_branch, false)
             }
         };
@@ -834,13 +822,15 @@ async fn edit_session(
         )?;
         if let Some(change) = change {
             if allow_unchanged {
-                if cli_rename
-                    && (change.moves_dir || change.renames_branch)
-                    && !before.is_structured()
-                {
-                    refresh_terminal_rename_status(&mut before);
-                }
-                ensure_idle(before.status.blocks_worktree_edit(), change, false)?;
+                // A CLI rename of a Terminal Session trusts the fresh read over the cached status.
+                let blocked = if before.is_structured() {
+                    before.status.blocks_worktree_edit()
+                } else {
+                    (change.moves_dir || change.renames_branch)
+                        && (!cli_rename && before.status.blocks_worktree_edit()
+                            || !before.terminal_worktree_edit_is_safe())
+                };
+                ensure_idle(blocked, change, false)?;
             } else {
                 anyhow::ensure!(
                     change.moves_dir || change.renames_branch,
