@@ -89,8 +89,13 @@ test.describe("phone header menu", () => {
       await expect(dialog.getByRole("button", { name: "Restart" })).toBeFocused();
       await page.keyboard.down("Enter");
       await page.keyboard.up("Enter");
-      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await dialog.getByRole("button", { name: "Cancel" }).focus();
+      await page.keyboard.down("Enter");
       await expect(launcher).toBeFocused();
+      await page.keyboard.down("Enter");
+      await page.keyboard.up("Enter");
+      await expect(launcher).toBeFocused();
+      await expect(page.getByRole("menu")).toHaveCount(0);
     }
 
     await more.click();
