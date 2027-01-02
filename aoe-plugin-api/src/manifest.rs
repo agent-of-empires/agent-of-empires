@@ -2302,6 +2302,46 @@ fn validate_agent_sandbox_mounts(
     }
 }
 
+/// Layers become build file instructions, so no value may end its line or its quotes.
+fn validate_agent_sandbox_layers(
+    i: usize,
+    layers: &[crate::agent_integration::AgentSandboxLayer],
+    check: &mut impl FnMut(bool, String),
+) {
+    use crate::agent_integration::{
+        valid_env_key, AGENT_SANDBOX_LAYERS_MAX, AGENT_SANDBOX_LIST_MAX,
+    };
+    check(
+        layers.len() <= AGENT_SANDBOX_LAYERS_MAX,
+        format!("agent_integrations[{i}].sandbox_layers must declare at most {AGENT_SANDBOX_LAYERS_MAX} rows"),
+    );
+    for (j, layer) in layers.iter().enumerate() {
+        let at = format!("agent_integrations[{i}].sandbox_layers[{j}]");
+        check(
+            !(layer.run.is_empty() && layer.env.is_empty())
+                && layer.run.len() <= AGENT_SANDBOX_LIST_MAX
+                && layer.env.len() <= AGENT_SANDBOX_LIST_MAX,
+            format!(
+                "{at} must hold run or env, each with at most {AGENT_SANDBOX_LIST_MAX} entries"
+            ),
+        );
+        for (k, argv) in layer.run.iter().enumerate() {
+            check(
+                argv.first().is_some_and(|program| !program.trim().is_empty())
+                    && argv.len() <= AGENT_SANDBOX_LIST_MAX
+                    && argv.iter().all(|arg| declaration_value_ok(arg)),
+                format!("{at}.run[{k}] must be 1..={AGENT_SANDBOX_LIST_MAX} printable arguments, the first one a program"),
+            );
+        }
+        for (key, value) in &layer.env {
+            check(
+                valid_env_key(key) && declaration_value_ok(value) && !value.contains(['"', '\\']),
+                format!("{at}.env[{key:?}] must be a variable name with a printable value without quotes or backslashes"),
+            );
+        }
+    }
+}
+
 fn validate_agent_declaration(
     i: usize,
     integration: &crate::agent_integration::AgentIntegrationContribution,
@@ -2350,6 +2390,7 @@ fn validate_agent_declaration(
         && integration.trust.is_none()
         && integration.extension.is_none()
         && integration.sandbox_mounts.is_empty()
+        && integration.sandbox_layers.is_empty()
         && integration.store.is_none()
     {
         return;
@@ -2371,6 +2412,7 @@ fn validate_agent_declaration(
         validate_agent_extension(i, extension, integration, check);
     }
     validate_agent_sandbox_mounts(i, integration, check);
+    validate_agent_sandbox_layers(i, &integration.sandbox_layers, check);
     if let Some(store) = &integration.store {
         validate_agent_store(i, store, integration, check);
     }
@@ -3127,6 +3169,7 @@ impl PluginManifest {
                         && integration.trust.is_none()
                         && integration.extension.is_none()
                         && integration.sandbox_mounts.is_empty()
+                        && integration.sandbox_layers.is_empty()
                         && integration.store.is_none()),
                 format!("agent_integrations[{i}] declarations require api_version >= 21"),
             );
@@ -3201,6 +3244,10 @@ impl PluginManifest {
             check(
                 self.api_version >= 55 || integration.sandbox_mounts.is_empty(),
                 format!("agent_integrations[{i}].sandbox_mounts requires api_version >= 55"),
+            );
+            check(
+                self.api_version >= 76 || integration.sandbox_layers.is_empty(),
+                format!("agent_integrations[{i}].sandbox_layers requires api_version >= 76"),
             );
             check(
                 self.api_version >= 68 || integration.store.is_none(),

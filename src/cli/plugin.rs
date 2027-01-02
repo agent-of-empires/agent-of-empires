@@ -351,6 +351,13 @@ fn disclose(
         {
             println!("{line}");
         }
+        for line in integration
+            .sandbox_layers
+            .iter()
+            .flat_map(crate::plugin::agent_integration::sandbox_layer_lines)
+        {
+            println!("{line}");
+        }
     }
     println!("Only install plugins you trust. Workers and build steps are not contained by capability checks or OS sandboxing.");
 }

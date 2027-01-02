@@ -1,8 +1,10 @@
 import { ShieldAlert } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, useContext } from "react";
 
 import { useIsCoarsePointer } from "../../hooks/useIsCoarsePointer";
 import { restartSession } from "../../lib/api";
+import { reportRestartFailed } from "../../lib/toastBus";
+import { SandboxImageBuildingContext, SessionTitleContext, useCloseOnBuild } from "../dialogHooks";
 import { dispatchFocusTerminal } from "../../lib/terminalFocus";
 import type { ShellMode } from "../PairedTerminal";
 import { Spinner } from "../Dialog";
@@ -159,6 +161,8 @@ function SignInPanel({
   const isCoarse = useIsCoarsePointer();
   const panelRef = useRef<HTMLDivElement>(null);
   const mounted = useRef(false);
+  const sessionTitle = useContext(SessionTitleContext);
+  useCloseOnBuild(restart.state === "restarting", useContext(SandboxImageBuildingContext), onLeave);
   useEffect(() => {
     mounted.current = true;
     // Into the dialog, so a screen reader announces it.
@@ -173,7 +177,10 @@ function SignInPanel({
     setRestart({ state: "restarting" });
     const result = await restartSession(sessionId);
     // A panel closed meanwhile must not close the one opened after it.
-    if (!mounted.current) return;
+    if (!mounted.current) {
+      if (!result.ok) reportRestartFailed(sessionTitle, result.message);
+      return;
+    }
     if (result.ok) {
       onLeave();
       // The Restart button is gone, so focus would fall to the body; not on touch, where it opens the keyboard.

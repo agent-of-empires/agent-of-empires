@@ -1,13 +1,18 @@
 //! `aoe sandbox`: reclaim orphaned per-session agent stores and log the sandboxes in.
 
+use std::future::Future;
 use std::io::Write;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+use tokio_util::sync::CancellationToken;
 
 use crate::migrations::progress::format_bytes;
-use crate::session::config::container_config::{sandbox_login_status, SandboxLoginStatus};
+use crate::session::config::container_config::{
+    declared_sandbox_layers, sandbox_login_status, SandboxLoginStatus,
+};
 use crate::session::config::SharedCredentialMode;
 use crate::session::sandbox_login::code::LoginCode;
 use crate::session::sandbox_login::helper::{LoginError, LoginHelper};
@@ -28,6 +33,9 @@ pub enum SandboxCommands {
     /// launches (`agent_command_override`, else `custom_agents`, else the built-in).
     /// Only agents that declare a sandbox login have one; today that is Claude.
     Login(LoginArgs),
+    /// Show what plugins add to the sandbox image: the plugin, the build steps, the
+    /// image tag and whether it is built. Pulls and builds nothing.
+    Doctor,
 }
 
 #[derive(Args)]
@@ -65,6 +73,85 @@ pub async fn run(profile: &str, command: SandboxCommands) -> Result<()> {
     match command {
         SandboxCommands::Reclaim(args) => run_reclaim(args),
         SandboxCommands::Login(args) => run_sandbox_login(profile, args).await,
+        SandboxCommands::Doctor => {
+            // Its runtime commands have their own process group, which Ctrl-C does not reach.
+            let cancel = CancellationToken::new();
+            let doctor = tokio::task::spawn_blocking({
+                let (profile, cancel) = (profile.to_owned(), cancel.clone());
+                move || run_doctor(&profile, &cancel)
+            });
+            let interrupt = cancel.clone();
+            tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    interrupt.cancel();
+                }
+            });
+            doctor.await?;
+            if cancel.is_cancelled() {
+                return Err(super::Exit(130).into());
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_doctor(profile: &str, cancel: &CancellationToken) {
+    use crate::containers::{derived_image::LayeredImageStatus, error::DockerError};
+
+    let config = crate::session::config::profile_config::resolve_config_or_warn(profile);
+    let runtime = crate::containers::get_container_runtime();
+    let image = config.sandbox.effective_image();
+    let automatic = config.sandbox.picks_automatic_image(&image);
+    let base = match runtime.local_image(&image, automatic, cancel) {
+        Ok(base) => {
+            println!("Base image: {base}");
+            base
+        }
+        Err(error) => {
+            println!("Base image: {image} (unknown whether it is on this host: {error})");
+            image
+        }
+    };
+    let registry = crate::plugin::registry();
+    let mut declared = false;
+    for plugin in registry.active() {
+        for entry in &plugin.manifest.agent_integrations {
+            let layers = &entry.sandbox_layers;
+            if layers.is_empty() {
+                continue;
+            }
+            declared = true;
+            println!("\n{} (plugin {})", entry.tool, plugin.id());
+            for line in layers
+                .iter()
+                .flat_map(crate::plugin::agent_integration::sandbox_layer_lines)
+            {
+                println!("{line}");
+            }
+            let used = declared_sandbox_layers(&entry.tool, None, &config.session) == *layers;
+            let status = if !used {
+                "not used: another agent or command provides this tool".to_string()
+            } else {
+                match runtime.layered_image_status(&base, layers, cancel) {
+                    Ok(LayeredImageStatus::Built(tag)) => format!("{tag} (built)"),
+                    Ok(LayeredImageStatus::Missing(tag)) => {
+                        format!("{tag} (built on the next sandbox start)")
+                    }
+                    Ok(LayeredImageStatus::Refused(reason)) => {
+                        format!("not built: {reason}, sandboxes use the base image")
+                    }
+                    Err(DockerError::Cancelled(_)) => return,
+                    Err(DockerError::ImageNotFound(_)) => {
+                        "not built: the base image is not on this host yet".into()
+                    }
+                    Err(error) => format!("unknown: {error}"),
+                }
+            };
+            println!("  image: {status}");
+        }
+    }
+    if !declared {
+        println!("No active plugin adds to the sandbox image.");
     }
 }
 
@@ -83,11 +170,22 @@ async fn run_sandbox_login(profile: &str, args: LoginArgs) -> Result<()> {
         };
     }
 
-    // Ctrl-C before the link is printed ends the process; the next start sweeps the container.
+    let interrupt = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending().await
+        }
+    };
+    tokio::pin!(interrupt);
     eprintln!("Starting the {tool} login helper…");
-    let helper = LoginHelper::start(profile, &tool, args.command.as_deref(), args.force)
-        .await
-        .map_err(login_failure)?;
+    let helper = start_login(
+        profile,
+        &tool,
+        args.command.as_deref(),
+        args.force,
+        interrupt.as_mut(),
+    )
+    .await
+    .map_err(login_failure)?;
     println!("Open this link and sign in:\n\n  {}\n", helper.url());
     let outcome = tokio::select! {
         outcome = read_and_submit(
@@ -95,7 +193,7 @@ async fn run_sandbox_login(profile: &str, args: LoginArgs) -> Result<()> {
             tokio::io::BufReader::new(tokio::io::stdin()),
             std::io::stderr(),
         ) => outcome,
-        _ = tokio::signal::ctrl_c() => {
+        () = interrupt => {
             eprintln!("\ncancelling…");
             Err(LoginError::Cancelled)
         }
@@ -106,6 +204,44 @@ async fn run_sandbox_login(profile: &str, args: LoginArgs) -> Result<()> {
     }
     println!("Logged in. The {tool} sandboxes use the new login from their next start.");
     Ok(())
+}
+
+/// Starts the login helper. Once `interrupt` resolves, cancels the start and returns when the
+/// commands it ran are gone: an image build has its own process group, which Ctrl-C does not reach.
+async fn start_login(
+    profile: &str,
+    tool: &str,
+    command: Option<&str>,
+    force: bool,
+    interrupt: impl Future<Output = ()>,
+) -> Result<Arc<LoginHelper>, LoginError> {
+    let cancel = CancellationToken::new();
+    let spawned = OnceLock::new();
+    let admit = |spawn: &mut dyn FnMut() -> Result<Arc<LoginHelper>, LoginError>| -> Result<_, _> {
+        let helper = spawn()?;
+        _ = spawned.set(Arc::clone(&helper));
+        Ok(helper)
+    };
+    let start = LoginHelper::start_admitted(profile, tool, command, force, &cancel, &admit);
+    tokio::pin!(start);
+    tokio::select! {
+        // The signal handler is installed before the preparation starts.
+        biased;
+        () = interrupt => {}
+        started = &mut start => return started,
+    }
+    eprintln!("\ncancelling…");
+    cancel.cancel();
+    match spawned.get() {
+        // The preparation is over, and the wait for the link does not read the token.
+        Some(helper) => {
+            helper.cancel().await;
+        }
+        None => {
+            _ = start.await;
+        }
+    }
+    Err(LoginError::Cancelled)
 }
 
 /// The tool a login is for: `--tool`, else the profile's default tool when it has a sandbox
@@ -341,6 +477,36 @@ mod tests {
                 3
             )
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sandbox_login_cli_interrupt_ends_the_image_preparation() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let (_runtime, calls) =
+            crate::session::test_support::hanging_pull_container_runtime(home.path());
+        crate::session::config::update_config(|c| {
+            c.sandbox.shared_credential = SharedCredentialMode::SeparateLogin;
+            c.sandbox.container_runtime = crate::session::config::ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        let profile = crate::session::config::effective_profile("");
+        let pulling = async {
+            while !std::fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .contains("pull")
+            {
+                tokio::task::yield_now().await;
+            }
+        };
+        let started = tokio::time::timeout(
+            DEADLINE,
+            start_login(&profile, "claude", None, true, pulling),
+        )
+        .await
+        .expect("the interrupt ends the start well before the pull would");
+        assert!(matches!(started.err(), Some(LoginError::Cancelled)));
     }
 
     /// Records submitted codes; answers with `answer` and ends with `ended` (never when `None`).

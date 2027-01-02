@@ -34,6 +34,7 @@ export function SessionBanners({
   onSwitchToTerminal,
   dismissError,
   startingAgent,
+  buildingImage,
   canRestart = false,
   onRestarted,
   onRestartFailed,
@@ -49,6 +50,7 @@ export function SessionBanners({
   state: AcpState;
   /** Set while a new Session starts: the Agent, as copy names it. */
   startingAgent: string | null;
+  buildingImage?: boolean;
   /** False where the server refuses a restart: read-only and CityHall dashboards. */
   canRestart?: boolean;
   onRestarted?: (epoch: number, retriedError?: string) => void;
@@ -168,7 +170,8 @@ export function SessionBanners({
   return (
     <>
       {/* A gone container and an incompatible adapter have their own card, which owns recovery. */}
-      {startupError &&
+      {!buildingImage &&
+        startupError &&
         !startupDiagnosticOnly &&
         (!recovery || signInRequired) &&
         state.startupCause?.kind !== "container_missing" &&
@@ -197,6 +200,7 @@ export function SessionBanners({
           {state.connectionUnavailable.source === "runner_record" &&
             !needsRecovery &&
             canRestart &&
+            !buildingImage &&
             !trashedAt &&
             !archivedAt &&
             !snoozedUntil &&
@@ -233,6 +237,7 @@ export function SessionBanners({
       {state.workerRestarting && !startupError && !reason && !state.workerStopped && !recovery && (
         <WorkerRestartingBanner agentUnresponsive={state.agentUnresponsive} agentOrphaned={state.agentOrphaned} />
       )}
+      {buildingImage && <PulseBanner>Building the sandbox image</PulseBanner>}
       {(needsRecovery || clockAgent !== null) && (
         <StartupWaitLine
           key={`${sessionId}:${state.restartEpoch}`}
@@ -248,6 +253,7 @@ export function SessionBanners({
           canRestart={
             canRestart &&
             !recovery &&
+            !buildingImage &&
             !trashedAt &&
             !archivedAt &&
             !snoozedUntil &&
@@ -286,6 +292,7 @@ export function SessionBanners({
           recovery={recovery}
           current={recoveryCurrent && state.recovery !== null}
           readOnly={readOnly}
+          buildingImage={buildingImage}
           requestBusy={state.inflightPromptIds.length > 0}
           onAttach={onAttach}
           onRetryOperation={onRetryOperation}
@@ -722,6 +729,7 @@ export function SessionRecoveryBanner({
   recovery,
   current,
   readOnly,
+  buildingImage = false,
   onAttach,
   requestBusy = false,
   onRetryOperation,
@@ -731,6 +739,7 @@ export function SessionRecoveryBanner({
   recovery: SessionRecovery;
   current: boolean;
   readOnly: boolean;
+  buildingImage?: boolean;
   requestBusy?: boolean;
   onAttach?: () => void;
   onRetryOperation?: () => void;
@@ -740,12 +749,15 @@ export function SessionRecoveryBanner({
   const pending = useRef(false);
   const [requestError, setRequestError] = useState<string | null>(null);
   const [freshConsent, setFreshConsent] = useState<string | null>(null);
-  if (freshConsent !== null && (!current || readOnly || freshConsent !== recovery.expected)) setFreshConsent(null);
+  if (freshConsent !== null && (!current || readOnly || buildingImage || freshConsent !== recovery.expected)) {
+    setFreshConsent(null);
+  }
   const admission = useRef({
     sessionId,
     recovery,
     current,
     readOnly,
+    buildingImage,
     requestBusy,
     onAttach,
     onRetryOperation,
@@ -757,6 +769,7 @@ export function SessionRecoveryBanner({
       recovery,
       current,
       readOnly,
+      buildingImage,
       requestBusy,
       onAttach,
       onRetryOperation,
@@ -781,7 +794,8 @@ export function SessionRecoveryBanner({
         (action === "retry_operation" &&
           (!recovery.observe_expected || latest.recovery.observe_expected !== recovery.observe_expected)) ||
         !latest.recovery.actions[action] ||
-        (action !== "attach" && latest.readOnly)
+        (action !== "attach" && latest.readOnly) ||
+        (latest.buildingImage && (action === "restart_same" || action === "fresh"))
       )
         return;
       if (action === "attach") return latest.onAttach?.();
@@ -857,9 +871,9 @@ export function SessionRecoveryBanner({
           primary={action("attach", "Attach / observe", !!onAttach)}
           secondary={[
             action("retry_operation", "Compose retry", !!onRetryOperation && !!recovery.observe_expected),
-            action("restart_same", "Restart Same"),
+            action("restart_same", "Restart Same", !buildingImage),
             action("stop", "Stop"),
-            action("fresh", "Fresh / launch without restore flags"),
+            action("fresh", "Fresh / launch without restore flags", !buildingImage),
           ]}
           install={{ error: null, output: null }}
         />
@@ -869,7 +883,7 @@ export function SessionRecoveryBanner({
           </p>
         )}
       </InteractionErrorBanner>
-      {freshConsent === recovery.expected && current && recovery.actions.fresh && !readOnly && (
+      {freshConsent === recovery.expected && current && recovery.actions.fresh && !readOnly && !buildingImage && (
         <FreshRecoveryConfirm onCancel={() => setFreshConsent(null)} onConfirm={() => void run("fresh")} />
       )}
     </section>

@@ -18,6 +18,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
     let read_only = axum::middleware::from_fn_with_state(state.clone(), api::read_only_gate);
 
     let app = Router::new()
+        .route("/api/preparations/{key}", get(super::preparation::get))
         .route("/api/runtime", get(super::runtime::get_runtime_info))
         .route(
             "/api/runtime/snapshot",
@@ -1048,8 +1049,13 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
 
     app.layer(axum::middleware::from_fn_with_state(
         state.clone(),
+        super::preparation::middleware,
+    ))
+    .layer(axum::middleware::from_fn_with_state(
+        state.clone(),
         super::runtime::mutation_scope,
     ))
+    .layer(axum::Extension(super::preparation::Preparations::default()))
     .layer(axum::middleware::from_fn_with_state(
         state.clone(),
         super::runtime::epoch_gate,

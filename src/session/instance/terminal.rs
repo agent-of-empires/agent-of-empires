@@ -446,6 +446,7 @@ impl Instance {
         anyhow::ensure!(!only_if_running, refuse_start(session.name()));
         let generation =
             self.acquire_lifecycle_reservation(store, LifecycleOperation::Launch, None)?;
+        let _renewal = self.hold_sandbox_launch_reservation(store, generation)?;
         let result = (|| {
             let (container, _) = self.ensure_container_with_hook_in(
                 store,

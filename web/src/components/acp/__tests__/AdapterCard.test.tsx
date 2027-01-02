@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 
+import { toastBus } from "../../../lib/toastBus";
 import type { IncompatibleAgentDetail } from "../../../lib/acpTypes";
 import type { AgentInstallInfo } from "../../../lib/api";
 import { InstallAgentError } from "../../../lib/api";
@@ -321,6 +322,26 @@ describe("AdapterCard", () => {
     const ids = ["startup-error-update-restart", "startup-error-restart"];
     if (answer.sandboxed) ids.push("startup-error-recreate-container");
     for (const id of ids) expect((getByTestId(id) as HTMLButtonElement).disabled, id).toBe(true);
+  });
+
+  it.each([
+    ["", ""],
+    ['{"message":"Session is busy"}', " Session is busy"],
+  ])("a restart refused after the card is gone names the Session, with no status code (%s)", async (body, reason) => {
+    installAcpAgent.mockResolvedValue(installOk());
+    let answer: (response: Response) => void = () => {};
+    vi.mocked(fetch).mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    const error = vi.fn();
+    toastBus.handler = { error, info: vi.fn(), push: vi.fn(), openLink: vi.fn(), action: vi.fn(), infoAction: vi.fn() };
+    const { getByTestId, unmount } = await renderScreen(incompatible(), info(allowed));
+    fireEvent.click(getByTestId("startup-error-update-restart"));
+    await waitFor(spawnCall);
+    unmount();
+    answer(new Response(body, { status: 500 }));
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledWith(`Couldn't restart the Session. Open it to try again.${reason}`),
+    );
+    toastBus.handler = null;
   });
 
   it("a successful install respawns and reports Sessions queued for recovery", async () => {

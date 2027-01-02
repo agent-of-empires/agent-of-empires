@@ -318,6 +318,7 @@ export function SessionActionsMenu({
           <RecreateContainerDialog
             sessionId={recreating.id}
             sessionTitle={recreating.title}
+            building={workspace.sessions.find((s) => s.id === recreating.id)?.sandbox_image_building}
             onClose={() => setRecreating(null)}
           />,
           document.body,
@@ -334,6 +335,7 @@ export function SessionActionsMenu({
               (switchingTool.has_managed_worktree || !!switchingTool.has_cleanable_worktree)
             }
             profile={switchingTool.profile}
+            building={workspace.sessions.find((s) => s.id === switchingTool.id)?.sandbox_image_building}
             onClose={() => setSwitchingTool(null)}
             returnFocusTo={returnFocusTo}
           />,

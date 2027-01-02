@@ -294,11 +294,12 @@ pub(super) fn sample_panes(
 pub(super) async fn initial_tool_retirement_inventory(
     state: &Arc<AppState>,
 ) -> Option<Vec<(String, String)>> {
-    let inventory =
-        tokio::task::spawn_blocking(crate::tmux::ToolSession::pending_retirement_targets)
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|inventory| inventory);
+    let inventory = crate::server::preparation::spawn_blocking(
+        crate::tmux::ToolSession::pending_retirement_targets,
+    )
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|inventory| inventory);
     match inventory {
         Ok(inventory) => Some(inventory),
         Err(error) => {
@@ -319,7 +320,8 @@ pub(super) async fn seed_initial_observations(
     state: &Arc<AppState>,
     pending: Option<&[(String, String)]>,
 ) -> anyhow::Result<()> {
-    let panes = tokio::task::spawn_blocking(crate::tmux::batch_pane_metadata).await?;
+    let panes =
+        crate::server::preparation::spawn_blocking(crate::tmux::batch_pane_metadata).await?;
     if let Err(error) = &panes {
         tracing::warn!(target: "server.status", %error, "initial pane observations are unavailable");
     }
@@ -451,7 +453,7 @@ pub(super) async fn publish_auxiliary_after_ensure(
     let guard = lock.lock().await;
     let id = instance.id.clone();
     let worker_state = state.clone();
-    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+    let result = crate::server::preparation::spawn_blocking(move || -> anyhow::Result<_> {
         let native = super::session_store::NativeSessionStore::open(
             worker_state,
             &instance.source_profile,
@@ -550,7 +552,7 @@ pub(super) async fn stop_native_auxiliary(
         .cloned()
         .ok_or(LifecycleReservationError::Superseded)?;
     let worker_state = state.clone();
-    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+    let result = crate::server::preparation::spawn_blocking(move || -> anyhow::Result<()> {
         let native = super::session_store::NativeSessionStore::open(
             worker_state.clone(),
             &instance.source_profile,
@@ -806,7 +808,7 @@ pub(crate) async fn respawn_paired_if_dead(
         crate::session::LifecycleReservationError::Superseded
     );
     let selected = (inst.created_at, inst.lifecycle_generation);
-    let target = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+    let target = crate::server::preparation::spawn_blocking(move || -> anyhow::Result<_> {
         let native = super::session_store::NativeSessionStore::open(
             worker_state,
             &instance.source_profile,
@@ -895,7 +897,8 @@ pub(crate) async fn ensure_native_container_terminal(
     });
     let worker_state = state.clone();
     let worker_id = id.to_owned();
-    let target = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+    let target = crate::server::preparation::spawn_blocking(move || -> anyhow::Result<_> {
+        let _image_build = crate::session::hold_sandbox_image_build(&worker_id);
         let handle = tokio::runtime::Handle::current();
         let acquire_scope = || {
             let namespace = handle.block_on(worker_state.profile_namespace.read());
@@ -1096,7 +1099,7 @@ pub(crate) async fn wait_for_tmux_ready(tmux_name: &str) -> PaneReadiness {
 /// floor dominates wall time, not subprocess overhead.
 async fn probe_tmux_readiness(tmux_name: &str) -> PaneReadiness {
     let name = tmux_name.to_string();
-    tokio::task::spawn_blocking(move || {
+    crate::server::preparation::spawn_blocking(move || {
         let has_session = crate::tmux::tmux_command()
             .args(["has-session", "-t", &name])
             .output();
@@ -1290,7 +1293,7 @@ mod tests {
                 )).expect("unknown original target remains visible");
                 assert_eq!(target.pane.state, crate::session::PanePresence::Unknown);
             }
-            let error = tokio::task::spawn_blocking(move || {
+            let error = crate::server::preparation::spawn_blocking(move || {
                 crate::server::session_store::NativeSessionStore::open(state, "default", None)
                     .err()
                     .expect("unknown ownership cannot authorize a native write")

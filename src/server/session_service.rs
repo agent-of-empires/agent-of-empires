@@ -1189,6 +1189,7 @@ impl SessionService {
                 title: title.to_owned(),
                 profile: profile.to_owned(),
                 phase: CreationPhase::Reserving,
+                building_image: false,
                 request_key: request_key.map(str::to_owned),
                 command: None,
                 output: Vec::new(),
@@ -1495,18 +1496,20 @@ impl SessionService {
         let work = state.runtime.work.clone();
         let service = state.session_service.clone();
         let id = id.to_owned();
+        // Boxed here: moved by value down to the spawn, this future overflows a 2 MiB stack.
+        let touch = Box::pin(async move {
+            service
+                .touch_and_wake_on_prompt_inner(
+                    &id,
+                    no_revive,
+                    refuse_if_ignored,
+                    allow_explicit_stop,
+                )
+                .await
+        });
         work.run(
             "server.prompt_touch",
-            Box::pin(async move {
-                service
-                    .touch_and_wake_on_prompt_inner(
-                        &id,
-                        no_revive,
-                        refuse_if_ignored,
-                        allow_explicit_stop,
-                    )
-                    .await
-            }),
+            super::preparation::scope_current(touch),
         )
         .await
         .unwrap_or(PromptTouch::WorkerNotReady)
@@ -1596,40 +1599,44 @@ impl SessionService {
         ) = {
             let probe_state = state.clone();
             let probe_service = state.session_service.clone();
-            let prepared = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-                let _identity = crate::session::acquire_session_identity_lock()?;
-                let _title = crate::session::acquire_session_title_lock(&worker_id)?;
-                let native =
-                    super::session_store::NativeSessionStore::open(probe_state, &profile, None)?;
-                let _lifecycle = native
-                    .storage()
-                    .acquire_instance_lifecycle_lock(&worker_id)?;
-                let row = native
-                    .load()?
-                    .into_iter()
-                    .find(|row| row.id == worker_id)
-                    .ok_or(crate::session::SessionGone)?;
-                if refuse_if_ignored && row.is_ignored() {
-                    return Ok(Err(PromptTouch::Ignored));
-                }
-                let creating = probe_service.creation_queue_start(&row, Some(native.storage()));
-                if let Some(outcome) = prompt_touch_rejection(
-                    &row,
-                    generation,
-                    &title,
-                    provider.as_deref(),
-                    view,
-                    no_revive,
-                    creating,
-                ) {
-                    return Ok(Err(outcome));
-                }
-                if no_revive && !worker_running {
-                    return Ok(Err(PromptTouch::RevivalRefused));
-                }
-                Ok(Ok((native, row, namespace, guard, creating)))
-            })
-            .await;
+            let prepared =
+                crate::server::preparation::spawn_blocking(move || -> anyhow::Result<_> {
+                    let _identity = crate::session::acquire_session_identity_lock()?;
+                    let _title = crate::session::acquire_session_title_lock(&worker_id)?;
+                    let native = super::session_store::NativeSessionStore::open(
+                        probe_state,
+                        &profile,
+                        None,
+                    )?;
+                    let _lifecycle = native
+                        .storage()
+                        .acquire_instance_lifecycle_lock(&worker_id)?;
+                    let row = native
+                        .load()?
+                        .into_iter()
+                        .find(|row| row.id == worker_id)
+                        .ok_or(crate::session::SessionGone)?;
+                    if refuse_if_ignored && row.is_ignored() {
+                        return Ok(Err(PromptTouch::Ignored));
+                    }
+                    let creating = probe_service.creation_queue_start(&row, Some(native.storage()));
+                    if let Some(outcome) = prompt_touch_rejection(
+                        &row,
+                        generation,
+                        &title,
+                        provider.as_deref(),
+                        view,
+                        no_revive,
+                        creating,
+                    ) {
+                        return Ok(Err(outcome));
+                    }
+                    if no_revive && !worker_running {
+                        return Ok(Err(PromptTouch::RevivalRefused));
+                    }
+                    Ok(Ok((native, row, namespace, guard, creating)))
+                })
+                .await;
             let (native, expected, namespace, guard, creating) = match prepared {
                 Ok(Ok(Ok(prepared))) => prepared,
                 Ok(Ok(Err(outcome))) => return outcome,
@@ -1933,7 +1940,7 @@ impl SessionService {
             }
         };
         loop {
-            let result = tokio::task::spawn_blocking(move || {
+            let result = crate::server::preparation::spawn_blocking(move || {
                 let outcome = commit();
                 (commit, outcome)
             })
@@ -1989,7 +1996,7 @@ impl SessionService {
             .map(|row| row.source_profile.clone())
             .ok_or(crate::session::SessionGone)?;
         let id = id.to_owned();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        crate::server::preparation::spawn_blocking(move || -> anyhow::Result<bool> {
             use crate::session::SessionStore;
             let native = super::session_store::NativeSessionStore::open(state, &profile, None)?;
             Ok(native
@@ -2032,7 +2039,7 @@ impl SessionService {
             .map(|row| row.source_profile.clone())
             .ok_or(crate::session::SessionGone)?;
         let id = id.to_owned();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        crate::server::preparation::spawn_blocking(move || -> anyhow::Result<()> {
             use crate::session::SessionStore;
             let native = super::session_store::NativeSessionStore::open(state, &profile, None)?;
             let store: &dyn SessionStore = &native;
@@ -2185,7 +2192,7 @@ impl SessionService {
         };
         let deadline = tokio::time::Instant::now() + crate::acp::supervisor::WORKER_READY_TIMEOUT;
         loop {
-            let observed = tokio::task::spawn_blocking(move || {
+            let observed = crate::server::preparation::spawn_blocking(move || {
                 let usable = observe();
                 (observe, usable)
             })
@@ -2248,7 +2255,7 @@ impl SessionService {
         let state = self
             .native_state()
             .map_err(|_| SendTurnError::ControlStateUnavailable)?;
-        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        crate::server::preparation::spawn_blocking(move || -> anyhow::Result<()> {
             let store = crate::server::session_store::NativeSessionStore::open(
                 state,
                 &attempt.profile,
@@ -2493,17 +2500,18 @@ impl SessionService {
                 // A daemon without a native state, or a store that cannot open, falls
                 // through to the same gate in the container ensure.
                 let native_state = self.native_state().ok();
-                let checked = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                    let Some(state) = native_state else {
-                        return Ok(());
-                    };
-                    let profile = row.source_profile.clone();
-                    let native = crate::server::session_store::NativeSessionStore::open(
-                        state, &profile, None,
-                    )?;
-                    row.ensure_sandbox_launchable(&native)
-                })
-                .await;
+                let checked =
+                    crate::server::preparation::spawn_blocking(move || -> anyhow::Result<()> {
+                        let Some(state) = native_state else {
+                            return Ok(());
+                        };
+                        let profile = row.source_profile.clone();
+                        let native = crate::server::session_store::NativeSessionStore::open(
+                            state, &profile, None,
+                        )?;
+                        row.ensure_sandbox_launchable(&native)
+                    })
+                    .await;
                 let gate = match checked {
                     Ok(Ok(())) => Ok(()),
                     Ok(Err(e)) => match e.downcast::<crate::session::SandboxLoginRequired>() {
@@ -2659,7 +2667,7 @@ impl SessionService {
         let acp_mode_id = match (caller, acp_mode_id) {
             (SessionCaller::Plugin { plugin_id }, None) if reclassify_plugin_turn => {
                 let plugin_id = plugin_id.clone();
-                let admitted = tokio::task::spawn_blocking(move || {
+                let admitted = crate::server::preparation::spawn_blocking(move || {
                     let config =
                         crate::session::config::repo_config::resolve_config_with_repo_or_warn(
                             &profile,
@@ -2867,7 +2875,7 @@ impl SessionService {
             let seq = published.seq.ok_or(SendTurnError::WorkerLostAfterPublish)?;
             // The journal contains the user's original input. Claim instructions
             // only after publication, and finish the handoff even if the caller drops.
-            let commit = tokio::spawn({
+            let commit = crate::server::preparation::spawn({
                 let service = Arc::clone(self);
                 let (id, text) = (id.to_owned(), text.to_owned());
                 let submission = submission.clone();
@@ -2918,7 +2926,7 @@ impl SessionService {
         }
         let journaled = published.seq.is_some();
         // Spawned before any await, so a dropped request cannot skip the claim.
-        let claim = tokio::spawn({
+        let claim = crate::server::preparation::spawn({
             let service = Arc::clone(self);
             let (id, text) = (id.to_string(), text.to_string());
             let epoch = receiver.as_ref().map(|(_, _, epoch)| *epoch);
@@ -3070,18 +3078,21 @@ impl SessionService {
             match submission {
                 Some(submission) if outcome.is_ok() => {
                     let (service, id) = (Arc::clone(self), id.to_string());
-                    self.work.spawn("acp.receipt_save", async move {
-                        #[cfg(test)]
-                        {
-                            let gate = service.receipt_save_gate.lock().unwrap().take();
-                            if let Some(gate) = gate {
-                                _ = gate.await;
+                    self.work.spawn(
+                        "acp.receipt_save",
+                        crate::server::preparation::scope_current(async move {
+                            #[cfg(test)]
+                            {
+                                let gate = service.receipt_save_gate.lock().unwrap().take();
+                                if let Some(gate) = gate {
+                                    _ = gate.await;
+                                }
                             }
-                        }
-                        _ = service.flush_prompt_outcome(&id).await;
-                        drop(handoff);
-                        drop(submission);
-                    });
+                            _ = service.flush_prompt_outcome(&id).await;
+                            drop(handoff);
+                            drop(submission);
+                        }),
+                    );
                 }
                 _ => {
                     if self.flush_prompt_outcome(id).await.is_err() && outcome.is_err() {
@@ -3156,7 +3167,7 @@ impl SessionService {
         if !(eligible && matches!(claim, Some((true, Ok(()))))) {
             return text.to_string();
         }
-        let loaded = tokio::task::spawn_blocking(move || {
+        let loaded = crate::server::preparation::spawn_blocking(move || {
             crate::session::resolve_config_with_repo_or_warn(&profile, &project_path)
                 .session
                 .default_instructions
@@ -3180,7 +3191,7 @@ impl SessionService {
         submission: Option<SubmissionHold>,
     ) {
         let (service, id) = (Arc::clone(self), id.to_string());
-        let consumed = tokio::spawn(async move {
+        let consumed = crate::server::preparation::spawn(async move {
             let _submission = submission;
             service.with_default_instructions(&id, "", false).await
         });
@@ -3270,11 +3281,12 @@ impl SessionService {
         };
         let text = turn.text.clone();
         let probe = instance.clone();
-        let ready =
-            tokio::task::spawn_blocking(move || wait_for_terminal_agent(&probe, ready_budget))
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|result| result);
+        let ready = crate::server::preparation::spawn_blocking(move || {
+            wait_for_terminal_agent(&probe, ready_budget)
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result);
         if let Err(error) = ready {
             return match self.undelivered_terminal_turn(id).await {
                 Some((current, current_turn))
@@ -3322,58 +3334,60 @@ impl SessionService {
         let mut target = current.clone();
         let probed = (current.lifecycle_generation, current.title.clone());
         let native_state = self.native_state().ok();
-        let delivered = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
-            // The cached row can predate an archive, trash or relaunch another
-            // process wrote to disk. The lifecycle locks and a reload decide
-            // ownership, and stay held until the text is typed.
-            let mut _held = None;
-            if let Some(state) = native_state {
-                let native = crate::server::session_store::NativeSessionStore::open(
-                    state,
-                    &target.source_profile,
-                    None,
-                )?;
-                match target.acquire_auxiliary_locks_in(&native) {
-                    Ok(locks) => _held = Some(locks),
-                    Err(error) => {
-                        tracing::debug!(
-                            target: "acp.supervisor",
-                            session = %target.id,
-                            "terminal initial turn held back: {error:#}"
-                        );
+        let delivered =
+            crate::server::preparation::spawn_blocking(move || -> anyhow::Result<bool> {
+                // The cached row can predate an archive, trash or relaunch another
+                // process wrote to disk. The lifecycle locks and a reload decide
+                // ownership, and stay held until the text is typed.
+                let mut _held = None;
+                if let Some(state) = native_state {
+                    let native = crate::server::session_store::NativeSessionStore::open(
+                        state,
+                        &target.source_profile,
+                        None,
+                    )?;
+                    match target.acquire_auxiliary_locks_in(&native) {
+                        Ok(locks) => _held = Some(locks),
+                        Err(error) => {
+                            tracing::debug!(
+                                target: "acp.supervisor",
+                                session = %target.id,
+                                "terminal initial turn held back: {error:#}"
+                            );
+                            return Ok(false);
+                        }
+                    }
+                    if (target.lifecycle_generation, &target.title) != (probed.0, &probed.1)
+                        || target.is_snoozed()
+                        || !target
+                            .pending_initial_turn
+                            .as_ref()
+                            .is_some_and(|turn| turn.error.is_none() && turn.text == typed)
+                    {
                         return Ok(false);
                     }
                 }
-                if (target.lifecycle_generation, &target.title) != (probed.0, &probed.1)
-                    || target.is_snoozed()
-                    || !target
-                        .pending_initial_turn
-                        .as_ref()
-                        .is_some_and(|turn| turn.error.is_none() && turn.text == typed)
-                {
+                let pane =
+                    crate::server::api::sessions::ready_agent_pane_for_automatic_input(&target)?
+                        .ok_or_else(|| anyhow::anyhow!("the agent is no longer running"))?;
+                // The waits ran before these guards; what is on screen now decides.
+                // Check, capture and type address the pane the process check saw.
+                let tmux = target.tmux_session()?;
+                let receipt = tmux.observe_input_pane(&pane)?;
+                if !pane_accepts_automatic_input(&target, &tmux, &pane)? {
                     return Ok(false);
                 }
-            }
-            let pane = crate::server::api::sessions::ready_agent_pane_for_automatic_input(&target)?
-                .ok_or_else(|| anyhow::anyhow!("the agent is no longer running"))?;
-            // The waits ran before these guards; what is on screen now decides.
-            // Check, capture and type address the pane the process check saw.
-            let tmux = target.tmux_session()?;
-            let receipt = tmux.observe_input_pane(&pane)?;
-            if !pane_accepts_automatic_input(&target, &tmux, &pane)? {
-                return Ok(false);
-            }
-            crate::tmux::Session::send_keys_to_observed_pane(
-                &receipt,
-                &typed,
-                target.send_keys_enter_delay(),
-                || {},
-            )?;
-            Ok(true)
-        })
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(|result| result);
+                crate::tmux::Session::send_keys_to_observed_pane(
+                    &receipt,
+                    &typed,
+                    target.send_keys_enter_delay(),
+                    || {},
+                )?;
+                Ok(true)
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result);
         match delivered {
             Ok(true) => {
                 self.clear_pending_initial_turn(id).await;
@@ -3577,7 +3591,7 @@ impl SessionService {
         } else {
             let store = Arc::clone(&self.acp_event_store);
             let id_load = id.to_string();
-            let loaded = tokio::task::spawn_blocking(move || {
+            let loaded = crate::server::preparation::spawn_blocking(move || {
                 attachment_refs
                     .into_iter()
                     .map(|r| {
@@ -3681,7 +3695,7 @@ impl SessionService {
         match crate::session::Storage::new(&profile, self.file_watch.clone()) {
             Ok(storage) => {
                 let id_persist = id.to_string();
-                let persisted = tokio::task::spawn_blocking(move || {
+                let persisted = crate::server::preparation::spawn_blocking(move || {
                     storage.update(|instances, _groups| {
                         if let Some(inst) = instances.iter_mut().find(|i| i.id == id_persist) {
                             inst.pending_initial_turn = None;
@@ -3741,7 +3755,7 @@ impl SessionService {
         match crate::session::Storage::new(&profile, self.file_watch.clone()) {
             Ok(storage) => {
                 let id_persist = id.to_string();
-                let persisted = tokio::task::spawn_blocking(move || {
+                let persisted = crate::server::preparation::spawn_blocking(move || {
                     storage.update(|instances, _groups| {
                         if let Some(inst) = instances.iter_mut().find(|i| i.id == id_persist) {
                             inst.pending_initial_turn = Some(turn);
@@ -3918,7 +3932,7 @@ impl SessionService {
         // dropped mid-write still gets its undo before the lock is released.
         let service = Arc::clone(self);
         let id_persist = id.to_string();
-        let persisted = tokio::task::spawn_blocking(move || {
+        let persisted = crate::server::preparation::spawn_blocking(move || {
             let _transaction = transaction;
             let require_row = undo.is_some();
             let written = match crate::session::Storage::new(&profile, service.file_watch.clone()) {
@@ -4014,7 +4028,7 @@ impl SessionService {
         let service = self.clone();
         let id = id.to_owned();
         let stamp = crate::time::Timestamp::now();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        crate::server::preparation::spawn_blocking(move || -> anyhow::Result<_> {
             let Some(_native) = scope.fence.try_lock_observation_matching(|_| true)? else {
                 return Ok(None);
             };
@@ -4103,7 +4117,7 @@ impl SessionService {
         let service = self.clone();
         let state = self.native_state()?;
         let id = id.to_owned();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        crate::server::preparation::spawn_blocking(move || -> anyhow::Result<bool> {
             let _publication = state.publication.blocking_write();
             let mut memory = service.instances.blocking_write();
             let Some(row) = memory.iter_mut().find(|row| row.id == id) else {
@@ -4993,20 +5007,21 @@ impl SessionService {
         let sid = id.to_string();
         // The hydrate closure runs under the cache's per-session lock and does a locking
         // SQLite scan, so the whole thing goes off the runtime rather than just the scan.
-        let (mut fold, replay_boundary, read_ok) = tokio::task::spawn_blocking(move || {
-            let mark = cache.unresolved_mark(&sid);
-            let (fold, replay_boundary, read_ok) = cache.get_or_hydrate_checked(&sid, |gate| {
-                let (fold, at_mark) =
-                    crate::acp::control_cache::hydrate(&store, &sid, agent, model, mark, gate);
-                if let (Some(seq), Some(status)) = (mark, at_mark) {
-                    cache.resolve_mark(&sid, seq, status);
-                }
-                fold
-            });
-            // Keep the fold off the async stack while checking the worker.
-            (Box::new(fold), replay_boundary, read_ok)
-        })
-        .await?;
+        let (mut fold, replay_boundary, read_ok) =
+            crate::server::preparation::spawn_blocking(move || {
+                let mark = cache.unresolved_mark(&sid);
+                let (fold, replay_boundary, read_ok) = cache.get_or_hydrate_checked(&sid, |gate| {
+                    let (fold, at_mark) =
+                        crate::acp::control_cache::hydrate(&store, &sid, agent, model, mark, gate);
+                    if let (Some(seq), Some(status)) = (mark, at_mark) {
+                        cache.resolve_mark(&sid, seq, status);
+                    }
+                    fold
+                });
+                // Keep the fold off the async stack while checking the worker.
+                (Box::new(fold), replay_boundary, read_ok)
+            })
+            .await?;
         anyhow::ensure!(read_ok, "session control state could not be read");
         self.confirm_replayed_turn(id, &mut fold.state, replay_boundary)
             .await;
@@ -5414,7 +5429,7 @@ impl SessionService {
         let captured_identity = identity.clone();
         let captured_current = current.clone();
         let supervisor = Arc::clone(&self.acp_supervisor);
-        let result = tokio::task::spawn_blocking(move || {
+        let result = crate::server::preparation::spawn_blocking(move || {
             cache.native_projection(
                 &sid,
                 historical,
@@ -5590,7 +5605,7 @@ impl SessionService {
         let sid = id.to_string();
         let since = fold.last_seq;
         let behind = fold.last_seq > seq;
-        let state = tokio::task::spawn_blocking(move || {
+        let state = crate::server::preparation::spawn_blocking(move || {
             let (mut state, since, rows) = if behind {
                 if let Some(resumed) =
                     crate::acp::control_cache::checkpoint_through(&store, &sid, seq)
@@ -5761,7 +5776,7 @@ impl SessionService {
             }
             let store = Arc::clone(&self.acp_event_store);
             let session_id = id.to_string();
-            let Ok((rows, loaded)) = tokio::task::spawn_blocking(move || {
+            let Ok((rows, loaded)) = crate::server::preparation::spawn_blocking(move || {
                 let loaded = (|| {
                     let mut attachments = Vec::new();
                     let mut ready = 0;
@@ -5928,7 +5943,7 @@ impl SessionService {
         let expected = release.map(|release| release.park_seq());
         let store = Arc::clone(&self.acp_event_store);
         let id = id.to_owned();
-        tokio::task::spawn_blocking(move || match store.rate_limit_park(&id) {
+        crate::server::preparation::spawn_blocking(move || match store.rate_limit_park(&id) {
             Ok(crate::acp::event_store::ControlKnowledge::Known(Some(park))) => {
                 expected == Some(park.seq)
             }
@@ -6580,7 +6595,7 @@ impl SessionService {
     async fn is_rate_limit_parked(&self, id: &str) -> anyhow::Result<bool> {
         let store = Arc::clone(&self.acp_event_store);
         let id = id.to_string();
-        match tokio::task::spawn_blocking(move || store.rate_limit_park(&id)).await?? {
+        match crate::server::preparation::spawn_blocking(move || store.rate_limit_park(&id)).await?? {
             crate::acp::event_store::ControlKnowledge::Known(park) => Ok(park.is_some()),
             crate::acp::event_store::ControlKnowledge::Indeterminate =>
                 anyhow::bail!("Conversation control history is unconfirmed; attach the retained runtime before submitting work"),
@@ -7316,6 +7331,14 @@ impl CreationGuard {
         match event {
             HookProgress::Started(command) => self.command(&command),
             HookProgress::Output(line) => self.output(&line),
+            HookProgress::BuildingImage(building) => {
+                self.entry
+                    .lock()
+                    .expect("creation entry poisoned")
+                    .progress
+                    .building_image = building;
+                self.service.publish_creation_progress();
+            }
         }
     }
 }
@@ -9318,7 +9341,7 @@ mod tests {
             service
                 .acp_supervisor
                 .test_gate_prompt_publish(gate.clone());
-            let drain = tokio::spawn({
+            let drain = crate::server::preparation::spawn({
                 let service = service.clone();
                 async move { service.drain_queued_prompts_once(id).await }
             });
@@ -9643,7 +9666,7 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
             }
             let starting = service.acp_supervisor.begin_resume(&id, ResumeKind::Spawn, ResumeAuthority::Automatic).await.unwrap().unwrap();
             let mut waits = service.acp_supervisor.watch_worker_waits();
-            let drain = tokio::spawn({
+            let drain = crate::server::preparation::spawn({
                 let service = Arc::clone(&service);
                 let id = id.clone();
                 async move { service.drain_queued_prompts_once(&id).await }
@@ -10726,8 +10749,8 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
         assert!(pending_turn(&service, "sess-draft").await.is_some());
 
         let drafts = crate::tmux::test_helpers::watch_drafts(&pane_id);
-        let sending = tokio::spawn(send(service.clone()));
-        tokio::task::spawn_blocking(move || {
+        let sending = crate::server::preparation::spawn(send(service.clone()));
+        crate::server::preparation::spawn_blocking(move || {
             drafts.recv_timeout(std::time::Duration::from_secs(10))
         })
         .await
@@ -10762,7 +10785,7 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
 
         type_draft(&pane, "half typed");
         let waited = state.instances.read().await[0].clone();
-        let wait = tokio::task::spawn_blocking(move || {
+        let wait = crate::server::preparation::spawn_blocking(move || {
             wait_for_terminal_agent(&waited, std::time::Duration::from_secs(1))
         })
         .await
@@ -11917,7 +11940,7 @@ ready_markers = ["ask anything"]
         let gate = service.disk_reload_guard().await;
         let sender = {
             let service = service.clone();
-            tokio::spawn(async move {
+            crate::server::preparation::spawn(async move {
                 crate::server::api::sessions::send_terminal_message(
                     &service,
                     "sess-cancel-ns",
@@ -12154,7 +12177,7 @@ ready_markers = ["ask anything"]
         let mut tasks = Vec::new();
         for i in 0..32 {
             let svc = Arc::clone(&service);
-            tasks.push(tokio::spawn(async move {
+            tasks.push(crate::server::preparation::spawn(async move {
                 svc.enqueue_prompt(
                     "sess-cc",
                     format!("p{i}"),
@@ -12226,7 +12249,7 @@ ready_markers = ["ask anything"]
                     let service = &state.session_service;
                     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
                     let (release_tx, release_rx) = std::sync::mpsc::channel();
-                    let holder = tokio::task::spawn_blocking(move || {
+                    let holder = crate::server::preparation::spawn_blocking(move || {
                         entered_tx.send(()).unwrap();
                         release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
                     });

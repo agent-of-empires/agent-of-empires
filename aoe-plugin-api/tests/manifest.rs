@@ -2812,6 +2812,36 @@ fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_54() {
 }
 
 #[test]
+fn sandbox_layers_cannot_inject_build_instructions_and_need_api_76() {
+    let body = |layer: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"session-agent\"\ncommand = \"session-agent\"\n\
+             [[agent_integrations.sandbox_layers]]\n{layer}\n"
+        )
+    };
+    let valid = body("run = [[\"sh\", \"-c\", \"a | b\"]]\nenv = { PATH = \"/opt/bin:${PATH}\" }");
+    assert_eq!(
+        parse(76, &valid).agent_integrations[0].sandbox_layers.len(),
+        1
+    );
+    let gated = "sandbox_layers requires api_version >= 76";
+    assert!(invalid(75, &valid).iter().any(|m| m.contains(gated)));
+
+    for (bad, want) in [
+        ("", "must hold run or env"),
+        ("run = [[]]", "run[0] must be"),
+        ("run = [[\"sh\", \"a\\nUSER x\"]]", "run[0] must be"),
+        ("env = { \"A B\" = \"x\" }", "env[\"A B\"]"),
+        ("env = { A = \"x\\nRUN y\" }", "env[\"A\"]"),
+        ("env = { A = 'x\" B=\"y' }", "env[\"A\"]"),
+        ("env = { A = 'x\\' }", "env[\"A\"]"),
+    ] {
+        let errors = invalid(76, &body(bad));
+        assert!(errors.iter().any(|m| m.contains(want)), "{bad}: {errors:?}");
+    }
+}
+
+#[test]
 fn either_generation_yolo_requires_api_76_and_flat_arms() {
     let body = "[[agent_integrations]]\ntool = \"opencode\"\ncommand = \"opencode\"\n\
                 [agent_integrations.launch]\noneshot_flag = \"run\"\n\

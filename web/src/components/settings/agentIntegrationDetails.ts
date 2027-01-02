@@ -234,6 +234,11 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
       }; new stores are also seeded from the bundled ${displayAgentText(agent.tool)} defaults`,
     );
   }
+  for (const layer of agent.sandbox_layers ?? []) {
+    const env = Object.entries(layer.env ?? {}).map(([key, value]) => `${key}=${displayEnvValue(value)}`);
+    if (env.length) details.push(`sandbox image build environment: ${env.join(", ")}`);
+    for (const argv of layer.run ?? []) details.push(`sandbox image build runs: ${argv.map(displayArg).join(" ")}`);
+  }
   const acp = agent.acp;
   if (acp) {
     details.push(`Provides ACP agent ${acp.id} (${acp.display_name}) through proxy ${acp.proxy.command}`);

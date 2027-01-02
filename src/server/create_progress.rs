@@ -24,6 +24,7 @@ const MAX_FAILURE_MESSAGE_CHARS: usize = 1024;
 pub enum CreateStage {
     Preparing,
     PullingImage,
+    BuildingImage,
     StartingContainer,
     RunningHooks,
     Starting,
@@ -56,9 +57,21 @@ pub struct CreateProgress {
 
 struct State {
     stage: CreateStage,
+    /// Shown as [`CreateStage::BuildingImage`] in place of `stage`, which it returns to.
+    building_image: bool,
     hook: Option<String>,
     output: VecDeque<String>,
     session_id: Option<String>,
+}
+
+impl State {
+    fn stage(&self) -> CreateStage {
+        if self.building_image {
+            CreateStage::BuildingImage
+        } else {
+            self.stage
+        }
+    }
 }
 
 /// Unregistered, for a create without an idempotency key: nothing polls it,
@@ -74,6 +87,7 @@ impl CreateProgress {
         Self {
             state: Mutex::new(State {
                 stage: CreateStage::Preparing,
+                building_image: false,
                 hook: None,
                 output: VecDeque::new(),
                 session_id: None,
@@ -98,6 +112,7 @@ impl CreateProgress {
     pub fn record(&self, progress: HookProgress) {
         let mut state = self.state.lock().expect("create progress poisoned");
         match progress {
+            HookProgress::BuildingImage(building) => state.building_image = building,
             HookProgress::Started(cmd) => {
                 state.stage = CreateStage::RunningHooks;
                 state.hook = Some(cmd);
@@ -115,13 +130,13 @@ impl CreateProgress {
 
     /// The stage alone, which a failure may report whoever made the request.
     pub fn stage(&self) -> CreateStage {
-        self.state.lock().expect("create progress poisoned").stage
+        self.state.lock().expect("create progress poisoned").stage()
     }
 
     pub(crate) fn snapshot(&self) -> CreateProgressSnapshot {
         let state = self.state.lock().expect("create progress poisoned");
         CreateProgressSnapshot {
-            stage: state.stage,
+            stage: state.stage(),
             hook: state.hook.clone(),
             output: state.output.iter().cloned().collect(),
             session_id: state.session_id.clone(),

@@ -749,6 +749,20 @@ export function LiveTerminalView(props: Props) {
     if (focused instanceof HTMLElement && focused.matches("[data-keyboard-proxy]")) focused.blur();
   }, []);
 
+  const building = (surface === "agent" || surface === "paired-container") && !!session.sandbox_image_building;
+  const buildProgress = building &&
+    (recovery || errorHeld || (!readOnly && ensureState !== "ready") || banner === "exited") && (
+      <div
+        role="progressbar"
+        aria-label="Building the sandbox image"
+        className={`${recovery ? "shrink-0 py-2" : "flex-1"} flex items-center justify-center gap-2 bg-surface-950`}
+      >
+        <Spinner />
+        <span className="text-meta text-text-secondary">Building the sandbox image</span>
+      </div>
+    );
+  // Keep the recovery panel and its existing terminal connection visible during a build.
+  if (buildProgress && !recovery) return buildProgress;
   if (errorHeld && !recovery) return <SessionErrorPanel session={session} readOnly={readOnly} />;
 
   if (!recovery && (waitForLaunch || (!readOnly && ensureState === "pending"))) {
@@ -798,6 +812,7 @@ export function LiveTerminalView(props: Props) {
         }`}
       />
 
+      {buildProgress}
       {recovery && (
         <SessionRecoveryBanner
           key={session.id}
@@ -805,6 +820,7 @@ export function LiveTerminalView(props: Props) {
           recovery={recovery}
           current={recoveryCurrent && projection != null}
           readOnly={readOnly}
+          buildingImage={building}
           onAttach={() => {
             const current = projection;
             if (!recoveryCurrent || !current?.actions.attach) {

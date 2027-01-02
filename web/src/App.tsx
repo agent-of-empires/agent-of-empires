@@ -417,6 +417,7 @@ import { BannerStack } from "./components/BannerStack";
 import { useAboutWatch } from "./hooks/useAboutWatch";
 import { SandboxImageProvider } from "./components/SandboxImageProvider";
 import { ElevationPrompt } from "./components/ElevationPrompt";
+import { RefreshSessionContext } from "./components/dialogHooks";
 
 export default function App() {
   useMobileViewportLock();
@@ -675,6 +676,7 @@ function AppContent({
     refuseStopAttempt,
     runtimeEpoch,
     refresh: refreshSessions,
+    refreshSession,
     retry: retrySessions,
     applyPushedStatus,
   } = useSessions();
@@ -1878,8 +1880,9 @@ function AppContent({
     supersedeSwitchView();
     // Keep the dialog mounted through the request so its "Switching..." spinner
     // shows; close it once the switch resolves.
-    const enabled = await acpEnable(switchViewTarget.sessionId);
-    setSwitchViewTarget(null);
+    const { sessionId } = switchViewTarget;
+    const enabled = await acpEnable(sessionId);
+    setSwitchViewTarget((t) => (t?.sessionId === sessionId ? null : t));
     if (!enabled) {
       toastBus.handler?.error("Failed to switch to structured view");
       return;
@@ -2951,6 +2954,7 @@ function AppContent({
                           serverReadOnly={caps.readOnly}
                           isSandboxed={session.is_sandboxed}
                           recreateContainer={recreateContainer(session)}
+                          sandboxImageBuilding={session.sandbox_image_building}
                           onSwitchToTerminal={
                             canSwitchToTerminal ? () => handleSwitchView(session.id, false) : undefined
                           }
@@ -3741,7 +3745,9 @@ function AppContent({
                       {bannerStack}
                     </div>
                   )}
-                  {renderContent()}
+                  <RefreshSessionContext.Provider value={refreshSession}>
+                    {renderContent()}
+                  </RefreshSessionContext.Provider>
                   {homeTerminal.shown && (
                     <div {...{ [PAGE_PANEL_ATTR]: "" }} className="contents">
                       <BottomDock
@@ -3922,6 +3928,9 @@ function AppContent({
                     : {
                         toStructured: false as const,
                         sessionId: switchViewTarget.sessionId,
+                        refreshSession,
+                        isSandboxed: switchViewSession.is_sandboxed,
+                        building: switchViewSession.sandbox_image_building,
                         // Earlier switch clicks, on any Session, are now stale.
                         onConfirm: () => supersedeSwitchView(),
                         onSwitched: () =>

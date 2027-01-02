@@ -361,6 +361,7 @@ impl HomeView {
                 .and_then(|id| self.creating_hook_progress.get_mut(id))
             {
                 let current = match &entry.command {
+                    _ if entry.building_image => "Building the sandbox image".to_string(),
                     Some(command) => format!("{}: {}", phase_label(entry.phase), command),
                     None => phase_label(entry.phase).to_string(),
                 };

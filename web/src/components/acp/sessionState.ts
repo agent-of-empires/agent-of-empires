@@ -19,6 +19,8 @@ export interface SessionStateInput extends Pick<QueuedReasonInput, "agent" | "wa
   hostRefused: boolean;
   /** Stopped with no trash, archive, snooze or stop under way to explain it. */
   stopped: boolean;
+  /** A sandbox image build, which a start is waiting on: no recovery is offered until it ends. */
+  building?: boolean;
 }
 
 /** The card at the end of the transcript; one at a time. */
@@ -63,7 +65,10 @@ const CARD_ORDER: ReadonlyArray<[StateCardKind, (input: SessionStateInput, start
 /** The card and the line under the composer, from one precedence so they never disagree (#6872). For the line, a
  *  blocking reason wins, a specific one before read-only; with the Daemon unreachable its line outranks Starting and
  *  Stopped, whose sends wait on it. */
-export function sessionState(input: SessionStateInput): SessionState {
+export function sessionState(raw: SessionStateInput): SessionState {
+  const input = raw.building
+    ? { ...raw, incompatible: null, containerGone: null, stopped: false, workerDown: false, workerStarting: true }
+    : raw;
   const starting = !!input.waitingFor || input.workerStarting;
   const card = CARD_ORDER.find(([, applies]) => applies(input, starting))?.[0] ?? null;
   return { card, reason: reasonFor(input), reconnectInStrip: input.offline && card !== "offline" };

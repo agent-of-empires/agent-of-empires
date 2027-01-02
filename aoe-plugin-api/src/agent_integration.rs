@@ -57,6 +57,9 @@ pub struct AgentIntegrationContribution {
     /// `container_dir`. Omitting it inherits the fallback; a non-empty array replaces it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sandbox_mounts: Vec<AgentSandboxMount>,
+    /// Requires API 76: build steps the host adds on top of the sandbox image, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_layers: Vec<AgentSandboxLayer>,
     /// Requires API 68: where the agent keeps its conversations, so the host
     /// routes a launch to the store a conversation was recorded in. Honoured
     /// only for a reserved-namespace takeover whose store equals the fallback's.
@@ -1191,6 +1194,19 @@ impl HomeSeed {
     }
 }
 
+/// One group of build steps. Its commands run as the image's user with network access.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentSandboxLayer {
+    /// Command lines as argv, run without a shell.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run: Vec<Vec<String>>,
+    /// Set before `run` and kept in the image. `${NAME}` expands to the image's value.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+pub const AGENT_SANDBOX_LAYERS_MAX: usize = 4;
 pub const AGENT_SANDBOX_MOUNTS_MAX: usize = 4;
 pub const AGENT_SANDBOX_LIST_MAX: usize = 32;
 

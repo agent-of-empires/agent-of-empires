@@ -1,8 +1,11 @@
-import { useRef, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { recreateSessionContainer } from "../../lib/api";
-import { reportInfo } from "../../lib/toastBus";
+import { reportError, reportInfo } from "../../lib/toastBus";
 import { CancelButton, ConfirmButton, Dialog } from "../Dialog";
-import { useConfirmKeys, useDialogFocus } from "../dialogHooks";
+import { useCloseOnBuild, useConfirmKeys, useDialogFocus } from "../dialogHooks";
+
+/** Sessions with a recreate in flight, which outlives its dialog once the image build closes it. */
+const inFlight = new Set<string>();
 
 /** Confirms the one action that discards a sandboxed session's container; it stays open on a refusal. */
 export function RecreateContainerDialog({
@@ -11,6 +14,7 @@ export function RecreateContainerDialog({
   onClose,
   onRecreated,
   returnTo,
+  building = false,
 }: {
   sessionId: string;
   sessionTitle: string;
@@ -19,25 +23,42 @@ export function RecreateContainerDialog({
   onRecreated?: () => void;
   /** Where focus returns on close, read then; the button that opened it otherwise. */
   returnTo?: RefObject<HTMLElement | null>;
+  /** The Session is building its sandbox image. */
+  building?: boolean;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // A ref, not state, so an Enter+click double fire sends one request.
   const sendingRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  useCloseOnBuild(busy, building, onClose);
   const confirm = async () => {
     if (sendingRef.current) return;
+    if (inFlight.has(sessionId)) {
+      return setError("This Session's container is already being recreated. Wait for it to finish.");
+    }
     sendingRef.current = true;
     setBusy(true);
     setError(null);
+    inFlight.add(sessionId);
     const result = await recreateSessionContainer(sessionId);
+    inFlight.delete(sessionId);
     sendingRef.current = false;
     setBusy(false);
     if (result.ok) {
       reportInfo(`Restarting ${sessionTitle} on a new container…`);
       onRecreated?.();
-      onClose();
+      if (mountedRef.current) onClose();
+    } else if (mountedRef.current) {
+      setError(`Recreate container: ${result.message ?? "The server refused the request."}`);
     } else {
-      setError(result.message ?? "please try again.");
+      reportError(`Recreate ${sessionTitle}'s container: ${result.message ?? "The server refused the request."}`);
     }
   };
   const confirmButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -74,7 +95,7 @@ export function RecreateContainerDialog({
       </p>
       {error && (
         <p role="alert" className="mt-2 text-[13px] md:text-body text-text-primary">
-          Couldn&apos;t recreate the container: {error}
+          {error}
         </p>
       )}
     </Dialog>

@@ -1,8 +1,14 @@
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { fetchAcpAgents, fetchContextPrimer, switchAcpAgent, type AcpAgentInfo } from "../../lib/api";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
 import { reportError } from "../../lib/toastBus";
 import { CancelButton, ConfirmButton, Dialog } from "../Dialog";
+import {
+  RefreshSessionContext,
+  SandboxImageBuildingContext,
+  SessionTitleContext,
+  useCloseOnBuild,
+} from "../dialogHooks";
 import { CHOICE, CHOICE_SELECTED } from "../../lib/surfaces";
 
 /** Hands the session to another ACP agent, then prefills (never sends) a handoff
@@ -10,10 +16,11 @@ import { CHOICE, CHOICE_SELECTED } from "../../lib/surfaces";
  *  processed. The rate-limit trigger frames the recap as a handoff. */
 type SwitchTrigger = "rate_limit" | "manual";
 const PRIMER_REQUEST_TIMEOUT_MS = 15_000;
+const CHECK_REFRESHED_SESSION = "Close this dialog and check which Agent is running in the refreshed Session.";
+const CHECK_AFTER_REFRESH = "Close this dialog and refresh the dashboard to check which Agent is running.";
 
-// The successful switch can remount its own dialog before the recap arrives.
-// Keep its POST and primer one exclusive operation per Session across that remount.
-const inFlightHandoffs = new Map<string, "switching" | "recap">();
+// The switch can dismiss or remount its own dialog. Keep the operation and any unknown outcome with the Session.
+const handoffs = new Map<string, "switching" | "building" | "recap" | "refreshing" | "unknown" | "unrefreshed">();
 const handoffListeners = new Set<() => void>();
 
 function subscribeHandoffs(listener: () => void): () => void {
@@ -52,19 +59,56 @@ export function SwitchAgentModal({
   const [agents, setAgents] = useState<AcpAgentInfo[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const agentName = useAgentDisplayNames();
+  const contextTitle = useContext(SessionTitleContext);
+  const refreshSession = useContext(RefreshSessionContext);
   const [loading, setLoading] = useState(false);
   const handoff = useSyncExternalStore(
     subscribeHandoffs,
-    () => inFlightHandoffs.get(sessionId),
+    () => handoffs.get(sessionId),
     () => undefined,
   );
   const submitting = handoff !== undefined;
-  const switching = handoff === "switching";
+  const switching = handoff === "switching" || handoff === "building";
+  const refreshing = handoff === "refreshing";
+  const notice =
+    handoff === "unknown" ? CHECK_REFRESHED_SESSION : handoff === "unrefreshed" ? CHECK_AFTER_REFRESH : null;
   const [error, setError] = useState<string | null>(null);
   const confirmRef = useRef<HTMLButtonElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
 
   const rateLimited = trigger === "rate_limit";
+  // "building" marks the one close per submit, so any dialog opened later shows the switch in flight.
+  const closeForBuild = () => {
+    if (handoffs.get(sessionId) !== "switching") return;
+    handoffs.set(sessionId, "building");
+    publishHandoffs();
+    onClose();
+  };
+  // No dismissal mid-switch, except of a modal reopened after the build closed it.
+  const locked = handoff === "switching" || refreshing;
+  useCloseOnBuild(open && handoff === "switching", useContext(SandboxImageBuildingContext), closeForBuild);
+  const dismiss = useCallback(() => {
+    const state = handoffs.get(sessionId);
+    if (state === "switching" || state === "refreshing") return;
+    if (state === "unknown" || state === "unrefreshed") {
+      handoffs.delete(sessionId);
+      publishHandoffs();
+    }
+    onClose();
+  }, [onClose, sessionId]);
+  // A failure after this modal closed or unmounted has nowhere else to show.
+  const openSessionRef = useRef<string | null>(null);
+  const notifyOnDetach = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => {
+    if (!open) return;
+    openSessionRef.current = sessionId;
+    return () => {
+      openSessionRef.current = null;
+      notifyOnDetach.current?.();
+      notifyOnDetach.current = null;
+    };
+  }, [open, sessionId]);
 
   // Reset during render; the key also tracks closed so a same-agent reopen resets again.
   const [depKey, setDepKey] = useState(() => `${open}-${currentAgent}-${rateLimited}`);
@@ -101,15 +145,18 @@ export function SwitchAgentModal({
     };
   }, [open, currentAgent, rateLimited, depKey, eligible]);
 
-  // No dismissal mid-switch, so a half-done handoff can finish.
   useLayoutEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !switching) onClose();
+      if (e.key === "Escape") dismiss();
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [open, switching, onClose]);
+  }, [open, dismiss]);
+
+  useLayoutEffect(() => {
+    if (open && notice) closeRef.current?.focus();
+  }, [open, notice]);
 
   useEffect(() => {
     if (!open) return;
@@ -124,25 +171,53 @@ export function SwitchAgentModal({
   if (!open) return null;
 
   const handleConfirm = async () => {
-    if (!selected || inFlightHandoffs.has(sessionId)) return;
-    const sessionName = sessionTitle || sessionId;
+    if (!selected || handoffs.has(sessionId)) return;
+    const sessionName = sessionTitle || contextTitle;
     const targetName = agentName(selected);
-    inFlightHandoffs.set(sessionId, "switching");
+    handoffs.set(sessionId, "switching");
     publishHandoffs();
     setError(null);
+    const fail = (message: string) => {
+      setError(message);
+      if (openSessionRef.current === sessionId) return;
+      reportError(
+        `Couldn't switch ${sessionName} to ${targetName}. Its Agent may have stopped. Open the Session to start it, or try the switch again.`,
+      );
+    };
     try {
       const result = await switchAcpAgent(sessionId, selected, null, rateLimited ? "rate_limited" : "manual");
-      if (!result) {
-        setError("Switch failed: server returned no response.");
+      if (!result.ok) {
+        if (result.outcomeUnknown) {
+          handoffs.set(sessionId, "refreshing");
+          publishHandoffs();
+          const refreshed = refreshSession ? await refreshSession(sessionId) : false;
+          const outcome = refreshed ? "unknown" : "unrefreshed";
+          handoffs.set(sessionId, outcome);
+          const notify = () => {
+            if (handoffs.get(sessionId) !== outcome) return;
+            reportError(
+              `We couldn’t confirm whether the Agent switched in ${sessionName}. ${
+                refreshed
+                  ? "Open the refreshed Session to check which Agent is running."
+                  : "Refresh the dashboard and open the Session to check which Agent is running."
+              }`,
+            );
+          };
+          // Installing the refreshed row can also remount or hide the initiating dialog.
+          if (openSessionRef.current === sessionId) notifyOnDetach.current = notify;
+          else notify();
+        } else {
+          fail("The switch failed, and the Agent may have stopped. Try again, or close this and start the Session.");
+        }
         return;
       }
       onClose();
-      inFlightHandoffs.set(sessionId, "recap");
+      handoffs.set(sessionId, "recap");
       publishHandoffs();
       // Bound only the recap GET, not the mutating POST.
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), PRIMER_REQUEST_TIMEOUT_MS);
-      const response = await fetchContextPrimer(sessionId, result.before_seq, controller.signal).finally(() =>
+      const response = await fetchContextPrimer(sessionId, result.data.before_seq, controller.signal).finally(() =>
         clearTimeout(timer),
       );
       const primer = controller.signal.aborted ? null : response;
@@ -162,15 +237,40 @@ export function SwitchAgentModal({
         );
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Switch failed.");
+      fail(e instanceof Error ? e.message : "Switch failed.");
     } finally {
-      inFlightHandoffs.delete(sessionId);
+      const state = handoffs.get(sessionId);
+      if (state !== "unknown" && state !== "unrefreshed") handoffs.delete(sessionId);
       publishHandoffs();
     }
   };
 
   const currentName = agentName(currentAgent);
   const title = rateLimited ? "Continue in another Agent" : "Switch agent?";
+  if (refreshing || notice) {
+    return (
+      <Dialog
+        id="switch-agent"
+        testId="switch-agent-modal"
+        title={title}
+        panelClassName="md:w-[32rem] md:max-h-[90vh]"
+        answersEscape
+        noBareShortcuts
+        onDismiss={locked ? undefined : dismiss}
+        footer={<CancelButton label="Close" buttonRef={closeRef} onClick={dismiss} disabled={locked} />}
+      >
+        {notice ? (
+          <p role="alert" className="text-[13px] md:text-xs text-status-error">
+            We couldn’t confirm whether the Agent switched. {notice}
+          </p>
+        ) : (
+          <p role="status" className="text-[13px] md:text-xs text-text-muted">
+            Refreshing Session...
+          </p>
+        )}
+      </Dialog>
+    );
+  }
   const hasAlternatives = agents.some((a) => a.name !== currentAgent);
 
   return (
@@ -180,10 +280,10 @@ export function SwitchAgentModal({
       title={title}
       describedBy={false}
       panelClassName="md:w-[32rem] md:max-h-[90vh]"
-      onDismiss={switching ? undefined : onClose}
+      onDismiss={locked ? undefined : dismiss}
       footer={
         <>
-          <CancelButton onClick={() => !switching && onClose()} disabled={switching} />
+          <CancelButton onClick={dismiss} disabled={locked} />
           <ConfirmButton
             buttonRef={confirmRef}
             onClick={handleConfirm}

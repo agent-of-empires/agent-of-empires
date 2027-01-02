@@ -2,16 +2,11 @@
 //! snapshot and prepare wire types and the [`DaemonClient`] calls that read
 //! and act on them.
 
-use std::time::Duration;
-
 use reqwest::StatusCode;
 use serde::Deserialize;
 
-use super::{DaemonClient, DaemonClientError, DEFAULT_TIMEOUT};
+use super::{DaemonClient, DaemonClientError};
 
-/// `POST /api/suggestions/start` answers after the create, which can take
-/// minutes for a sandbox; `POST /api/sessions` waits as long.
-const START_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// A refusal's explanation is bounded before it reaches the screen.
 const MAX_REFUSAL_BYTES: usize = 4096;
 const MAX_REFUSAL_CHARS: usize = 200;
@@ -249,10 +244,7 @@ impl DaemonClient {
         for (name, value) in &self.credentials {
             request = request.header(name.clone(), value.clone());
         }
-        let mut request = request.build().map_err(|_| DaemonClientError::Transport)?;
-        if request.timeout().is_none() {
-            *request.timeout_mut() = Some(DEFAULT_TIMEOUT);
-        }
+        let request = request.build().map_err(|_| DaemonClientError::Transport)?;
         self.execute(request, None).await
     }
 
@@ -414,7 +406,7 @@ impl DaemonClient {
         body: &serde_json::Value,
     ) -> Result<reqwest::RequestBuilder, DaemonClientError> {
         let url = self.suggestions_url("suggestions/start")?;
-        Ok(self.http.post(url).json(body).timeout(START_TIMEOUT))
+        Ok(self.http.post(url).json(body))
     }
 
     /// `POST /api/suggestions/start`. The status and JSON body of the answer,
@@ -442,16 +434,15 @@ impl DaemonClient {
     }
 
     /// `POST /api/suggestions/start-batch`: the items start one after another
-    /// on the daemon, each answered as `start` would, so each may take as long.
+    /// on the daemon, each answered as `start` would. Owned preparation keeps
+    /// the batch's quiet window alive without resubmitting it.
     pub async fn start_suggestions(
         &self,
         body: &serde_json::Value,
-        items: usize,
     ) -> Result<Vec<StartBatchAnswer>, DaemonClientError> {
         let url = self.suggestions_url("suggestions/start-batch")?;
-        let timeout = START_TIMEOUT * u32::try_from(items).unwrap_or(u32::MAX);
         let response = self
-            .send_suggestion_request(self.http.post(url).json(body).timeout(timeout))
+            .send_suggestion_request(self.http.post(url).json(body))
             .await?;
         if !response.status().is_success() {
             return Err(Self::suggestion_refusal(response).await);
