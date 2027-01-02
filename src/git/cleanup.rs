@@ -1,6 +1,11 @@
 //! Shared worktree cleanup utilities used by both CLI and TUI deletion paths.
 
+use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use crate::containers::DockerContainer;
 use crate::session::path_identity::{canonicalize_or_raw, CleanupProtection};
@@ -290,6 +295,618 @@ pub fn dirty_worktree_message(worktree_path: &Path) -> Option<String> {
     Some(out)
 }
 
+/// Names the submodules whose git dir goes away with `worktree_path` and holds commits that are on
+/// no remote. A git dir that cannot be checked counts too.
+pub fn unpushed_submodule_message(main_repo: &Path, worktree_path: &Path) -> Option<String> {
+    let mut found = Vec::new();
+    let inspection = SubmoduleInspection::new();
+    match admin_dir(&inspection, main_repo, worktree_path) {
+        Ok(Some(admin)) => {
+            let initial = initial_head(&admin);
+            check_nested_modules(&inspection, &admin, "", initial.as_deref(), &mut found);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(target: "git.worktree", path = %worktree_path.display(), %error, "cannot locate linked worktree metadata");
+            found.push("linked worktree metadata".into());
+        }
+    }
+    check_embedded_submodules(&inspection, worktree_path, "", &mut found);
+    (!found.is_empty()).then(|| {
+        format!(
+            "Kept the worktree: unpushed or unchecked submodule work in {}. Push it, or Force \
+             delete (`--force`) to discard it.",
+            found.join(", ")
+        )
+    })
+}
+
+fn metadata_kind(path: &Path) -> std::io::Result<Option<std::fs::FileType>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata.file_type())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn cleanup_pointer(base: &Path, path: &Path, prefix: &[u8]) -> anyhow::Result<PathBuf> {
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+
+    const LIMIT: u64 = 16 * 1024;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    anyhow::ensure!(
+        file.metadata()?.is_file(),
+        "Git pointer is not a regular file"
+    );
+    let mut contents = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut contents)?;
+    anyhow::ensure!(
+        contents.len() as u64 <= LIMIT,
+        "Git pointer exceeds size limit"
+    );
+    let raw = contents
+        .strip_prefix(prefix)
+        .ok_or_else(|| anyhow::anyhow!("invalid Git pointer"))?
+        .trim_ascii_end();
+    anyhow::ensure!(
+        !raw.is_empty()
+            && !raw
+                .iter()
+                .copied()
+                .any(|byte| matches!(byte, 0 | b'\n' | b'\r')),
+        "invalid Git pointer path"
+    );
+    Ok(base.join(std::ffi::OsStr::from_bytes(raw)))
+}
+
+fn canonicalize_checkout(path: &Path) -> std::io::Result<PathBuf> {
+    match path.canonicalize() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(canonicalize_or_raw(path)),
+        result => result,
+    }
+}
+
+fn registered_checkout(admin: &Path) -> anyhow::Result<PathBuf> {
+    let pointer = cleanup_pointer(admin, &admin.join("gitdir"), b"")?;
+    anyhow::ensure!(
+        pointer.file_name().is_some_and(|name| name == ".git"),
+        "invalid linked worktree back-pointer"
+    );
+    let checkout = pointer
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("missing linked checkout path"))?;
+    Ok(canonicalize_checkout(checkout)?)
+}
+
+fn verify_admin_common_dir(admin: &Path, common: &Path) -> anyhow::Result<()> {
+    let registered = cleanup_pointer(admin, &admin.join("commondir"), b"")?.canonicalize()?;
+    anyhow::ensure!(
+        registered == common,
+        "linked worktree common directory does not match"
+    );
+    Ok(())
+}
+
+/// Resolve both directions of the Git registration before inspecting or removing module stores.
+/// If the checkout lost its `.git` file, only the parent repository can identify the store.
+fn admin_dir(
+    inspection: &SubmoduleInspection,
+    main_repo: &Path,
+    checkout: &Path,
+) -> anyhow::Result<Option<PathBuf>> {
+    let gitfile = checkout.join(".git");
+    let forward = match metadata_kind(&gitfile)? {
+        Some(kind) if kind.is_file() => Some(cleanup_pointer(checkout, &gitfile, b"gitdir: ")?),
+        Some(_) => anyhow::bail!("unexpected checkout .git metadata"),
+        None => None,
+    };
+    let checkout = canonicalize_checkout(checkout)?;
+    let parent = match open_repo_at(main_repo) {
+        Ok(repo) => repo,
+        Err(_) if !main_repo.try_exists()? && !checkout.try_exists()? => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let common = parent.commondir().canonicalize()?;
+    let registrations = common.join("worktrees");
+    match metadata_kind(&registrations)? {
+        Some(kind) if kind.is_dir() => {}
+        None if forward.is_none() => return Ok(None),
+        _ => anyhow::bail!("linked worktree registrations are unavailable"),
+    }
+    if let Some(admin) = forward {
+        anyhow::ensure!(
+            metadata_kind(&admin)?.is_some_and(|kind| kind.is_dir()),
+            "linked worktree admin directory is unavailable"
+        );
+        let admin = admin.canonicalize()?;
+        anyhow::ensure!(
+            admin.parent() == Some(registrations.as_path()),
+            "checkout points outside the parent's registrations"
+        );
+        anyhow::ensure!(
+            registered_checkout(&admin)? == checkout,
+            "linked worktree back-pointer does not match the checkout"
+        );
+        verify_admin_common_dir(&admin, &common)?;
+        return Ok(Some(admin));
+    }
+    let mut matched = None;
+    for entry in std::fs::read_dir(registrations)? {
+        inspection
+            .take_step()
+            .ok_or_else(|| anyhow::anyhow!("worktree inspection limit reached"))?;
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        anyhow::ensure!(
+            !kind.is_symlink(),
+            "unexpected linked worktree registration"
+        );
+        if !kind.is_dir() {
+            continue;
+        }
+        let admin = entry.path();
+        if registered_checkout(&admin)? == checkout {
+            anyhow::ensure!(matched.is_none(), "ambiguous linked worktree registration");
+            verify_admin_common_dir(&admin, &common)?;
+            matched = Some(admin);
+        }
+    }
+    Ok(matched)
+}
+
+/// Runs a git dir as its own repository: `--work-tree` overrides a `core.worktree` whose checkout
+/// may be gone.
+const AS_GIT_DIR: &[&str] = &["--git-dir=.", "--work-tree=."];
+
+const MAX_GITLINKS: usize = 2_048;
+
+struct SubmoduleInspection {
+    deadline: Instant,
+    bytes: Cell<usize>,
+    steps: Cell<usize>,
+}
+
+impl SubmoduleInspection {
+    fn new() -> Self {
+        Self {
+            deadline: Instant::now() + Duration::from_secs(15),
+            bytes: Cell::new(8 * 1024 * 1024),
+            steps: Cell::new(2_048),
+        }
+    }
+
+    fn take_step(&self) -> Option<()> {
+        self.steps.set(self.steps.get().checked_sub(1)?);
+        (Instant::now() < self.deadline).then_some(())
+    }
+
+    fn git<'a>(&self, dir: &Path, args: impl IntoIterator<Item = &'a str>) -> Option<String> {
+        use crate::process::Retain;
+        self.take_step()?;
+        let mut command = super::command::hardened_git_within(Some(self.deadline))?;
+        command
+            .args(args)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_NO_REPLACE_OBJECTS", "1");
+        let output = crate::process::run_owned_process_group(
+            &mut command,
+            self.deadline.checked_duration_since(Instant::now())?,
+            &tokio_util::sync::CancellationToken::new(),
+            [Retain::All(self.bytes.get()), Retain::All(16 * 1024)],
+        );
+        match output {
+            Ok(Some(output)) if output.status.success() && output.stderr.is_empty() => {
+                self.bytes
+                    .set(self.bytes.get().checked_sub(output.stdout.len())?);
+                String::from_utf8(output.stdout).ok()
+            }
+            _ => {
+                tracing::warn!(target: "git.worktree", dir = %dir.display(), "submodule inspection could not finish");
+                None
+            }
+        }
+    }
+
+    /// Scan raw tree changes across refs and reflogs, including pushed history and old paths.
+    /// Bound time, output bytes and distinct gitlinks, not the number of parent commits.
+    fn recorded_gitlinks(&self, repo: &Path, location: &[&str]) -> Option<BTreeSet<String>> {
+        if self
+            .git(
+                repo,
+                location
+                    .iter()
+                    .copied()
+                    .chain(["rev-parse", "--is-shallow-repository"]),
+            )?
+            .trim()
+            != "false"
+        {
+            return None;
+        }
+        let output = self.git(
+            repo,
+            location.iter().copied().chain([
+                "-c",
+                "log.diffMerges=separate",
+                "-c",
+                "core.quotePath=true",
+                "log",
+                "HEAD",
+                "--all",
+                "--reflog",
+                "--single-worktree",
+                "--full-history",
+                "--root",
+                "-m",
+                "--no-show-signature",
+                "--format=",
+                "--raw",
+                "--no-abbrev",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=none",
+                "--",
+            ]),
+        )?;
+        let mut ids = BTreeSet::new();
+        for line in output.lines().filter(|line| !line.is_empty()) {
+            let (fields, _) = line.strip_prefix(':')?.split_once('\t')?;
+            let mut fields = fields.split(' ');
+            let (old_mode, new_mode, old, new) = (
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+            );
+            for (mode, oid) in [(old_mode, old), (new_mode, new)] {
+                if mode == "160000" {
+                    if !valid_oid(oid) {
+                        return None;
+                    }
+                    ids.insert(oid.to_owned());
+                    if ids.len() > MAX_GITLINKS {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(ids)
+    }
+}
+
+fn valid_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[derive(Clone, Copy)]
+struct InitialTree<'a> {
+    repo: &'a Path,
+    commit: &'a str,
+}
+
+impl InitialTree<'_> {
+    fn pin(
+        self,
+        inspection: &SubmoduleInspection,
+        name: &str,
+        path: Option<&str>,
+    ) -> Option<String> {
+        let module_path;
+        let path = match path {
+            Some(path) => path,
+            None => {
+                // The Git directory uses the section name, which can differ from the path.
+                let blob = format!("{}:.gitmodules", self.commit);
+                let key = format!("submodule.{name}.path");
+                module_path = inspection.git(
+                    self.repo,
+                    AS_GIT_DIR.iter().copied().chain([
+                        "config",
+                        "--no-includes",
+                        "--blob",
+                        &blob,
+                        "--null",
+                        "--get",
+                        &key,
+                    ]),
+                )?;
+                module_path.strip_suffix('\0')?
+            }
+        };
+        let output = inspection.git(
+            self.repo,
+            AS_GIT_DIR.iter().copied().chain([
+                "--literal-pathspecs",
+                "ls-tree",
+                "--full-tree",
+                "-z",
+                self.commit,
+                "--",
+                path,
+            ]),
+        )?;
+        let (entry, found_path) = output.strip_suffix('\0')?.split_once('\t')?;
+        (found_path == path).then_some(())?;
+        Some(entry.strip_prefix("160000 commit ")?.to_owned())
+    }
+}
+
+/// Git dirs under `modules/`. A slash in a module name is distinct from a nested submodule.
+fn check_module_dirs(
+    inspection: &SubmoduleInspection,
+    modules: &Path,
+    module_prefix: &str,
+    prefix: &str,
+    recorded: Option<&BTreeSet<String>>,
+    initial: Option<InitialTree<'_>>,
+    found: &mut Vec<String>,
+) {
+    let entries = match std::fs::read_dir(modules) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            tracing::warn!(target: "git.worktree", dir = %modules.display(), %error, "cannot list submodules");
+            found.push(format!("{prefix}*"));
+            return;
+        }
+    };
+    for entry in entries {
+        if inspection.take_step().is_none() {
+            found.push(format!("{prefix}*"));
+            return;
+        }
+        let Ok((entry, kind)) = entry.and_then(|entry| Ok((entry.path(), entry.file_type()?)))
+        else {
+            found.push(format!("{prefix}*"));
+            return;
+        };
+        if !kind.is_dir() {
+            if kind.is_symlink() {
+                found.push(format!("{prefix}*"));
+            }
+            continue;
+        }
+        let dir = entry;
+        let Some(component) = dir.file_name().and_then(|name| name.to_str()) else {
+            found.push(format!("{prefix}*"));
+            continue;
+        };
+        let module = format!("{module_prefix}{component}");
+        let name = format!("{prefix}{module}");
+        let head = match metadata_kind(&dir.join("HEAD")) {
+            Ok(head) => head,
+            Err(_) => {
+                found.push(name);
+                continue;
+            }
+        };
+        if head.is_some_and(|kind| kind.is_file()) {
+            let pin = check_submodule_git_dir(
+                inspection,
+                &dir,
+                &name,
+                recorded,
+                || initial?.pin(inspection, &module, None),
+                found,
+            );
+            check_nested_modules(inspection, &dir, &format!("{name}/"), pin.as_deref(), found);
+        } else if head.is_some() || !matches!(metadata_kind(&dir.join("objects")), Ok(None)) {
+            found.push(name);
+        } else {
+            check_module_dirs(
+                inspection,
+                &dir,
+                &format!("{module}/"),
+                prefix,
+                recorded,
+                initial,
+                found,
+            );
+        }
+    }
+}
+
+fn check_nested_modules(
+    inspection: &SubmoduleInspection,
+    git_dir: &Path,
+    prefix: &str,
+    initial: Option<&str>,
+    found: &mut Vec<String>,
+) {
+    let modules = git_dir.join("modules");
+    match std::fs::symlink_metadata(&modules) {
+        Ok(metadata) if metadata.is_dir() => {
+            let recorded = inspection.recorded_gitlinks(git_dir, AS_GIT_DIR);
+            let tree = initial.map(|commit| InitialTree {
+                repo: git_dir,
+                commit,
+            });
+            check_module_dirs(
+                inspection,
+                &modules,
+                "",
+                prefix,
+                recorded.as_ref(),
+                tree,
+                found,
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => found.push(format!("{prefix}*")),
+    }
+}
+
+/// Submodules that keep their git dir inside the checkout instead of under `modules/`.
+fn check_embedded_submodules(
+    inspection: &SubmoduleInspection,
+    checkout: &Path,
+    prefix: &str,
+    found: &mut Vec<String>,
+) {
+    const GITLINK: u32 = 0o160000;
+    match metadata_kind(&checkout.join(".git")) {
+        Ok(Some(kind)) if kind.is_file() || kind.is_dir() => {}
+        Ok(None) => return,
+        _ => {
+            found.push(format!("{prefix}checkout metadata"));
+            return;
+        }
+    }
+    let Ok(repo) = open_repo_at(checkout) else {
+        found.push(format!("{prefix}checkout metadata"));
+        return;
+    };
+    let Ok(index) = repo.index() else {
+        found.push(format!("{prefix}checkout index"));
+        return;
+    };
+    let mut recorded = None;
+    let mut initial = None;
+    for entry in index.iter().filter(|entry| entry.mode == GITLINK) {
+        if inspection.take_step().is_none() {
+            found.push(format!("{prefix}*"));
+            return;
+        }
+        let Ok(path) = std::str::from_utf8(&entry.path) else {
+            found.push(format!("{prefix}*"));
+            continue;
+        };
+        let submodule = checkout.join(path);
+        let git = submodule.join(".git");
+        let name = format!("{prefix}{path}");
+        let kind = match metadata_kind(&git) {
+            Ok(None) => continue,
+            Ok(Some(kind)) if kind.is_file() || kind.is_dir() => kind,
+            _ => {
+                found.push(name);
+                continue;
+            }
+        };
+        if kind.is_dir() {
+            let recorded =
+                recorded.get_or_insert_with(|| inspection.recorded_gitlinks(checkout, &[]));
+            let pin = check_submodule_git_dir(
+                inspection,
+                &git,
+                &name,
+                recorded.as_ref(),
+                || {
+                    let commit = initial
+                        .get_or_insert_with(|| initial_head(repo.path()))
+                        .as_deref()?;
+                    InitialTree {
+                        repo: repo.path(),
+                        commit,
+                    }
+                    .pin(inspection, &name, Some(path))
+                },
+                found,
+            );
+            check_nested_modules(inspection, &git, &format!("{name}/"), pin.as_deref(), found);
+        }
+        check_embedded_submodules(inspection, &submodule, &format!("{name}/"), found);
+    }
+}
+
+fn head_log_prefix(git_dir: &Path) -> Option<impl Iterator<Item = std::io::Result<String>>> {
+    let log = std::fs::File::open(git_dir.join("logs/HEAD")).ok()?;
+    Some(BufReader::new(log.take(16 * 1024)).lines())
+}
+
+fn parse_reflog_entry(entry: &str) -> Option<(&str, &str, &str)> {
+    let (fields, message) = entry.split_once('\t').unwrap_or((entry, ""));
+    let mut fields = fields.split(' ');
+    let (old, new) = (fields.next()?, fields.next()?);
+    (old.len() == new.len() && valid_oid(old) && valid_oid(new)).then_some((old, new, message))
+}
+
+fn initial_head(git_dir: &Path) -> Option<String> {
+    let first = head_log_prefix(git_dir)?.next()?.ok()?;
+    let (old, new, _) = parse_reflog_entry(&first)?;
+    old.bytes().all(|byte| byte == b'0').then(|| new.to_owned())
+}
+
+/// Only the clone tip and the first detached checkout can come from submodule initialization.
+fn initial_upstream_tips(
+    git_dir: &Path,
+    parent_pin: impl FnOnce() -> Option<String>,
+) -> Option<(String, Option<String>)> {
+    let mut entries = head_log_prefix(git_dir)?;
+    let first = entries.next()?.ok()?;
+    let (old, clone, message) = parse_reflog_entry(&first)?;
+    if !old.bytes().all(|byte| byte == b'0') || !message.starts_with("clone: ") {
+        return None;
+    }
+    let pin = entries.next().and_then(Result::ok).and_then(|entry| {
+        let (old, new, message) = parse_reflog_entry(&entry)?;
+        let (_, target) = message
+            .strip_prefix("checkout: moving from ")?
+            .split_once(" to ")?;
+        if old != clone || target != new || new == clone {
+            return None;
+        }
+        // A later gitlink does not prove that a detached commit came from upstream.
+        parent_pin().filter(|pin| pin == new)
+    });
+    Some((clone.to_owned(), pin))
+}
+
+fn check_submodule_git_dir(
+    inspection: &SubmoduleInspection,
+    git_dir: &Path,
+    name: &str,
+    recorded: Option<&BTreeSet<String>>,
+    parent_pin: impl FnOnce() -> Option<String>,
+    found: &mut Vec<String>,
+) -> Option<String> {
+    let Some(recorded) = recorded else {
+        found.push(name.to_string());
+        return None;
+    };
+    let initial_tips = initial_upstream_tips(git_dir, parent_pin);
+    let imported_tags = super::submodule_provenance::upstream_tag_commits(git_dir);
+    let args = AS_GIT_DIR
+        .iter()
+        .copied()
+        .chain([
+            "rev-list",
+            "--max-count=1",
+            "--ignore-missing",
+            "--all",
+            "--reflog",
+        ])
+        .chain(recorded.iter().map(String::as_str))
+        .chain(["--not", "--remotes"])
+        .chain(
+            initial_tips
+                .iter()
+                .flat_map(|(clone, pin)| std::iter::once(clone.as_str()).chain(pin.as_deref())),
+        )
+        .chain(imported_tags.iter().map(String::as_str))
+        .chain(["--"]);
+    if inspection
+        .git(git_dir, args)
+        .is_none_or(|commits| !commits.is_empty())
+    {
+        found.push(name.to_string());
+    }
+    initial_tips.map(|(clone, pin)| pin.unwrap_or(clone))
+}
+
+/// Why a delete without force must keep `worktree_path`. Submodule commits come first: the list
+/// of dirty files would not tell the user that force also discards them.
+pub fn unsaved_work_message(main_repo: &Path, worktree_path: &Path) -> Option<String> {
+    unpushed_submodule_message(main_repo, worktree_path)
+        .or_else(|| dirty_worktree_message(worktree_path))
+}
+
 /// Build an enriched error message for a failed worktree removal. When the
 /// failure is caused by uncommitted/untracked files, list the offending paths
 /// (capped at `MAX_DIRTY_FILES_LISTED`) so the user can decide whether
@@ -357,14 +974,6 @@ pub fn read_linked_worktree_gitdir(worktree_path: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Recover the linked worktree's administrative name from its `.git` pointer.
-fn read_linked_worktree_name(worktree_path: &Path) -> Option<String> {
-    read_linked_worktree_gitdir(worktree_path)?
-        .file_name()
-        .and_then(|name| name.to_str())
-        .map(str::to_string)
-}
-
 /// Manual cleanup fallback for the submodule-blocker error. Removes the
 /// per-worktree `modules/` directory git would normally orphan, deletes the
 /// worktree checkout, then prunes the now-stale entry from the main repo's
@@ -378,12 +987,19 @@ pub fn manual_submodule_worktree_cleanup(
 ) -> Vec<String> {
     let mut errors = Vec::new();
 
+    let admin = match admin_dir(&SubmoduleInspection::new(), main_repo, worktree_path) {
+        Ok(admin) => admin,
+        Err(error) => return registration_cleanup_refusal(&error),
+    };
+    let receipt = admin
+        .as_deref()
+        .and_then(super::submodule_provenance::removal_receipt);
     // This path reaps the admin entry with `prune` (below), which skips locked
     // worktrees; unlock first so an aoe-locked entry is actually removed.
     git_wt.unlock_worktree(worktree_path);
 
-    if let Some(name) = read_linked_worktree_name(worktree_path) {
-        let modules_dir = main_repo.join(".git/worktrees").join(&name).join("modules");
+    if let Some(admin) = admin {
+        let modules_dir = admin.join("modules");
         if modules_dir.exists() {
             if let Err(e) = std::fs::remove_dir_all(&modules_dir) {
                 tracing::debug!(target: "git.worktree",
@@ -408,8 +1024,18 @@ pub fn manual_submodule_worktree_cleanup(
     if let Err(e) = git_wt.prune_worktrees() {
         errors.push(format!("Worktree: {}", e));
     }
+    if errors.is_empty() {
+        if let Some(receipt) = receipt {
+            receipt.retire_if_gone();
+        }
+    }
 
     errors
+}
+
+fn registration_cleanup_refusal(error: &dyn std::fmt::Display) -> Vec<String> {
+    tracing::warn!(target: "git.worktree", %error, "cannot verify linked worktree registration for cleanup");
+    vec!["Could not verify the linked worktree registration. AoE kept the worktree and its submodule data.".into()]
 }
 
 /// Check if a git error message indicates a permission problem.
@@ -503,7 +1129,24 @@ pub(crate) fn remove_managed_worktree(
         in_background,
     } = options;
     let mut errors = Vec::new();
-    let has_dot_git = worktree_path.join(".git").exists();
+    let gitfile = worktree_path.join(".git");
+    let has_dot_git = if force {
+        gitfile.exists()
+    } else {
+        metadata_kind(&gitfile)
+            .map_err(|error| registration_cleanup_refusal(&error))?
+            .is_some()
+    };
+    // Validate before Git or the fallback can unlock, remove, or prune anything.
+    let admin = if force && has_dot_git {
+        None
+    } else {
+        match admin_dir(&SubmoduleInspection::new(), main_repo, worktree_path) {
+            Ok(admin) => admin,
+            Err(_) if force => None,
+            Err(error) => return Err(registration_cleanup_refusal(&error)),
+        }
+    };
 
     tracing::debug!(target: "git.worktree",
         path = %worktree_path.display(),
@@ -517,6 +1160,9 @@ pub(crate) fn remove_managed_worktree(
     let mut worktree_removed = false;
 
     if !has_dot_git {
+        let receipt = admin
+            .as_deref()
+            .and_then(super::submodule_provenance::removal_receipt);
         // Preclean can leave mount-point debris after removing .git.
         // Without permission to preclean, recursive removal still requires force.
         // Unlock orphaned admin entries before pruning.
@@ -554,6 +1200,10 @@ pub(crate) fn remove_managed_worktree(
         // the exact path git reports for this branch.
         if let Err(e) = git_wt.prune_worktrees() {
             errors.push(format!("Worktree: {}", e));
+        } else if worktree_removed {
+            if let Some(receipt) = receipt {
+                receipt.retire_if_gone();
+            }
         }
     } else {
         let removed = if in_background {
@@ -712,6 +1362,243 @@ fn try_sandbox_dir_cleanup(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::test_support::{repo_with_nested_submodules, run_git};
+
+    fn submodule_worktree(repo: &Path) -> tempfile::TempDir {
+        let tmp = tempfile::TempDir::new().unwrap();
+        run_git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                tmp.path().to_str().unwrap(),
+                "feature",
+            ],
+        );
+        run_git(
+            tmp.path(),
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "--init",
+                "--quiet",
+            ],
+        );
+        tmp
+    }
+
+    #[test]
+    fn submodule_cleanup_checks_both_ends_of_the_registration() {
+        let dirs = repo_with_nested_submodules("feature", Path::new("sub"));
+        let repo = dirs[0].path();
+        let wt = submodule_worktree(repo);
+        let checkout = wt.path();
+        let gitfile = checkout.join(".git");
+        let forward = std::fs::read(&gitfile).unwrap();
+        let admin = read_linked_worktree_gitdir(checkout).unwrap();
+        let gitdir = admin.join("gitdir");
+        let common = admin.join("commondir");
+        let original_back = std::fs::read(&gitdir).unwrap();
+        let original_common = std::fs::read(&common).unwrap();
+        assert!(unpushed_submodule_message(repo, checkout).is_none());
+
+        std::fs::remove_file(&gitfile).unwrap();
+        assert_eq!(
+            admin_dir(&SubmoduleInspection::new(), repo, checkout).unwrap(),
+            Some(admin.canonicalize().unwrap())
+        );
+        std::fs::create_dir(&gitfile).unwrap();
+        assert!(unpushed_submodule_message(repo, checkout)
+            .is_some_and(|msg| msg.contains("linked worktree metadata")));
+        assert!(admin.join("modules/fixture/objects").is_dir());
+        std::fs::remove_dir(&gitfile).unwrap();
+        std::fs::write(&gitfile, forward).unwrap();
+        std::fs::write(&gitdir, format!("{}\n", repo.join(".git").display())).unwrap();
+        assert!(unpushed_submodule_message(repo, checkout)
+            .is_some_and(|msg| msg.contains("linked worktree metadata")));
+        std::fs::remove_file(&gitdir).unwrap();
+        assert!(unpushed_submodule_message(repo, checkout)
+            .is_some_and(|msg| msg.contains("linked worktree metadata")));
+        std::fs::write(&gitdir, original_back).unwrap();
+        std::fs::write(&common, format!("{}\n", dirs[1].path().display())).unwrap();
+        assert!(unpushed_submodule_message(repo, checkout)
+            .is_some_and(|msg| msg.contains("linked worktree metadata")));
+        std::fs::write(&common, original_common).unwrap();
+        assert!(unpushed_submodule_message(repo, checkout).is_none());
+    }
+
+    #[test]
+    fn submodule_cleanup_does_not_accept_an_unregistered_admin_directory() {
+        let dirs = repo_with_nested_submodules("feature", Path::new("sub"));
+        let repo = dirs[0].path();
+        let wt = submodule_worktree(repo);
+        let outside = tempfile::TempDir::new().unwrap();
+        let admin = read_linked_worktree_gitdir(wt.path()).unwrap();
+        let moved = outside.path().join("admin");
+        assert!(unpushed_submodule_message(repo, wt.path()).is_none());
+        std::fs::rename(admin, &moved).unwrap();
+        std::fs::write(
+            wt.path().join(".git"),
+            format!("gitdir: {}\n", moved.display()),
+        )
+        .unwrap();
+        assert!(unpushed_submodule_message(repo, wt.path())
+            .is_some_and(|msg| msg.contains("linked worktree metadata")));
+        assert!(moved.join("modules/fixture/objects").is_dir());
+    }
+
+    #[test]
+    fn submodule_cleanup_keeps_stores_with_missing_head_or_unreadable_checkout_metadata() {
+        let dirs = repo_with_nested_submodules("feature", Path::new("sub"));
+        let repo = dirs[0].path();
+        let wt = submodule_worktree(repo);
+        let admin = read_linked_worktree_gitdir(wt.path()).unwrap();
+        let module = admin.join("modules/fixture");
+        run_git(wt.path(), &["submodule", "deinit", "-f", "--", "sub"]);
+        assert!(unpushed_submodule_message(repo, wt.path()).is_none());
+        let head = std::fs::read(module.join("HEAD")).unwrap();
+        std::fs::remove_file(module.join("HEAD")).unwrap();
+        assert!(
+            unpushed_submodule_message(repo, wt.path()).is_some_and(|msg| msg.contains("fixture"))
+        );
+        assert!(module.join("objects").is_dir());
+        std::fs::write(module.join("HEAD"), head).unwrap();
+        std::fs::remove_dir(wt.path().join("sub")).unwrap();
+        // A non-directory ancestor makes probing the embedded .git fail with ENOTDIR,
+        // not NotFound. Boolean path probes erase that distinction.
+        std::fs::write(wt.path().join("sub"), b"not a checkout").unwrap();
+        assert!(unpushed_submodule_message(repo, wt.path())
+            .is_some_and(|msg| msg.contains("work in sub.")));
+    }
+
+    #[test]
+    fn pushed_parent_ancestor_protects_a_gitlink_only_commit() {
+        let dirs = repo_with_nested_submodules("feature", Path::new("sub"));
+        let repo = dirs[0].path();
+        let sub = repo.join("sub");
+        let base = run_git(&sub, &["rev-parse", "HEAD"]);
+        run_git(
+            &sub,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "local submodule work",
+            ],
+        );
+        let local = run_git(&sub, &["rev-parse", "HEAD"]);
+        run_git(
+            repo,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-qam",
+                "record the submodule",
+            ],
+        );
+        let ancestor = run_git(repo, &["rev-parse", "HEAD"]);
+        let base_entry = format!("160000,{},sub", base.trim());
+        run_git(repo, &["update-index", "--cacheinfo", &base_entry]);
+        run_git(
+            repo,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-qm",
+                "restore upstream pin",
+            ],
+        );
+        run_git(
+            repo,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "inherit the pin",
+            ],
+        );
+        run_git(repo, &["branch", "-f", "feature", "HEAD"]);
+        run_git(repo, &["update-ref", "refs/remotes/origin/feature", "HEAD"]);
+        let wt = submodule_worktree(repo);
+        let checkout = wt.path().join("sub");
+        // Supply the object without leaving a ref or reflog entry to it in the module store.
+        run_git(
+            &checkout,
+            &["fetch", "--no-tags", sub.to_str().unwrap(), local.trim()],
+        );
+        assert!(!run_git(wt.path(), &["reflog", "--format=%H", "HEAD"]).contains(ancestor.trim()));
+        assert!(run_git(
+            &checkout,
+            &["rev-list", "--all", "--reflog", "--not", "--remotes"]
+        )
+        .is_empty());
+        assert_eq!(
+            run_git(repo, &["rev-parse", "feature~2:sub"]).trim(),
+            local.trim()
+        );
+        assert!(
+            unpushed_submodule_message(repo, wt.path()).is_some_and(|msg| msg.contains("fixture"))
+        );
+    }
+
+    #[test]
+    fn clean_submodule_does_not_block_deletion_in_a_large_parent_history() {
+        let dirs = repo_with_nested_submodules("feature", Path::new("sub"));
+        let path = dirs[0].path();
+        let repo = git2::Repository::open(path).unwrap();
+        let mut tip = repo.head().unwrap().target().unwrap();
+        for seq in 0..20_001 {
+            tip = crate::git::test_support::commit(
+                &repo,
+                None,
+                &[("history.txt", seq.to_string().as_bytes())],
+                &[tip],
+                Some(1_000_000 + i64::from(seq)),
+            );
+        }
+        let tip = tip.to_string();
+        run_git(path, &["update-ref", "refs/heads/feature", &tip]);
+        run_git(path, &["update-ref", "refs/remotes/origin/feature", &tip]);
+        let wt = submodule_worktree(path);
+
+        let refusal = unsaved_work_message(path, wt.path());
+        assert!(
+            refusal.is_none(),
+            "clean submodule was retained: {refusal:?}"
+        );
+    }
+
+    #[test]
+    fn incomplete_history_budget_keeps_even_a_clean_module_store() {
+        let dirs = repo_with_nested_submodules("feature", Path::new("sub"));
+        let repo = dirs[0].path();
+        let wt = submodule_worktree(repo);
+        let admin = read_linked_worktree_gitdir(wt.path()).unwrap();
+        let initial = initial_head(&admin).unwrap();
+        let mut found = Vec::new();
+        let inspection = SubmoduleInspection::new();
+        inspection.bytes.set(64);
+        check_nested_modules(&inspection, &admin, "", Some(&initial), &mut found);
+        assert_eq!(found, ["fixture"]);
+        assert!(unpushed_submodule_message(repo, wt.path()).is_none());
+    }
 
     #[test]
     fn test_remove_worktree_dir_refuses_same_as_main_repo() {
@@ -809,10 +1696,46 @@ mod tests {
         }
     }
 
-    /// Counterpart: non-sandboxed sessions with a missing `.git` get
-    /// the strict behavior. A leftover non-empty dir there usually
-    /// means the user did something manual (moved files in, partial
-    /// recovery), and silently nuking it would be a regression.
+    // A missing forward pointer does not make an incomplete registration safe to remove.
+    #[test]
+    fn non_force_removal_keeps_checkout_and_locked_unverified_registration() {
+        let (repo, _) = init_repo_with_commit();
+        let parent = tempfile::tempdir().unwrap();
+        let checkout = parent.path().join("checkout");
+        let path = checkout.to_str().unwrap();
+        run_git(
+            repo.path(),
+            &["worktree", "add", "--lock", "-b", "retained", path],
+        );
+        let admin = read_linked_worktree_gitdir(&checkout).unwrap();
+        let objects = admin.join("modules/example/objects");
+        std::fs::create_dir_all(&objects).unwrap();
+        let common = admin.join("commondir");
+        std::fs::remove_file(common).unwrap();
+        std::fs::remove_file(checkout.join(".git")).unwrap();
+        let git_wt = GitWorktree::new(repo.path().to_path_buf()).unwrap();
+        let instance = Instance::new("Test", path);
+        let result = remove_managed_worktree(
+            &git_wt,
+            &checkout,
+            repo.path(),
+            &instance,
+            WorktreeCleanupOptions {
+                force: false,
+                allow_container_removal: false,
+                allow_root_cleanup: false,
+                in_background: false,
+            },
+            &[&CleanupProtection::default()],
+        );
+
+        assert!(result.unwrap_err()[0].contains("verify the linked worktree registration"));
+        assert!(checkout.is_dir());
+        assert!(admin.join("locked").is_file());
+        assert!(objects.is_dir());
+    }
+
+    // A non-sandboxed purge cannot recursively remove a leftover nonempty directory.
     #[test]
     fn test_remove_managed_worktree_non_sandboxed_preserves_strict_dir_check() {
         use crate::session::Instance;
@@ -905,6 +1828,13 @@ mod tests {
         )
         .unwrap();
 
+        let admin = main_repo.join(".git/worktrees/feature-foo");
+        std::fs::write(
+            admin.join("gitdir"),
+            format!("{}\n", wt.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
         let git_wt = GitWorktree::new(main_repo.clone()).unwrap();
         let errors = manual_submodule_worktree_cleanup(&git_wt, &wt, &main_repo);
 

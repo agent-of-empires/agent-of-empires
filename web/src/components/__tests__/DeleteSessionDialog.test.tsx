@@ -65,6 +65,29 @@ describe("DeleteSessionDialog keyboard and a11y", () => {
     resolve();
   });
 
+  it("gives each checkbox its own description without changing its accessible name", () => {
+    setup();
+    const warning = "Delete even with uncommitted changes or unpushed submodule commits";
+    const force = screen.getByRole("checkbox", { name: "Force delete", description: warning });
+    screen.getByRole("checkbox", {
+      name: "Delete worktree",
+      description: 'Removes worktree for branch "feature/foo"',
+    });
+    screen.getByRole("checkbox", { name: "Delete branch", description: 'Removes branch "feature/foo"' });
+    const descriptionId = force.getAttribute("aria-describedby");
+
+    fireEvent.click(force);
+    expect(screen.getByRole("checkbox", { name: "Force delete", description: warning, checked: true })).toBe(force);
+    expect(force.getAttribute("aria-describedby")).toBe(descriptionId);
+
+    cleanup();
+    setup({ branchName: null });
+    for (const name of ["Delete worktree", "Delete branch"]) {
+      expect(screen.getByRole("checkbox", { name, description: "" }).getAttribute("aria-describedby")).toBeNull();
+    }
+    screen.getByRole("checkbox", { name: "Force delete", description: warning });
+  });
+
   it("leaves Enter on a focused button to the native click", () => {
     const { onConfirm, onCancel } = setup();
     const confirm = screen.getByTestId("delete-session-confirm");

@@ -160,11 +160,19 @@ fn committed_failure_message(code: ApiErrorCode) -> &'static str {
         }
         ApiErrorCode::StartFailed => "Session start failed; check the Daemon logs for the cause",
         ApiErrorCode::PurgeFailed => "Purge failed; apply its committed state before retrying",
+        ApiErrorCode::UnpushedSubmoduleCommits => "AoE could not verify that the submodule work is available remotely, so the worktree was kept. Check and push any local work, or delete with force to discard it.",
         ApiErrorCode::ResumeFailed => {
             "Resume failed after start committed; the conversation is preserved for explicit retry"
         }
         _ => "Start committed but pane preparation failed; apply canonical state before retrying",
     }
+}
+
+fn requires_committed_cursor(code: ApiErrorCode) -> bool {
+    matches!(
+        code,
+        ApiErrorCode::PurgeFailed | ApiErrorCode::UnpushedSubmoduleCommits
+    ) || code.sandbox_migration_message().is_some()
 }
 
 fn rejection_message(body: &str) -> Option<String> {
@@ -176,6 +184,12 @@ fn rejection_message(body: &str) -> Option<String> {
     serde_json::from_str::<Refusal>(body)
         .ok()
         .map(|refusal| refusal.message)
+}
+
+fn submodule_refusal_message(body: &str) -> Option<String> {
+    let mut message = rejection_message(body)?;
+    message.retain(|ch| !ch.is_control());
+    Some(message)
 }
 
 fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &str) -> String {
@@ -274,6 +288,8 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         }
         Some(ApiErrorCode::WorkingDirMissing | ApiErrorCode::BranchNotFound) => body.into(),
         Some(ApiErrorCode::PurgeFailed) => "Session purge failed".into(),
+        Some(ApiErrorCode::UnpushedSubmoduleCommits) => submodule_refusal_message(body)
+            .unwrap_or_else(|| committed_failure_message(ApiErrorCode::UnpushedSubmoduleCommits).into()),
         Some(ApiErrorCode::AccountSwapUnavailable) => "Account swap refused, nothing changed. The target must be another account (a tool with its own `agent_config_dir`) of the same agent, the session needs a recorded Claude conversation and a launch that can carry it, and a terminal session needs `auto_resume_on_restart` on for the target profile".into(),
         Some(ApiErrorCode::HostOnlyAgentInSandbox) => "That agent only runs on the host, without a sandbox or worktree; nothing changed".into(),
         Some(ApiErrorCode::HostOnlyAgentWorkerStopped) => "That agent only runs on the host, without a sandbox or worktree; the session's agent worker was stopped, restart the session to resume it".into(),
@@ -1707,6 +1723,7 @@ impl DaemonClient {
                             | ApiErrorCode::SandboxLoginUnsupported
                             | ApiErrorCode::BeforeStartHookFailed
                             | ApiErrorCode::WorktreeRestoreFailed
+                            | ApiErrorCode::UnpushedSubmoduleCommits
                             | ApiErrorCode::AgentExtensionRefused
                             | ApiErrorCode::PluginTerminalFailed
                             | ApiErrorCode::ResumeTargetRefused
@@ -1786,21 +1803,20 @@ impl DaemonClient {
                     truncated,
                 });
             }
-            if matches!(
-                code,
-                Some(
-                    ApiErrorCode::StartFailed
-                        | ApiErrorCode::SandboxMigrationDeferred
-                        | ApiErrorCode::SandboxMigrationFailed
-                        | ApiErrorCode::ResumeFailed
-                        | ApiErrorCode::LaunchIndeterminate
-                        | ApiErrorCode::ManagedResumeRefused(_)
-                        | ApiErrorCode::PurgeFailed
+            let requires_cursor = code.is_some_and(requires_committed_cursor);
+            if requires_cursor
+                || matches!(
+                    code,
+                    Some(
+                        ApiErrorCode::StartFailed
+                            | ApiErrorCode::ResumeFailed
+                            | ApiErrorCode::LaunchIndeterminate
+                            | ApiErrorCode::ManagedResumeRefused(_)
+                    )
                 )
-            ) {
+            {
                 if let Some(epoch) = expected_epoch.and_then(|value| value.to_str().ok()) {
-                    if code == Some(ApiErrorCode::PurgeFailed)
-                        || code.is_some_and(|code| code.sandbox_migration_message().is_some())
+                    if requires_cursor
                         || response.headers().contains_key(RUNTIME_EPOCH_HEADER)
                         || response.headers().contains_key(RUNTIME_REVISION_HEADER)
                     {
@@ -1830,14 +1846,20 @@ impl DaemonClient {
                                         "Resume failed for sid {id}; preserved for explicit retry"
                                     )
                                 })
-                        } else if code == ApiErrorCode::StartFailed
-                            && self.is_unix()
+                        } else if ((code == ApiErrorCode::StartFailed && self.is_unix())
+                            || code == ApiErrorCode::UnpushedSubmoduleCommits)
                             && self.should_read_error_body(Some(code))
                         {
                             self.read_error_body(&mut response)
                                 .await
                                 .ok()
-                                .and_then(|(body, _)| rejection_message(&body))
+                                .and_then(|(body, _)| {
+                                    if code == ApiErrorCode::UnpushedSubmoduleCommits {
+                                        submodule_refusal_message(&body)
+                                    } else {
+                                        rejection_message(&body)
+                                    }
+                                })
                         } else {
                             None
                         };
@@ -1847,9 +1869,7 @@ impl DaemonClient {
                             message,
                         });
                     }
-                } else if code == Some(ApiErrorCode::PurgeFailed)
-                    || code.is_some_and(|code| code.sandbox_migration_message().is_some())
-                {
+                } else if requires_cursor {
                     return Err(DaemonClientError::InvalidMutationReceipt);
                 }
             }

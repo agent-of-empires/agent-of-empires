@@ -2154,6 +2154,20 @@ includes the finite code header and its canonical receipt; clients wait for that
 snapshot before retrying or escalating. Unlike an unknown outcome, this committed
 cleanup failure does not require an operator to resolve mutation authority.
 
+Deleting with `delete_worktree` and without `force_delete` answers
+`409 unpushed_submodule_commits` when a submodule holds local work that is not
+available remotely, or when AoE cannot finish checking. The Session, worktree,
+branch and sandbox are preserved. A preflight refusal runs no destroy hook;
+AoE checks again after hooks in case they changed the worktree. The retained
+row records the failed attempt and releases its purge reservation. Automatic
+expiry skips the selected Trash entry after this failed non-force purge. The
+response includes the finite code header and canonical receipt. Clients must
+apply that snapshot before retrying or escalating. This is a known committed
+failure, not an unknown outcome; a missing or invalid receipt must not be treated
+as an effect-free rejection.
+Push the submodule work, or explicitly delete with force to discard it.
+`DELETE /api/workspaces` reports the same refusal as `409 dirty_worktree`.
+
 With an active local daemon, CLI profile renames and deletions go through its
 namespace epoch. Deleting its served profile returns `409 served_profile` and
 preserves the profile; renaming it retargets the live identity. A daemon refusal

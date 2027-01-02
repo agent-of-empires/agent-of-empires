@@ -242,7 +242,9 @@ async fn purge_session_artifacts_inner(
         Some(protection) => transaction.with_additional_protection(protection),
         None => transaction,
     };
-    let transaction = tokio::task::spawn_blocking(move || transaction.run_hooks()).await??;
+    let transaction =
+        tokio::task::spawn_blocking(move || transaction.refuse_unpushed_submodules()?.run_hooks())
+            .await??;
     let retained_worktree = transaction
         .retained_worktree_path()
         .map(|path| format!("Worktree preserved at: {path}"));
@@ -322,6 +324,9 @@ async fn purge_session_artifacts_inner(
             anyhow::bail!(crate::session::LifecycleReservationError::Superseded)
         }
         DeletionDisposition::Failed => {
+            if let Some(refusal) = result.submodule_refusal {
+                return Err(refusal.into());
+            }
             if result
                 .retained_instance
                 .as_ref()
@@ -567,6 +572,8 @@ pub(crate) async fn recover_pending_purges(state: &Arc<AppState>) {
         };
         let (selection, returned_attempts) = selection;
         attempted = returned_attempts;
+        // Recovery selects only owners whose worktree inspection passed under its preparation
+        // fence. A refusal must precede structured shutdown, which can delete the transcript.
         let mut committed = match selection {
             Ok(Some(committed)) => committed,
             Ok(None) => break,
@@ -1027,7 +1034,14 @@ pub async fn delete_session(
                 if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
-                if error.is::<PurgeCleanupFailed>() {
+                let code = if error.is::<crate::session::deletion::UnpushedSubmodules>() {
+                    Some(crate::daemon::ApiErrorCode::UnpushedSubmoduleCommits)
+                } else if error.is::<PurgeCleanupFailed>() {
+                    Some(crate::daemon::ApiErrorCode::PurgeFailed)
+                } else {
+                    None
+                };
+                if let Some(code) = code {
                     let snapshot = match state.runtime.publish(&state).await {
                         Ok(snapshot) => snapshot,
                         Err(publish_error) => {
@@ -1037,10 +1051,7 @@ pub async fn delete_session(
                     };
                     return crate::server::runtime::mutation_response(
                         &snapshot.value.cursor,
-                        crate::server::api::api_error_with_code_header(
-                            crate::daemon::ApiErrorCode::PurgeFailed,
-                            error.to_string(),
-                        ),
+                        crate::server::api::api_error_with_code_header(code, error.to_string()),
                     );
                 }
                 tracing::error!(target: "http.api.sessions", session = %id, %error, "purge failed");
@@ -1443,7 +1454,10 @@ pub(super) fn order_workspace_deletion(
 /// per-session gate in `perform_deletion` so dirty plus non-force stays
 /// all-or-nothing. A worktree kept for a session outside `session_ids` is not
 /// removed, so its dirtiness does not block. Returns the first dirty message.
-async fn workspace_dirty_message(instance: Instance, session_ids: Vec<String>) -> Option<String> {
+pub(super) async fn workspace_dirty_message(
+    instance: Instance,
+    session_ids: Vec<String>,
+) -> Option<String> {
     tokio::task::spawn_blocking(move || {
         let ids: Vec<&str> = session_ids.iter().map(String::as_str).collect();
         let kept = crate::session::deletion::paths_in_use_except(&ids);
@@ -1460,17 +1474,22 @@ fn workspace_dirty_message_blocking(
     if let Some(wt) = &instance.worktree_info {
         let path = std::path::PathBuf::from(&instance.project_path);
         if wt.managed_by_aoe && !kept.covers(&path) {
-            if let Some(msg) = crate::git::cleanup::dirty_worktree_message(&path) {
+            let main_repo = std::path::Path::new(&wt.main_repo_path);
+            if let Some(msg) = crate::git::cleanup::unsaved_work_message(main_repo, &path) {
                 return Some(msg);
             }
         }
     }
     if let Some(ws) = &instance.workspace_info {
-        if ws.cleanup_on_delete && !kept.covers(std::path::Path::new(&ws.workspace_dir)) {
+        // A Session at the root keeps every repo; one inside a repo keeps only that repo.
+        if ws.cleanup_on_delete
+            && !kept.contains_exact_path(std::path::Path::new(&ws.workspace_dir))
+        {
             for repo in &ws.repos {
-                if repo.managed_by_aoe {
-                    let path = std::path::PathBuf::from(&repo.worktree_path);
-                    if let Some(msg) = crate::git::cleanup::dirty_worktree_message(&path) {
+                let path = std::path::PathBuf::from(&repo.worktree_path);
+                if repo.managed_by_aoe && !kept.covers(&path) {
+                    let main_repo = std::path::Path::new(&repo.main_repo_path);
+                    if let Some(msg) = crate::git::cleanup::unsaved_work_message(main_repo, &path) {
                         return Some(format!("{}: {}", repo.name, msg));
                     }
                 }
@@ -1780,6 +1799,317 @@ pub async fn delete_workspace(
 mod tests {
     use super::*;
     use crate::acp::supervisor::SupervisorError;
+    use crate::git::test_support::{repo_with_nested_submodules, run_git};
+    use std::path::Path as FsPath;
+
+    fn submodule_purge_row(root: &FsPath, main_repo: &FsPath) -> Instance {
+        let checkout = root.join("checkout");
+        run_git(
+            main_repo,
+            &["worktree", "add", "-q", checkout.to_str().unwrap(), "feat"],
+        );
+        run_git(
+            &checkout,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "-q",
+                "--init",
+            ],
+        );
+        assert_eq!(
+            crate::git::cleanup::unpushed_submodule_message(main_repo, &checkout),
+            None
+        );
+        let mut row = Instance::new("submodule purge", checkout.to_str().unwrap());
+        row.source_profile = "default".into();
+        row.worktree_info = Some(crate::session::WorktreeInfo {
+            branch: "feat".into(),
+            main_repo_path: main_repo.to_string_lossy().into_owned(),
+            managed_by_aoe: true,
+            created_at: crate::time::Timestamp::now(),
+            base_branch: None,
+        });
+        row
+    }
+
+    fn seed_purge_transcript(state: &AppState, id: &str) -> anyhow::Result<u64> {
+        let turn = [
+            crate::acp::state::Event::AgentMessageChunk {
+                text: "keep this transcript".into(),
+                message_id: Some("turn-1#0".into()),
+            },
+            crate::acp::state::Event::Stopped {
+                reason: "prompt_complete".into(),
+                initiator: None,
+            },
+        ];
+        state
+            .acp_event_store
+            .append_provider_turn(id, "turn-1", 1, &turn)?;
+        let seq = state.acp_event_store.highest_seq(id)?;
+        assert!(seq > 0);
+        Ok(seq)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn post_hook_submodule_refusal_preserves_pane_and_structured_purges() -> anyhow::Result<()>
+    {
+        use crate::daemon::{ERROR_CODE_HEADER, RUNTIME_EPOCH_HEADER, RUNTIME_REVISION_HEADER};
+        use crate::session::{Storage, View};
+
+        for view in [View::Terminal, View::Structured] {
+            for incomplete in [false, true] {
+                let root = tempfile::tempdir()?;
+                let _home =
+                    crate::session::test_support::isolate_app_dir_at(&root.path().join("home"));
+                let app_dir = crate::session::get_app_dir()?;
+                crate::session::purge_owners::initialize(&app_dir)?;
+                crate::tmux::tool_retirement::initialize(&app_dir)?;
+                let dirs = repo_with_nested_submodules("feat", FsPath::new("sub"));
+                let main_repo = dirs[0].path();
+                let mut row = submodule_purge_row(root.path(), main_repo);
+                row.runtime = view;
+                row.trash();
+                let checkout = FsPath::new(&row.project_path);
+                let sub = checkout.join("sub");
+                let sub_config = std::path::PathBuf::from(
+                    run_git(&sub, &["rev-parse", "--absolute-git-dir"]).trim(),
+                )
+                .join("config");
+                let tag = "refs/tags/from-destroy-hook";
+                let shell_path = |path: &FsPath| {
+                    crate::session::environment::shell_escape(&path.to_string_lossy())
+                };
+                let hook = if incomplete {
+                    format!("printf '%s\\n' '[invalid' >> {}", shell_path(&sub_config))
+                } else {
+                    // Restore the original checkout HEAD after recording local work. The
+                    // parent worktree remains clean, so the submodule gate must find the tag.
+                    format!(
+                        "git -C {sub} -c user.name=T -c user.email=t@t commit -qm local --allow-empty && git -C {sub} tag from-destroy-hook && git -C {sub} reset -q --hard HEAD^",
+                        sub = shell_path(&sub),
+                    )
+                };
+                crate::session::config::update_config(|config| {
+                    config.host_hooks.before_destroy = vec![hook];
+                })?;
+                let branch_head = run_git(main_repo, &["rev-parse", "refs/heads/feat"]);
+                let id = row.id.clone();
+                crate::server::test_support::seed_instances_on_disk_for_test(
+                    "default",
+                    vec![row.clone()],
+                );
+                let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+                crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+                let seq = seed_purge_transcript(&state, &id)?;
+                let before = state.runtime.publish(&state).await?;
+                let response = delete_session(
+                    State(state.clone()),
+                    Path(id.clone()),
+                    Some(Json(DeleteSessionBody {
+                        delete_worktree: true,
+                        delete_branch: true,
+                        expected_trash: true,
+                        expected_trashed_at: row.trashed_at,
+                        expected_generation: Some(row.lifecycle_generation),
+                        expected_trash_lifecycle_id: row.trash_lifecycle_id.clone(),
+                        ..Default::default()
+                    })),
+                )
+                .await
+                .into_response();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::CONFLICT,
+                    "incomplete={incomplete}"
+                );
+                assert_eq!(
+                    response.headers()[ERROR_CODE_HEADER],
+                    "unpushed_submodule_commits"
+                );
+                let published = state.runtime.snapshot(&state).await?;
+                let cursor = &published.value.cursor;
+                assert!(cursor.revision > before.value.cursor.revision);
+                assert_eq!(
+                    response.headers()[RUNTIME_EPOCH_HEADER],
+                    cursor.epoch.as_str()
+                );
+                assert_eq!(
+                    response.headers()[RUNTIME_REVISION_HEADER],
+                    cursor.revision.to_string().as_str()
+                );
+                let projected = &published.value.contents.sessions[0];
+                assert_eq!(projected.id, id);
+                assert_eq!(projected.failed_purge_forced, Some(false));
+                assert!(projected.lifecycle_reservation.is_none());
+
+                let stored = Storage::open_unwatched("default")?.load()?;
+                let [stored] = stored.as_slice() else {
+                    panic!("the refused row must survive");
+                };
+                assert_eq!(stored.id, id);
+                assert_eq!(stored.lifecycle_generation, row.lifecycle_generation + 1);
+                assert_eq!(stored.trashed_at, row.trashed_at);
+                assert_eq!(stored.trash_lifecycle_id, row.trash_lifecycle_id);
+                assert_eq!(stored.failed_purge_forced(), Some(false));
+                assert!(stored.lifecycle_reservation.is_none());
+                assert_eq!(state.acp_event_store.highest_seq(&id)?, seq);
+                assert!(sub.join("mid.md").is_file());
+                assert_eq!(
+                    run_git(main_repo, &["rev-parse", "refs/heads/feat"]),
+                    branch_head
+                );
+                if incomplete {
+                    assert!(std::fs::read_to_string(&sub_config)?.ends_with("[invalid\n"));
+                } else {
+                    let local = run_git(&sub, &["rev-parse", tag]);
+                    assert_ne!(local, run_git(&sub, &["rev-parse", "HEAD"]));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn committed_purge_retry_retains_transcript_and_owner_on_incomplete_inspection(
+    ) -> anyhow::Result<()> {
+        use crate::session::deletion::{DeletionRequest, PurgeTransaction};
+        use crate::session::{Storage, View};
+
+        const CHILD: &str = "AOE_COMMITTED_PURGE_INSPECTION_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let private = tempfile::tempdir_in("/tmp")?;
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!(
+                "{module}::committed_purge_retry_retains_transcript_and_owner_on_incomplete_inspection"
+            );
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command
+                .args(["--exact", &test, "--nocapture", "--test-threads=1"])
+                .env(CHILD, private.path())
+                .env("HOME", private.path())
+                .env("XDG_CONFIG_HOME", private.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_TEMPLATE_DIR", "")
+                .env("AOE_TMUX_SOCKET", private.path().join("tmux.sock"))
+                .env("AOE_HOOK_BASE", private.path().join("hooks"))
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE");
+            for key in [
+                "GIT_CONFIG",
+                "GIT_CONFIG_COUNT",
+                "GIT_CONFIG_PARAMETERS",
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_COMMON_DIR",
+                "GIT_INDEX_FILE",
+                "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            ] {
+                command.env_remove(key);
+            }
+            let output = crate::process::run_with_timeout_process_group(
+                &mut command,
+                std::time::Duration::from_secs(60),
+            )?
+            .ok_or_else(|| anyhow::anyhow!("committed purge inspection test child timed out"))?;
+            anyhow::ensure!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+                "committed purge inspection test child did not pass exactly one test:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+        let private = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
+        // SAFETY: this exact-test child changes libgit2's global search path before Git use.
+        unsafe { git2::opts::set_search_path(git2::ConfigLevel::System, &private)? };
+
+        let root = tempfile::tempdir()?;
+        let _home = crate::session::test_support::isolate_app_dir_at(&root.path().join("home"));
+        let app_dir = crate::session::get_app_dir()?;
+        crate::session::purge_owners::initialize(&app_dir)?;
+        crate::tmux::tool_retirement::initialize(&app_dir)?;
+        let dirs = repo_with_nested_submodules("feat", FsPath::new("sub"));
+        let mut row = submodule_purge_row(root.path(), dirs[0].path());
+        row.runtime = View::Structured;
+        let id = row.id.clone();
+        let checkout = std::path::PathBuf::from(&row.project_path);
+        let sub_git = run_git(&checkout.join("sub"), &["rev-parse", "--absolute-git-dir"]);
+        let config = FsPath::new(sub_git.trim()).join("config");
+        let original_config = std::fs::read(&config)?;
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let seq = seed_purge_transcript(&state, &id)?;
+        let request = DeletionRequest {
+            session_id: id.clone(),
+            instance: row,
+            delete_worktree: true,
+            delete_branch: false,
+            delete_sandbox: false,
+            force_delete: false,
+            detach_hooks: true,
+            keep_scratch: false,
+        };
+        let committed = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let Ok(transaction) = PurgeTransaction::reserve_unwatched(request)? else {
+                anyhow::bail!("fixture must reserve the original row");
+            };
+            transaction
+                .begin_irreversible(None)
+                .map_err(|result| anyhow::anyhow!(result.errors.join("; ")))
+        })
+        .await??;
+        let token = committed.owner_token().to_owned();
+        assert!(Storage::open_unwatched("default")?.load()?.is_empty());
+        std::fs::write(&config, b"[invalid\n")?;
+        let result = finish_committed_purge(state.clone(), committed).await?;
+        assert!(!result.success && !result.teardown_started);
+        assert_eq!(state.acp_event_store.highest_seq(&id)?, seq);
+        // Startup/periodic recovery must refuse before its earlier structured shutdown/delete.
+        recover_pending_purges(&state).await;
+        assert_eq!(state.acp_event_store.highest_seq(&id)?, seq);
+        assert!(checkout.join("sub/mid.md").is_file());
+        std::fs::write(&config, original_config)?;
+
+        // Make one location indeterminate at a time, with the other known absent. In
+        // particular, a clean registration at the original must not mask an aside probe error.
+        let aside = checkout.with_file_name(format!(".aoe-purge-{id}"));
+        let parked = root.path().join("parked-checkout");
+        let blocker = root.path().join("not-a-directory");
+        std::fs::rename(&checkout, &parked)?;
+        std::fs::write(&blocker, b"")?;
+        for (indeterminate, absent) in [(&aside, &checkout), (&checkout, &aside)] {
+            std::os::unix::fs::symlink(blocker.join("checkout"), indeterminate)?;
+            assert!(!absent.try_exists()?);
+            assert_eq!(
+                indeterminate.try_exists().unwrap_err().kind(),
+                std::io::ErrorKind::NotADirectory
+            );
+            recover_pending_purges(&state).await;
+            assert_eq!(state.acp_event_store.highest_seq(&id)?, seq);
+            assert!(parked.join("sub/mid.md").is_file());
+            std::fs::remove_file(indeterminate)?;
+        }
+        std::fs::rename(parked, &checkout)?;
+
+        let recovered = tokio::task::spawn_blocking(|| {
+            crate::session::deletion::recover_committed_purge(&mut Default::default())
+        })
+        .await??
+        .expect("the same owner must retry when inspection is possible again");
+        assert_eq!(recovered.owner_token(), token);
+        Ok(())
+    }
 
     #[tokio::test]
     #[serial_test::serial]

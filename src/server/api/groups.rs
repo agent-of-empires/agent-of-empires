@@ -815,8 +815,13 @@ async fn delete_group_owned(
                     GroupSessionFailureCode::PurgeFailed => {
                         "Session purge failed; detached session was retained"
                     }
-                }
-                .to_owned();
+                };
+                let message = error
+                    .downcast_ref::<crate::session::deletion::UnpushedSubmodules>()
+                    .map_or_else(
+                        || message.to_owned(),
+                        |refusal| format!("Detached session was retained. {refusal}"),
+                    );
                 outcome
                     .failures
                     .push(GroupSessionFailure { id, code, message });

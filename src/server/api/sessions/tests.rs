@@ -11461,6 +11461,208 @@ async fn list_sessions_applies_project_smart_rename_override_to_worktree_session
     assert_eq!(states, ["inactive", "inactive", "pending"]);
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn delete_refusing_unpushed_submodule_commits_touches_nothing() {
+    use crate::daemon::{ERROR_CODE_HEADER, RUNTIME_EPOCH_HEADER, RUNTIME_REVISION_HEADER};
+    use crate::git::test_support::{repo_with_nested_submodules, run_git};
+    let tmp = tempfile::tempdir().unwrap();
+    let _home = crate::session::test_support::isolate_app_dir_at(&tmp.path().join("home"));
+    crate::session::purge_owners::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
+    let dirs = repo_with_nested_submodules("feat", std::path::Path::new("sub"));
+    let wt = tmp.path().join("wt");
+    let main_repo = dirs[0].path();
+    run_git(
+        main_repo,
+        &["worktree", "add", "-q", wt.to_str().unwrap(), "feat"],
+    );
+    run_git(
+        &wt,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "-q",
+            "--init",
+        ],
+    );
+    let identity = ["-c", "user.name=T", "-c", "user.email=t@t"];
+    run_git(
+        &wt.join("sub"),
+        &[&identity[..], &["commit", "-qm", "local", "--allow-empty"]].concat(),
+    );
+
+    let submodule_head = run_git(&wt.join("sub"), &["rev-parse", "HEAD"]);
+    let branch_head = run_git(main_repo, &["rev-parse", "refs/heads/feat"]);
+    let hooks_ran = tmp.path().join("destroy-hook-ran");
+    let hook = format!(
+        "touch {}",
+        crate::session::environment::shell_escape(&hooks_ran.to_string_lossy())
+    );
+    crate::session::config::update_config(|config| {
+        config.host_hooks.before_destroy = vec![hook.clone()];
+        config.hooks.on_destroy = vec![hook];
+    })
+    .unwrap();
+
+    let mut instance = Instance::new("sub", wt.to_str().unwrap());
+    instance.source_profile = "unpushed-submodule".into();
+    instance.trash();
+    instance.worktree_info = Some(crate::session::WorktreeInfo {
+        branch: "feat".into(),
+        main_repo_path: main_repo.to_string_lossy().into_owned(),
+        managed_by_aoe: true,
+        created_at: crate::time::Timestamp::now(),
+        base_branch: None,
+    });
+    let storage = Storage::new_unwatched("unpushed-submodule").unwrap();
+    storage
+        .update(|rows, _| {
+            rows.push(instance.clone());
+            Ok(())
+        })
+        .unwrap();
+    let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let before = state.runtime.publish(&state).await.unwrap();
+
+    let body = DeleteSessionBody {
+        delete_worktree: true,
+        delete_branch: true,
+        expected_trash: true,
+        expected_trashed_at: instance.trashed_at,
+        expected_generation: Some(instance.lifecycle_generation),
+        expected_trash_lifecycle_id: instance.trash_lifecycle_id.clone(),
+        ..Default::default()
+    };
+    let response = delete_session(
+        State(state.clone()),
+        Path(instance.id.clone()),
+        Some(Json(body)),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response.headers()[ERROR_CODE_HEADER],
+        "unpushed_submodule_commits"
+    );
+
+    // The baseline is already published: reading the snapshot cannot publish the failure for us.
+    let published = state.runtime.snapshot(&state).await.unwrap();
+    let cursor = &published.value.cursor;
+    assert!(cursor.revision > before.value.cursor.revision);
+    assert_eq!(
+        response.headers()[RUNTIME_EPOCH_HEADER],
+        cursor.epoch.as_str()
+    );
+    assert_eq!(
+        response.headers()[RUNTIME_REVISION_HEADER],
+        cursor.revision.to_string().as_str()
+    );
+    let row = &published.value.contents.sessions[0];
+    assert_eq!(row.id, instance.id);
+    assert_eq!(row.lifecycle_generation, instance.lifecycle_generation + 1);
+    assert_eq!(row.trash_lifecycle_id, instance.trash_lifecycle_id);
+    assert_eq!(row.failed_purge_forced, Some(false));
+    assert!(row.lifecycle_reservation.is_none());
+
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("fixture") && message.contains("--force"));
+
+    let stored = storage.load().unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].id, row.id);
+    assert_eq!(stored[0].lifecycle_generation, row.lifecycle_generation);
+    assert_eq!(stored[0].trashed_at, instance.trashed_at);
+    assert_eq!(stored[0].trash_lifecycle_id, instance.trash_lifecycle_id);
+    assert_eq!(stored[0].failed_purge_forced(), Some(false));
+    assert_eq!(stored[0].status, Status::Error);
+    assert!(stored[0].lifecycle_reservation.is_none());
+    assert!(!hooks_ran.exists());
+    assert!(wt.join("sub/mid.md").exists());
+    assert_eq!(
+        run_git(&wt.join("sub"), &["rev-parse", "HEAD"]),
+        submodule_head
+    );
+    assert_eq!(
+        run_git(main_repo, &["rev-parse", "refs/heads/feat"]),
+        branch_head
+    );
+}
+
+/// A Session elsewhere in a workspace keeps its own repo, so the others are still checked first.
+#[tokio::test]
+#[serial_test::serial]
+async fn workspace_preflight_checks_the_repos_another_session_does_not_keep() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _home = crate::session::test_support::isolate_app_dir_at(&tmp.path().join("home"));
+    let workspace = tmp.path().join("ws");
+    let repos = ["a", "b"].map(|name| {
+        let path = workspace.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        crate::git::test_support::run_git(&path, &["init", "-q"]);
+        crate::session::WorkspaceRepo {
+            name: name.into(),
+            source_path: path.to_string_lossy().into_owned(),
+            branch: "feat".into(),
+            worktree_path: path.to_string_lossy().into_owned(),
+            main_repo_path: path.to_string_lossy().into_owned(),
+            managed_by_aoe: true,
+            branch_preexisting: false,
+            base_branch: None,
+            base_branch_override: None,
+            diff_base_generation: 0,
+        }
+    });
+    std::fs::write(workspace.join("b/wip.txt"), "unsaved").unwrap();
+    let mut instance = Instance::new("ws", workspace.to_str().unwrap());
+    instance.workspace_info = Some(crate::session::WorkspaceInfo {
+        branch: "feat".into(),
+        workspace_dir: workspace.to_string_lossy().into_owned(),
+        repos: repos.into(),
+        created_at: crate::time::Timestamp::now(),
+        cleanup_on_delete: true,
+    });
+    let other = Instance::new("other", workspace.join("a").to_str().unwrap());
+    Storage::new_unwatched("workspace-preflight")
+        .unwrap()
+        .update(|rows, _| {
+            rows.push(other);
+            Ok(())
+        })
+        .unwrap();
+
+    let ids = vec![instance.id.clone()];
+    let message = super::delete::workspace_dirty_message(instance.clone(), ids.clone()).await;
+    assert!(
+        message.as_deref().is_some_and(|m| m.starts_with("b: ")),
+        "{message:?}"
+    );
+
+    #[cfg(unix)]
+    {
+        let alias = tmp.path().join("workspace-alias");
+        std::os::unix::fs::symlink(&workspace, &alias).unwrap();
+        Storage::new_unwatched("workspace-preflight")
+            .unwrap()
+            .update(|rows, _| {
+                rows.push(Instance::new("root-holder", alias.to_str().unwrap()));
+                Ok(())
+            })
+            .unwrap();
+
+        let message = super::delete::workspace_dirty_message(instance, ids).await;
+        assert!(message.is_none(), "{message:?}");
+    }
+}
+
 /// #4084 review: deleting one session of a shared managed worktree, through
 /// either delete endpoint, removes that record but keeps the worktree and
 /// branch a surviving session still works in. A dirty worktree kept this way

@@ -93,8 +93,7 @@ pub fn init_repo() -> (TempDir, Repository) {
 /// `main -> .claude -> .claude/nested`, each served from a bare `file://`
 /// clone, with `branch` on the main repo's HEAD. Two levels, since the
 /// moved pointers sit at different depths.
-#[cfg(test)]
-pub(crate) fn repo_with_nested_submodules(branch: &str, outer_path: &Path) -> Vec<TempDir> {
+pub fn repo_with_nested_submodules(branch: &str, outer_path: &Path) -> Vec<TempDir> {
     fn commit_all(dir: &Path, message: &str) {
         run_git(dir, &["add", "-A"]);
         run_git(

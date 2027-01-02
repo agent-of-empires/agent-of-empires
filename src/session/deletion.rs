@@ -75,6 +75,8 @@ pub struct DeletionResult {
     pub retained_instance: Option<Instance>,
     /// Operation that blocked a `Busy` result, as decided by the claim.
     busy_holder: Option<LifecycleOperation>,
+    /// A post-hook refusal that retained the row and its resources.
+    pub submodule_refusal: Option<UnpushedSubmodules>,
 }
 
 impl DeletionResult {
@@ -93,6 +95,7 @@ impl DeletionResult {
             retained_instance,
             teardown_started: false,
             busy_holder: None,
+            submodule_refusal: None,
         }
     }
 
@@ -613,6 +616,56 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
         self
     }
 
+    /// Refuse before hooks when the checkout is already known to be unsafe.
+    pub fn refuse_unpushed_submodules(mut self) -> Result<Self> {
+        if let Some(refusal) = self.inspect_submodules()? {
+            self.release_reservation(std::slice::from_ref(&refusal.0))?;
+            return Err(refusal.into());
+        }
+        Ok(self)
+    }
+
+    fn inspect_submodules(&self) -> Result<Option<UnpushedSubmodules>> {
+        inspect_purge_submodules(
+            self.request(),
+            self.store(),
+            None,
+            self.additional_protection.as_ref(),
+        )
+    }
+
+    fn post_hook_submodule_refusal(&mut self) -> Option<DeletionResult> {
+        let (message, refusal) = match self.inspect_submodules() {
+            Ok(None) => return None,
+            Ok(Some(refusal)) => (refusal.0.clone(), Some(refusal)),
+            Err(error) => (
+                format!("Could not inspect submodules before purge: {error}"),
+                None,
+            ),
+        };
+        let id = self.request().session_id.clone();
+        Some(
+            match self.release_reservation(std::slice::from_ref(&message)) {
+                Ok(retained) => {
+                    let mut result = DeletionResult::rejected(
+                        id,
+                        DeletionDisposition::Failed,
+                        message,
+                        retained,
+                    );
+                    result.submodule_refusal = refusal;
+                    result
+                }
+                Err(error) => DeletionResult::rejected(
+                    id,
+                    DeletionDisposition::Failed,
+                    format!("{message}; could not publish the purge refusal: {error}"),
+                    None,
+                ),
+            },
+        )
+    }
+
     /// Run best-effort hooks without a lifecycle or storage flock held.
     pub fn run_hooks(self) -> Result<Self> {
         let config = self
@@ -740,6 +793,35 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
         };
         let id = self.request().session_id.clone();
         let generation = self.generation;
+        if needs_submodule_inspection(self.request()) {
+            // Validate and inspect the actual row without holding the registry write lock.
+            // The commit below still revalidates the token and selection atomically.
+            let rows = self.store().load().map_err(|error| {
+                Box::new(DeletionResult::rejected(
+                    id.clone(),
+                    DeletionDisposition::Failed,
+                    format!("Failed to read the reserved row before purge: {error}"),
+                    None,
+                ))
+            })?;
+            if let Some(mut row) = rows.into_iter().find(|row| row.id == id) {
+                if matches!(
+                    CompletionGate::for_row(
+                        &mut row,
+                        &self.request().instance,
+                        generation,
+                        self.selection.as_ref(),
+                        self.store().storage().profile(),
+                    ),
+                    CompletionGate::Proceed
+                ) {
+                    self.adopt_row(row);
+                    if let Some(result) = self.post_hook_submodule_refusal() {
+                        return Err(Box::new(result));
+                    }
+                }
+            }
+        }
         let mut commit = None;
         let mut owner = None;
         let mut capture = self.capture.take();
@@ -888,6 +970,9 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
             return self.result_for_gate(gate, retained);
         }
         self.adopt_row(retained.expect("accepted purge owns the validated row"));
+        if let Some(result) = self.post_hook_submodule_refusal() {
+            return result;
+        }
         let capture = self
             .capture
             .as_ref()
@@ -1052,7 +1137,27 @@ impl<S: SessionStore> CommittedPurge<S> {
         self.finish_with_exclusion(cleanup)
     }
 
+    fn check_submodules(&self) -> Result<()> {
+        if let Some(refusal) = inspect_purge_submodules(
+            &self.request,
+            &self.store,
+            Some(self.owner.token()),
+            self.additional_protection.as_ref(),
+        )? {
+            return Err(refusal.into());
+        }
+        Ok(())
+    }
+
     fn finish_with_exclusion(self, cleanup: impl FnOnce(&str, &S) -> Result<()>) -> DeletionResult {
+        if let Err(error) = self.check_submodules() {
+            return DeletionResult::rejected(
+                self.request.session_id,
+                DeletionDisposition::Removed,
+                format!("Session removed, but purge cleanup is blocked: {error}"),
+                None,
+            );
+        }
         if let Err(error) = self.owner.ensure_captured_runner_stopped() {
             return DeletionResult::rejected(
                 self.request.session_id,
@@ -1229,7 +1334,18 @@ pub fn recover_committed_purge(
             })
         })();
         match attempt {
-            Ok(committed) => return Ok(Some(committed)),
+            Ok(committed) => match committed.check_submodules() {
+                Ok(()) => return Ok(Some(committed)),
+                Err(error) => {
+                    attempted.insert(owner_token.clone());
+                    tracing::warn!(
+                        target: "session.purge_recovery",
+                        %owner_token,
+                        %error,
+                        "pending purge inspection refused; retaining cleanup owner"
+                    );
+                }
+            },
             Err(error) => match super::purge_owners::release_uncommitted(&plan) {
                 Ok(true) => {
                     tracing::info!(
@@ -1278,6 +1394,75 @@ impl<S: SessionStore + 'static> Drop for PurgeTransaction<S> {
             );
         }
     }
+}
+
+/// A delete without force that cannot establish that its submodule stores are safe to remove.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct UnpushedSubmodules(String);
+
+fn needs_submodule_inspection(request: &DeletionRequest) -> bool {
+    request.delete_worktree
+        && !request.force_delete
+        && managed_checkouts(&request.instance, cleanup_repos(&request.instance))
+            .next()
+            .is_some()
+}
+
+fn inspect_purge_submodules(
+    request: &DeletionRequest,
+    store: &dyn SessionStore,
+    except_owner: Option<&str>,
+    additional_protection: Option<&CleanupProtection>,
+) -> Result<Option<UnpushedSubmodules>> {
+    if !needs_submodule_inspection(request) {
+        return Ok(None);
+    }
+    let live = store.storage().cleanup_protection(&request.instance)?;
+    let pending = super::purge_owners::protection(store.storage(), except_owner)?;
+    let mut protection = vec![&live];
+    protection.extend(pending.iter());
+    protection.extend(additional_protection);
+    let paths = paths_in_use_except(&[&request.session_id]);
+    let repos = cleanup_repos(&request.instance);
+    let kept = kept_worktrees(request, repos, &paths, &protection, &mut Vec::new());
+    let aside = aside_paths(request);
+    let checkout_exists = |path: &Path| {
+        path.try_exists().with_context(|| {
+            format!(
+                "Could not determine whether checkout exists at {}",
+                path.display()
+            )
+        })
+    };
+    for (repo, main_repo, path) in managed_checkouts(&request.instance, repos) {
+        let path = Path::new(path);
+        if kept.contains(path) {
+            continue;
+        }
+        // An interrupted single-checkout purge can leave its object store at the aside.
+        // Only a known absence at the original path permits looking there instead.
+        let path = match &aside {
+            Some((from, aside))
+                if from.as_path() == path && !checkout_exists(from)? && checkout_exists(aside)? =>
+            {
+                if paths.covers(aside) {
+                    continue;
+                }
+                aside.as_path()
+            }
+            _ => path,
+        };
+        if let Some(msg) =
+            crate::git::cleanup::unpushed_submodule_message(Path::new(main_repo), path)
+        {
+            return Ok(Some(UnpushedSubmodules(match repo {
+                Some(repo) => format!("{repo}: {msg}"),
+                None => msg,
+            })));
+        }
+    }
+    Ok(None)
 }
 
 pub fn execute_deletion(request: DeletionRequest) -> DeletionResult {
@@ -1471,9 +1656,14 @@ impl PathsInUse {
                 .any(|path| same_directory(&canonicalize_or_raw(path), &folder))
     }
 
-    pub(crate) fn contains_exact_path(&self, target: &Path) -> bool {
+    pub fn contains_exact_path(&self, target: &Path) -> bool {
         match self {
-            Self::Known(paths) => paths.iter().any(|path| path == target),
+            Self::Known(paths) => {
+                let target = canonicalize_or_raw(target);
+                paths
+                    .iter()
+                    .any(|path| same_directory(&canonicalize_or_raw(path), &target))
+            }
             Self::Unknown(_) => true,
         }
     }
@@ -1704,6 +1894,7 @@ fn perform_deletion_core(
             teardown_started: true,
             retained_instance: None,
             busy_holder: None,
+            submodule_refusal: None,
         };
     }
 
@@ -1712,16 +1903,7 @@ fn perform_deletion_core(
         .sandbox_info
         .as_ref()
         .is_some_and(|s| s.enabled);
-    let repos: &[super::WorkspaceRepo] = if request
-        .instance
-        .workspace_info
-        .as_ref()
-        .is_some_and(|w| w.cleanup_on_delete)
-    {
-        request.instance.all_repos()
-    } else {
-        &[]
-    };
+    let repos = cleanup_repos(&request.instance);
 
     let removes_managed_worktree = request.delete_worktree
         && (request
@@ -1761,6 +1943,7 @@ fn perform_deletion_core(
             disposition: DeletionDisposition::Failed,
             retained_instance: None,
             busy_holder: None,
+            submodule_refusal: None,
         };
     }
     // The claim keeps cleanup off the moved checkout until its removal is decided.
@@ -1787,6 +1970,7 @@ fn perform_deletion_core(
         disposition: DeletionDisposition::Failed,
         retained_instance: None,
         busy_holder: None,
+        submodule_refusal: None,
     }
 }
 
@@ -2131,12 +2315,90 @@ fn move_back_from_aside(request: &DeletionRequest) -> crate::git::error::Result<
     Ok(())
 }
 
+/// The workspace repos whose checkouts a delete of `instance` may remove.
+fn cleanup_repos(instance: &Instance) -> &[super::WorkspaceRepo] {
+    if instance
+        .workspace_info
+        .as_ref()
+        .is_some_and(|w| w.cleanup_on_delete)
+    {
+        instance.all_repos()
+    } else {
+        &[]
+    }
+}
+
+/// The aoe-made checkouts a delete covers, each as (workspace repo name, main repo, checkout).
+fn managed_checkouts<'a>(
+    instance: &'a Instance,
+    repos: &'a [super::WorkspaceRepo],
+) -> impl Iterator<Item = (Option<&'a str>, &'a str, &'a str)> {
+    let primary = instance
+        .worktree_info
+        .as_ref()
+        .filter(|worktree| worktree.managed_by_aoe)
+        .map(|worktree| {
+            (
+                None,
+                worktree.main_repo_path.as_str(),
+                instance.project_path.as_str(),
+            )
+        });
+    primary
+        .into_iter()
+        .chain(repos.iter().filter(|repo| repo.managed_by_aoe).map(|repo| {
+            (
+                Some(repo.name.as_str()),
+                repo.main_repo_path.as_str(),
+                repo.worktree_path.as_str(),
+            )
+        }))
+}
+
+/// The checkouts this delete keeps: [`kept_worktrees`] and, without force, those with unsaved work.
 fn stage_collect_preserved_worktrees(
     request: &DeletionRequest,
     repos: &[super::WorkspaceRepo],
     paths_in_use: &PathsInUse,
     protection: &[&CleanupProtection],
     errors: &mut Vec<String>,
+    messages: &mut Vec<String>,
+) -> std::collections::HashSet<PathBuf> {
+    let mut preserved_worktree_paths =
+        kept_worktrees(request, repos, paths_in_use, protection, messages);
+    if request.delete_worktree && !request.force_delete {
+        for (repo, main_repo, path) in managed_checkouts(&request.instance, repos) {
+            let path = PathBuf::from(path);
+            // A deliberately retained checkout cannot make the purge fail as dirty.
+            if preserved_worktree_paths.contains(&path) {
+                continue;
+            }
+            if let Some(msg) =
+                crate::git::cleanup::unsaved_work_message(Path::new(main_repo), &path)
+            {
+                tracing::debug!(target: "session.delete",
+                    session_id = %request.session_id,
+                    repo,
+                    path = %path.display(),
+                    "perform_deletion: unsaved work, skipping preclean + host remove"
+                );
+                errors.push(match repo {
+                    Some(repo) => format!("Workspace ({repo}): {msg}"),
+                    None => format!("Worktree: {msg}"),
+                });
+                preserved_worktree_paths.insert(path);
+            }
+        }
+    }
+    preserved_worktree_paths
+}
+
+/// The checkouts another session or a default branch keeps from removal.
+fn kept_worktrees(
+    request: &DeletionRequest,
+    repos: &[super::WorkspaceRepo],
+    paths_in_use: &PathsInUse,
+    protection: &[&CleanupProtection],
     messages: &mut Vec<String>,
 ) -> std::collections::HashSet<PathBuf> {
     let mut preserved_worktree_paths: std::collections::HashSet<PathBuf> =
@@ -2153,18 +2415,7 @@ fn stage_collect_preserved_worktrees(
             });
 
     if request.delete_worktree {
-        let primary = request
-            .instance
-            .worktree_info
-            .as_ref()
-            .filter(|worktree| worktree.managed_by_aoe)
-            .map(|_| request.instance.project_path.as_str());
-        for path in primary.into_iter().chain(
-            repos
-                .iter()
-                .filter(|repo| repo.managed_by_aoe)
-                .map(|repo| repo.worktree_path.as_str()),
-        ) {
+        for (_, _, path) in managed_checkouts(&request.instance, repos) {
             if root_referenced
                 || protection
                     .iter()
@@ -2245,41 +2496,6 @@ fn stage_collect_preserved_worktrees(
                         ));
                     }
                 }
-            }
-        }
-    }
-    if request.delete_worktree && !request.force_delete {
-        if let Some(wt_info) = &request.instance.worktree_info {
-            if wt_info.managed_by_aoe {
-                let path = PathBuf::from(&request.instance.project_path);
-                // A deliberately retained checkout cannot make the purge fail as dirty.
-                if !preserved_worktree_paths.contains(&path) {
-                    if let Some(msg) = crate::git::cleanup::dirty_worktree_message(&path) {
-                        tracing::debug!(target: "session.delete",
-                            session_id = %request.session_id,
-                            path = %path.display(),
-                            "perform_deletion: dirty worktree, skipping preclean + host remove"
-                        );
-                        errors.push(format!("Worktree: {}", msg));
-                        preserved_worktree_paths.insert(path);
-                    }
-                }
-            }
-        }
-        for repo in repos.iter().filter(|r| r.managed_by_aoe) {
-            let path = PathBuf::from(&repo.worktree_path);
-            if preserved_worktree_paths.contains(&path) {
-                continue;
-            }
-            if let Some(msg) = crate::git::cleanup::dirty_worktree_message(&path) {
-                tracing::debug!(target: "session.delete",
-                    session_id = %request.session_id,
-                    repo = %repo.name,
-                    path = %path.display(),
-                    "perform_deletion: dirty session repo, skipping preclean + host remove"
-                );
-                errors.push(format!("Workspace ({}): {}", repo.name, msg));
-                preserved_worktree_paths.insert(path);
             }
         }
     }
@@ -2853,6 +3069,23 @@ mod tests {
 
         assert!(same_directory(&one, &alias));
         assert!(!same_directory(&one, &other));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exact_path_matches_root_identity_not_descendants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let child = root.join("child");
+        let alias = tmp.path().join("alias");
+        std::fs::create_dir_all(&child).unwrap();
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+
+        let held = PathsInUse::Known(vec![alias.clone()]);
+        assert!(held.contains_exact_path(&root));
+        assert!(PathsInUse::Known(vec![root.clone()]).contains_exact_path(&alias));
+        assert!(!PathsInUse::Known(vec![child]).contains_exact_path(&alias));
+        assert!(PathsInUse::Unknown("unreadable store".into()).contains_exact_path(&root));
     }
 
     #[test]
@@ -6249,6 +6482,428 @@ mod tests {
             assert!(!kept_workspace_record_path(&request.session_id)
                 .unwrap()
                 .exists());
+        }
+    }
+
+    mod unpushed_submodules {
+        use super::*;
+        use crate::git::test_support::{repo_with_nested_submodules, run_git};
+
+        fn git(dir: &Path, args: &[&str]) {
+            let identity = ["-c", "user.name=T", "-c", "user.email=t@t"];
+            let local = ["-c", "protocol.file.allow=always"];
+            run_git(dir, &[&identity[..], &local, args].concat());
+        }
+
+        /// A commit no remote has, left on `side` with the checkout back where it was.
+        fn commit_on_side_branch(dir: &Path) {
+            git(dir, &["checkout", "-qb", "side"]);
+            git(dir, &["commit", "-qm", "local", "--allow-empty"]);
+            git(dir, &["checkout", "-q", "--detach", "HEAD~1"]);
+        }
+
+        /// The parent records each commit, so both trees look clean.
+        fn commit_and_record(wt: &Path) {
+            git(
+                &wt.join("sub"),
+                &["commit", "-qm", "local", "--allow-empty"],
+            );
+            git(wt, &["commit", "-qam", "record"]);
+        }
+
+        fn clone_submodule_upstream(parent: &Path) -> tempfile::TempDir {
+            let url = run_git(
+                parent,
+                &["config", "-f", ".gitmodules", "submodule.fixture.url"],
+            );
+            let upstream = tempfile::TempDir::new().unwrap();
+            git(upstream.path(), &["clone", "-q", url.trim(), "."]);
+            upstream
+        }
+
+        /// Leaves a pinned commit that is behind the remote's tip.
+        fn advance_submodule_remote(parent: &Path) {
+            let upstream = clone_submodule_upstream(parent);
+            git(
+                upstream.path(),
+                &["commit", "-qm", "newer", "--allow-empty"],
+            );
+            git(upstream.path(), &["push", "-q", "origin", "HEAD"]);
+        }
+
+        /// Pins an upstream release tag that is on no branch without cloning the submodule here.
+        fn pin_off_branch_upstream_tag(parent: &Path) {
+            let upstream = clone_submodule_upstream(parent);
+            let upstream = upstream.path();
+            commit_on_side_branch(upstream);
+            git(upstream, &["tag", "v1", "side"]);
+            git(upstream, &["push", "-q", "origin", "v1"]);
+            record_gitlink(parent, run_git(upstream, &["rev-parse", "v1"]).trim());
+        }
+
+        fn track_parent_tip(parent: &Path) {
+            git(
+                parent,
+                &["update-ref", "refs/remotes/origin/feature", "HEAD"],
+            );
+        }
+
+        fn record_gitlink(wt: &Path, id: &str) {
+            git(
+                wt,
+                &["update-index", "--cacheinfo", &format!("160000,{id},sub")],
+            );
+            git(wt, &["commit", "-qm", "pin"]);
+        }
+
+        /// A sandbox can write a submodule's config, so the check must not run what it names.
+        #[test]
+        fn submodule_check_runs_no_program_from_the_submodule_config() {
+            let dirs = repo_with_nested_submodules("feature", Path::new("sub"));
+            let tmp = tempfile::TempDir::new().unwrap();
+            let wt = tmp.path().join("wt");
+            let marker = tmp.path().join("ran");
+            git(
+                dirs[0].path(),
+                &["worktree", "add", "-q", wt.to_str().unwrap(), "feature"],
+            );
+            git(&wt, &["submodule", "update", "-q", "--init"]);
+            let run = format!("touch {};", marker.display());
+            for (key, value) in [
+                ("core.repositoryformatversion", "1"),
+                ("extensions.partialClone", "origin"),
+                ("remote.origin.promisor", "true"),
+                ("remote.origin.uploadpack", run.as_str()),
+                ("protocol.file.allow", "always"),
+            ] {
+                git(&wt.join("sub"), &["config", key, value]);
+            }
+            // A commit the submodule lacks makes git try to fetch it.
+            record_gitlink(&wt, &"1".repeat(40));
+
+            crate::git::cleanup::unpushed_submodule_message(dirs[0].path(), &wt);
+            assert!(!marker.exists());
+        }
+
+        const INIT: &[&str] = &["submodule", "update", "-q", "--init", "--recursive"];
+        const SHALLOW_INIT: &[&str] = &["submodule", "update", "-q", "--init", "--depth", "1"];
+        type Case<'a> = (&'a str, &'a [&'a str], fn(&Path), Option<&'a str>);
+
+        fn check_inherited_pin(prepare_parent: fn(&Path), case: Case<'_>) {
+            let dirs = repo_with_nested_submodules("feature", Path::new("sub"));
+            let tmp = tempfile::TempDir::new().unwrap();
+            let repo = tmp.path().join("parent");
+            // Use the fixture as a seed, but leave the submodule uninitialized in the parent.
+            git(
+                tmp.path(),
+                &[
+                    "clone",
+                    "-q",
+                    "--no-recurse-submodules",
+                    dirs[0].path().to_str().unwrap(),
+                    "parent",
+                ],
+            );
+            git(
+                &repo,
+                &["checkout", "-qb", "feature", "--track", "origin/feature"],
+            );
+            prepare_parent(&repo);
+            // The pin predates the worktree and is not introduced by its first HEAD reflog entry.
+            git(&repo, &["commit", "-qm", "later", "--allow-empty"]);
+            track_parent_tip(&repo);
+            git(&repo, &["checkout", "-q", "-"]);
+            assert!(!repo.join("sub/.git").exists());
+            check_deletion_case(&repo, &tmp.path().join("wt"), case);
+        }
+
+        fn assert_inherited_pin_is_off_remote_branches(wt: &Path) {
+            let sub = wt.join("sub");
+            let pin = run_git(&sub, &["rev-parse", "HEAD"]);
+            assert_eq!(
+                run_git(wt, &["rev-parse", "HEAD"]),
+                run_git(wt, &["rev-parse", "refs/remotes/origin/feature"])
+            );
+            assert_eq!(pin, run_git(wt, &["rev-parse", "HEAD:sub"]));
+            assert_eq!(
+                pin,
+                run_git(wt, &["rev-parse", "refs/remotes/origin/feature^:sub"])
+            );
+            assert!(
+                run_git(
+                    &sub,
+                    &["for-each-ref", "--contains", pin.trim(), "refs/remotes"],
+                )
+                .is_empty(),
+                "a tracked submodule remote branch reaches the pin"
+            );
+        }
+
+        #[test]
+        fn delete_without_force_allows_inherited_off_branch_upstream_tag() {
+            check_inherited_pin(
+                pin_off_branch_upstream_tag,
+                (
+                    "inherited off-branch upstream tag",
+                    INIT,
+                    assert_inherited_pin_is_off_remote_branches,
+                    None,
+                ),
+            );
+        }
+
+        #[test]
+        fn delete_without_force_allows_inherited_shallow_pin() {
+            check_inherited_pin(
+                advance_submodule_remote,
+                (
+                    "inherited shallow pin",
+                    SHALLOW_INIT,
+                    |wt| {
+                        assert_inherited_pin_is_off_remote_branches(wt);
+                        assert_eq!(
+                            run_git(&wt.join("sub"), &["rev-parse", "--is-shallow-repository"])
+                                .trim(),
+                            "true"
+                        );
+                    },
+                    None,
+                ),
+            );
+        }
+
+        #[test]
+        fn delete_without_force_keeps_packed_tag_only_submodule_commit() {
+            check_deletion_cases(&[(
+                "packed tag only",
+                INIT,
+                |wt| {
+                    let sub = wt.join("sub");
+                    commit_on_side_branch(&sub);
+                    git(&sub, &["tag", "kept", "side"]);
+                    git(&sub, &["branch", "-qD", "side"]);
+                    git(&sub, &["reflog", "expire", "--expire=all", "--all"]);
+                    git(&sub, &["pack-refs", "--all", "--prune"]);
+                    let dir = run_git(&sub, &["rev-parse", "--absolute-git-dir"]);
+                    assert!(!Path::new(dir.trim()).join("refs/tags/kept").exists());
+                    assert!(run_git(&sub, &["reflog", "show", "--all"]).is_empty());
+                    let tagged = run_git(&sub, &["rev-parse", "refs/tags/kept"]);
+                    assert_eq!(
+                        run_git(&sub, &["rev-list", "--all", "--not", "--remotes"]),
+                        tagged
+                    );
+                    assert!(
+                        run_git(wt, &["status", "--porcelain", "--ignore-submodules=none"])
+                            .is_empty()
+                    );
+                },
+                Some("fixture"),
+            )]);
+        }
+
+        #[test]
+        fn delete_without_force_keeps_reflog_only_submodule_commit() {
+            check_deletion_cases(&[(
+                "detached HEAD reflog only",
+                INIT,
+                |wt| {
+                    let sub = wt.join("sub");
+                    git(&sub, &["commit", "-qm", "detached", "--allow-empty"]);
+                    let detached = run_git(&sub, &["rev-parse", "HEAD"]);
+                    git(&sub, &["checkout", "-q", "--detach", "HEAD~1"]);
+                    assert!(run_git(&sub, &["rev-list", "--all", "--not", "--remotes"]).is_empty());
+                    assert_eq!(
+                        run_git(&sub, &["rev-list", "--reflog", "--not", "--remotes"]),
+                        detached
+                    );
+                    assert!(
+                        run_git(wt, &["status", "--porcelain", "--ignore-submodules=none"])
+                            .is_empty()
+                    );
+                },
+                Some("fixture"),
+            )]);
+        }
+
+        #[test]
+        fn delete_without_force_keeps_submodule_commit_recorded_by_pushed_parent() {
+            check_deletion_cases(&[(
+                "recorded by a pushed parent",
+                INIT,
+                |wt| {
+                    let sub = wt.join("sub");
+                    commit_and_record(wt);
+                    let recorded = run_git(&sub, &["rev-parse", "HEAD"]);
+                    git(&sub, &["checkout", "-q", "--detach", "HEAD~1"]);
+                    git(&sub, &["reflog", "expire", "--expire=all", "--all"]);
+                    assert!(
+                        !run_git(&sub, &["rev-list", "HEAD", "--all", "--reflog"])
+                            .lines()
+                            .any(|id| id == recorded.trim()),
+                        "submodule refs or reflogs still reach the recorded commit"
+                    );
+                    git(wt, &["commit", "-qam", "unrecord"]);
+                    track_parent_tip(wt);
+                    assert_eq!(
+                        run_git(wt, &["rev-parse", "refs/remotes/origin/feature^:sub"]),
+                        recorded
+                    );
+                    assert!(run_git(wt, &["rev-list", "--all", "--not", "--remotes"]).is_empty());
+                },
+                Some("fixture"),
+            )]);
+        }
+
+        #[test]
+        fn delete_without_force_keeps_submodule_work_that_is_on_no_remote() {
+            let init = INIT;
+            check_deletion_cases(&[
+                ("pushed", init, |_| {}, None),
+                (
+                    "`.git` removed by hand",
+                    init,
+                    |wt| {
+                        commit_on_side_branch(&wt.join("sub"));
+                        std::fs::remove_file(wt.join(".git")).unwrap();
+                    },
+                    Some("fixture"),
+                ),
+                (
+                    "checkout removed by hand",
+                    init,
+                    |wt| {
+                        commit_on_side_branch(&wt.join("sub"));
+                        std::fs::remove_dir_all(wt).unwrap();
+                    },
+                    Some("fixture"),
+                ),
+                ("uninitialised", &["status"], |_| {}, None),
+                (
+                    "shallow",
+                    &["status"],
+                    |wt| {
+                        advance_submodule_remote(wt);
+                        git(wt, SHALLOW_INIT);
+                    },
+                    None,
+                ),
+                ("recorded commit", init, commit_and_record, Some("fixture")),
+                (
+                    "recorded, then moved off",
+                    init,
+                    |wt| {
+                        commit_and_record(wt);
+                        git(&wt.join("sub"), &["checkout", "-q", "--detach", "HEAD~1"]);
+                    },
+                    Some("fixture"),
+                ),
+                (
+                    "side branch",
+                    init,
+                    |wt| commit_on_side_branch(&wt.join("sub")),
+                    Some("fixture"),
+                ),
+                (
+                    "local tag",
+                    init,
+                    |wt| {
+                        commit_on_side_branch(&wt.join("sub"));
+                        git(&wt.join("sub"), &["tag", "kept", "side"]);
+                        git(&wt.join("sub"), &["branch", "-qD", "side"]);
+                    },
+                    Some("fixture"),
+                ),
+                (
+                    "stash",
+                    init,
+                    |wt| {
+                        std::fs::write(wt.join("sub/mid.md"), "edit").unwrap();
+                        git(&wt.join("sub"), &["stash", "-q"]);
+                    },
+                    Some("fixture"),
+                ),
+                (
+                    "nested",
+                    init,
+                    |wt| commit_on_side_branch(&wt.join("sub/nested")),
+                    Some("fixture/fixture"),
+                ),
+                (
+                    "deinitialised",
+                    init,
+                    |wt| {
+                        commit_on_side_branch(&wt.join("sub"));
+                        git(wt, &["submodule", "deinit", "-f", "sub"]);
+                    },
+                    Some("fixture"),
+                ),
+                (
+                    "git dir in checkout",
+                    &["status"],
+                    |wt| {
+                        git(wt, &["init", "-q", "own"]);
+                        git(
+                            &wt.join("own"),
+                            &["commit", "-qm", "local", "--allow-empty"],
+                        );
+                        git(wt, &["add", "own"]);
+                        git(wt, &["commit", "-qm", "record"]);
+                    },
+                    Some("own"),
+                ),
+            ]);
+        }
+
+        fn check_deletion_cases(cases: &[Case<'_>]) {
+            for &case in cases {
+                let dirs = repo_with_nested_submodules("feature", Path::new("sub"));
+                let tmp = tempfile::TempDir::new().unwrap();
+                check_deletion_case(dirs[0].path(), &tmp.path().join("wt"), case);
+            }
+        }
+
+        fn check_deletion_case(repo: &Path, wt: &Path, (case, clone, prepare, names): Case<'_>) {
+            let _app_guard = crate::session::test_support::isolate_app_dir();
+            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
+                .unwrap();
+            git(
+                repo,
+                &["worktree", "add", "-q", wt.to_str().unwrap(), "feature"],
+            );
+            git(wt, clone);
+            prepare(wt);
+
+            let mut instance = Instance::new("Test", wt.to_str().unwrap());
+            instance.worktree_info = Some(crate::session::WorktreeInfo {
+                branch: "feature".into(),
+                main_repo_path: repo.to_string_lossy().into_owned(),
+                managed_by_aoe: true,
+                created_at: crate::time::Timestamp::now(),
+                base_branch: None,
+            });
+            let mut request = test_request(instance);
+            request.delete_worktree = true;
+            request.delete_branch = true;
+
+            let result = perform_deletion(&request);
+            let Some(names) = names else {
+                assert!(result.success, "{case}: {:?}", result.errors);
+                assert!(!wt.exists(), "{case}");
+                return;
+            };
+            assert!(!result.success, "{case}: non-force deletion succeeded");
+            let errors = result.errors.join("; ");
+            assert!(
+                errors.contains(&format!("work in {names}.")),
+                "{case}: {errors}"
+            );
+            let git_dirs = repo.join(".git/worktrees/wt/modules");
+            assert!(wt.join(".git").exists() || git_dirs.is_dir(), "{case}");
+
+            request.force_delete = true;
+            let forced = perform_deletion(&request);
+            assert!(forced.success, "{case}: {:?}", forced.errors);
+            assert!(!wt.exists(), "{case}");
         }
     }
 
