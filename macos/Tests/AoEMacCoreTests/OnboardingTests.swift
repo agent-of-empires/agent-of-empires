@@ -18,7 +18,8 @@ final class OnboardingTests: XCTestCase {
             displayName: "Codex",
             command: "codex",
             signInCommand: "codex login",
-            credentialPaths: [".codex/auth.json"]
+            credentialPaths: [".codex/auth.json"],
+            authStateMayBeElsewhere: true
         ),
         AgentCandidate(
             id: "omp",
@@ -166,6 +167,58 @@ final class OnboardingTests: XCTestCase {
         XCTAssertEqual(none.action, .openURL("https://docs.claude.com/en/docs/claude-code/setup"))
     }
 
+    func testCodexMissingDefaultAuthFileIsUnknownNotSignedOut() {
+        let missing = makeProbe(files: ["/opt/homebrew/bin/codex"], declaredAgents: [
+            AgentCandidate(
+                id: "codex",
+                displayName: "Codex",
+                command: "codex",
+                signInCommand: "codex login",
+                credentialPaths: [".codex/auth.json"],
+                authStateMayBeElsewhere: true
+            ),
+        ]).inspect().agent
+        XCTAssertEqual(missing.status, .unknown)
+
+        let auth = home.appendingPathComponent(".codex/auth.json").path
+        let present = makeProbe(
+            files: ["/opt/homebrew/bin/codex", auth],
+            declaredAgents: [
+                AgentCandidate(
+                    id: "codex",
+                    displayName: "Codex",
+                    command: "codex",
+                    signInCommand: "codex login",
+                    credentialPaths: [".codex/auth.json"],
+                    authStateMayBeElsewhere: true
+                ),
+            ]
+        ).inspect().agent
+        XCTAssertEqual(present.status, .ready)
+    }
+
+    func testDeclaredPathDoesNotFallBackToExtraDirectories() {
+        let acme = AgentCandidate(
+            id: "acme",
+            displayName: "Acme",
+            command: "PATH=/opt/agents/bin acmebot",
+            executable: "acmebot",
+            signInCommand: "acmebot login",
+            credentialPaths: []
+        )
+        // A Homebrew copy in an extra directory must not shadow the declared PATH.
+        let item = OnboardingProbe(
+            bundleURL: bundle,
+            homeDirectory: home,
+            pathEnvironment: "/usr/bin",
+            fileExists: { $0 == "/opt/homebrew/bin/acmebot" },
+            isExecutable: { $0 == "/opt/homebrew/bin/acmebot" },
+            declaredAgents: [acme]
+        ).inspect().agent
+        XCTAssertEqual(item.status, .needsSetup)
+        XCTAssertEqual(item.action, .openURL("https://docs.claude.com/en/docs/claude-code/setup"))
+    }
+
     func testAgentDetectionAndSignInHonorTheDeclaredPaths() {
         let acme = AgentCandidate(
             id: "acme",
@@ -248,6 +301,7 @@ final class OnboardingTests: XCTestCase {
             keychainHas: { _ in false }
         )
         XCTAssertEqual(probe.inspect().agent.status, .ready)
+        XCTAssertEqual(runner.deadlines, [OnboardingProbe.probeDeadline])
     }
 
     func testTailscaleChecklistStates() {
@@ -269,6 +323,7 @@ final class OnboardingTests: XCTestCase {
         let connected = makeProbe(files: [cli], runner: runner).inspect().tailscale
         XCTAssertEqual(connected.status, .ready)
         XCTAssertTrue(connected.detail.contains("mac.example.ts.net"))
+        XCTAssertEqual(runner.deadlines, [OnboardingProbe.probeDeadline])
 
         let loginRunner = FakeRunner()
         loginRunner.handler = { _ in

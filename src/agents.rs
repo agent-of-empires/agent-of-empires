@@ -602,6 +602,8 @@ pub struct AgentDef<'a> {
     /// Declared Agent-owned authentication state probes.
     pub credential_files: &'a [&'a str],
     pub keychain_service: Option<&'a str>,
+    /// Missing credential files do not prove sign-out (keyring or env override).
+    pub auth_state_may_be_elsewhere: bool,
     pub permission_response: Option<PermissionResponse<'a>>,
     pub lifecycle: AgentLifecycle,
 }
@@ -810,6 +812,7 @@ pub(crate) const fn agent(
         sign_in_command: None,
         credential_files: &[],
         keychain_service: None,
+        auth_state_may_be_elsewhere: false,
         permission_response: None,
         lifecycle: AgentLifecycle::Active,
     }
@@ -899,6 +902,8 @@ static AGENTS: &[AgentDef<'static>] = &[
         resume_command: Some("/resume {id}"),
         sign_in_command: Some("codex login"),
         credential_files: &[".codex/auth.json"],
+        // Codex can keep credentials in the OS keyring or under CODEX_HOME.
+        auth_state_may_be_elsewhere: true,
         ..agent("codex", "codex", "npm install -g @openai/codex")
     },
     AgentDef {
