@@ -125,27 +125,25 @@ fn discover_items(
     items
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum RemovalDecision {
-    DryRun,
-    Cancel,
-    Proceed,
-}
-
-fn removal_decision(
+fn confirm_and_remove(
     args: &UninstallArgs,
-    confirm: impl FnOnce() -> io::Result<String>,
-) -> io::Result<RemovalDecision> {
+    prompt: impl FnOnce() -> io::Result<String>,
+    cleanup: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     if args.dry_run {
-        Ok(RemovalDecision::DryRun)
-    } else if args.yes || confirm()?.trim().eq_ignore_ascii_case("y") {
-        Ok(RemovalDecision::Proceed)
-    } else {
-        Ok(RemovalDecision::Cancel)
+        println!("Dry run complete. No changes made.");
+        return Ok(());
     }
+    if !args.yes {
+        if !prompt()?.trim().eq_ignore_ascii_case("y") {
+            println!("Uninstall cancelled.");
+            return Ok(());
+        }
+        println!();
+    }
+    cleanup()
 }
 
-// Filesystem-only leaf: elevated fallback and Homebrew execution stay in `run`.
 fn remove_binary_file(path: &Path) -> bool {
     println!("Removing binary at {}...", path.display());
     if fs::remove_file(path).is_ok() {
@@ -265,32 +263,24 @@ pub async fn run(args: UninstallArgs) -> Result<()> {
 
     println!();
 
-    match removal_decision(&args, || {
+    let prompt = || {
         print!("Proceed with uninstall? [y/N] ");
         io::stdout().flush()?;
         let mut response = String::new();
         io::stdin().read_line(&mut response)?;
         Ok(response)
-    })? {
-        RemovalDecision::DryRun => {
-            println!("Dry run complete. No changes made.");
-            return Ok(());
-        }
-        RemovalDecision::Cancel => {
-            println!("Uninstall cancelled.");
-            return Ok(());
-        }
-        RemovalDecision::Proceed if !args.yes => println!(),
-        RemovalDecision::Proceed => {}
-    }
+    };
+    confirm_and_remove(&args, prompt, || remove_installation(&args, &found_items))
+}
 
+fn remove_installation(args: &UninstallArgs, found_items: &[FoundItem]) -> Result<()> {
     println!("Uninstalling...");
     println!();
 
     crate::hooks::uninstall_all_hooks();
 
     let mut failures: Vec<String> = Vec::new();
-    for item in found_items.iter().filter(|item| !item.keep(&args)) {
+    for item in found_items.iter().filter(|item| !item.keep(args)) {
         match item {
             FoundItem::Homebrew(prefix) => {
                 println!("Removing Homebrew package from {}...", prefix.display());
@@ -327,7 +317,7 @@ pub async fn run(args: UninstallArgs) -> Result<()> {
     println!();
 
     if args.keep_data {
-        for item in &found_items {
+        for item in found_items {
             if let FoundItem::Data { path, .. } = item {
                 println!("Note: Data directory preserved at {}", path.display());
             }
@@ -392,33 +382,56 @@ mod tests {
     }
 
     #[test]
-    fn confirmation_refuses_decline_and_eof_and_dry_run_overrides_yes() {
-        let mut args = UninstallArgs {
-            keep_data: false,
-            keep_tmux_config: false,
-            dry_run: false,
-            yes: false,
-        };
-        for input in ["n\n", "", "yes\n"] {
-            assert_eq!(
-                removal_decision(&args, || Ok(input.into())).unwrap(),
-                RemovalDecision::Cancel
-            );
+    fn uninstall_preserves_fixture_until_confirmed() -> Result<()> {
+        let config = format!("{TMUX_START}\n{TMUX_END}\n");
+        for (input, yes, dry_run, remove) in [
+            ("n\n", false, false, false),
+            ("", false, false, false),
+            ("yes\n", false, false, false),
+            ("", true, true, false),
+            (" Y\n", false, false, true),
+            ("", true, false, true),
+        ] {
+            let args = UninstallArgs {
+                keep_data: false,
+                keep_tmux_config: false,
+                dry_run,
+                yes,
+            };
+            let home = tempfile::tempdir()?;
+            let binary = home.path().join("bin/aoe");
+            let hook = home.path().join("hooks/status");
+            let tmux = home.path().join(".tmux.conf");
+            let backup = home.path().join(".tmux.conf.bak.aoe-uninstall");
+            let files = [(&binary, "fixture"), (&hook, "idle"), (&tmux, &config[..])];
+            for (path, contents) in files {
+                write_fixture(path, contents);
+            }
+            let prompt = || {
+                assert!(!yes, "unexpected prompt");
+                Ok(input.to_owned())
+            };
+            let mut called = false;
+            confirm_and_remove(&args, prompt, || {
+                called = true;
+                fs::remove_file(&hook)?;
+                assert!(remove_binary_file(&binary));
+                remove_tmux_configuration(&tmux);
+                Ok(())
+            })?;
+            assert_eq!(called, remove, "{input:?}, yes={yes}, dry_run={dry_run}");
+            if remove {
+                assert!(!binary.exists() && !hook.exists());
+                assert_eq!(fs::read_to_string(&backup)?, config);
+                assert_eq!(fs::read_to_string(&tmux)?, "\n");
+            } else {
+                for (path, contents) in files {
+                    assert_eq!(fs::read_to_string(path)?, contents);
+                }
+                assert!(!backup.exists());
+            }
         }
-        assert_eq!(
-            removal_decision(&args, || Ok(" Y\n".into())).unwrap(),
-            RemovalDecision::Proceed
-        );
-        args.yes = true;
-        assert_eq!(
-            removal_decision(&args, || panic!("-y prompted")).unwrap(),
-            RemovalDecision::Proceed
-        );
-        args.dry_run = true;
-        assert_eq!(
-            removal_decision(&args, || panic!("dry run prompted")).unwrap(),
-            RemovalDecision::DryRun
-        );
+        Ok(())
     }
 
     #[test]
