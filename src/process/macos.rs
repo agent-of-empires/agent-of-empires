@@ -130,14 +130,18 @@ pub mod service {
     }
 
     fn program_args(definition: &ServiceDefinition) -> Vec<String> {
-        vec![
+        let mut args = vec![
             definition.binary.display().to_string(),
             "-p".to_string(),
             definition.profile.clone(),
             "serve".to_string(),
             "--foreground".to_string(),
             "--no-open".to_string(),
-        ]
+        ];
+        if definition.core_only {
+            args.push("--core-only".to_string());
+        }
+        args
     }
 
     fn xml_escape(value: &str) -> String {
@@ -421,6 +425,7 @@ pub mod service {
                 path_env: Some("/opt/homebrew/bin:/usr/bin:/bin".to_string()),
                 xdg_config_home: Some("/Users/ada/custom".to_string()),
                 run_at_load: true,
+                core_only: false,
             }
         }
 
@@ -651,6 +656,14 @@ pub(super) fn supervisor_signals() -> super::SupervisorSignals {
         xpc_service_name: std::env::var_os("XPC_SERVICE_NAME"),
         ..Default::default()
     }
+}
+
+pub(super) fn own_service_name() -> Option<String> {
+    if std::os::unix::process::parent_id() != 1 {
+        return None;
+    }
+    let name = std::env::var("XPC_SERVICE_NAME").ok()?;
+    (!name.is_empty() && name != "0" && !name.starts_with("application.")).then_some(name)
 }
 
 /// A fixed-size disk image. The caller owns the recovery marker and must settle

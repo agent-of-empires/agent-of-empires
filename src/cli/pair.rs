@@ -127,12 +127,23 @@ fn is_ended(error: &CodedError) -> bool {
     )
 }
 
-fn browser_pairing_refusal(info: &serde_json::Value) -> Option<&'static str> {
+fn browser_pairing_refusal(info: &serde_json::Value) -> Option<String> {
     match info.get("browser_pairing").and_then(serde_json::Value::as_bool) {
         Some(true) => None,
-        _ => Some(
-            "This Daemon cannot serve a browser pairing link because it does not run the Web dashboard. Start a Daemon with the dashboard, or use a build that includes the web feature, then try again.",
+        Some(false) => Some(
+            "This Daemon cannot serve a browser pairing link because it does not run the Web dashboard. Start a Daemon with the dashboard, or use a build that includes the web feature, then try again.".to_string(),
         ),
+        None => {
+            let version = info
+                .get("app_version")
+                .and_then(serde_json::Value::as_str)
+                .filter(|version| !version.trim().is_empty())
+                .map(|version| format!(" version {version}"))
+                .unwrap_or_else(|| " of unknown version".to_string());
+            Some(format!(
+                "The running Daemon{version} is older than this version of aoe and cannot make a browser pairing link. Restart it with `aoe serve --restart` so it runs this version, then try again."
+            ))
+        }
     }
 }
 
@@ -337,11 +348,19 @@ mod tests {
     }
 
     #[test]
-    fn pairing_refuses_a_daemon_without_the_web_dashboard() {
-        let mut info = serde_json::json!({});
-        assert!(browser_pairing_refusal(&info).is_some());
+    fn pairing_distinguishes_an_older_daemon_from_a_disabled_dashboard() {
+        let mut info = serde_json::json!({ "app_version": "1.30.0" });
+        let older = browser_pairing_refusal(&info).expect("older daemon refuses safely");
+        assert!(older.contains("version 1.30.0"), "{older}");
+        assert!(older.contains("aoe serve --restart"), "{older}");
+        let unknown = browser_pairing_refusal(&serde_json::json!({})).unwrap();
+        assert!(unknown.contains("unknown version"), "{unknown}");
         info["browser_pairing"] = serde_json::json!(false);
-        assert!(browser_pairing_refusal(&info).is_some());
+        let disabled = browser_pairing_refusal(&info).unwrap();
+        assert!(
+            disabled.contains("does not run the Web dashboard"),
+            "{disabled}"
+        );
         info["browser_pairing"] = serde_json::json!(true);
         assert!(browser_pairing_refusal(&info).is_none());
     }
