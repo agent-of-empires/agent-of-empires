@@ -31,6 +31,9 @@ public final class AppModel: ObservableObject {
     private var pairTask: Task<Void, Never>?
     private var pairGeneration = 0
     private var activePairCode: PairCode?
+    // True after Allow was sent and before the Daemon confirms the code is
+    // still unapproved; Dismiss must not drop the code on an unknown outcome.
+    private var allowOutcomePending = false
     private var onboardingNeedsRefresh = false
     private var statusGeneration = 0
     private var lifecycleGeneration = 0
@@ -322,6 +325,7 @@ public final class AppModel: ObservableObject {
         let previous = activePairCode
         pairingNotice = nil
         pairing = .loading
+        if previous == nil { allowOutcomePending = false }
         pairTask = Task { @MainActor [weak self] in
             if let previous {
                 guard let self else { return }
@@ -339,10 +343,12 @@ public final class AppModel: ObservableObject {
                 switch outcome {
                 case .closed, .alreadyEnded:
                     self.activePairCode = nil
+                    self.allowOutcomePending = false
                     self.pairing = .loading
                 case .alreadyApproved(let state):
                     switch state {
                     case .allowed:
+                        self.allowOutcomePending = true
                         self.pairing = .allowed(previous)
                         self.pairTask = Task { @MainActor [weak self] in
                             await self?.pollPairing(
@@ -353,8 +359,10 @@ public final class AppModel: ObservableObject {
                         }
                     case .signedIn:
                         self.activePairCode = nil
+                        self.allowOutcomePending = false
                         self.pairing = .signedIn
                     default:
+                        self.allowOutcomePending = true
                         self.pairing = .unconfirmed(
                             previous,
                             "The code was already approved and remains active; Close does not undo an approval."
@@ -376,6 +384,7 @@ public final class AppModel: ObservableObject {
                 self.pairing = .failed(error.localizedDescription)
             case .success(let code):
                 self.activePairCode = code
+                self.allowOutcomePending = false
                 self.pairing = .showing(code)
                 await self.pollPairing(client: client, code: code, generation: generation)
             }
@@ -404,6 +413,7 @@ public final class AppModel: ObservableObject {
                 }
                 if case .allowed(let current) = pairing, current.id == code.id {
                     pairTask = nil
+                    allowOutcomePending = true
                     // The Daemon may have stopped after Allow. Keep the code
                     // so the screen can offer a recheck or dismissal.
                     pairing = .unavailable(
@@ -420,6 +430,7 @@ public final class AppModel: ObservableObject {
                     }
                     pairTask = nil
                     pairingNotice = nil
+                    allowOutcomePending = false
                     pairing = .unavailable(
                         code,
                         "Could not check this pairing code. Start the Daemon, then try again."
@@ -446,20 +457,24 @@ public final class AppModel: ObservableObject {
                     }
                 case .allowed:
                     pairingNotice = nil
+                    allowOutcomePending = true
                     pairing = .allowed(code)
                 case .signedIn:
                     activePairCode = nil
                     pairTask = nil
+                    allowOutcomePending = false
                     pairing = .signedIn
                     return
                 case .tooManyGuesses:
                     activePairCode = nil
                     pairTask = nil
+                    allowOutcomePending = false
                     pairing = .ended("Too many wrong codes ended that code.")
                     return
                 case .ended:
                     activePairCode = nil
                     pairTask = nil
+                    allowOutcomePending = false
                     pairing = .ended("That code ended. Get a new code.")
                     return
                 }
@@ -483,6 +498,7 @@ public final class AppModel: ObservableObject {
               activePairCode?.id == code.id
         else { return }
         pairingNotice = nil
+        allowOutcomePending = true
         // Enter the decision state before any command can run, so Allow and
         // Deny cannot both be dispatched for one claim.
         pairing = .deciding(code)
@@ -559,18 +575,21 @@ public final class AppModel: ObservableObject {
         case .success(let state):
             switch state {
             case .open:
+                allowOutcomePending = false
                 pairingNotice = nil
                 pairing = .showing(code)
                 pairTask = Task { @MainActor [weak self] in
                     await self?.pollPairing(client: client, code: code, generation: generation)
                 }
             case .claimed(let number, let device, let ip, _):
+                allowOutcomePending = false
                 pairingNotice = nil
                 pairing = .claimed(code, number: number, device: device, ip: ip)
                 pairTask = Task { @MainActor [weak self] in
                     await self?.pollPairing(client: client, code: code, generation: generation)
                 }
             case .allowed:
+                allowOutcomePending = true
                 pairingNotice = nil
                 pairing = .allowed(code)
                 pairTask = Task { @MainActor [weak self] in
@@ -578,12 +597,15 @@ public final class AppModel: ObservableObject {
                 }
             case .signedIn:
                 activePairCode = nil
+                allowOutcomePending = false
                 pairing = .signedIn
             case .ended:
                 activePairCode = nil
+                allowOutcomePending = false
                 pairing = .ended("That code ended. Get a new code.")
             case .tooManyGuesses:
                 activePairCode = nil
+                allowOutcomePending = false
                 pairing = .ended("Too many wrong codes ended that code.")
             }
         }
@@ -609,24 +631,30 @@ public final class AppModel: ObservableObject {
         guard generation == pairGeneration else { return }
         switch outcome {
         case .failure:
+            allowOutcomePending = true
             pairing = .unconfirmed(code, "Could not confirm whether the device was allowed.")
         case .success(let state):
             switch state {
             case .allowed:
+                allowOutcomePending = true
                 pairing = .allowed(code)
                 pairTask = Task { @MainActor [weak self] in
                     await self?.pollPairing(client: client, code: code, generation: generation)
                 }
             case .signedIn:
                 activePairCode = nil
+                allowOutcomePending = false
                 pairing = .signedIn
             case .ended:
                 activePairCode = nil
+                allowOutcomePending = false
                 pairing = .ended("That code ended. Get a new code.")
             case .tooManyGuesses:
                 activePairCode = nil
+                allowOutcomePending = false
                 pairing = .ended("Too many wrong codes ended that code.")
             case .claimed(let number, let device, let ip, _):
+                allowOutcomePending = false
                 // Keep the claim so Allow and Deny stay available; the
                 // failure sits beside them and polling resumes.
                 pairing = .claimed(code, number: number, device: device, ip: ip)
@@ -635,6 +663,7 @@ public final class AppModel: ObservableObject {
                     await self?.pollPairing(client: client, code: code, generation: generation)
                 }
             case .open:
+                allowOutcomePending = false
                 pairingNotice = nil
                 pairing = .unavailable(
                     code,
@@ -654,11 +683,14 @@ public final class AppModel: ObservableObject {
 
     public func dismissPairing() {
         pairingNotice = nil
-        if case .unavailable = pairing {
+        if case .unavailable = pairing, allowOutcomePending {
+            // Post-approval dismissal: Close cannot undo an Allow, so drop the
+            // screen; the Daemon still ends the code on its own.
             pairTask?.cancel()
             pairTask = nil
             pairGeneration += 1
             activePairCode = nil
+            allowOutcomePending = false
             pairing = .idle
         } else if activePairCode != nil {
             closePairing()
@@ -666,6 +698,7 @@ public final class AppModel: ObservableObject {
             pairTask?.cancel()
             pairTask = nil
             pairGeneration += 1
+            allowOutcomePending = false
             pairing = .idle
         }
     }
@@ -685,7 +718,9 @@ public final class AppModel: ObservableObject {
         // An approved or unresolved login is not a cancelled one; only a
         // confirmed unapproved code can be closed here.
         switch pairing {
-        case .deciding, .allowed, .checking, .unavailable, .signedIn, .unconfirmed:
+        case .deciding, .allowed, .checking, .signedIn, .unconfirmed:
+            return
+        case .unavailable where allowOutcomePending:
             return
         default:
             break
@@ -708,13 +743,16 @@ public final class AppModel: ObservableObject {
             switch result.outcome {
             case .closed:
                 self.activePairCode = nil
+                self.allowOutcomePending = false
                 self.pairing = .ended(done)
             case .alreadyEnded:
                 self.activePairCode = nil
+                self.allowOutcomePending = false
                 self.pairing = .ended("That code had already ended. Get a new code.")
             case .alreadyApproved(let state):
                 switch state {
                 case .allowed:
+                    self.allowOutcomePending = true
                     self.pairing = .allowed(code)
                     self.pairTask = Task { @MainActor [weak self] in
                         await self?.pollPairing(

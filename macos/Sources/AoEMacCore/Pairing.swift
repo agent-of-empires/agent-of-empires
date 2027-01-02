@@ -79,9 +79,10 @@ public enum PairCloseOutcome: Equatable, Sendable {
     case alreadyApproved(DeviceCodeState)
 }
 
-public enum PairingError: Error, LocalizedError {
+public enum PairingError: Error, LocalizedError, Equatable {
     case commandFailed(detail: String)
     case unexpectedAnswer
+    case timedOut
 
     public var errorDescription: String? {
         switch self {
@@ -89,12 +90,18 @@ public enum PairingError: Error, LocalizedError {
             return detail.isEmpty ? "Could not make a pairing code." : detail
         case .unexpectedAnswer:
             return "The Daemon answered with something this app did not understand."
+        case .timedOut:
+            return "The Daemon did not answer in time. The result is unknown; try again."
         }
     }
 }
 
 /// Talks to the Daemon's one-time code endpoints through `aoe pair`.
 public struct PairingClient: Sendable {
+    // Each CLI request times out after 10 seconds; `create` makes two requests.
+    private static let requestDeadline: TimeInterval = 15
+    private static let twoRequestDeadline: TimeInterval = 25
+
     private let binary: URL
     private let runner: CommandRunning
     private let environment: [String: String]
@@ -112,7 +119,7 @@ public struct PairingClient: Sendable {
     }
 
     public func create() throws -> PairCode {
-        let result = try call(["pair", "create", "--json"])
+        let result = try call(["pair", "create", "--json"], deadline: Self.twoRequestDeadline)
         guard result.exitCode == 0 else {
             throw PairingError.commandFailed(detail: Self.detail(result))
         }
@@ -126,7 +133,7 @@ public struct PairingClient: Sendable {
     }
 
     public func status(id: String) throws -> DeviceCodeState {
-        let result = try call(["pair", "status", id, "--json"])
+        let result = try call(["pair", "status", id, "--json"], deadline: Self.requestDeadline)
         guard result.exitCode == 0 else {
             throw PairingError.commandFailed(detail: Self.detail(result))
         }
@@ -137,14 +144,14 @@ public struct PairingClient: Sendable {
     }
 
     public func allow(id: String) throws {
-        let result = try call(["pair", "allow", id, "--json"])
+        let result = try call(["pair", "allow", id, "--json"], deadline: Self.requestDeadline)
         guard result.exitCode == 0 else {
             throw PairingError.commandFailed(detail: Self.detail(result))
         }
     }
 
     public func close(id: String) throws -> PairCloseOutcome {
-        let result = try call(["pair", "close", id, "--json"])
+        let result = try call(["pair", "close", id, "--json"], deadline: Self.requestDeadline)
         guard result.exitCode == 0 else {
             throw PairingError.commandFailed(detail: Self.detail(result))
         }
@@ -169,14 +176,17 @@ public struct PairingClient: Sendable {
         }
     }
 
-    private func call(_ arguments: [String]) throws -> CommandResult {
+    private func call(_ arguments: [String], deadline: TimeInterval) throws -> CommandResult {
         do {
             return try runner.run(
                 executable: binary,
                 arguments: arguments,
                 stdin: nil,
-                environment: environment
+                environment: environment,
+                deadline: deadline
             )
+        } catch is CommandTimeoutError {
+            throw PairingError.timedOut
         } catch {
             throw PairingError.commandFailed(detail: error.localizedDescription)
         }

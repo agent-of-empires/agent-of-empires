@@ -56,6 +56,7 @@ final class PairingTests: XCTestCase {
             "pair close abc --json",
         ])
         XCTAssertEqual(runner.invocations.first?.executable, binary)
+        XCTAssertEqual(runner.deadlines, [25, 15, 15, 15])
     }
 
     func testPairingClientReportsDaemonRefusalAndEndedCode() {
@@ -82,6 +83,23 @@ final class PairingTests: XCTestCase {
                 "This dashboard's address only works on this computer."
             )
         }
+    }
+
+    func testPairingClientReportsATimeoutAsAnUnknownOutcome() {
+        let runner = FakeRunner()
+        runner.handler = { _ in throw CommandTimeoutError(seconds: 15) }
+        let client = PairingClient(binary: binary, runner: runner)
+        XCTAssertThrowsError(try client.allow(id: "abc")) { error in
+            XCTAssertEqual(error as? PairingError, .timedOut)
+            XCTAssertEqual(
+                error.localizedDescription,
+                "The Daemon did not answer in time. The result is unknown; try again."
+            )
+        }
+        XCTAssertThrowsError(try client.close(id: "abc")) { error in
+            XCTAssertEqual(error as? PairingError, .timedOut)
+        }
+        XCTAssertEqual(runner.deadlines, [15, 15])
     }
 
     func testPairingClientReportsCloseOutcome() throws {

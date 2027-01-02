@@ -272,6 +272,16 @@ passphrase configured, a same-host browser must sign in and confirm the
 passphrase again for sensitive writes, even without `--behind-proxy`. Only
 native clients on the owner-verified Unix API retain the local-owner exemption.
 
+**Adding a device from the terminal or Mac app:** `aoe pair create` and the Mac
+app's Show pairing code create a code through the local Unix API, which sends
+no browser `Origin`. Creation needs an advertised address the phone can reach,
+such as a Tailscale Funnel or a named tunnel (`--tunnel-name` with
+`--tunnel-url`). It does not work behind an external reverse proxy configured
+only with `--behind-proxy --allowed-host`: the Daemon has no advertised tunnel
+URL there, so creation fails with `device_code_unreachable` even though the
+dashboard is reachable. In that setup, add the device from the browser with
+**Add a device** instead.
+
 - **Token auth** (`--auth=token`, default): the Daemon reuses `serve.token` for up to 24 hours of inactivity between starts, or generates a new 256-bit token. The first browser visit can pass a token in the URL; the browser then keeps it as an `HttpOnly; SameSite=Strict` cookie.
 - **Host-supplied bearer**: for a foreground or supervised Daemon in token mode, set `AOE_SERVE_TOKEN` or pass `--token-file PATH`, not both. Supply exactly 64 hexadecimal characters. The file may end with one LF or CRLF. Invalid input stops startup instead of generating a token. Other auth modes ignore the variable and reject the flag. The Daemon reads the bearer once and keeps it until exit. Supply it again when your host starts a new process. The Daemon does not copy it into `serve.token`, publish it in URLs, or return it from `aoe url --token-only`. Give the bearer to Clients separately.
 - **Passphrase wall** (`--auth=passphrase`, or combined with token via `--passphrase`): an argon2-hashed passphrase gates `/login`. Sessions bind to a per-device secret in `localStorage`, so a leaked cookie alone is insufficient.
