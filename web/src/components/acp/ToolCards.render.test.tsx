@@ -589,8 +589,13 @@ ${summary}
     expect(markdown.querySelector("pre")?.textContent).toContain("+right");
   });
 
-  it.each(["~~~", " ~~~"])("keeps a mail patch in Markdown when its example closes with %j", (closer) => {
-    const { getByTestId } = open(fixtures.skill, `${mail}~~~diff\n${patch}\n${closer}\n\n**Example**`);
+  it.each([
+    ["complete hunk and unindented closer", "@@ -1 +1 @@", "~~~"],
+    ["complete hunk and indented closer", "@@ -1 +1 @@", " ~~~"],
+    ["incomplete hunk and indented closer", "@@ -1,2 +1,3 @@", " ~~~"],
+  ])("keeps a mail patch example in Markdown with a %s", (_, hunk, closer) => {
+    const excerpt = patch.replace("@@ -1 +1 @@", hunk);
+    const { getByTestId } = open(fixtures.skill, `${mail}~~~diff\n${excerpt}\n${closer}\n\n**Example**`);
     const markdown = getByTestId("tool-markdown");
     const code = markdown.querySelector("pre")?.textContent;
     expect(code).toContain("diff --git a/message.txt");

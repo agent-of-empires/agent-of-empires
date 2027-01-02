@@ -112,8 +112,8 @@ export function parseExact(text: string): unknown {
 const rawSource = (value: unknown): string | null =>
   RAW_JSON.isRawJSON?.(value) ? (value as { rawJSON: string }).rawJSON : null;
 
-// A space-prefixed context line can look like an indented closing fence. Only skip it inside a hunk.
-function hunkEnd(text: string, start: number, before: number, after: number): number {
+// Only a complete hunk can own a line that looks like a closing fence.
+function completeHunkEnd(text: string, start: number, before: number, after: number): number | undefined {
   while (start < text.length && (before > 0 || after > 0)) {
     const prefix = text[start];
     if (prefix === " " && before > 0 && after > 0) {
@@ -129,7 +129,7 @@ function hunkEnd(text: string, start: number, before: number, after: number): nu
     const end = text.indexOf("\n", start);
     start = end < 0 ? text.length : end + 1;
   }
-  return start;
+  return before === 0 && after === 0 ? start : undefined;
 }
 
 function hasUnfencedPatch(text: string): boolean {
@@ -154,7 +154,9 @@ function hasUnfencedPatch(text: string): boolean {
       } else if (mailPatch && marker.startsWith("@@ ")) {
         hunkHeader.lastIndex = match.index;
         const hunk = hunkHeader.exec(text);
-        if (hunk) inHunkUntil = hunkEnd(text, hunkHeader.lastIndex, Number(hunk[1] ?? 1), Number(hunk[2] ?? 1));
+        if (hunk) {
+          inHunkUntil = completeHunkEnd(text, hunkHeader.lastIndex, Number(hunk[1] ?? 1), Number(hunk[2] ?? 1)) ?? 0;
+        }
       }
     } else if (!fence) {
       fence = delimiter;
