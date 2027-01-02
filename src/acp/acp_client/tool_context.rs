@@ -273,16 +273,13 @@ pub(super) fn restore_presentation(
                 cache.record_presentation_keys(presentations, id, title, name.as_deref());
             let raw = u.fields.raw_input.as_ref().filter(|v| !v.is_null());
             let meaningful = raw.filter(|v| !raw_input_has_no_user_context(v));
-            // The mapper already handles a declared title and meaningful input together.
-            let key = match (raw, title) {
-                (None, _) if !first_name => None,
-                (_, Some(t)) if meaningful.is_some() && presentations.by_title.contains_key(t) => {
-                    None
-                }
-                _ => cache
-                    .presented_titles
-                    .get(id)
-                    .or_else(|| cache.presented_names.get(id)),
+            let declared_title = cache.presented_titles.get(id);
+            let key = match title.and(declared_title) {
+                // The mapper handles an exact title with meaningful input.
+                Some(_) if meaningful.is_some() => None,
+                Some(exact) => Some(exact),
+                None if raw.is_none() && !first_name => None,
+                None => declared_title.or_else(|| cache.presented_names.get(id)),
             };
             let restored = key.and_then(|key| {
                 let input = meaningful

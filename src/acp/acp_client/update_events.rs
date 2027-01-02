@@ -2309,11 +2309,12 @@ mod tests {
         );
         let header = restore_presentation(&cache, claude, &late).unwrap();
         assert_eq!(header.primary.as_deref(), Some("x"));
-        // A title that first arrives on an update is cached for later untitled ones.
+        // A title-only match renders a fallback until the arguments arrive.
         let start = SessionUpdate::ToolCall(AcpToolCall::new("tc-4", "tool call"));
         assert!(restore_presentation(&cache, claude, &start).is_none());
         let titled = tool_update("tc-4", ToolCallUpdateFields::new().title("CronDelete"));
-        assert!(restore_presentation(&cache, claude, &titled).is_none());
+        let header = restore_presentation(&cache, claude, &titled).unwrap();
+        assert_eq!(header.primary.as_deref(), Some("deleted"));
         let late = tool_update(
             "tc-4",
             ToolCallUpdateFields::new().raw_input(json!({"id": "y"})),
@@ -2362,6 +2363,71 @@ mod tests {
         assert_eq!(tool.tool_name.as_deref(), Some("CronDelete"));
         let header = tool.tool_presentation.as_ref().expect("header");
         assert_eq!(header.primary.as_deref(), Some("nightly"));
+    }
+
+    #[test]
+    fn late_exact_title_replaces_name_based_header_but_not_authored_header() {
+        use crate::acp::aoe_meta::ToolRole;
+
+        let table: agent_profiles::ToolPresentations = serde_json::from_value(json!({
+            "match_tool_names": true,
+            "tool_presentations": {
+                "Track": {"role": "workflow", "label": "Tracking", "omit_args": ["id"]},
+                "Task list": {"role": "todo_list", "label": "Tasks",
+                              "primary_args": ["description"], "omit_args": ["description"]}
+            }
+        }))
+        .unwrap();
+        for authored in [false, true] {
+            let cache = crate::acp::acp_client::tool_context::ToolContextCache::default();
+            let mut model = crate::acp::transcript::TranscriptModel::new();
+            let mut start = AcpToolCall::new("track", "Starting");
+            start.name = Some("Track".into());
+            start.raw_input = Some(json!({"id":"x", "description":"CI"}));
+            if authored {
+                start.meta = json!({"aoe":{"v":4,"key":"k","tool_presentation":{"label":"Own"}}})
+                    .as_object()
+                    .cloned();
+            }
+            let late = tool_update("track", ToolCallUpdateFields::new().title("Task list"));
+            for (seq, update) in (1..).zip([SessionUpdate::ToolCall(start), late]) {
+                let mut input = capture_tool_context_input(&update);
+                let restored = restore_presentation(&cache, &table, &update);
+                let mut events = map_update_to_events(
+                    update,
+                    &agent_profiles::CLAUDE,
+                    Handled::default(),
+                    &table,
+                );
+                apply_restored_presentation(&mut events, restored);
+                for event in &mut events {
+                    if let Event::ToolCallUpdated {
+                        args_preview,
+                        tool_name,
+                        ..
+                    } = event
+                    {
+                        assert!(args_preview.is_none() && tool_name.is_none());
+                    }
+                    update_tool_context_cache(&cache, event, &mut input);
+                    model.apply_event(seq, event);
+                }
+                let tool = model.rows().iter().find_map(|r| r.tool.as_ref()).unwrap();
+                assert_eq!(tool.tool_name.as_deref(), Some("Track"));
+                let header = tool.tool_presentation.as_ref().unwrap();
+                if authored {
+                    assert_eq!(header.label.as_deref(), Some("Own"));
+                    assert!(!header.synthesized);
+                } else if seq == 1 {
+                    assert_eq!(header.role, Some(ToolRole::Workflow));
+                } else {
+                    assert_eq!(header.role, Some(ToolRole::TodoList));
+                    assert_eq!(header.label.as_deref(), Some("Tasks"));
+                    assert_eq!(header.primary.as_deref(), Some("CI"));
+                    assert_eq!(header.omit_args, ["description"]);
+                }
+            }
+        }
     }
 
     #[test]
