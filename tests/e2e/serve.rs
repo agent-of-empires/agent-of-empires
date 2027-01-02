@@ -3382,19 +3382,25 @@ fn passphrase_stty(h: &TuiTestHarness, name: &str) -> String {
 }
 
 #[cfg(unix)]
-struct PassphraseTerminal {
+struct PassphraseTerminal<'a> {
     terminal: std::fs::File,
+    // Drop the observation fd before closing the pane's PTY.
+    _session: PassphraseSession<'a>,
     pid: libc::pid_t,
-    exit_path: std::path::PathBuf,
+    exit_path: PathBuf,
 }
 
 #[cfg(unix)]
-impl Drop for PassphraseTerminal {
+struct PassphraseSession<'a>(&'a TuiTestHarness);
+
+#[cfg(unix)]
+impl Drop for PassphraseSession<'_> {
     fn drop(&mut self) {
-        if !self.exit_path.exists() {
-            // SAFETY: this is the isolated foreground CLI recorded before exec.
-            unsafe { libc::kill(self.pid, libc::SIGKILL) };
-        }
+        _ = self
+            .0
+            .tmux()
+            .args(["kill-session", "-t", "=passphrase"])
+            .output();
     }
 }
 
@@ -3419,21 +3425,21 @@ fn passphrase_shells() -> Option<PassphraseShells> {
 }
 
 #[cfg(unix)]
-fn start_passphrase_terminal(
-    h: &TuiTestHarness,
+fn start_passphrase_terminal<'a>(
+    h: &'a TuiTestHarness,
     shells: &PassphraseShells,
     port: u16,
-) -> PassphraseTerminal {
+) -> PassphraseTerminal<'a> {
     start_passphrase_terminal_with_job_control(h, shells, port, false)
 }
 
 #[cfg(unix)]
-fn start_passphrase_terminal_with_job_control(
-    h: &TuiTestHarness,
+fn start_passphrase_terminal_with_job_control<'a>(
+    h: &'a TuiTestHarness,
     shells: &PassphraseShells,
     port: u16,
     job_control: bool,
-) -> PassphraseTerminal {
+) -> PassphraseTerminal<'a> {
     use std::fmt::Write;
 
     let port = port.to_string();
@@ -3484,9 +3490,10 @@ fn start_passphrase_terminal_with_job_control(
     } else {
         format!("/bin/sh -c {}; status=$?", shell_words::quote(&inner))
     };
+    // Leave HUP at its default so destroying the pane retires the wrapper too.
     write!(
         launch,
-        "ulimit -c 0; trap ':' INT TERM HUP QUIT; stty -g > {}; {}; stty -g > {}; \
+        "ulimit -c 0; trap ':' INT TERM QUIT; stty -g > {}; {}; stty -g > {}; \
          printf '%s' \"$status\" > {}; printf ready > {}; {bash} -c {}; exec sleep 600",
         shell_words::quote(h.home_path().join("prompt-stty-before").to_str().unwrap()),
         run,
@@ -3502,6 +3509,7 @@ fn start_passphrase_terminal_with_job_control(
         shell_words::quote(&launch)
     );
     h.tmux_new_detached("passphrase", &launch);
+    let session = PassphraseSession(h);
     let tty = passphrase_terminal_output(
         h,
         &["display-message", "-p", "-t", "passphrase", "#{pane_tty}"],
@@ -3515,8 +3523,66 @@ fn start_passphrase_terminal_with_job_control(
     });
     PassphraseTerminal {
         terminal,
+        _session: session,
         pid,
         exit_path,
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[parallel]
+fn cli_serve_passphrase_cleanup_without_exit_marker() {
+    use std::process::{Command, Stdio};
+
+    use agent_of_empires::process::{
+        process_birth_identity, process_birth_is_live, wait_with_timeout,
+    };
+
+    require_tmux!();
+    let Some(shells) = passphrase_shells() else {
+        return;
+    };
+    for child_exited in [true, false] {
+        let h = TuiTestHarness::new("serve_prompt_cleanup");
+        let mut terminal = start_passphrase_terminal(&h, &shells, pick_free_port());
+        wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+            passphrase_terminal_output(&h, &["capture-pane", "-p", "-t", "passphrase"])
+                .contains("Passphrase:")
+                .then_some(())
+                .ok_or("prompt not visible".into())
+        });
+        let pid = terminal.pid as u32;
+        let birth = process_birth_identity(pid).unwrap().expect("live CLI");
+        if child_exited {
+            h.send_session_keys("passphrase", "Enter");
+            wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+                match std::fs::read_to_string(&terminal.exit_path).as_deref() {
+                    Ok("1") => Ok(()),
+                    status => Err(format!("expected empty passphrase to exit: {status:?}")),
+                }
+            });
+            std::fs::remove_file(&terminal.exit_path).unwrap();
+            // Stand in for a reused PID with an unrelated, test-owned child.
+            let mut sentinel = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+            terminal.pid = sentinel.id() as libc::pid_t;
+            drop(terminal);
+            drop(sentinel.stdin.take());
+            let status = wait_with_timeout(&mut sentinel, Duration::from_secs(5)).unwrap();
+            assert!(
+                status.is_some_and(|s| s.success()),
+                "cleanup signalled the sentinel: {status:?}"
+            );
+        } else {
+            assert!(!terminal.exit_path.exists());
+            drop(terminal);
+        }
+        assert!(!h.tmux_has_session("=passphrase"));
+        wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+            (!process_birth_is_live(pid, &birth).unwrap())
+                .then_some(())
+                .ok_or("prompt CLI survived session teardown".into())
+        });
     }
 }
 
