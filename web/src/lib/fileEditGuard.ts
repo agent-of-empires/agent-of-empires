@@ -1,7 +1,6 @@
-import { createContext } from "react";
-
 import type { SessionFileResponse, saveSessionFile } from "./api";
 import { toastBus } from "./toastBus";
+import { isWithin, normalizePath } from "./treePath";
 
 interface FileSave {
   promise: ReturnType<typeof saveSessionFile>;
@@ -18,11 +17,8 @@ interface FileDraft {
 // Unsaved drafts outlive their editor, so a layout switch or reopening the file restores them.
 // Leaving an open editor asks first; a page unload loses every draft.
 const drafts = new Map<string, FileDraft>();
-// One editor owns each draft, even when multiple panes show the same file.
-const editors = new Map<string, { pane: string | null; discard: () => void }>();
-
-/** The dock tab hosting an editor; null in the main view, which dock layout changes never unmount. */
-export const FileEditorPaneContext = createContext<string | null>(null);
+// One editor owns each draft, even when multiple views show the same file.
+const editors = new Map<string, { discard: () => void }>();
 
 export function fileDraftKey(sessionId: string, filePath: string): string {
   return `${sessionId} ${filePath}`;
@@ -38,6 +34,9 @@ export function setFileDraft(key: string, draft: FileDraft | null): void {
   else drafts.delete(key);
 }
 
+// Saves pressed per draft: one pressed after agreeing to discard is a change of mind, also once refused.
+const saveAttempts = new Map<string, number>();
+
 /** The request settles independently of whichever layout currently owns the editor. */
 export function startFileSave(
   key: string,
@@ -45,6 +44,7 @@ export function startFileSave(
   promise: ReturnType<typeof saveSessionFile>,
 ): FileSave {
   const save: FileSave = { promise };
+  saveAttempts.set(key, (saveAttempts.get(key) ?? 0) + 1);
   setFileDraft(key, { ...draft, pendingSave: save });
   void promise.then((result) => {
     save.result = result;
@@ -61,9 +61,9 @@ function isUnsaved(draft: FileDraft): boolean {
   return !draft.pendingSave?.result?.ok;
 }
 
-export function registerFileEditor(key: string, pane: string | null, discard: () => void): () => void {
+export function registerFileEditor(key: string, discard: () => void): () => void {
   editors.get(key)?.discard();
-  const editor = { pane, discard };
+  const editor = { discard };
   editors.set(key, editor);
   return () => {
     if (editors.get(key) === editor) editors.delete(key);
@@ -87,14 +87,9 @@ export function confirmFileEditNavigation(): boolean {
   return confirmDrafts(blockingDrafts());
 }
 
-/** Asks only for the editors in the views being left: dock tab ids, or null for the main view. */
-export function confirmFileEditPanes(panes: readonly (string | null)[]): boolean {
-  return confirmDrafts(
-    blockingDrafts().filter(([key]) => {
-      const editor = editors.get(key);
-      return editor !== undefined && panes.includes(editor.pane);
-    }),
-  );
+/** Asks before leaving the open editors; parked drafts stay. */
+export function confirmOpenFileEdits(): boolean {
+  return confirmDrafts(blockingDrafts().filter(([key]) => editors.has(key)));
 }
 
 /** Closing one editor leaves every other draft alone. */
@@ -109,6 +104,68 @@ export function confirmFileEditRemoval(sessionIds: readonly string[]): boolean {
       ([key, draft]) => isUnsaved(draft) && sessionIds.some((id) => key.startsWith(fileDraftKey(id, ""))),
     ),
   );
+}
+
+/**
+ * Unsaved drafts of `sessionId` at or below the tree path `entry`, open in an editor or not: by the path the
+ * draft was opened at, in any spelling, or by the file it resolved to. Tree paths never pass through a symlink,
+ * so deleting a link affects the drafts opened through it and deleting its target those of the target. An
+ * absolute path is matched only by the file it resolved to.
+ */
+function draftsWithin(sessionId: string, entry: string): [string, FileDraft][] {
+  const prefix = fileDraftKey(sessionId, "");
+  return [...drafts].filter(([key, draft]) => {
+    if (!key.startsWith(prefix) || !isUnsaved(draft)) return false;
+    const path = key.slice(prefix.length);
+    const resolved = draft.original.tree_path;
+    return (
+      (!path.startsWith("/") && isWithin(entry, normalizePath(path))) || (resolved != null && isWithin(entry, resolved))
+    );
+  });
+}
+
+/** Per draft, the text agreed to be discarded and how many saves had been pressed by then. */
+export type FileEditsConsent = ReadonlyMap<string, { text: string; saves: number }>;
+
+export function fileEditsConsent(sessionId: string, entry: string): FileEditsConsent {
+  return new Map(
+    draftsWithin(sessionId, entry).map(([key, draft]) => [
+      key,
+      { text: draft.text, saves: saveAttempts.get(key) ?? 0 },
+    ]),
+  );
+}
+
+/**
+ * What moving or deleting `entry` would lose beyond `consent`: "saving" while a save there is in flight,
+ * true for a draft typed, changed or saved since.
+ */
+export function fileEditsWithin(
+  sessionId: string,
+  entry: string,
+  consent: FileEditsConsent = new Map(),
+): "saving" | boolean {
+  const affected = draftsWithin(sessionId, entry);
+  if (affected.some(([key]) => isFileSaving(key))) return "saving";
+  return affected.some(([key, draft]) => {
+    const agreed = consent.get(key);
+    return agreed?.text !== draft.text || agreed.saves !== (saveAttempts.get(key) ?? 0);
+  });
+}
+
+/** The saves still running at or below `entry`. */
+export function savesWithin(sessionId: string, entry: string): FileSave["promise"][] {
+  return draftsWithin(sessionId, entry).flatMap(([key, draft]) =>
+    isFileSaving(key) && draft.pendingSave ? [draft.pendingSave.promise] : [],
+  );
+}
+
+/** Once `entry` moved or was deleted, its drafts name a path that is gone. */
+export function discardFileEditsWithin(sessionId: string, entry: string): void {
+  draftsWithin(sessionId, entry).forEach(([key]) => {
+    drafts.delete(key);
+    editors.get(key)?.discard();
+  });
 }
 
 function confirmDrafts(affected: [string, FileDraft][]): boolean {

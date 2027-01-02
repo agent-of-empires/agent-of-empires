@@ -1,11 +1,10 @@
-import { useContext, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AlertTriangle } from "lucide-react";
 import { BackButton } from "./viewerChrome";
 import { BUTTON_PRIMARY_SM, BUTTON_SECONDARY_SM } from "../../lib/surfaces";
 import { getSessionFile, saveSessionFile, type SessionFileResponse } from "../../lib/api";
 import { writeClipboard } from "../../lib/clipboard";
 import {
-  FileEditorPaneContext,
   confirmFileEditClose,
   fileDraftKey,
   getFileDraft,
@@ -24,11 +23,13 @@ interface Props {
   onBack?(): void;
   onCancel(): void;
   onSaved(): void;
+  /** Why the draft cannot be changed or saved now, such as an archived Session; its text stays to copy. */
+  readOnly?: string;
 }
 
 const button = BUTTON_SECONDARY_SM;
 
-export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel, onSaved }: Props) {
+export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel, onSaved, readOnly }: Props) {
   const normalized = original.content.replace(/\r\n|\r/g, "\n");
   const key = fileDraftKey(sessionId, filePath);
   const [draft, setDraft] = useState(() => getFileDraft(key)?.text ?? normalized);
@@ -37,17 +38,17 @@ export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel
   const [changed, setChanged] = useState(false);
   const [checkFailed, setCheckFailed] = useState(false);
   const [editDisabledReason, setEditDisabledReason] = useState(original.edit_disabled_reason ?? null);
+  const blocked = readOnly ?? editDisabledReason;
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const textarea = useRef<HTMLTextAreaElement>(null);
   const dirty = draft !== normalized;
   const latest = useLatestRef({ onCancel, onSaved });
-  const pane = useContext(FileEditorPaneContext);
 
   useEffect(() => {
     textarea.current?.focus();
-    return registerFileEditor(key, pane, () => latest.current.onCancel());
-  }, [key, pane, latest]);
+    return registerFileEditor(key, () => latest.current.onCancel());
+  }, [key, latest]);
 
   useEffect(() => {
     let cancelled = false;
@@ -91,7 +92,9 @@ export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel
         latest.current.onSaved();
       } else {
         setFileDraft(key, { original, text: draft, pendingSave: null });
-        if (result.status === 409 || result.status === 404) setChanged(true);
+        // An archived or trashed Session refuses every save; the file itself has not changed.
+        const lifecycle = result.code === "session_archived" || result.code === "session_trashed";
+        if ((result.status === 409 && !lifecycle) || result.status === 404) setChanged(true);
         setError(result.error ?? "Could not save file. Your edits are kept.");
       }
       setPendingSave(null);
@@ -110,7 +113,7 @@ export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel
     if (!dirty || window.confirm("Discard unsaved file changes?")) discard();
   };
   const save = () => {
-    if (pendingSave || isFileSaving(key) || !dirty || changed || editDisabledReason || !original.version) return;
+    if (pendingSave || isFileSaving(key) || !dirty || changed || blocked || !original.version) return;
     const pending = saveSessionFile(
       sessionId,
       filePath,
@@ -119,6 +122,7 @@ export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel
     ).catch(() => ({
       ok: false,
       status: 0,
+      code: undefined,
       error: "Save could not be confirmed. Your edits are kept; check the file before retrying.",
     }));
     setPendingSave(startFileSave(key, { original, text: draft }, pending));
@@ -145,7 +149,7 @@ export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel
         </button>
         <button
           className={BUTTON_PRIMARY_SM}
-          disabled={!dirty || saving || changed || !!editDisabledReason}
+          disabled={!dirty || saving || changed || !!blocked}
           onClick={() => void save()}
           title="Save (Ctrl/Cmd+S)"
         >
@@ -185,9 +189,9 @@ export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel
           </div>
         </div>
       )}
-      {editDisabledReason && (
+      {blocked && (
         <div role="status" className="px-3 py-2 text-meta text-text-secondary">
-          {editDisabledReason}
+          {blocked}
         </div>
       )}
       {checkFailed && (
@@ -205,6 +209,7 @@ export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel
         aria-label={`Edit ${filePath}`}
         value={draft}
         disabled={saving}
+        readOnly={!!readOnly}
         spellCheck={false}
         autoCapitalize="off"
         autoCorrect="off"

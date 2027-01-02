@@ -17,6 +17,9 @@ test("a tapped notification opens its session in the same page, and an unsaved f
       : route.fulfill({ status: 204 }),
   );
   await page.route("**/api/sessions/*/acp/files", (route) => route.fulfill({ json: { files: ["notes.txt"] } }));
+  await page.route("**/api/sessions/*/files?*", (route) =>
+    route.fulfill({ json: { entries: [{ name: "notes.txt", kind: "file" }], truncated: false } }),
+  );
   await page.route("**/api/sessions/*/file?*", (route) =>
     route.fulfill({ json: { content: "", version: "v1", is_binary: false, truncated: false } }),
   );
@@ -32,18 +35,18 @@ test("a tapped notification opens its session in the same page, and an unsaved f
   await openReviewPane(page, "files");
   await page.getByRole("button", { name: "notes.txt", exact: true }).click();
   await page.getByRole("button", { name: "Edit", exact: true }).click();
-  const editor = page.getByRole("textbox", { name: "Edit notes.txt" });
+  // By label: the Agent tab a tap shows keeps the file's editor mounted, but hidden.
+  const editor = page.getByLabel("Edit notes.txt", { exact: true });
   await editor.fill("not saved");
 
-  // On a tablet the pane with the editor is a sheet over the session. Cancel leaves it open, and is asked once.
+  // On a tablet the Files pane is a sheet over the session, and the editor sits in the main area behind it, so the
+  // tap closes the sheet without asking and the edit stays.
   await page.setViewportSize({ width: 820, height: 1180 });
   await expect(page.getByTestId("right-dock-sheet")).toBeVisible();
   let questions = 0;
   page.on("dialog", () => questions++);
-  const asked = page.waitForEvent("dialog");
   await tap(page.url().replace(/^https?:\/\/[^/]+/, ""));
-  await (await asked).dismiss();
-  await expect(page.getByTestId("right-dock-sheet")).toBeVisible();
+  await expect(page.getByTestId("right-dock-sheet")).toHaveCount(0);
   await expect(editor).toHaveValue("not saved");
 
   for (const answer of ["dismiss", "accept"] as const) {
@@ -56,7 +59,7 @@ test("a tapped notification opens its session in the same page, and an unsaved f
     if (answer === "dismiss") await expect(editor).toHaveValue("not saved");
   }
   await expect(editor).toHaveCount(0);
-  expect(questions).toBe(3);
+  expect(questions).toBe(2);
 
   // The person sees the session, whatever covered it, also when it was open already. The form keeps what was typed.
   await page.setViewportSize({ width: 390, height: 844 });
@@ -95,7 +98,7 @@ test("a tapped notification opens its session in the same page, and an unsaved f
   await tap("/session/one");
   await expect(page.getByRole("menu")).toHaveCount(0);
   await expect(editor).toHaveValue("still here");
-  expect(questions).toBe(3);
+  expect(questions).toBe(2);
 });
 
 test("a Settings view that fails to load leaves the app its own way to its settings", async ({ context, page }) => {

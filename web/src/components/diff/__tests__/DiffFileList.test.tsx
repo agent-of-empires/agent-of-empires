@@ -75,6 +75,18 @@ describe("tree view", () => {
     fireEvent.click(row("top.rs"));
     expect(onSelectFile).toHaveBeenCalledWith("top.rs", undefined);
   });
+
+  it("opens a one-repo workspace's file with its repo from the keyboard too", () => {
+    const { onSelectFile } = renderList({
+      files: [file({ path: "src/a.rs", repo_name: "api" })],
+      perRepoBases: [{ repo_name: "api", base_branch: "main", repo_path: "/ws/api" }],
+    });
+    const list = row("src").closest<HTMLElement>('[tabindex="0"]')!;
+    fireEvent.keyDown(list, { key: "ArrowDown" });
+    fireEvent.keyDown(list, { key: "ArrowDown" });
+    fireEvent.keyDown(list, { key: "Enter" });
+    expect(onSelectFile).toHaveBeenCalledWith("src/a.rs", "api");
+  });
 });
 
 describe("open file", () => {

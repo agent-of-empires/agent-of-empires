@@ -110,8 +110,8 @@ export function DiffFileList({
         if (clampedFocusedIndex < 0) break;
         const flatFile = viewMode === "tree" ? undefined : files[clampedFocusedIndex];
         if (node?.kind === "dir") toggleDir(node.path);
-        else if (node?.kind === "file") onSelectFile(node.file.path);
-        else if (flatFile) onSelectFile(flatFile.path);
+        else if (node?.kind === "file") onSelectFile(node.file.path, node.file.repo_name);
+        else if (flatFile) onSelectFile(flatFile.path, flatFile.repo_name);
         break;
       }
     }

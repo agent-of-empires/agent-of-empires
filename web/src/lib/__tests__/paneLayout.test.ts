@@ -2,13 +2,10 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { fileDraftKey, registerFileEditor, setFileDraft } from "../fileEditGuard";
-
 import {
   addTerminal,
   dockTabs,
   isDockCollapsed,
-  placeTab,
   sweepOrphanPaneLayouts,
   terminalPlacements,
   usePagePanel,
@@ -270,71 +267,5 @@ describe("page terminal panel", () => {
     act(() => page.current.show("terminal:s1:1"));
     act(() => page.current.closeTab("terminal:s1:1", () => true));
     expect(dockTabs(session.current.layout, "right")).toEqual(["terminal:s1:0", "terminal:s2:0"]);
-  });
-});
-
-describe("usePaneLayout file edit guard", () => {
-  const key = fileDraftKey("s1", "notes.txt");
-  const original = { content: "", version: "v1", is_binary: false, truncated: false };
-  afterEach(() => {
-    setFileDraft(key, null);
-    vi.restoreAllMocks();
-  });
-
-  /** A dirty Files editor in the right dock beside a terminal in the bottom dock. */
-  function editing(start = layout(["files"], ["terminal:s1:0"]), tabAvailable?: (id: string) => boolean) {
-    persistV3({ s1: start });
-    const discard = vi.fn();
-    setFileDraft(key, { original, text: "draft", pendingSave: null });
-    const release = registerFileEditor(key, "files", discard);
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
-    return {
-      result: renderHook(() => usePaneLayout("s1", false, CLOSED, NO_PLUGINS, tabAvailable)).result,
-      discard,
-      release,
-      confirm,
-    };
-  }
-
-  it("asks before hiding or moving the edited tab and keeps the layout when declined", () => {
-    const { result, discard, release, confirm } = editing();
-    act(() => result.current.openTab("diff", "right"));
-    act(() => result.current.moveTab("files", "bottom"));
-    act(() => result.current.setDockCollapsed("right", true));
-    expect([dockTabs(result.current.layout, "right"), isDockCollapsed(result.current.layout, "right")]).toEqual([
-      ["files"],
-      false,
-    ]);
-    expect([confirm.mock.calls.length, discard.mock.calls.length]).toEqual([3, 0]);
-    confirm.mockReturnValue(true);
-    act(() => result.current.closeTab("files"));
-    expect(dockTabs(result.current.layout, "right")).toEqual([]);
-    expect(discard).toHaveBeenCalledOnce();
-    release();
-  });
-
-  it("asks before a close's side effect and skips it when declined or a save is pending", async () => {
-    const start = placeTab(layout(["terminal:s1:1", "files"]), "files", { dock: "right", group: 1, newGroup: true });
-    const { result, release, confirm } = editing(start);
-    const kill = vi.fn(async () => true);
-    act(() => result.current.closeTab("terminal:s1:1", kill));
-    expect([confirm.mock.calls.length, kill.mock.calls.length]).toEqual([1, 0]);
-    setFileDraft(key, { original, text: "draft", pendingSave: { promise: new Promise(() => {}) } });
-    act(() => result.current.closeTab("terminal:s1:1", kill));
-    expect([confirm.mock.calls.length, kill.mock.calls.length]).toEqual([1, 0]);
-    setFileDraft(key, { original, text: "draft", pendingSave: null });
-    confirm.mockReturnValue(true);
-    await act(async () => result.current.closeTab("terminal:s1:1", kill));
-    expect(kill).toHaveBeenCalledOnce();
-    expect(dockTabs(result.current.layout, "right")).toEqual(["files"]);
-    release();
-  });
-
-  it("keeps the tab when its close side effect fails", async () => {
-    const { result, release, confirm } = editing(layout(["files"], ["terminal:s1:1"]));
-    await act(async () => result.current.closeTab("terminal:s1:1", async () => false));
-    expect(dockTabs(result.current.layout, "bottom")).toEqual(["terminal:s1:1"]);
-    expect(confirm).not.toHaveBeenCalled();
-    release();
   });
 });

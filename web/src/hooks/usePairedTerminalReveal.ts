@@ -1,6 +1,6 @@
 import { useCallback } from "react";
 
-import { confirmFileEditPanes } from "../lib/fileEditGuard";
+import { confirmOpenFileEdits } from "../lib/fileEditGuard";
 import {
   dockOf,
   isActiveTab,
@@ -90,7 +90,7 @@ export function usePairedTerminalReveal({
   const revealActive = useCallback<RevealPairedTerminal>(
     (prepare) => {
       // The mobile paired view replaces the main view, which may hold an unsaved edit.
-      if (!readEnabled() || !activeSessionId || (singlePane && !confirmFileEditPanes([null]))) return null;
+      if (!readEnabled() || !activeSessionId || (singlePane && !confirmOpenFileEdits())) return null;
       // The mobile view shows the primary shell; a dock prefers a visible tab, then an active one, then the first.
       const tabs = singlePane ? [] : sessionTerminals(layout, activeSessionId).map((t) => t.id);
       const tabId =
@@ -104,7 +104,7 @@ export function usePairedTerminalReveal({
 
   const revealShell = useCallback<RevealShell>(
     (shell, prepare) => {
-      if (!readEnabled() || (singlePane && !confirmFileEditPanes([null]))) return false;
+      if (!readEnabled() || (singlePane && !confirmOpenFileEdits())) return false;
       reveal(terminalTabId(shell.sessionId, shell.index), shell, prepare?.() ?? false);
       return true;
     },
