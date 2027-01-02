@@ -211,8 +211,10 @@ fn joins_user_slice(output: &str, rootless_marker: &str) -> bool {
         && words.any(|word| word.trim_matches(['[', ']']) == rootless_marker)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct RuntimeBase {
+    /// The stored program and routing its commands use instead of this process's.
+    pub recorded: Option<std::sync::Arc<super::RuntimeExecutionSnapshot>>,
     pub binary: &'static str,
     pub name: &'static str,
     pub daemon_check_args: &'static [&'static str],
@@ -222,6 +224,9 @@ pub(crate) struct RuntimeBase {
     pub pull_progress: Option<fn(&str) -> Option<LayerUpdate>>,
     pub remove_subcommand: &'static str,
     pub supports_read_only_volumes: bool,
+    /// Whether mounting a file silently drops a mount of the directory that holds it
+    /// (apple/container#2148).
+    pub file_mount_drops_directory: bool,
     pub supports_remove_volumes: bool,
     pub supports_named_volumes: bool,
     pub supports_selinux_relabel: bool,
@@ -253,6 +258,7 @@ const ALL_RUN_FLAGS: &[RunFlag] = &[
 
 impl RuntimeBase {
     pub const DOCKER: Self = Self {
+        recorded: None,
         binary: "docker",
         name: "Docker",
         daemon_check_args: &["info"],
@@ -260,6 +266,7 @@ impl RuntimeBase {
         pull_progress: Some(super::pull_progress::docker_layer),
         remove_subcommand: "rm",
         supports_read_only_volumes: true,
+        file_mount_drops_directory: false,
         supports_remove_volumes: true,
         supports_named_volumes: true,
         supports_selinux_relabel: true,
@@ -284,6 +291,7 @@ impl RuntimeBase {
     };
 
     pub const APPLE_CONTAINER: Self = Self {
+        recorded: None,
         binary: "container",
         name: "Apple Container",
         daemon_check_args: &["system", "status"],
@@ -292,6 +300,7 @@ impl RuntimeBase {
         pull_progress: None,
         remove_subcommand: "delete",
         supports_read_only_volumes: false,
+        file_mount_drops_directory: true,
         supports_remove_volumes: false,
         supports_named_volumes: false,
         supports_selinux_relabel: false,
@@ -309,6 +318,7 @@ impl RuntimeBase {
     };
 
     pub const PODMAN: Self = Self {
+        recorded: None,
         binary: "podman",
         name: "Podman",
         daemon_check_args: &["info"],
@@ -316,6 +326,7 @@ impl RuntimeBase {
         pull_progress: None,
         remove_subcommand: "rm",
         supports_read_only_volumes: true,
+        file_mount_drops_directory: false,
         supports_remove_volumes: true,
         supports_named_volumes: true,
         supports_selinux_relabel: true,
@@ -392,6 +403,9 @@ impl RuntimeBase {
     }
 
     pub fn command(&self) -> Command {
+        if let Some(recorded) = &self.recorded {
+            return recorded.reachable().command(&[]);
+        }
         let mut command = Command::new(self.binary);
         if self.is_podman() {
             command.env_remove("INVOCATION_ID");
@@ -2353,7 +2367,7 @@ mod tests {
             .build();
             fake.runtime = RuntimeBase {
                 binary: fake.runtime.binary,
-                ..*base
+                ..base.clone()
             };
             let config = ContainerConfig {
                 run_policy: RunPolicy {

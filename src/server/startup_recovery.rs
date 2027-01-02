@@ -550,6 +550,44 @@ mod migrated_tui_ownership_tests {
         );
     }
 
+    /// A legacy same-ID retry blocks recovery, and startup records the failed resume durably.
+    #[test]
+    #[serial]
+    fn startup_marks_an_interrupted_retry_failed_again() {
+        let temp = TempDir::new().unwrap();
+        let _home = setup_test_home(&temp);
+        let sid = "11111111-2222-4333-8444-555555555555";
+        let mut row = Instance::new("interrupted", "/tmp");
+        row.agent_session_id = Some(sid.into());
+        row.lifecycle_generation = 3;
+        row.lifecycle_reservation = Some(LifecycleReservation {
+            op: LifecycleOperation::Launch,
+            generation: 3,
+            at: crate::time::Timestamp::now() - Instance::LIFECYCLE_RESERVATION_TTL,
+            owner: None,
+        });
+        assert!(crate::session::recovery::is_recovery_candidate(&row));
+        row.unwritten_retry = Some(crate::session::UnwrittenRetry {
+            session_id: sid.into(),
+            generation: 3,
+        });
+        assert!(!crate::session::recovery::is_recovery_candidate(&row));
+        let storage = Storage::new_unwatched("default").unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(row);
+                Ok(())
+            })
+            .unwrap();
+
+        repair_startup_profile_ownership(&crate::file_watch::FileWatchService::noop()).unwrap();
+
+        let row = storage.load().unwrap().remove(0);
+        assert_eq!(row.resume_probe_failed_sid.as_deref(), Some(sid));
+        assert_eq!(row.unwritten_retry, None);
+        assert!(!crate::session::recovery::is_recovery_candidate(&row));
+    }
+
     #[tokio::test]
     #[serial]
     async fn startup_retains_fresh_launch_owner_but_releases_expired_owner_before_profile_move() {

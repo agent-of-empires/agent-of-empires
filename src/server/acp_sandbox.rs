@@ -234,18 +234,68 @@ pub(crate) async fn ensure_container_for_session_with_request_env(
         .map_err(|(error, _)| error)
 }
 
+type ContainerPreparationError = (anyhow::Error, Option<LaunchExclusion>);
+
 /// [`ensure_container_for_session_with_request_env`], whose failure keeps the exclusion so the
 /// caller can publish it before another launch starts. `None` when the task panicked.
 pub(crate) async fn ensure_container_holding_exclusion(
+    store: Arc<NativeSessionStore>,
+    instance: Instance,
+    exclusion: LaunchExclusion,
+    launch_agent: Option<String>,
+    request_env: Vec<(String, String)>,
+) -> Result<(Option<crate::session::SandboxInfo>, LaunchExclusion), ContainerPreparationError> {
+    ensure_container(store, instance, exclusion, launch_agent, request_env, false)
+        .await
+        .map(|(prepared, exclusion)| (prepared.info, exclusion))
+}
+
+pub(crate) struct PreparedSandbox {
+    info: Option<crate::session::SandboxInfo>,
+    store_notice: Option<(String, Option<String>)>,
+}
+
+impl PreparedSandbox {
+    /// The last preparation step at launch admission. Keep launch exclusion through the
+    /// blocking check and publication, including a withdrawal, and through Retry admission.
+    pub(crate) async fn publish_store_notice(
+        self,
+        store: Arc<NativeSessionStore>,
+        exclusion: LaunchExclusion,
+    ) -> Result<(Option<crate::session::SandboxInfo>, LaunchExclusion)> {
+        let Self { info, store_notice } = self;
+        let Some((id, notice)) = store_notice else {
+            return Ok((info, exclusion));
+        };
+        tokio::task::spawn_blocking(move || {
+            store.publish_sandbox_store_notice_for(&id, notice);
+            (info, exclusion)
+        })
+        .await
+        .context("sandbox store notice task failed to join")
+    }
+}
+
+/// Spawn and Restart can still refuse after container preparation. Leave the keyed notice
+/// unpublished until admission so a quiet rollback does not advance Retry's history watermark.
+pub(crate) async fn prepare_container_holding_exclusion(
+    store: Arc<NativeSessionStore>,
+    instance: Instance,
+    exclusion: LaunchExclusion,
+    launch_agent: Option<String>,
+    request_env: Vec<(String, String)>,
+) -> Result<(PreparedSandbox, LaunchExclusion), ContainerPreparationError> {
+    ensure_container(store, instance, exclusion, launch_agent, request_env, true).await
+}
+
+async fn ensure_container(
     store: Arc<NativeSessionStore>,
     mut instance: Instance,
     mut exclusion: LaunchExclusion,
     launch_agent: Option<String>,
     request_env: Vec<(String, String)>,
-) -> std::result::Result<
-    (Option<crate::session::SandboxInfo>, LaunchExclusion),
-    (anyhow::Error, Option<LaunchExclusion>),
-> {
+    defer_store_notice: bool,
+) -> Result<(PreparedSandbox, LaunchExclusion), ContainerPreparationError> {
     let ensured = tokio::task::spawn_blocking(move || {
         let ensured = ensure_container_blocking(
             &store,
@@ -254,7 +304,21 @@ pub(crate) async fn ensure_container_holding_exclusion(
             launch_agent.as_deref(),
             &request_env,
         );
-        (ensured, exclusion)
+        let prepared = ensured.map(|info| {
+            let store_notice = if info.is_none() {
+                None
+            } else if defer_store_notice {
+                instance
+                    .sandbox_notice
+                    .take()
+                    .map(|notice| (instance.id, notice))
+            } else {
+                store.publish_sandbox_store_notice(&mut instance);
+                None
+            };
+            PreparedSandbox { info, store_notice }
+        });
+        (prepared, exclusion)
     })
     .await
     .context("docker ensure task failed to join");
@@ -286,9 +350,21 @@ fn ensure_container_blocking(
         .sandbox_info
         .as_ref()
         .is_some_and(|sandbox| sandbox.provider != instance.agent_provider);
+    if provider_swap {
+        instance
+            .ensure_sandbox_launch_target_matches(&crate::containers::get_container_runtime())?;
+    }
     instance.ensure_workspace_mount_is_project(&**store, provider_swap)?;
-    reconcile_provider_container_with(instance, &**store, |id| {
-        crate::containers::DockerContainer::from_session_id(id).discard()
+    let mut replaced = Vec::new();
+    if provider_swap {
+        replaced = instance.sandbox_containers();
+        for container in &replaced {
+            crate::session::unmounted_store::ensure_replaceable(container, &instance.id)?;
+        }
+    }
+    reconcile_provider_container_with(instance, &**store, |instance| {
+        instance
+            .discard_sandbox_containers_for(&replaced, &crate::containers::get_container_runtime())
     })?;
     let (container, created) = instance
         .ensure_container_with_hook_in(
@@ -297,7 +373,12 @@ fn ensure_container_blocking(
             None,
             exclusion.before_start_hook(store),
         )
-        .context("ensuring sandbox container")?;
+        .map_err(|error| {
+            if error.is::<crate::session::SandboxRefusal>() {
+                return error;
+            }
+            error.context("ensuring sandbox container")
+        })?;
     publish_built_sandbox(store, instance, &container, created)?;
     Ok(instance.sandbox_info.clone())
 }
@@ -374,8 +455,7 @@ fn record_built_sandbox(store: &NativeSessionStore, instance: &Instance) -> Resu
                 && row.agent_provider == instance.agent_provider,
             crate::session::LifecycleReservationError::Superseded
         );
-        row.sandbox_info = instance.sandbox_info.clone();
-        row.sandbox_pin = instance.sandbox_pin.clone();
+        row.adopt_built_sandbox(instance);
         Ok(())
     })?;
     store
@@ -388,7 +468,7 @@ fn record_built_sandbox(store: &NativeSessionStore, instance: &Instance) -> Resu
 fn reconcile_provider_container_with(
     instance: &mut Instance,
     store: &dyn SessionStore,
-    discard: impl FnOnce(&str) -> crate::containers::Teardown,
+    discard: impl FnOnce(&Instance) -> crate::containers::Teardown,
 ) -> Result<bool> {
     let _lifecycle = store
         .storage()
@@ -400,7 +480,7 @@ fn reconcile_provider_container_with(
     if sandbox.provider == instance.agent_provider {
         return Ok(false);
     }
-    if let crate::containers::Teardown::Failed(error) = discard(&instance.id) {
+    if let crate::containers::Teardown::Failed(error) = discard(instance) {
         anyhow::bail!(
             "failed to remove sandbox container {} built for a different provider: {error}",
             instance.id
@@ -513,6 +593,10 @@ case "$1" in
         ;;
     container)
         [ "$2" = inspect ]
+        if [ -e "$root/deny-inspect" ]; then
+            echo 'permission denied' >&2
+            exit 1
+        fi
         for target do :; done
         find_resource "$target" || exit 1
         id=${resource##*/}
@@ -606,6 +690,7 @@ mod tests {
             before_start_hook_env: Vec::new(),
             container_workdir: Some("/old-workdir".into()),
             workspace_root_identity: None,
+            container_runtime: None,
         });
         instance
     }
@@ -674,6 +759,102 @@ mod tests {
             ("running", "true"),
         ] {
             std::fs::write(resource.join(field), value).unwrap();
+        }
+    }
+
+    /// Whichever step replaced the container: Recreate container does it in its launch hook step
+    /// and starts the worker itself; another step leaves it for the next launch to reuse.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn the_unmounted_store_notice_goes_with_the_container() {
+        let home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true;
+        })
+        .unwrap();
+        let runtime = crate::session::test_support::FakeAppleContainer::new(home.path());
+        let project = crate::session::test_support::project_dir(home.path());
+        let labels = [
+            ("com.agent-of-empires.sandbox-store-generation", "2"),
+            ("com.agent-of-empires.agent-tool", "claude"),
+            ("com.agent-of-empires.shared-credential-mounts", "seen"),
+        ];
+        for recreate in [true, false] {
+            let mut instance = construction_instance(std::path::Path::new(&project));
+            instance.tool = "claude".into();
+            crate::server::test_support::select_retained_for_test(&mut instance);
+            let _hooks = ConstructionHookCleanup(instance.id.clone());
+            let id = instance.id.clone();
+            crate::session::test_support::admit_sandbox_store(&instance);
+            runtime.create_old(&id, true, false, &labels);
+            let (state, store) = native(&instance).await;
+            let launch = || async {
+                let exclusion = LaunchExclusion::acquire(state.clone(), &id, false).await?;
+                ensure_container_for_session(store.clone(), instance.clone(), exclusion).await
+            };
+            let shown = || async {
+                let folded = state.session_service.fold_control_state(&id).await.unwrap();
+                folded
+                    .session_notices
+                    .iter()
+                    .any(|notice| notice.id == "notice-sandbox-store")
+            };
+            let replayed = || {
+                let mut transcript = crate::acp::transcript::TranscriptModel::new();
+                for stored in state.acp_event_store.replay_from(&id, 0).unwrap() {
+                    transcript.apply_scoped_event(stored.seq, &stored.event, &stored.metadata);
+                }
+                transcript
+                    .rows()
+                    .iter()
+                    .any(|row| row.id == "notice-sandbox-store")
+            };
+            launch().await.unwrap();
+            assert!(shown().await, "recreate: {recreate}");
+            // Newer notices evict the warning from the banners, not from the transcript.
+            let supervisor = state.acp_supervisor.clone();
+            let session = id.clone();
+            tokio::task::spawn_blocking(move || {
+                let fence = supervisor.notice_fence(&session);
+                for title in ["one", "two", "three"] {
+                    assert!(supervisor.publish_notice(&fence, &session, "info", title, title));
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!shown().await, "recreate: {recreate}");
+            assert!(replayed(), "recreate: {recreate}");
+            runtime.forget_calls();
+            if recreate {
+                drop(
+                    crate::server::api::recreate_container(
+                        axum::extract::State(state.clone()),
+                        axum::extract::Path(id.clone()),
+                    )
+                    .await,
+                );
+            } else {
+                runtime.remove();
+                construct_for_test(store.clone(), instance.clone()).await;
+                launch().await.unwrap();
+            }
+            assert_eq!(runtime.calls("run").len(), 1, "recreate: {recreate}");
+            assert!(!shown().await, "recreate: {recreate}");
+            assert!(!replayed(), "recreate: {recreate}");
+            // Once withdrawn, a clean container step stores nothing more.
+            let stored = state.acp_event_store.replay_from(&id, 0).unwrap().len();
+            let mut clean = instance.clone();
+            clean.sandbox_notice = Some(None);
+            let publisher = store.clone();
+            tokio::task::spawn_blocking(move || publisher.publish_sandbox_store_notice(&mut clean))
+                .await
+                .unwrap();
+            assert_eq!(
+                state.acp_event_store.replay_from(&id, 0).unwrap().len(),
+                stored
+            );
         }
     }
 
@@ -1457,6 +1638,146 @@ mod tests {
             .unwrap()
             .container_id
             .is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn automatic_replacement_refuses_an_unrecorded_configured_container() {
+        use crate::containers::{ContainerRuntime, RuntimeExecutionSnapshot};
+        use crate::session::{test_support, ContainerRuntimeName, SandboxPin, SandboxRefusal};
+
+        let _app = test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        let (saved, saved_path) = construction_runtime();
+        let saved_route = {
+            let _route = test_support::EnvGuard::set(&[("DOCKER_HOST", "unix:///saved.sock")])
+                .and_unset(&["DOCKER_CONTEXT"]);
+            RuntimeExecutionSnapshot::capture(&ContainerRuntime::docker()).unwrap()
+        };
+        drop(saved_path);
+        let (configured, _path) = construction_runtime();
+        let _route = test_support::EnvGuard::set(&[("DOCKER_HOST", "unix:///configured.sock")])
+            .and_unset(&["DOCKER_CONTEXT"]);
+        let project = configured.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let mut instance = construction_instance(&project);
+        instance.command = "bash".into();
+        let _hooks = ConstructionHookCleanup(instance.id.clone());
+        let name = crate::containers::DockerContainer::generate_name(&instance.id);
+        seed_running_resource(saved.path(), "saved-id", &name);
+        seed_running_resource(configured.path(), "unrelated-id", &name);
+        for (root, id) in [
+            (saved.path(), "saved-id"),
+            (configured.path(), "unrelated-id"),
+        ] {
+            std::fs::write(root.join("resources").join(id).join("agent"), "bash").unwrap();
+        }
+        instance.sandbox_pin = Some(SandboxPin {
+            runtime: saved_route,
+            container_id: "saved-id".into(),
+        });
+        let sandbox = instance.sandbox_info.as_mut().unwrap();
+        sandbox.container_id = Some("saved-id".into());
+        sandbox.container_runtime = Some(ContainerRuntimeName::Docker);
+        sandbox.provider = Some("previous-provider".into());
+        let expected_sandbox = serde_json::to_value(&instance.sandbox_info).unwrap();
+        let expected_pin = instance.sandbox_pin.clone();
+        let (state, store) = native(&instance).await;
+        for unavailable in [false, true] {
+            let denied = configured.path().join("deny-inspect");
+            if unavailable {
+                std::fs::write(&denied, "").unwrap();
+            }
+            let exclusion = LaunchExclusion::acquire(state.clone(), &instance.id, false)
+                .await
+                .unwrap();
+            let error = ensure_container_for_session(store.clone(), instance.clone(), exclusion)
+                .await
+                .err()
+                .expect("the provider switch must not delete either container");
+            if unavailable {
+                assert!(
+                    error.is::<crate::containers::error::DockerError>(),
+                    "{error:#}"
+                );
+                std::fs::remove_file(denied).unwrap();
+            } else {
+                assert!(error.is::<SandboxRefusal>(), "{error:#}");
+            }
+        }
+
+        // Both normal ensure (including tool/store rebuilds) and an automatic restart must
+        // refuse before reuse, teardown or forgetting the recorded target.
+        for picker in [false, true] {
+            let (store, mut automatic) = (store.clone(), instance.clone());
+            let error = tokio::task::spawn_blocking(move || {
+                if picker {
+                    let generation = automatic.lifecycle_generation;
+                    automatic
+                        .pick_discard_runtime(&*store, generation, false)
+                        .map(|_| ())
+                } else {
+                    automatic
+                        .ensure_container_with_hook_in(
+                            &*store,
+                            &CancellationToken::new(),
+                            None,
+                            Instance::mint_before_start_env,
+                        )
+                        .map(|_| ())
+                }
+            })
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert!(error.is::<SandboxRefusal>(), "picker={picker}: {error:#}");
+        }
+        let stored = {
+            let store = store.clone();
+            tokio::task::spawn_blocking(move || store.load().unwrap().remove(0))
+                .await
+                .unwrap()
+        };
+        assert_eq!(
+            serde_json::to_value(&stored.sandbox_info).unwrap(),
+            expected_sandbox
+        );
+        assert_eq!(stored.sandbox_pin, expected_pin);
+        for (root, id) in [
+            (saved.path(), "saved-id"),
+            (configured.path(), "unrelated-id"),
+        ] {
+            let resource = root.join("resources").join(id);
+            assert!(resource.is_dir());
+            assert_eq!(
+                std::fs::read_to_string(resource.join("running")).unwrap(),
+                "true"
+            );
+        }
+
+        // Explicit Recreate deliberately removes both exact saved and configured targets,
+        // then a normal ensure can build instead of adopting the unrelated guest.
+        let recreate_store = store.clone();
+        let recreated = tokio::task::spawn_blocking(move || {
+            let mut row = recreate_store.load()?.remove(0);
+            let generation = row.lifecycle_generation;
+            let targets = row.pick_discard_runtime(&*recreate_store, generation, true)?;
+            row.discard_reserved_restart_container(&*recreate_store, generation, &targets)?;
+            Ok::<_, anyhow::Error>(row)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let (_, _, created) = construct_for_test(store, recreated).await;
+        assert!(created);
+        assert!(!saved.path().join("resources/saved-id").exists());
+        assert!(!configured.path().join("resources/unrelated-id").exists());
+        assert!(configured.path().join("resources/built-original").is_dir());
     }
 
     #[tokio::test]

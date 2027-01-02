@@ -434,6 +434,21 @@ pub struct UnwrittenPin {
     pub launch_id: String,
 }
 
+/// Legacy failure marker suspended by a same-ID retry before a pane was recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnwrittenRetry {
+    pub session_id: String,
+    /// The lifecycle generation of that launch.
+    pub generation: u64,
+}
+
+/// The resume loop breaker and its legacy representation, copied between rows as one value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResumeFailure {
+    pub failed_sid: Option<String>,
+    pub retry: Option<UnwrittenRetry>,
+}
+
 /// The launch that minted an unconfirmed conversation id, and whether a plugin report has
 /// since confirmed the conversation exists. Only an unconfirmed id from its minting launch
 /// can be reported absent.
@@ -443,6 +458,19 @@ pub struct MintedLaunch {
     pub launch_id: String,
     #[serde(default)]
     pub confirmed: bool,
+}
+
+/// The launch that last used the id, when a declaration that captures or preassigns ids ran it
+/// and no native execution resolved: it stands in for an [`ActiveExecution`], also for
+/// `session.capture.exists`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnresolvedLaunch {
+    pub launch_id: String,
+    pub plugin: String,
+    /// Whether this record still names the current launch for capture reports. Retained
+    /// conversation ownership alone must not authorize reports from a superseded launch.
+    #[serde(default)]
+    pub capture_current: bool,
 }
 
 /// A sandboxed launch that resolved no native execution: the launch id its exec exported as
@@ -1688,9 +1716,7 @@ impl Instance {
         let profile = self.effective_profile();
         let identity_extension = self.identity_extension_launch();
         if let Some(sandbox) = self.sandbox_info.as_ref().filter(|sandbox| sandbox.enabled) {
-            let runtime = crate::containers::RuntimeExecutionSnapshot::capture(
-                &crate::containers::get_container_runtime(),
-            )?;
+            let runtime = crate::containers::RuntimeExecutionSnapshot::capture(&sandbox.runtime())?;
             let container = crate::containers::ContainerExecutionSnapshot::capture(
                 runtime,
                 &sandbox.container_name,
@@ -1801,6 +1827,11 @@ impl OpenCodeSessionSchema {
 #[derive(Debug, thiserror::Error)]
 #[error("OpenCode native session schema cannot be attested; explicit managed resume and fork are refused")]
 pub(super) struct UnattestedOpenCodeSchema;
+
+/// Apple Container has no such identity, so none of its launches ever resolves an execution.
+#[derive(Debug, thiserror::Error)]
+#[error("managed conversation requires an immutable container execution identity")]
+pub(super) struct UnattestableContainer;
 
 /// Environment that routes Codex away from its local store.
 pub(super) const CODEX_ROUTING_ENV_KEYS: [&str; 4] = [
@@ -2321,7 +2352,7 @@ impl Instance {
             inputs.container.as_ref().is_none_or(|container| {
                 container.runtime.kind != crate::session::ContainerRuntimeName::AppleContainer
             }),
-            "managed conversation requires an immutable container execution identity"
+            UnattestableContainer
         );
         let program =
             inputs.resolve_program(parsed.words.first().context("native program is missing")?)?;
@@ -3489,6 +3520,8 @@ pub struct ConversationState {
     pub pi_session_path: Option<String>,
     #[serde(default)]
     pub minted_launch: Option<MintedLaunch>,
+    #[serde(default)]
+    pub unresolved_launch: Option<UnresolvedLaunch>,
 }
 
 impl ConversationState {
@@ -3678,6 +3711,7 @@ impl ConversationState {
             && self.active == instance.active_execution
             && self.pi_session_path == instance.pi_session_path
             && self.minted_launch == instance.minted_launch
+            && self.unresolved_launch == instance.unresolved_launch
     }
 
     /// Whether a launch from this state resumes a conversation, as `Instance::conversation_target` decides.
@@ -3708,7 +3742,29 @@ impl Instance {
             active: self.active_execution.clone(),
             pi_session_path: self.pi_session_path.clone(),
             minted_launch: self.minted_launch.clone(),
+            unresolved_launch: self.unresolved_launch.clone(),
         }
+    }
+
+    /// Treat a legacy suspended failure as a failure at launch admission too.
+    pub(in crate::session) fn has_failed_resume_probe(&self, sid: &str) -> bool {
+        self.resume_probe_failed_sid.as_deref() == Some(sid)
+            || self
+                .unwritten_retry
+                .as_ref()
+                .is_some_and(|retry| retry.session_id == sid)
+    }
+
+    pub fn resume_failure(&self) -> ResumeFailure {
+        ResumeFailure {
+            failed_sid: self.resume_probe_failed_sid.clone(),
+            retry: self.unwritten_retry.clone(),
+        }
+    }
+
+    pub fn set_resume_failure(&mut self, failure: ResumeFailure) {
+        self.resume_probe_failed_sid = failure.failed_sid;
+        self.unwritten_retry = failure.retry;
     }
 
     pub fn set_agent_conversation(
@@ -3947,6 +4003,7 @@ impl Instance {
         self.resume_binding = state.resume_binding;
         self.active_execution = state.active;
         self.minted_launch = state.minted_launch;
+        self.unresolved_launch = state.unresolved_launch;
     }
 
     /// Take on the execution `src` launched, settling the session-id poller with it.
@@ -3959,6 +4016,7 @@ impl Instance {
         self.capture_poller
             .settle(Held::new(&self.tool, src.active_execution.as_ref()));
         self.active_execution = src.active_execution.clone();
+        self.unresolved_launch = src.unresolved_launch.clone();
     }
 
     pub(super) fn capture_store_dir(&self) -> Option<PathBuf> {

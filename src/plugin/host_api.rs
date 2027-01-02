@@ -23,7 +23,7 @@ pub(crate) const EVENTS_DB: &str = "plugin_events.db";
 
 const CAP_WORKER: &str = "runtime.worker";
 pub const CAP_SESSION_READ: &str = "session.read";
-const CAP_SESSION_WRITE: &str = "session.write";
+pub(crate) const CAP_SESSION_WRITE: &str = "session.write";
 pub const CAP_NOTIFICATIONS: &str = "notifications";
 const CAP_COMPOSER_WRITE: &str = "composer.write";
 const CAP_BROWSER_OPEN: &str = "browser_open";
@@ -765,6 +765,13 @@ fn capture_set_from(
     };
     // Judged again on the live row: `expected` does not cover the fallback sandbox launch id.
     let launch_current = |row: &crate::session::Instance| {
+        if row
+            .unresolved_launch
+            .as_ref()
+            .is_some_and(|launch| !launch.capture_current)
+        {
+            return false;
+        }
         let active = super::agent_integration::active_launch(row);
         // A fork is only spent on a child that can be bound.
         if matches!(row.resume_intent, crate::session::ResumeIntent::Fork { .. })
@@ -803,6 +810,17 @@ fn capture_set_from(
         &observation,
         &expected,
         &launch_current,
+        // An unnamed report holds no lifecycle lock. A start that has not reserved the row yet
+        // reloads it afterwards; one in progress checks that its row, mint included, did not change.
+        |row| {
+            // A fork child is bound as soon as it is known, so only `exists` says it was written.
+            if !start_in_progress(row)
+                && !retains_fork_parent(row)
+                && captured_last_launch(row, plugin_id)
+            {
+                confirm_mint(row, captured);
+            }
+        },
     );
     match commit.outcome {
         crate::session::SidWrite::Applied => Ok(json!({ "applied": true })),
@@ -817,25 +835,72 @@ fn capture_set_from(
     }
 }
 
+fn start_in_progress(row: &crate::session::Instance) -> bool {
+    matches!(row.status, crate::session::Status::Starting)
+        || row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now())
+}
+
+/// Whether `plugin`'s capture ran the row's last launch: only that plugin knows what it wrote.
+fn captured_last_launch(row: &crate::session::Instance, plugin: &str) -> bool {
+    use crate::session::CaptureContext;
+
+    // Launches recorded before they named that owner ran hook capture with no store.
+    let captured = row.active_execution.as_ref().is_some_and(|execution| {
+        match execution.capture_plugin.as_deref() {
+            Some(owner) => owner == plugin,
+            None => {
+                matches!(execution.capture, Some(CaptureContext::Hooks(_)))
+                    && execution.binding.stores.is_empty()
+                    && row
+                        .launch_declaration
+                        .as_ref()
+                        .is_some_and(|launched| launched.plugin == plugin)
+            }
+        }
+    });
+    captured
+        || row
+            .unresolved_launch
+            .as_ref()
+            .is_some_and(|launch| launch.capture_current && launch.plugin == plugin)
+}
+
+/// Record that the minted id `sid` was written, which also settles an absence report for it.
+fn confirm_mint(row: &mut crate::session::Instance, sid: &str) {
+    if let Some(minted) = row
+        .minted_launch
+        .as_mut()
+        .filter(|minted| minted.session_id == sid)
+    {
+        minted.confirmed = true;
+    }
+    if row
+        .unwritten_pin
+        .as_ref()
+        .is_some_and(|pin| pin.session_id == sid)
+    {
+        row.unwritten_pin = None;
+    }
+}
+
 /// `session.capture.exists` needs this manifest `api_version`.
-const CAPTURE_EXISTS_API_VERSION: u32 = 75;
+pub(crate) const CAPTURE_EXISTS_API_VERSION: u32 = 75;
 
 /// Report whether the conversation the host minted for a row exists in the provider's store.
 ///
 /// Presence promotes the row's reserved binding so the conversation can be forked and
 /// resumed as known. Absence, for an id no report has confirmed that the launch the row last
 /// ran minted, once that launch has ended, makes the next launch start that id fresh instead
-/// of resuming it. Both need the row to hold that id under a binding of an execution and the
-/// `launch_id` it last ran. A report that could interfere with a start or unresolved
-/// Structured establishment is refused with `applied = false` and a reason.
+/// of resuming it. Both need the row to hold that id under a binding of an execution, or a last
+/// launch that resolved no execution to bind, and the `launch_id` it last ran. A report that could
+/// interfere with a start or unresolved Structured establishment is refused with `applied = false`
+/// and a reason.
 fn session_capture_exists(
     state: &HostApiState,
     ctx: &PluginRpcContext,
     params: &Value,
 ) -> Result<Value, DispatchError> {
-    use crate::session::{
-        CaptureContext, ConversationProvenance, ResumeIntent, Status, UnwrittenPin,
-    };
+    use crate::session::{ConversationProvenance, ResumeIntent, Status, UnwrittenPin};
 
     let session_id = str_param(params, "session_id")?.to_string();
     let sid = str_param(params, "agent_session_id")?.to_string();
@@ -893,6 +958,10 @@ fn session_capture_exists(
             if row.has_unresolved_acp_establishment()
                 || !expected.matches(row)
                 || row.agent_session_id.as_deref() != Some(sid.as_str())
+                || row
+                    .unresolved_launch
+                    .as_ref()
+                    .is_some_and(|launch| !launch.capture_current)
             {
                 return Ok(Some("stale"));
             }
@@ -901,45 +970,26 @@ fn session_capture_exists(
                 .as_ref()
                 .filter(|binding| binding.session_id == sid && binding.execution.is_some())
                 .map(|binding| &binding.provenance);
-            // Any provenance but Unknown: the minted-launch check below is what guards absence.
-            if matches!(provenance, Some(&ConversationProvenance::Unknown) | None) {
+            // The minted-launch check below is what guards absence.
+            let accepted = match provenance {
+                Some(provenance) => *provenance != ConversationProvenance::Unknown,
+                // A launch that resolved no execution binds nothing; its own record stands in.
+                None => row.unresolved_launch.is_some(),
+            };
+            if !accepted {
                 return Ok(Some("unbound"));
             }
             if super::agent_integration::active_launch(row) != Some(launch_id.as_str()) {
                 return Ok(Some("stale"));
             }
-            // Only the plugin whose capture ran that launch knows what it wrote.
-            // Launches recorded before they named that owner ran hook capture with no store.
-            let captured = row.active_execution.as_ref().is_some_and(|execution| {
-                match execution.capture_plugin.as_deref() {
-                    Some(owner) => owner == ctx.plugin_id,
-                    None => {
-                        matches!(execution.capture, Some(CaptureContext::Hooks(_)))
-                            && execution.binding.stores.is_empty()
-                            && row
-                                .launch_declaration
-                                .as_ref()
-                                .is_some_and(|launched| launched.plugin == ctx.plugin_id)
-                    }
-                }
-            });
-            if !captured {
+            if !captured_last_launch(row, &ctx.plugin_id) {
                 return Ok(Some("unbound"));
             }
-            if matches!(row.status, Status::Starting)
-                || row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now())
-            {
+            if start_in_progress(row) {
                 return Ok(Some("active"));
             }
             if exists {
-                if let Some(minted) = row
-                    .minted_launch
-                    .as_mut()
-                    .filter(|minted| minted.session_id == sid)
-                {
-                    minted.confirmed = true;
-                }
-                row.unwritten_pin = None;
+                confirm_mint(row, &sid);
                 if let Some(binding) = row.agent_session_binding.as_mut() {
                     if binding.provenance == ConversationProvenance::Preallocated {
                         binding.provenance = ConversationProvenance::Observed;
@@ -3092,17 +3142,17 @@ sandbox = "pane_scoped"
             .unwrap();
     }
 
-    /// A context holding what the installed `acme.capture` manifest declares.
-    fn capture_ctx() -> PluginRpcContext {
+    /// A context holding what the installed manifest of `plugin_id` declares.
+    fn capture_ctx(plugin_id: &str) -> PluginRpcContext {
         let registry = crate::plugin::registry();
-        let plugin = registry.get("acme.capture").unwrap();
+        let plugin = registry.get(plugin_id).unwrap();
         let caps: Vec<&str> = plugin
             .manifest
             .capabilities
             .iter()
             .map(|c| c.as_str())
             .collect();
-        ctx_for("acme.capture", &caps)
+        ctx_for(plugin_id, &caps)
     }
 
     pub(crate) fn report(
@@ -3111,17 +3161,97 @@ sandbox = "pane_scoped"
         launch: &str,
         exists: bool,
     ) -> Result<Value, DispatchError> {
+        report_as(state, "acme.capture", id, "minted", launch, exists)
+    }
+
+    pub(crate) fn report_as(
+        state: &HostApiState,
+        plugin: &str,
+        id: &str,
+        sid: &str,
+        launch: &str,
+        exists: bool,
+    ) -> Result<Value, DispatchError> {
         dispatch(
             state,
-            &capture_ctx(),
+            &capture_ctx(plugin),
             "session.capture.exists",
             &json!({
                 "session_id": id,
-                "agent_session_id": "minted",
+                "agent_session_id": sid,
                 "launch_id": launch,
                 "exists": exists,
             }),
         )
+    }
+
+    /// A captured id was written, so it confirms the mint it names, also for a launch that
+    /// resolved no execution. That one still gets no binding, which would refuse its next start.
+    /// A plugin that replaced the one whose capture ran the launch confirms nothing.
+    #[test]
+    #[serial_test::serial]
+    fn a_captured_id_confirms_the_mint_it_names_unless_a_start_is_in_progress() {
+        use crate::session::Status;
+        // `renaming` holds the lifecycle lock as a rename does, with no start in progress.
+        let (own, old) = ("acme.capture", "acme.old");
+        for (launcher, unresolved, status, sid, renaming, confirms) in [
+            (own, false, Status::Stopped, "minted", false, true),
+            (own, true, Status::Running, "minted", false, true),
+            (own, false, Status::Running, "minted", true, true),
+            (own, false, Status::Running, "other", false, false),
+            (own, false, Status::Starting, "minted", false, false),
+            (old, false, Status::Running, "minted", false, false),
+            (old, true, Status::Running, "minted", false, false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let _reload = crate::plugin::ReloadRegistryOnDrop;
+            let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+            install_capture_plugin_at("acme.capture", "capture-helper", 75);
+            let id = seed_reserved(tmp.path(), "capture-helper", status);
+            let state = state(tmp.path());
+            state
+                .storage()
+                .unwrap()
+                .update(|rows, _| {
+                    rows[0].unwritten_pin = Some(crate::session::UnwrittenPin {
+                        session_id: "minted".into(),
+                        launch_id: "launch-1".into(),
+                    });
+                    rows[0].active_execution.as_mut().unwrap().capture_plugin =
+                        Some(launcher.into());
+                    if unresolved {
+                        rows[0].active_execution = None;
+                        rows[0].agent_session_binding = None;
+                        rows[0].unresolved_launch = Some(crate::session::UnresolvedLaunch {
+                            launch_id: "launch-1".into(),
+                            plugin: launcher.into(),
+                            capture_current: true,
+                        });
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let storage = state.storage().unwrap();
+            let _lifecycle =
+                renaming.then(|| storage.acquire_instance_lifecycle_lock(&id).unwrap());
+            let set = dispatch(
+                &state,
+                &ctx_for("acme.capture", &[CAP_SESSION_WRITE]),
+                "session.capture.set",
+                &json!({ "session_id": id, "agent_session_id": sid }),
+            );
+            assert_eq!(set.unwrap(), json!({ "applied": true }));
+            let row = row(&id);
+            let case =
+                format!("{launcher} unresolved={unresolved} {status:?} {sid} renaming={renaming}");
+            assert_eq!(row.minted_launch.unwrap().confirmed, confirms, "{case}");
+            assert_eq!(row.unwritten_pin.is_none(), confirms, "{case}");
+            assert_eq!(
+                row.agent_session_binding.is_none(),
+                unresolved || sid == "other",
+                "{case}"
+            );
+        }
     }
 
     pub(crate) fn set_capture(
@@ -3129,12 +3259,70 @@ sandbox = "pane_scoped"
         id: &str,
         launch: &str,
     ) -> Result<Value, DispatchError> {
+        set_capture_as(state, "acme.capture", id, "minted", Some(launch))
+    }
+
+    pub(crate) fn set_capture_as(
+        state: &HostApiState,
+        plugin: &str,
+        id: &str,
+        sid: &str,
+        launch: Option<&str>,
+    ) -> Result<Value, DispatchError> {
         dispatch(
             state,
-            &capture_ctx(),
+            &capture_ctx(plugin),
             "session.capture.set",
-            &json!({ "session_id": id, "agent_session_id": "minted", "launch_id": launch }),
+            &json!({ "session_id": id, "agent_session_id": sid, "launch_id": launch }),
         )
+    }
+
+    /// Legacy rows have owner evidence but no evidence that its capture launch is still current.
+    #[test]
+    #[serial_test::serial]
+    fn an_unresolved_owner_without_capture_authority_cannot_change_the_conversation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        install_capture_plugin_at("acme.capture", "capture-helper", 75);
+        let id = seed_reserved(
+            tmp.path(),
+            "capture-helper",
+            crate::session::Status::Stopped,
+        );
+        let state = state(tmp.path());
+        state
+            .storage()
+            .unwrap()
+            .update(|rows, _| {
+                rows[0].active_execution = None;
+                rows[0].agent_session_binding = None;
+                rows[0].unresolved_launch = Some(
+                    serde_json::from_value(json!({
+                        "launch_id": "launch-1",
+                        "plugin": "acme.capture",
+                    }))
+                    .unwrap(),
+                );
+                Ok(())
+            })
+            .unwrap();
+        let expected = row(&id).conversation_state();
+        let stale = json!({ "applied": false, "reason": "stale" });
+        for launch in [None, Some("launch-1")] {
+            for sid in ["minted", "late-conversation"] {
+                assert_eq!(
+                    set_capture_as(&state, "acme.capture", &id, sid, launch).unwrap(),
+                    stale
+                );
+            }
+        }
+        for exists in [false, true] {
+            assert_eq!(report(&state, &id, "launch-1", exists).unwrap(), stale);
+        }
+        let unchanged = row(&id);
+        assert_eq!(unchanged.conversation_state(), expected);
+        assert!(unchanged.unwritten_pin.is_none());
     }
 
     #[test]

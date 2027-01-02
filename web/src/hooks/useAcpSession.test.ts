@@ -778,6 +778,48 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
     expect(result.current.hasMoreOlder).toBe(false);
   });
 
+  it("pages past an older page whose only row was withdrawn", async () => {
+    installAcpFakes((request) => {
+      const before = Number(new URL(request.url, "http://x").searchParams.get("before") ?? NaN);
+      if (before === 6) return page([], 4, true);
+      return before === 4 ? page([2, 3], 2, false) : replay(request);
+    });
+    const { result } = await openSession("sess-rf");
+    await act(() => result.current.loadOlder());
+    expect(result.current.state.activity.map((r) => r.id)).toEqual(ids([2, 3, 6, 7, 8, 9, 10]));
+    expect(result.current.state.oldestSeq).toBe(2);
+    expect(result.current.hasMoreOlder).toBe(false);
+  });
+
+  it("an older page read before a live withdrawal does not bring the notice back", async () => {
+    let answer: ((res: Response) => void) | undefined;
+    let head = 10;
+    installAcpFakes((request) => {
+      const before = Number(new URL(request.url, "http://x").searchParams.get("before") ?? NaN);
+      return before <= 10 ? new Promise<Response>((resolve) => (answer = resolve)) : replay(request);
+    });
+    const warning = { id: "notice-sandbox-store", kind: "advisory", at: "t", text: "warning" };
+    const older = () =>
+      json({ frames: [], rows: [warning], lost: false, highest_seq: head, next_cursor: 5, has_more: true });
+    const { result } = await openSession("sess-rf");
+    const load = async (beforeAnswer: () => void) => {
+      let loading!: Promise<void>;
+      act(() => void (loading = result.current.loadOlder()));
+      await vi.waitFor(() => expect(answer).toBeDefined());
+      beforeAnswer();
+      answer!(older());
+      answer = undefined;
+      await act(() => loading);
+      return result.current.state.activity.some((r) => r.id === warning.id);
+    };
+    const withdrawal = { severity: "", title: "", description: null, key: "sandbox-store" };
+    const live = { session_id: "sess-rf", seq: 11, event: { SessionNotice: withdrawal } };
+    expect(await load(() => lastSocket().message(live))).toBe(false);
+    // A page read after the withdrawal holds only a later warning.
+    head = 12;
+    expect(await load(() => {})).toBe(true);
+  });
+
   it("drops stale rows, control state and cursor when the socket reports the cursor outside retained history", async () => {
     vi.useFakeTimers();
     FakeWebSocket.closeFiresOnClose = true;

@@ -564,6 +564,7 @@ pub async fn acp_replay(
         page.last_scanned_seq,
         page.has_more,
     );
+    use crate::acp::transcript::{TranscriptRow, TranscriptRowKind};
     let (frames, rows, recorded_at) = if q.view.as_deref() == Some("rows") {
         let mut model = match page_model(&state.acp_event_store, &id, &page.events) {
             Ok(model) => model,
@@ -577,15 +578,18 @@ pub async fn acp_replay(
                 &stored.metadata,
             );
         }
-        let sent = model.rows().iter().filter(|r| r.prompt_seq.is_some());
-        let prompts: Vec<_> = sent.map(|r| r.id.as_str()).collect();
+        let changeable =
+            |r: &&TranscriptRow| r.prompt_seq.is_some() || r.kind == TranscriptRowKind::Advisory;
+        let ids = model.rows().iter().filter(changeable);
+        let ids: Vec<_> = ids.map(|r| r.id.as_str()).collect();
         let last = page.events.last().map_or(0, |stored| stored.seq);
-        if last < highest_seq && !prompts.is_empty() {
+        if last < highest_seq && !ids.is_empty() {
             let store = &state.acp_event_store;
-            let Some(later) = store.handoffs_after(&id, last, &prompts) else {
-                return blocking_failed("replay read failed", "later handoffs");
+            let Some(later) = store.row_changes_after(&id, last, &ids) else {
+                return blocking_failed("replay read failed", "later row changes");
             };
-            // Each is about a row the page has: a failure labels it, a retry replaces it.
+            // Each is about a row the page has: a failure labels it, a retry replaces it, a
+            // withdrawal removes it.
             for (stored, at) in later {
                 model.apply_recorded_event(stored.seq, &stored.event, at, &stored.metadata);
             }

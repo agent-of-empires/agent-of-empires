@@ -217,7 +217,7 @@ impl Shared {
         // A sandboxed session's sub-agent transcripts live in the container.
         let bg_transcript_source = match sandbox {
             Some(sandbox) => TranscriptSource::Container {
-                runtime: crate::containers::get_container_runtime().base.binary,
+                runtime: sandbox.sandbox_info.runtime().base.binary,
                 container: sandbox.container_name.clone(),
             },
             None => TranscriptSource::Host,

@@ -755,6 +755,7 @@ fn test_group_has_managed_worktrees_and_containers() {
         before_start_hook_env: Vec::new(),
         container_workdir: None,
         workspace_root_identity: None,
+        container_runtime: None,
     });
 
     let temp = TempDir::new().unwrap();

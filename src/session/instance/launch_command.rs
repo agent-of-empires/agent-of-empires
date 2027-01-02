@@ -1,6 +1,6 @@
 //! Building the shell command a session launches with.
 
-use super::execution::{UnattestedCodexPolicy, UnpinnedCodexLaunch};
+use super::execution::{UnattestableContainer, UnattestedCodexPolicy, UnpinnedCodexLaunch};
 use super::*;
 use crate::session::capture::CodexRolloutScanLimit;
 
@@ -11,7 +11,9 @@ pub(super) struct LaunchCommandParts {
     launch_env: LaunchEnvironment,
     fork_mints_child: bool,
     fork_child_capturable: bool,
+    launch_id: String,
     sandbox_launch: Option<super::SandboxLaunch>,
+    unresolved_launch: Option<super::UnresolvedLaunch>,
     launch_declaration: Option<super::LaunchDeclaration>,
 }
 
@@ -35,6 +37,7 @@ pub(super) struct PreparedLaunch {
     pub(super) expected_prior_omp_generation: Option<String>,
     pub(super) execution: Option<super::execution::NativeExecution>,
     pub(super) sandbox_launch: Option<super::SandboxLaunch>,
+    pub(super) unresolved_launch: Option<super::UnresolvedLaunch>,
     /// The takeover declaration the launch branch taken runs, recorded on commit.
     pub(super) launch_declaration: Option<super::LaunchDeclaration>,
     /// Intentional replacement, relocation and store adoption require durable confirmation.
@@ -45,6 +48,14 @@ type LaunchRouting = (
     Option<super::execution::NativeExecution>,
     Option<UnpinnedCodexLaunch>,
 );
+
+/// The one id a launch's environment and records share.
+fn launch_id_of(execution: Option<&super::execution::NativeExecution>) -> String {
+    execution.map_or_else(
+        || uuid::Uuid::new_v4().to_string(),
+        |execution| execution.inputs.launch_id.clone(),
+    )
+}
 
 fn prepared_fork_mints_child(
     agent: Option<&crate::agents::AgentDef>,
@@ -878,14 +889,14 @@ impl Instance {
     /// container's id is best effort: without it the launch goes ahead unrecorded.
     fn record_sandbox_launch(
         &self,
-        launch_id: Option<String>,
+        launch_id: &str,
         runtime: Option<&crate::containers::RuntimeExecutionSnapshot>,
         container_name: Option<&str>,
     ) -> Option<super::SandboxLaunch> {
-        let (launch_id, runtime, name) = (launch_id?, runtime?, container_name?);
+        let (runtime, name) = (runtime?, container_name?);
         match crate::containers::ContainerExecutionSnapshot::capture(runtime.clone(), name) {
             Ok(container) => Some(super::SandboxLaunch {
-                launch_id,
+                launch_id: launch_id.to_owned(),
                 container,
             }),
             Err(error) => {
@@ -1158,10 +1169,51 @@ impl Instance {
             .then_some((None, None)))
     }
 
+    /// Whether a Default resume may pass its id on although no execution resolved: the id records
+    /// none to compare with, and either this runtime never provides one or the launch that used the
+    /// id last resolved none. Prime never resumes without an attested execution.
+    fn resumes_unbound(
+        &self,
+        error: &anyhow::Error,
+        binding: Option<&ConversationBinding>,
+    ) -> bool {
+        binding.is_none_or(|binding| binding.execution.is_none())
+            && (error.is::<UnattestableContainer>() || self.unresolved_launch.is_some())
+            && self.supports_native_resume()
+            && self
+                .default_selector_agent()
+                .is_none_or(|agent| agent.name != "prime-agent")
+    }
+
+    /// Refuse a Default resume of an id whose last launch resolved no execution once something
+    /// other than that launch's plugin provides the tool: the id has no binding to validate. A
+    /// pin or a fork is validated against its own binding instead.
+    pub(crate) fn ensure_unresolved_id_keeps_its_plugin(&self) -> Result<()> {
+        let (Some(launch), Some((sid, _, false))) =
+            (&self.unresolved_launch, self.conversation_target())
+        else {
+            return Ok(());
+        };
+        let same = match self.declared_agent() {
+            Some(agent) => agent.plugin_id() == launch.plugin,
+            // A user command with no native agent does not consume a stored ID.
+            None => self.status_agent().is_none() && self.default_selector_agent().is_none(),
+        };
+        if same {
+            return Ok(());
+        }
+        Err(anyhow::anyhow!(
+            "conversation {sid} belongs to plugin {}, which no longer provides {}, so it was not started and the conversation is kept. Restore that plugin to resume it, or run aoe session set-session-id {} \"\" and start the session again, which begins a new conversation",
+            launch.plugin, self.tool, self.id
+        )
+        .context(ManagedResumeRefused(ManagedResumeCause::PluginReplaced)))
+    }
+
     /// The execution to pin, or for an unpinned launch the executable and
     /// routing that keep it on the store its conversation was verified in. An
     /// admitted sandbox has neither: its container already routes to its store.
     fn resolve_launch_routing(&self) -> Result<LaunchRouting> {
+        self.ensure_unresolved_id_keeps_its_plugin()?;
         if let Some(execution) = self.resolve_host_terminal_takeover()? {
             return Ok((Some(execution), None));
         }
@@ -1181,9 +1233,10 @@ impl Instance {
             (Ok(execution), _) => Ok(Some(execution)),
             (Err(error), Some((sid, binding, explicit)))
                 if explicit
-                    || self.status_agent().is_some()
-                    || self.default_selector_agent().is_some()
-                    || binding.is_some_and(ConversationBinding::is_known) =>
+                    || ((self.status_agent().is_some()
+                        || self.default_selector_agent().is_some()
+                        || binding.is_some_and(ConversationBinding::is_known))
+                        && !self.resumes_unbound(&error, binding)) =>
             {
                 if !matches!(self.resume_intent, ResumeIntent::Default) {
                     return Err(error);
@@ -1246,7 +1299,7 @@ impl Instance {
             expected_conversation
         };
         let expected_prior_omp_generation = self.omp_capture_generation.clone();
-        let prior_probe_failed_sid = self.resume_probe_failed_sid.clone();
+        let prior_failure = self.resume_failure();
         let selects_fresh = self.resume_intent == ResumeIntent::Cleared;
         let preparation = (|| -> Result<_> {
             if matches!(self.resume_intent, ResumeIntent::Default) {
@@ -1333,7 +1386,9 @@ impl Instance {
                 mut launch_env,
                 fork_mints_child,
                 fork_child_capturable,
+                launch_id: _,
                 sandbox_launch,
+                unresolved_launch,
                 launch_declaration,
             },
             mut execution,
@@ -1342,7 +1397,7 @@ impl Instance {
             Ok(prepared) => prepared,
             Err(error) => {
                 self.adopt_conversation_state(expected_conversation);
-                self.resume_probe_failed_sid = prior_probe_failed_sid;
+                self.set_resume_failure(prior_failure);
                 self.omp_capture_generation = expected_prior_omp_generation;
                 return Err(error);
             }
@@ -1380,6 +1435,7 @@ impl Instance {
             sandbox_context_reset,
             execution,
             sandbox_launch,
+            unresolved_launch,
             launch_declaration,
             require_conversation_publication,
         })
@@ -1628,6 +1684,16 @@ impl Instance {
             })
             .context("invalid agent declaration")??;
         parts.launch_declaration = self.launch_owner(declared);
+        // Only a launch that can carry an id needs a record of the one it ran with.
+        parts.unresolved_launch = (execution.is_none()
+            && (declared.contribution().session_id.is_some()
+                || declared.preassigns_in(self.is_sandboxed()))
+            && self.supports_native_resume())
+        .then(|| super::UnresolvedLaunch {
+            launch_id: parts.launch_id.clone(),
+            plugin: declared.plugin_id().to_owned(),
+            capture_current: true,
+        });
         Ok(parts)
     }
 
@@ -1641,23 +1707,16 @@ impl Instance {
         selected_command: Option<&str>,
     ) -> Result<LaunchCommandParts> {
         let parts = if self.is_sandboxed() {
-            let fallback_container_name = execution
-                .is_none()
-                .then(|| {
-                    self.sandbox_info
-                        .as_ref()
-                        .map(|sandbox| sandbox.container_name.clone())
-                        .context("sandbox_info missing for sandboxed instance")
-                })
-                .transpose()?;
+            let sandbox = self
+                .sandbox_info
+                .as_ref()
+                .context("sandbox_info missing for sandboxed instance")?;
+            let fallback_container_name =
+                execution.is_none().then(|| sandbox.container_name.clone());
             let snapshot = execution.and_then(|execution| execution.inputs.container.as_ref());
             let fallback_runtime = execution
                 .is_none()
-                .then(|| {
-                    crate::containers::RuntimeExecutionSnapshot::capture(
-                        &crate::containers::get_container_runtime(),
-                    )
-                })
+                .then(|| crate::containers::RuntimeExecutionSnapshot::capture(&sandbox.runtime()))
                 .transpose()?;
             let runtime = snapshot
                 .map(|snapshot| &snapshot.runtime)
@@ -1674,11 +1733,7 @@ impl Instance {
             let identity_extension = execution
                 .and_then(|execution| execution.inputs.identity_extension.as_ref())
                 .or(fallback_identity.as_ref());
-            // A launch with no execution mints its own id, so a restart's container stop can still
-            // tell its processes from the container's others.
-            let fallback_launch_id = execution
-                .is_none()
-                .then(|| uuid::Uuid::new_v4().to_string());
+            let launch_id = launch_id_of(execution);
             let fallback_environment = if execution.is_none() {
                 let uses_instance_dir = agent.is_some_and(|agent| {
                     agent
@@ -1699,7 +1754,7 @@ impl Instance {
                     agent,
                     identity_extension,
                     &self.effective_profile(),
-                    fallback_launch_id.as_deref(),
+                    Some(&launch_id),
                     &crate::session::config::repo_config::resolve_config_with_repo(
                         &self.effective_profile(),
                         self.repo_config_path(),
@@ -1884,10 +1939,12 @@ impl Instance {
                         .unwrap_or_default(),
                 },
                 sandbox_launch: self.record_sandbox_launch(
-                    fallback_launch_id,
+                    &launch_id,
                     fallback_runtime.as_ref(),
                     fallback_container_name.as_deref(),
                 ),
+                launch_id,
+                unresolved_launch: None,
                 launch_declaration: None,
             }
         } else {
@@ -2003,23 +2060,20 @@ impl Instance {
 
     /// The host launch's declared `launch.env` as `KEY='value' ` assignments.
     /// Keys the frozen `routing` exports are dropped: the snapshot is
-    /// authoritative. Without an execution the launch id is minted for
-    /// `{launch_id}` only and is not exported as the session source.
+    /// authoritative. Without an execution `launch_id` is not exported as the
+    /// session source.
     fn host_declared_launch_env_prefix(
         &self,
         agent: Option<&crate::agents::AgentDef>,
         execution: Option<&super::execution::NativeExecution>,
+        launch_id: &str,
         routing: &[(String, Option<String>)],
     ) -> Result<String> {
-        let launch_id = execution.map_or_else(
-            || uuid::Uuid::new_v4().to_string(),
-            |execution| execution.inputs.launch_id.clone(),
-        );
         let cwd = execution.map_or_else(
             || crate::session::capture::canonicalize_or_raw(&self.project_path),
             |execution| execution.inputs.cwd.clone(),
         );
-        let declared = self.render_host_launch_env(agent, &launch_id, &cwd)?;
+        let declared = self.render_host_launch_env(agent, launch_id, &cwd)?;
         let mut prefix = String::new();
         for (key, value) in &declared {
             if !routing.iter().any(|(routed, _)| routed == key) {
@@ -2090,7 +2144,10 @@ impl Instance {
         let mut env_prefix = self.with_hook_agent(|this, agent| {
             host_launch_env_prefix(profile, &this.id, agent, program.as_deref())
         });
-        env_prefix.push_str(&self.host_declared_launch_env_prefix(agent, execution, routing)?);
+        let launch_id = launch_id_of(execution);
+        env_prefix.push_str(
+            &self.host_declared_launch_env_prefix(agent, execution, &launch_id, routing)?,
+        );
         // The publisher is pane-scoped, including for safe Default wrappers.
         self.pi_extension_launched = false;
         if let Some((_, ref env)) = identity_extension {
@@ -2206,7 +2263,9 @@ impl Instance {
                         fork_mints_child,
                         fork_child_capturable,
                         launch_env: LaunchEnvironment::default(),
+                        launch_id,
                         sandbox_launch: None,
+                        unresolved_launch: None,
                         launch_declaration: None,
                     })
                 }
@@ -2217,7 +2276,9 @@ impl Instance {
                     fork_mints_child,
                     fork_child_capturable,
                     launch_env: LaunchEnvironment::default(),
+                    launch_id,
                     sandbox_launch: None,
+                    unresolved_launch: None,
                     launch_declaration: None,
                 }),
             }
@@ -2312,7 +2373,9 @@ impl Instance {
                 fork_mints_child,
                 fork_child_capturable,
                 launch_env: LaunchEnvironment::default(),
+                launch_id,
                 sandbox_launch: None,
+                unresolved_launch: None,
                 launch_declaration: None,
             })
         }
@@ -3114,6 +3177,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             workspace_root_identity: None,
+            container_runtime: None,
         });
         let config = inst.build_container_config_for_test().unwrap();
         let _transport = super::super::test_helpers::install_container_transport(
@@ -3637,21 +3701,15 @@ mod tests {
         );
         let routing = [("B_ROUTED".to_owned(), None)];
         let prefix = inst
-            .host_declared_launch_env_prefix(Some(&agent), None, &routing)
+            .host_declared_launch_env_prefix(Some(&agent), None, "launch-1", &routing)
             .unwrap();
         let cwd = crate::session::capture::canonicalize_or_raw(temp.path());
         let note = shell_escape(&format!("it's {} in {}", inst.id, cwd.display()));
-        let rest = prefix
-            .strip_prefix(&format!("A_NOTE={note} C_ID='"))
-            .expect(&prefix);
         assert!(
             !prefix.contains(crate::hooks::SESSION_SOURCE_ENV),
             "{prefix}"
         );
-        assert!(
-            uuid::Uuid::parse_str(rest.trim_end().trim_end_matches('\'')).is_ok(),
-            "{prefix}"
-        );
+        assert_eq!(prefix, format!("A_NOTE={note} C_ID='launch-1' "));
     }
 
     #[test]

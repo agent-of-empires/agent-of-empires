@@ -56,6 +56,7 @@ pub mod test_support;
 #[cfg(test)]
 pub(crate) use instance::persisted_sample::instance as persisted_instance_sample;
 pub mod trash;
+pub mod unmounted_store;
 pub mod unused;
 pub mod worktree_edit;
 pub mod worktree_reconcile;
@@ -92,6 +93,8 @@ pub use instance::generate_id;
 #[cfg(any(test, debug_assertions))]
 pub use instance::install_aliases;
 pub use instance::resume_profile_config;
+#[cfg(all(test, unix))]
+pub(crate) use instance::test_helpers::admit_sandbox_fixture;
 #[cfg(all(unix, any(test, debug_assertions)))]
 pub use instance::test_helpers::{frozen_test_helper, install_running_codex_sandbox};
 #[cfg(any(test, debug_assertions))]
@@ -103,8 +106,11 @@ pub use instance::DestinationContainerDeferred;
 pub use instance::FirstTurnHandoff;
 pub use instance::LastError;
 pub use instance::MintedLaunch;
+pub use instance::ResumeFailure;
 pub use instance::ScheduledPrompt;
+pub use instance::UnresolvedLaunch;
 pub use instance::UnwrittenPin;
+pub use instance::UnwrittenRetry;
 pub use instance::{
     compose_initial_prompt, initial_prompt_title_text, sandbox_login_command, AuxiliaryObservation,
     AuxiliaryTarget, ConversationBinding, ConversationProvenance, DetectionState,
@@ -120,8 +126,8 @@ pub use instance::{
 };
 pub use instance::{
     duplicate_session_error, is_duplicate_session, persist_session_guarded,
-    persist_session_with_storage, HostHookApprovalRequired, PaneNotRunning, PassiveStatusPatch,
-    ResumeIntent, SidWrite, ToolLaunchUnavailable,
+    HostHookApprovalRequired, PaneNotRunning, PassiveStatusPatch, ResumeIntent, SidWrite,
+    ToolLaunchUnavailable,
 };
 pub use instance::{
     forget_before_start_resolution, BeforeStartHook, BeforeStartHookError, Releasing,
@@ -172,6 +178,7 @@ pub use storage::{
     try_acquire_terminal_handoff_driver, with_storages_locked, TerminalHandoffDriver,
 };
 pub use storage::{InvalidSessionMutation, SessionsFileCache};
+pub use unmounted_store::SandboxRefusal;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -230,7 +237,6 @@ pub use projects::{Project, ProjectOverrides, ProjectScope};
 pub use recovery::HookTimeoutScope;
 #[cfg(test)]
 pub(crate) use storage::migration_backups;
-pub(crate) use storage::publish_migration_snapshot;
 pub use storage::{
     acquire_migration_lifecycle_lock, acquire_open_storage_flock, acquire_recovery_identity_lock,
     acquire_recovery_storage_flock, acquire_session_title_lock, acquire_storage_flock,
@@ -241,6 +247,7 @@ pub use storage::{
     RefusedLaunchRelease, SessionCommitApplied, SessionMutation, SessionStore, StorageFlock,
     StorageTransition, MAX_SYMLINK_HOPS, STORAGE_LOCK_FILENAME,
 };
+pub(crate) use storage::{backup_bound_migration_bytes, publish_migration_snapshot};
 pub use storage::{
     load_recent_projects, load_workspace_ordering, recent_project_entry_for, record_recent_project,
     update_workspace_ordering, RecentProjectEntry, Storage, WorkspaceOrdering,

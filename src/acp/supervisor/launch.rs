@@ -1828,9 +1828,11 @@ impl<S: BroadcastSink> Supervisor<S> {
                         "sandbox context handoff: {error}"
                     )))
                 })?;
-                if let (Some((source_store, child)), Some(parent)) =
+                if let (Some((source_store, mut child)), Some(parent)) =
                     (context.fork_copy, context.fork_from.clone())
                 {
+                    // The stored row does not record the launch's runtime.
+                    child.sandbox_info.clone_from(&req.sandbox_info);
                     tokio::task::spawn_blocking(move || {
                         crate::session::conversation_carry::copy_fork_conversation(
                             &source_store,
@@ -5823,6 +5825,33 @@ time.sleep(60)
         assert_eq!(rows[0].fork_pending.as_deref(), Some(FORK_SID));
     }
 
+    /// The configured runtime is Docker, so a refusal that names Apple Container used the launch's.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_fork_copy_helper_uses_the_launch_runtime() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_home, temp) = isolate_home();
+        let source = temp.path().join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _source = crate::session::test_support::BlockedFolder(source.clone());
+        if std::fs::read_dir(&source).is_ok() {
+            return; // root reads it anyway
+        }
+        let (mut request, _) = store_pending_fork("fork-child", &source);
+        request.sandbox_info.as_mut().unwrap().container_runtime =
+            Some(crate::session::ContainerRuntimeName::AppleContainer);
+
+        let result = Supervisor::new(VecSink::new())
+            .spawn_config(&request, 1)
+            .await;
+
+        let error = result.err().map(|error| error.to_string());
+        let error = error.unwrap_or_default();
+        assert!(error.contains("with Apple Container"), "{error:?}");
+    }
+
     fn mcp_names(servers: &[agent_client_protocol::v1::schema::McpServer]) -> Vec<&str> {
         use agent_client_protocol::v1::schema::McpServer;
         servers
@@ -7458,6 +7487,7 @@ time.sleep(60)
             before_start_hook_env: Vec::new(),
             provider: None,
             workspace_root_identity: None,
+            container_runtime: None,
         }
     }
 
@@ -8550,6 +8580,7 @@ time.sleep(60)
             before_start_hook_env: Vec::new(),
             provider: None,
             workspace_root_identity: None,
+            container_runtime: None,
         };
         let mut instance = crate::session::Instance::new("launch", "/tmp");
         instance.id = "launch-sandboxed".into();

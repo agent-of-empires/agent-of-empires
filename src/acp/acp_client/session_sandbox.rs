@@ -216,7 +216,9 @@ impl SandboxLayout {
 /// outrank a recompute.
 pub(crate) fn known_container_workdir(sandbox: &SandboxInfo) -> Option<String> {
     sandbox.container_workdir.clone().or_else(|| {
-        crate::containers::get_container_runtime().container_working_dir(&sandbox.container_name)
+        sandbox
+            .runtime()
+            .container_working_dir(&sandbox.container_name)
     })
 }
 
@@ -242,8 +244,7 @@ pub(super) fn build_sandbox_docker_argv(
 ) -> Result<SandboxArgv, AcpError> {
     use crate::containers::container_interface::{docker_env_args, TargetEnvFile};
 
-    let runtime = crate::containers::get_container_runtime();
-    let docker_binary = runtime.base.binary.to_string();
+    let docker_binary = sandbox.runtime().base.binary.to_string();
 
     let profile_for_env = config.source_profile.as_deref().unwrap_or("");
     let sandbox_config =
@@ -436,6 +437,7 @@ mod tests {
             before_start_hook_env: Vec::new(),
             container_workdir: container_workdir.map(str::to_string),
             workspace_root_identity: None,
+            container_runtime: None,
         }
     }
 
@@ -600,6 +602,64 @@ mod tests {
             );
             assert_eq!(agent_request_cwd(None, &host), host);
         }
+    }
+
+    /// The setting may change once the container exists; the launch's later steps, and the
+    /// agent's terminal commands, keep the runtime that built it, across a reload of the row.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_runtime_switch_after_the_container_exists_does_not_move_the_launch() {
+        use crate::session::{test_support, ContainerRuntimeName, Instance, Storage};
+        let temp = tempfile::tempdir().unwrap();
+        let _home = test_support::isolate_app_dir_at(temp.path());
+        let runtime = test_support::FakeAppleContainer::new(temp.path());
+        let project = test_support::project_dir(temp.path());
+        let mut inst = Instance::new("switch", &project);
+        inst.sandbox_info = Some(sandbox("switch", None));
+        inst.sandbox_store_generation = 2;
+        crate::session::admit_sandbox_fixture(&inst);
+        let store = Storage::new_unwatched(&inst.effective_profile()).unwrap();
+        store
+            .update(|rows, _| {
+                rows.push(inst.clone());
+                Ok(())
+            })
+            .unwrap();
+        inst.get_container_for_instance().unwrap();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        inst.reconcile_from_store(&store).unwrap();
+
+        let info = inst.sandbox_info.as_ref().unwrap();
+        let config = sandbox_config(temp.path(), info);
+        let argv = build_sandbox_docker_argv(&config, info, "/work").unwrap();
+        assert_eq!(argv.docker_binary, "container");
+        crate::session::execute_hooks_in_container(&["launch-hook".into()], info, "/work", &[])
+            .unwrap();
+        let routed = crate::acp::terminal_handler::TerminalSandbox {
+            runtime: info.runtime().base.binary,
+            container_name: info.container_name.clone(),
+            env_entries: Vec::new(),
+        };
+        crate::acp::terminal_handler::TerminalManager::new()
+            .create_and_run(
+                "s",
+                ("agent-command", vec![]),
+                "/work".into(),
+                Some(&routed),
+                None,
+                |command| Ok(command.spawn()?),
+            )
+            .await
+            .unwrap();
+        let exec = runtime.calls("exec").join("\n");
+        assert!(
+            exec.contains("launch-hook") && exec.contains("agent-command"),
+            "{exec}"
+        );
     }
 
     /// A proxy wraps the whole `docker exec` line, so the container still

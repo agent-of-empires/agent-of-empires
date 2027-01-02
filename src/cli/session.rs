@@ -1445,6 +1445,11 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
                     println!("✗ {title}: resume failed{session}; preserved for explicit retry");
                 } else if code == "lifecycle_locked" {
                     println!("✗ {title}: session lifecycle is busy; nothing was restarted");
+                } else if code == ApiErrorCode::SandboxRefused.as_str() {
+                    println!(
+                        "✗ {title}: not restarted because of its sandbox container; run `aoe session restart {}` to see what to do next",
+                        super::terminal_text(&target.id)
+                    );
                 } else if let Some(cause) = [
                     ManagedResumeCause::PreviousProbeFailed,
                     ManagedResumeCause::PreviousProbeFailedInSandboxTranscript,

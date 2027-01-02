@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { emptyAcpState, type ActivityRow, type TranscriptRow } from "../../lib/acpTypes";
+import { emptyAcpState, type AcpFrame, type ActivityRow, type TranscriptRow } from "../../lib/acpTypes";
 import { reducer } from "./reducer";
 import { fetchReplay, reloadTailAfterBoundedReset } from "./replay";
 
@@ -16,7 +16,7 @@ const row = (id: string, kind: TranscriptRow["kind"]): TranscriptRow => ({
 
 // `pages` are keyed by the `before` cursor they answer; the tail answers `before=MAX_SAFE_INTEGER`.
 // `since` pages answer `since=N` by cursor; the rows view carries `rows`, the frames view none.
-function mockReplay(pages: Record<string, Page>, since: Record<string, TranscriptRow[]> = {}) {
+function mockReplay(pages: Record<string, Page>, since: Record<string, TranscriptRow[]> = {}, frames: AcpFrame[] = []) {
   const requests: string[] = [];
   vi.stubGlobal(
     "fetch",
@@ -25,7 +25,7 @@ function mockReplay(pages: Record<string, Page>, since: Record<string, Transcrip
       const params = new URLSearchParams(url.split("?")[1]);
       if (params.has("since")) {
         const rows = params.get("view") === "rows" ? (since[params.get("since")!] ?? []) : null;
-        return new Response(JSON.stringify({ frames: [], rows, lost: false, highest_seq: 3000 }));
+        return new Response(JSON.stringify({ frames: rows ? [] : frames, rows, lost: false, highest_seq: 3000 }));
       }
       const page = pages[params.get("before") ?? ""] ?? { rows: [], next_cursor: null, has_more: false };
       const body = params.has("before")
@@ -53,10 +53,12 @@ afterEach(() => vi.unstubAllGlobals());
 describe("rows recovery for a cached cursor without history", () => {
   it("keeps older forward rows out of the recovered transcript, but takes rows newer than the tail", async () => {
     // The tail ends at seq 3000; rows from the cached cursor, or from inside the 50-seq overlap before the tail, would append older rows after it.
+    // The notice is withdrawn between the tail read and the catch-up.
+    const withdrawal = { severity: "", title: "", description: null, key: "sandbox-store" };
     const requests = mockReplay(
       {
         [TAIL]: {
-          rows: [row("u2", "user_prompt"), row("t2", "tool_start")],
+          rows: [row("u2", "user_prompt"), row("notice-sandbox-store", "advisory"), row("t2", "tool_start")],
           next_cursor: 2100,
           has_more: true,
           highest_seq: 3000,
@@ -67,6 +69,7 @@ describe("rows recovery for a cached cursor without history", () => {
         "2950": [row("old-in-overlap", "agent_message"), row("t2", "tool_start")],
         "3000": [row("new", "agent_message")],
       },
+      [{ session_id: "sid", seq: 3001, event: { SessionNotice: withdrawal } }],
     );
     const actions: Parameters<typeof reducer>[1][] = [];
     const cursor = { current: 900 };

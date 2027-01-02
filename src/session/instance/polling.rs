@@ -335,6 +335,9 @@ impl Instance {
             None
         };
         let reads_sidecar = capture.reads_hook_sidecar(context);
+        if reads_sidecar && self.session_id_file_is_foreign() {
+            return Ok(PollerStart::NotApplicable);
+        }
         // Prime argv eligibility is in-memory; resolving its store/settings stays behind the budget gate.
         let eligible = reads_sidecar
             || match backend {
@@ -769,7 +772,7 @@ impl Instance {
             if let Ok(rows) = storage.load() {
                 if let Some(row) = rows.into_iter().find(|row| row.id == self.id) {
                     self.adopt_conversation_state(row.conversation_state());
-                    self.resume_probe_failed_sid = row.resume_probe_failed_sid;
+                    self.set_resume_failure(row.resume_failure());
                     self.omp_capture_generation = row.omp_capture_generation;
                 }
             }

@@ -13,7 +13,7 @@ pub struct RuntimeExecutionSnapshot {
     pub endpoint: String,
     pub(crate) local_mounts: bool,
     pub(crate) routing: Vec<(String, Option<String>)>,
-    /// Frozen transport flags for the inspected Docker endpoint.
+    /// Frozen runtime-wide transport or store arguments.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) global_arguments: Vec<String>,
 }
@@ -54,7 +54,7 @@ const RUNTIME_ROUTING_KEYS: &[&str] = &[
 ];
 
 impl RuntimeExecutionSnapshot {
-    fn runtime(&self) -> ContainerRuntime {
+    pub(crate) fn runtime(&self) -> ContainerRuntime {
         match self.kind {
             crate::session::ContainerRuntimeName::Docker => ContainerRuntime::docker(),
             crate::session::ContainerRuntimeName::Podman => ContainerRuntime::podman(),
@@ -95,6 +95,114 @@ impl RuntimeExecutionSnapshot {
             }
         }
         command
+    }
+
+    /// This runtime, run from `/` when its folder is gone: a deleted folder would read as a
+    /// program that is not installed.
+    pub(crate) fn reachable(&self) -> Self {
+        let mut runtime = self.clone();
+        if !runtime.cwd.is_dir() {
+            runtime.cwd = "/".into();
+        }
+        runtime
+    }
+
+    /// Resolve the route before inspecting any worktree hold. A saved route takes
+    /// precedence, even if its CLI or store is no longer reachable.
+    pub(crate) fn for_worktree_release(runtime: &ContainerRuntime) -> anyhow::Result<Self> {
+        let mut route = match runtime.recorded_route() {
+            Some(recorded) => recorded.reachable(),
+            None => Self::capture(runtime)?,
+        };
+        if runtime.kind == RuntimeKind::Podman && route.endpoint == "local://podman" {
+            // Do not let a change to the default connection send this probe to a remote store.
+            route.global_arguments.push("--remote=false".to_owned());
+            let store = route.probe_json(&["info", "--format", "{{json .Store}}"])?;
+            route
+                .global_arguments
+                .extend(local_podman_store_args(&store)?);
+        }
+        Ok(route)
+    }
+
+    /// Resolve a candidate on this route, accepting only a full engine ID or
+    /// corroborated absence. Apple has no immutable ID and uses a separate check.
+    pub(crate) fn worktree_container_id(&self, target: &str) -> anyhow::Result<Option<String>> {
+        use super::error::DockerError;
+
+        let runtime = self.runtime();
+        anyhow::ensure!(
+            runtime.kind != RuntimeKind::AppleContainer,
+            "Apple Container does not provide immutable container IDs"
+        );
+        anyhow::ensure!(
+            !target.is_empty() && !target.starts_with('-'),
+            "invalid sandbox container target"
+        );
+        let id = match runtime.inspect_container_id_with_command(target, &mut self.command(&[])) {
+            Ok(id) => {
+                self.validate_worktree_target(&id)?;
+                Some(id)
+            }
+            Err(DockerError::ContainerNotFound(_)) => None,
+            Err(error) => return Err(error.into()),
+        };
+        anyhow::ensure!(
+            id.is_some() == self.container_exists(target)?,
+            "contradictory sandbox container identity and existence for {target:?}"
+        );
+        Ok(id)
+    }
+
+    pub(crate) fn worktree_container_running(&self, id: &str) -> anyhow::Result<bool> {
+        self.validate_worktree_target(id)?;
+        let runtime = self.runtime();
+        let mut command = self.command(&[]);
+        if runtime.kind == RuntimeKind::Podman {
+            return Ok(runtime.podman_worktree_container_running(id, &mut command)?);
+        }
+        Ok(runtime.is_container_running_with_command(id, &mut command)?)
+    }
+
+    /// Remove an admitted stopped container without force. For Apple the caller
+    /// must recheck the container's state and custody by name immediately before this.
+    pub(crate) fn discard_worktree_container(&self, id: &str) -> anyhow::Result<()> {
+        use super::error::DockerError;
+
+        self.validate_worktree_target(id)?;
+        match self
+            .runtime()
+            .base
+            .remove_with_command(id, false, &mut self.command(&[]))
+        {
+            Ok(()) => Ok(()),
+            Err(DockerError::ContainerNotFound(_)) if !self.container_exists(id)? => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn validate_worktree_target(&self, id: &str) -> anyhow::Result<()> {
+        if self.kind == crate::session::ContainerRuntimeName::AppleContainer {
+            anyhow::ensure!(
+                !id.is_empty() && !id.starts_with('-'),
+                "invalid Apple Container name"
+            );
+        } else {
+            anyhow::ensure!(
+                id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "sandbox container inspect did not establish a full container ID"
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether container `id` runs, or may: an endpoint that does not answer proves nothing.
+    pub(crate) fn may_run(&self, id: &str) -> bool {
+        !matches!(
+            self.runtime()
+                .is_container_running_with_command(id, &mut self.reachable().command(&[])),
+            Ok(false)
+        )
     }
 
     /// Stops container `id` on this endpoint; an absent container is already stopped.
@@ -156,6 +264,15 @@ impl RuntimeExecutionSnapshot {
         Ok(self
             .runtime()
             .does_container_exist_with_command(id, &mut self.command(&[]))?)
+    }
+
+    pub(crate) fn inspect_container(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<super::container_interface::InspectedContainer>> {
+        Ok(self
+            .runtime()
+            .inspect_container_with_command(id, || self.command(&[]))?)
     }
 
     fn probe(&self, args: &[&str]) -> anyhow::Result<Vec<u8>> {
@@ -535,6 +652,70 @@ exit 3"#;
     }
 }
 
+/// Explicit `--root` and `--storage-driver` override Podman's default driver
+/// options too. Reapply the options reported by `info`, not the defaults.
+fn local_podman_store_args(store: &Value) -> anyhow::Result<Vec<String>> {
+    let mut args = Vec::new();
+    for (field, flag, required) in [
+        ("graphRoot", "root", true),
+        ("runRoot", "runroot", true),
+        ("volumePath", "volumepath", false),
+    ] {
+        let value = store.get(field);
+        if !required && value.is_none() {
+            continue;
+        }
+        let path = value
+            .and_then(Value::as_str)
+            .filter(|path| std::path::Path::new(path).is_absolute())
+            .ok_or_else(|| anyhow::anyhow!("Podman did not report an absolute {field}"))?;
+        args.push(format!("--{flag}={path}"));
+    }
+    let driver = store
+        .get("graphDriverName")
+        .and_then(Value::as_str)
+        .filter(|driver| !driver.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Podman did not establish its storage driver"))?;
+    args.push(format!("--storage-driver={driver}"));
+    if let Some(transient) = store.get("transientStore") {
+        let transient = transient
+            .as_bool()
+            .ok_or_else(|| anyhow::anyhow!("Podman reported an invalid transient store setting"))?;
+        args.push(format!("--transient-store={transient}"));
+    }
+    if let Some(options) = store
+        .get("graphOptions")
+        .filter(|options| !options.is_null())
+    {
+        let options = options
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("Podman reported invalid graph options"))?;
+        for (key, value) in options {
+            let invalid = || anyhow::anyhow!("Podman reported an invalid graph option: {key}");
+            if let Some(prefix) = key.strip_suffix(".additionalImageStores") {
+                // Newer Podman reports a list alongside the legacy, lossy scalar.
+                for path in value.as_array().ok_or_else(invalid)? {
+                    let path = path.as_str().ok_or_else(invalid)?;
+                    args.push(format!("--storage-opt={prefix}.imagestore={path}"));
+                }
+            } else if key.strip_suffix(".imagestore").is_none_or(|prefix| {
+                !options.contains_key(&format!("{prefix}.additionalImageStores"))
+            }) {
+                let value = if key.ends_with(".mount_program") && value.is_object() {
+                    value.get("Executable").and_then(Value::as_str)
+                } else {
+                    value.as_str()
+                };
+                args.push(format!(
+                    "--storage-opt={key}={}",
+                    value.ok_or_else(invalid)?
+                ));
+            }
+        }
+    }
+    Ok(args)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ContainerExecutionSnapshot {
     pub(crate) runtime: RuntimeExecutionSnapshot,
@@ -705,6 +886,110 @@ mod tests {
             std::fs::read_to_string(calls)?,
             "logs slot-name\nlogs pinned-id\n"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn podman_store_args_keep_reported_store_and_driver_options() -> anyhow::Result<()> {
+        let store = serde_json::json!({
+            "graphRoot": "/tmp/graph root",
+            "runRoot": "/tmp/runroot",
+            "graphDriverName": "overlay",
+            "volumePath": "/tmp/volumes",
+            "transientStore": true,
+            "graphOptions": {
+                "overlay.mount_program": {"Executable": "/usr/bin/fuse-overlayfs", "Version": "1.14"},
+                "overlay.mountopt": "nodev,metacopy=on",
+                "overlay.imagestore": "/tmp/last",
+                "overlay.additionalImageStores": ["/tmp/first", "/tmp/last"],
+            },
+        });
+        let args = local_podman_store_args(&store)?;
+        for expected in [
+            "--root=/tmp/graph root",
+            "--runroot=/tmp/runroot",
+            "--storage-driver=overlay",
+            "--volumepath=/tmp/volumes",
+            "--transient-store=true",
+            "--storage-opt=overlay.mount_program=/usr/bin/fuse-overlayfs",
+            "--storage-opt=overlay.mountopt=nodev,metacopy=on",
+        ] {
+            assert!(args.iter().any(|arg| arg == expected), "missing {expected}");
+        }
+        assert_eq!(
+            args.iter()
+                .map(String::as_str)
+                .filter(|arg| arg.contains(".imagestore="))
+                .collect::<Vec<_>>(),
+            [
+                "--storage-opt=overlay.imagestore=/tmp/first",
+                "--storage-opt=overlay.imagestore=/tmp/last",
+            ]
+        );
+        assert!(local_podman_store_args(&serde_json::json!({"graphRoot": "/tmp/other"})).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn worktree_release_blocks_a_paused_guest_on_the_recorded_podman_store() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut recorded = snapshot(true).runtime;
+        recorded.kind = ContainerRuntimeName::Podman;
+        recorded.endpoint = "local://podman".into();
+        recorded.cwd = root.path().join("vanished");
+        recorded.program = root.path().join("fake-podman");
+        std::fs::write(
+            &recorded.program,
+            r#"#!/bin/sh
+case "$*" in
+    '--remote=false info --format {{json .Store}}')
+        printf '%s\n' '{"graphRoot":"/old/graph","runRoot":"/old/run","graphDriverName":"overlay"}' ;;
+    '--remote=false --root=/old/graph --runroot=/old/run --storage-driver=overlay container inspect -f {{.State.Status}} '*)
+        echo paused ;;
+    *) exit 2 ;;
+esac
+"#,
+        )?;
+        std::fs::set_permissions(&recorded.program, std::fs::Permissions::from_mode(0o755))?;
+
+        let route =
+            RuntimeExecutionSnapshot::for_worktree_release(&ContainerRuntime::recorded(&recorded))?;
+        assert!(route.worktree_container_running(&"a".repeat(64))?);
+        Ok(())
+    }
+
+    #[test]
+    fn worktree_release_rejects_non_id_or_contradictory_evidence() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let id = "a".repeat(64);
+        let mut route = snapshot(true).runtime;
+        route.cwd = root.path().to_path_buf();
+        route.program = root.path().join("fake-docker");
+        std::fs::write(
+            &route.program,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+    'container inspect -f {{{{.Id}}}} valid'|'container inspect -f {{{{.Id}}}} vanished') echo '{id}' ;;
+    'container inspect -f {{{{.Id}}}} bogus') echo bogus ;;
+    'container inspect valid'|'container inspect arrived')
+        echo '[{{"Id":"{id}","State":{{"Running":false}},"Mounts":[]}}]' ;;
+    'rm -v {id}'|'container inspect {id}'|'container inspect vanished'|'container inspect absent'|'container inspect -f {{{{.Id}}}} absent'|'container inspect -f {{{{.Id}}}} arrived')
+        echo 'No such container' >&2; exit 1 ;;
+    *) exit 2 ;;
+esac
+"#
+            ),
+        )?;
+        std::fs::set_permissions(&route.program, std::fs::Permissions::from_mode(0o755))?;
+
+        assert_eq!(route.worktree_container_id("valid")?, Some(id.clone()));
+        assert_eq!(route.worktree_container_id("absent")?, None);
+        for target in ["bogus", "vanished", "arrived"] {
+            assert!(route.worktree_container_id(target).is_err(), "{target}");
+        }
+        assert!(route.discard_worktree_container("valid").is_err());
+        route.discard_worktree_container(&id)?;
         Ok(())
     }
 

@@ -230,7 +230,7 @@ pub fn classify_restart(
     if let Some(reason) = carry_ineligibility(instance) {
         return ToolSwap::Park(reason);
     }
-    // Only ACP resumes under a launch that declares no `resume`.
+    // Only a terminal launch needs a declared `resume` and the unresolved id's own plugin.
     if !instance.is_structured() {
         let mut swapped = instance.clone();
         swapped.source_profile = new_profile.to_owned();
@@ -240,6 +240,9 @@ pub fn classify_restart(
         }
         if !swapped.declaration_resumes() {
             return ToolSwap::Park("the new launch can't resume");
+        }
+        if swapped.ensure_unresolved_id_keeps_its_plugin().is_err() {
+            return ToolSwap::Park("another provider would refuse the unresolved id");
         }
     }
     // An earlier sidecar launch recorded no store: refuse before the pane is stopped.
@@ -459,6 +462,16 @@ fn a_sidecar_takeover_of_claude_carries_account_swaps() {
         let stores = &binding.execution.as_ref().unwrap().stores;
         assert_eq!(stores, &[home.join(root).canonicalize().unwrap()]);
     }
+    // `b` runs the built-in, which refuses an id a plugin's launch left unresolved: park it.
+    let mut unresolved = recorded.clone();
+    unresolved.agent_session_binding = None;
+    unresolved.unresolved_launch = Some(crate::session::UnresolvedLaunch {
+        launch_id: "launch".into(),
+        plugin: "aoe.takeover".into(),
+        capture_current: true,
+    });
+    let swap = classify(&unresolved, &profile, "b");
+    assert!(matches!(swap, ToolSwap::Park(_)), "{swap:?}");
     // An earlier sidecar launch recorded no store, so there is nothing to relocate from.
     let mut row = recorded;
     let binding = row.agent_session_binding.as_mut().unwrap();
@@ -1310,7 +1323,11 @@ pub(crate) fn copy_sandboxed_fork_parent(
     let Some((destination, layout)) = fork_parent_destination(instance) else {
         return Ok(());
     };
-    let relabel = selinux_relabel(instance);
+    let helper = Helper {
+        runtime: crate::containers::get_container_runtime(),
+        image: source_image,
+        relabel: selinux_relabel(instance),
+    };
     let parent = instance.resume_binding.as_mut().expect("a fork parent");
     let execution = parent.execution.as_mut().expect("known execution");
     ensure_relocatable(execution, &destination)?;
@@ -1326,8 +1343,7 @@ pub(crate) fn copy_sandboxed_fork_parent(
         &target,
         layout,
         &parent.session_id,
-        source_image,
-        relabel,
+        &helper,
         Existing::ReplaceOlder,
     )?;
     execution.stores[0] = target;
@@ -1476,6 +1492,23 @@ fn ensure_fork_source_moved(source: &Instance) -> Result<(), &'static str> {
     }
 }
 
+/// Refuses a fork while the sandboxed `source`'s conversation may be only inside its container.
+pub fn ensure_fork_source_readable(source: &Instance) -> Result<(), &'static str> {
+    const STORE_UNCHECKED: &str = "This fork wasn't created, because AoE couldn't check whether the source session's conversation is saved only inside its sandbox container. Check that Apple Container is installed and running, then fork again. If you don't need what is only in that container, open the source session's menu in the web dashboard, choose More > Recreate container, then fork again.";
+    const ONLY_COPY: &str = "This fork wasn't created, because the source session's conversation is saved only inside its sandbox container, where a fork can't read it. Start the source session if it is stopped, follow the steps in its warning about the sandbox container, then fork again.";
+    for container in source.sandbox_containers() {
+        match crate::session::unmounted_store::find(&container) {
+            Ok(None) => {}
+            Ok(Some(_)) => return Err(ONLY_COPY),
+            Err(error) => {
+                tracing::warn!(target: "session.store", session = %source.id, error = %format_args!("{error:#}"), "could not check whether the fork source's store is mounted");
+                return Err(STORE_UNCHECKED);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Why the sandboxed `source` can't get a sandboxed Terminal view fork that runs `tool` in
 /// `path`, or in a `new_folder` such as a worktree, in the user's words.
 pub fn terminal_fork_source_refusal(
@@ -1528,6 +1561,7 @@ pub fn fork_source_store(source: &Instance) -> Result<PathBuf, &'static str> {
     {
         return Err(FORK_SOURCE_RESETTING);
     }
+    ensure_fork_source_readable(source)?;
     Ok(store)
 }
 
@@ -1538,7 +1572,7 @@ pub fn copy_fork_conversation(
     child: &Instance,
     session_id: &str,
 ) -> Result<()> {
-    let (layout, child_store, image) = (|| -> Result<_> {
+    let (layout, child_store, sandbox) = (|| -> Result<_> {
         let (agent, store) = fork_store(child).context("the fork has no sandbox store")?;
         let layout = agent
             .native_store
@@ -1548,7 +1582,7 @@ pub fn copy_fork_conversation(
             .sandbox_info
             .as_ref()
             .context("the fork has no sandbox")?;
-        Ok((layout, store, &sandbox.image))
+        Ok((layout, store, sandbox))
     })()
     .context(ForkCopyRefusal::Failed)?;
     copy_conversation(
@@ -1556,8 +1590,11 @@ pub fn copy_fork_conversation(
         &child_store,
         layout,
         session_id,
-        image,
-        selinux_relabel(child),
+        &Helper {
+            runtime: sandbox.runtime(),
+            image: &sandbox.image,
+            relabel: selinux_relabel(child),
+        },
         Existing::Keep,
     )
 }
@@ -1570,16 +1607,21 @@ pub(crate) enum Existing {
     ReplaceOlder,
 }
 
+/// The container that reads a source AoE is denied.
+pub(crate) struct Helper<'a> {
+    pub(crate) runtime: crate::containers::ContainerRuntime,
+    pub(crate) image: &'a str,
+    pub(crate) relabel: bool,
+}
+
 /// Put the newest file `layout` names for `session_id` in `source_store` at the same path in
-/// `target_store`, up to its last complete line. A source AoE is denied is read by a container
-/// of `helper_image`.
+/// `target_store`, up to its last complete line. A source AoE is denied is read by `helper`.
 pub(crate) fn copy_conversation(
     source_store: &Path,
     target_store: &Path,
     layout: TranscriptLayout,
     session_id: &str,
-    helper_image: &str,
-    relabel: bool,
+    helper: &Helper,
     existing: Existing,
 ) -> Result<()> {
     try_copy_conversation(
@@ -1587,8 +1629,7 @@ pub(crate) fn copy_conversation(
         target_store,
         layout,
         session_id,
-        helper_image,
-        relabel,
+        helper,
         existing,
     )
     .map_err(|error| {
@@ -1611,8 +1652,7 @@ fn try_copy_conversation(
     target_store: &Path,
     layout: TranscriptLayout,
     session_id: &str,
-    helper_image: &str,
-    relabel: bool,
+    helper: &Helper,
     existing: Existing,
 ) -> Result<()> {
     // The id names a file, and an ACP id can be any string.
@@ -1632,14 +1672,9 @@ fn try_copy_conversation(
         len,
         modified,
     } = match read_directly(source_store, layout, session_id) {
-        Err(error) if is_errno(&error, &[Errno::EACCES, Errno::EPERM]) => read_through_helper(
-            source_store,
-            helper_image,
-            relabel,
-            target_store,
-            layout,
-            session_id,
-        )?,
+        Err(error) if is_errno(&error, &[Errno::EACCES, Errno::EPERM]) => {
+            read_through_helper(source_store, helper, target_store, layout, session_id)?
+        }
         read => read?,
     };
     anyhow::ensure!(len <= TRANSCRIPT_MAX_BYTES as u64, ForkCopyRefusal::TooBig);
@@ -1732,13 +1767,16 @@ fn read_directly(store: &Path, layout: TranscriptLayout, session_id: &str) -> Re
 /// as root, into an unnamed file beside the copy's destination.
 fn read_through_helper(
     store: &Path,
-    image: &str,
-    relabel: bool,
+    helper: &Helper,
     target_store: &Path,
     layout: TranscriptLayout,
     session_id: &str,
 ) -> Result<SourceFile> {
-    let runtime = crate::containers::get_container_runtime();
+    let Helper {
+        runtime,
+        image,
+        relabel,
+    } = helper;
     let runtime_name = runtime.display_name();
     anyhow::ensure!(
         crate::session::sandbox_login::helper::supports_runtime(runtime.kind),
@@ -1749,7 +1787,7 @@ fn read_through_helper(
         ForkCopyRefusal::ColonInPath
     );
     anyhow::ensure!(!image.starts_with('-'), "invalid sandbox image {image:?}");
-    let relabel = relabel && runtime.base.supports_selinux_relabel;
+    let relabel = *relabel && runtime.base.supports_selinux_relabel;
     let mut mount = store.as_os_str().to_os_string();
     mount.push(format!(
         ":{HELPER_MOUNT}:ro{}",
@@ -2542,7 +2580,12 @@ esac
         std::fs::create_dir_all(store).unwrap();
         let first = || {
             let existing = Existing::ReplaceOlder;
-            copy_conversation(&source, store, layout, FORK_SID, "none", false, existing)
+            let helper = Helper {
+                runtime: crate::containers::get_container_runtime(),
+                image: "none",
+                relabel: false,
+            };
+            copy_conversation(&source, store, layout, FORK_SID, &helper, existing)
         };
         std::thread::scope(|scope| {
             let forks: Vec<_> = (0..8).map(|_| scope.spawn(first)).collect();

@@ -85,10 +85,14 @@ impl Instance {
             ));
         }
         let bind_dir = self.sandbox_capture_store_dir()?;
-        let launch_config = crate::session::storage::local_launch_configuration(
+        let mut launch_config = crate::session::storage::local_launch_configuration(
             &self.effective_profile(),
             self.repo_config_path(),
         );
+        let sandbox = self.sandbox_info.as_ref()?;
+        if let Some(runtime) = sandbox.container_runtime {
+            launch_config.global.sandbox.container_runtime = runtime;
+        }
         let config = self.build_container_config(&launch_config).ok()?;
         let (container_root, flag, sidecar_root) = match backend {
             SessionCaptureBackend::Pi => {
@@ -107,12 +111,9 @@ impl Instance {
         {
             return None;
         }
-        let container = DockerContainer::from_session_id(&self.id);
-        let container_known = self
-            .sandbox_info
-            .as_ref()
-            .is_some_and(|sandbox| sandbox.container_id.is_some())
-            || container.exists().ok() == Some(true);
+        let container = DockerContainer::new(&self.id, "", sandbox.runtime());
+        let container_known =
+            sandbox.container_id.is_some() || container.exists().ok() == Some(true);
         if container_known && container.mount_fingerprint_matches(&config).ok()? != Some(true) {
             return None;
         }
@@ -141,6 +142,9 @@ impl Instance {
     }
 
     fn extension_sidecar_source(&self) -> Option<SessionSidecarSource> {
+        if self.session_id_file_is_foreign() {
+            return None;
+        }
         if let Some(active) = &self.active_execution {
             return match &active.capture {
                 Some(CaptureContext::Pi { source, .. }) => Some(source.clone()),
@@ -257,7 +261,7 @@ impl Instance {
         match commit.outcome {
             SidWrite::Applied => {
                 self.apply_conversation_observation(&observation);
-                self.resume_probe_failed_sid = commit.failed_sid;
+                self.set_resume_failure(commit.failure);
             }
             // Nothing was written in any of these arms: a peer wrote between
             // capture and CAS, a peer durably owns the sid, or the row pins

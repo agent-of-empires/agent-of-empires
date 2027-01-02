@@ -1404,6 +1404,9 @@ struct TranscriptSnapshotFrame<'a> {
     /// behind on a store that keeps every event, or a lost cursor restarts at a rung.
     has_more_history: bool,
     rows: &'a [crate::acp::transcript::TranscriptRow],
+    /// Ids of rows withdrawn in `(base_seq, seq]`: the client drops them before it merges `rows`.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    withdrawn: &'a [String],
 }
 
 /// Serialize and send the transcript rows as a `transcript_snapshot` frame.
@@ -1422,6 +1425,7 @@ async fn send_transcript_snapshot(
         base_seq,
         has_more_history,
         rows: transcript.rows(),
+        withdrawn: transcript.withdrawn(),
     };
     match serde_json::to_string(&frame) {
         Ok(payload) => socket.send(Message::Text(payload.into())).await.is_ok(),
@@ -5317,6 +5321,91 @@ mod tests {
             assert_eq!(raw, (base + 1..=head).collect::<Vec<_>>(), "{query}");
             let (_, rows) = unseeded_connect(&state.acp_event_store, base, more);
             assert_eq!(masked(snapshot["rows"].clone()), rows, "{query}");
+        }
+    }
+
+    /// Whatever a client already holds, a reload, an older page or a reconnect leaves it
+    /// only the live version of a withdrawn notice, at its own place.
+    #[tokio::test]
+    async fn a_withdrawn_notice_leaves_the_history_a_client_holds() {
+        use crate::acp::protocol::{ReplayQuery, ReplayResponse};
+        use crate::acp::transcript::{
+            drop_withdrawn_rows, merge_transcript_rows, prepend_transcript_rows, TranscriptRow,
+        };
+        let _home = crate::session::test_support::isolate_app_dir();
+        let prompt = crate::acp::state::test_support::prompt;
+        let notice = |title: &str| Event::SessionNotice {
+            severity: "warning".into(),
+            title: title.into(),
+            description: None,
+            key: Some("sandbox-store".into()),
+        };
+        let log = [
+            prompt("a"),
+            notice("Old"),
+            prompt("b"),
+            notice(""),
+            prompt("c"),
+            notice("New"),
+            prompt("d"),
+        ];
+        let texts =
+            |rows: &[TranscriptRow]| rows.iter().map(|r| r.text.clone()).collect::<Vec<_>>();
+        for (head, want) in [(4, "a b"), (5, "a b c"), (7, "a b c warning: New d")] {
+            let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+            for (seq, event) in (1..).zip(&log[..head as usize]) {
+                store
+                    .record("s-1", seq, event, &EventMetadata::host(event))
+                    .unwrap();
+            }
+            let state = state_with_store(store);
+            let page = |since, before| {
+                let q = ReplayQuery {
+                    since,
+                    before,
+                    view: Some("rows".into()),
+                    ..Default::default()
+                };
+                let state = axum::extract::State(state.clone());
+                async move {
+                    let path = axum::extract::Path("s-1".to_string());
+                    let reply =
+                        crate::server::api::acp_replay(state, path, axum::extract::Query(q));
+                    let body = reply.await.into_response().into_body();
+                    let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+                    let page: ReplayResponse = serde_json::from_slice(&bytes).unwrap();
+                    page.rows.unwrap()
+                }
+            };
+            for cut in 1..head {
+                let mut paged = page(cut, None).await;
+                prepend_transcript_rows(&mut paged, page(0, Some(cut + 1)).await);
+                assert_eq!(texts(&paged).join(" "), want, "paged at {cut} of {head}");
+
+                let mut model = TranscriptModel::new();
+                for (seq, event) in (1..=cut).zip(&log) {
+                    model.apply_event(seq, event);
+                }
+                let query = format!("since={cut}&bounded=0");
+                let (_, snapshot, ..) = connect_snapshots(&state, &query).await;
+                let list = |field: &str| {
+                    snapshot
+                        .get(field)
+                        .cloned()
+                        .unwrap_or(serde_json::json!([]))
+                };
+                let withdrawn: Vec<String> = serde_json::from_value(list("withdrawn")).unwrap();
+                let rows: Vec<TranscriptRow> = serde_json::from_value(list("rows")).unwrap();
+                // A lagged client reloads the tail before the snapshot arrives.
+                for (client, mut held) in [
+                    ("resumed", model.into_rows()),
+                    ("lagged", page(0, None).await),
+                ] {
+                    drop_withdrawn_rows(&mut held, &withdrawn, &rows);
+                    merge_transcript_rows(&mut held, rows.clone());
+                    assert_eq!(texts(&held).join(" "), want, "{client} at {cut} of {head}");
+                }
+            }
         }
     }
 

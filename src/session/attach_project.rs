@@ -2169,7 +2169,7 @@ pub fn quiesce_for_conversion(
         quiesced.pane_was_live = true;
     }
 
-    reset_sandbox_container(storage, &instance.id, instance.is_sandboxed())?;
+    reset_sandbox_container(storage, instance)?;
     Ok(quiesced)
 }
 
@@ -2319,7 +2319,7 @@ pub fn verify_restore_target(
 /// and the TUI bounce their worker through the registry and would otherwise
 /// restart it into the stale container.
 ///
-/// A no-op when `is_sandboxed` is false, so an unsandboxed session pays no
+/// A no-op for an unsandboxed session, which pays no
 /// `docker` subprocess. Errors from the pin clear are logged rather than
 /// returned: the removal is what makes the next start correct, and a stale pin
 /// on disk is re-derived on the next create anyway.
@@ -2330,14 +2330,15 @@ pub fn verify_restore_target(
 /// Removing a container out from under a live agent kills it mid-turn.
 pub(crate) fn reset_sandbox_container(
     storage: &dyn super::SessionStore,
-    session_id: &str,
-    is_sandboxed: bool,
+    instance: &super::Instance,
 ) -> Result<()> {
-    if !is_sandboxed {
+    if !instance.is_sandboxed() {
         return Ok(());
     }
 
-    match crate::containers::DockerContainer::from_session_id(session_id).discard() {
+    let session_id = &instance.id;
+    let containers = instance.ensure_sandbox_removable()?;
+    match crate::containers::remove_each(&containers, |container| container.discard()) {
         crate::containers::Teardown::Removed => tracing::info!(
             target: "containers.runtime",
             session = %session_id,
@@ -2352,8 +2353,8 @@ pub(crate) fn reset_sandbox_container(
     let id = session_id.to_string();
     let cleared = storage.update(|instances, _groups| {
         if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
+            inst.forget_sandbox_container();
             if let Some(sandbox) = inst.sandbox_info.as_mut() {
-                sandbox.container_id = None;
                 sandbox.container_workdir = None;
             }
         }

@@ -1009,6 +1009,7 @@ async fn only_if_running_starts_no_container_for_its_terminal() {
         before_start_hook_env: Vec::new(),
         container_workdir: None,
         workspace_root_identity: None,
+        container_runtime: None,
     });
     let id = row.id.clone();
     crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
@@ -5583,6 +5584,529 @@ fn fork_source(id: &str, acp: &str, sandboxed: bool) -> Instance {
     row
 }
 
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn a_fork_is_refused_while_only_the_source_container_has_the_conversation() {
+    let home = crate::session::test_support::isolate_app_dir();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    let runtime = crate::session::test_support::FakeAppleContainer::new(home.path());
+    let row = fork_source("boxed", "11111111-1111-4111-8111-111111111111", true);
+    for (running, mounted) in [(true, false), (false, false), (true, true)] {
+        runtime.create_old(&row.id, running, mounted, &[]);
+        let store = crate::session::conversation_carry::fork_source_store(&row);
+        match store {
+            Ok(_) => assert!(mounted, "running: {running}"),
+            Err(reason) => assert!(
+                !mounted && reason.contains("only inside its sandbox container"),
+                "running: {running}, mounted: {mounted}: {reason}"
+            ),
+        }
+    }
+}
+
+/// `row` as a restarted Daemon reads it, with `evidence` the only record of its Apple container.
+/// A record names the runtime in [`record_apple_runtime`].
+#[cfg(unix)]
+fn reloaded_with_apple_evidence(
+    row: &Instance,
+    evidence: &str,
+    root: &std::path::Path,
+) -> Instance {
+    let (mut pin, _) = crate::session::test_support::fake_sandbox_pin(root, "old-container", 0, "");
+    pin.runtime.kind = crate::session::ContainerRuntimeName::AppleContainer;
+    pin.runtime.program = root.join("recorded/container");
+    let mut pin = serde_json::to_value(&pin).unwrap();
+    pin["runtime"]["routing"] = serde_json::json!([["AOE_TEST_ROUTE", "recorded"]]);
+    pin["runtime"]["cwd"] = "/deleted/since".into();
+    pin["runtime"]["endpoint"] = "local://apple-container".into();
+    let launch = serde_json::json!({"launch_id": "launch-1", "container": {
+        "runtime": pin["runtime"], "name": "old-container", "id": "old-container",
+        "mounts": [], "shadow_mounts": [],
+    }});
+    let mut value = serde_json::to_value(row).unwrap();
+    let id = match evidence {
+        "pin" => Some("old-container".to_owned()),
+        "launch, other id" | "pin, other id" => Some("a-docker-id".to_owned()),
+        "pin, no id" | "launch, no id" => None,
+        // Apple Container's id is the name.
+        "id only" => Some(crate::containers::DockerContainer::generate_name(&row.id)),
+        other => panic!("{other}"),
+    };
+    value["sandbox_info"]["container_id"] = id.into();
+    if evidence.starts_with("pin") {
+        value["sandbox_pin"] = pin;
+    } else if evidence.starts_with("launch") {
+        value["sandbox_launch"] = launch;
+    }
+    let mut reloaded: Instance = serde_json::from_value(value).unwrap();
+    reloaded.source_profile.clone_from(&row.source_profile);
+    reloaded
+}
+
+/// Moves the fake `container` to where the records say, reached only with their routing and
+/// container id. The one left on the `PATH` knows no container.
+#[cfg(unix)]
+fn record_apple_runtime(root: &std::path::Path) {
+    let (recorded, path) = (root.join("recorded"), root.join("bin/container"));
+    std::fs::create_dir_all(&recorded).unwrap();
+    std::fs::rename(&path, recorded.join("real")).unwrap();
+    let script = |path: &std::path::Path, body: &str| {
+        crate::session::test_support::write_stub_adapter(path.parent().unwrap(), "container");
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    };
+    script(&path, "echo 'container not found' >&2; exit 1");
+    let real = recorded.join("real");
+    script(
+        &recorded.join("container"),
+        &format!(
+            "case \"$AOE_TEST_ROUTE $* \" in 'recorded '*' old-container '*) exec '{}' \"$@\" ;; esac\n\
+             echo 'container not found' >&2; exit 1",
+            real.display()
+        ),
+    );
+}
+
+/// Leaves only the test's own commands and the system's on the `PATH`, also for a login shell,
+/// so the host's `container` is not found either. A host may keep tmux beside it.
+#[cfg(unix)]
+fn uninstall_apple_container(root: &std::path::Path) -> crate::session::test_support::EnvGuard {
+    let bin = root.join("bin");
+    std::fs::remove_file(bin.join("container")).unwrap();
+    if let Ok(tmux) = which::which("tmux") {
+        std::os::unix::fs::symlink(tmux, bin.join("tmux")).unwrap();
+    }
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    std::fs::write(root.join(".profile"), format!("export PATH='{path}'\n")).unwrap();
+    crate::session::test_support::EnvGuard::set(&[("PATH", path)])
+}
+
+#[cfg(unix)]
+const APPLE_RECORDS: [&str; 4] = ["pin", "pin, no id", "launch, no id", "launch, other id"];
+
+/// The Daemon restarted with Docker configured: only the stored row still names Apple Container.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn a_stored_apple_container_is_guarded_after_the_runtime_setting_changed() {
+    use crate::session::{test_support, ContainerRuntimeName};
+    let home = test_support::isolate_app_dir();
+    let _adapter = test_support::stub_claude_adapter_on_agent_path();
+    let apple = test_support::FakeAppleContainer::new(home.path());
+    let _docker = test_support::install_login_shell_path_command(
+        home.path(),
+        "docker",
+        "#!/bin/sh\necho 'Error: No such container' >&2\nexit 1\n",
+    );
+    crate::session::config::update_config(|config| {
+        config.sandbox.container_runtime = ContainerRuntimeName::Docker;
+    })
+    .unwrap();
+    let mut row = fork_source("boxed", "11111111-1111-4111-8111-111111111111", true);
+    row.project_path = test_support::project_dir(home.path());
+    let assert_guarded = |evidence: &str, state: &str, fork_reason: &str, step: &str| {
+        let case = format!("{evidence}, {state}");
+        let mut row = reloaded_with_apple_evidence(&row, evidence, home.path());
+        let fork = crate::session::conversation_carry::fork_source_store(&row);
+        let reason = fork.expect_err(&case);
+        assert!(reason.contains(fork_reason), "{case}: {reason}");
+        for view in [
+            crate::session::View::Structured,
+            crate::session::View::Terminal,
+        ] {
+            row.runtime = view;
+            assert!(row.ensure_sandbox_removable().is_err(), "{case}, {view:?}");
+            assert!(
+                crate::session::worktree_edit::ensure_sandbox_container_released(&row).is_err(),
+                "{case}, {view:?}"
+            );
+            let error = row.get_container_for_instance().err().expect(&case);
+            assert!(
+                error.to_string().contains(step),
+                "{case}, {view:?}: {error:#}"
+            );
+        }
+    };
+    let present = |evidence: &str| {
+        for (running, state) in [(true, "running"), (false, "stopped")] {
+            apple.create_old(&row.id, running, false, &[]);
+            assert_guarded(
+                evidence,
+                state,
+                "only inside its sandbox container",
+                "container cp",
+            );
+        }
+        assert!(apple.calls("delete").is_empty(), "{evidence}");
+        // What Recreate container and a delete remove.
+        let boxed = reloaded_with_apple_evidence(&row, evidence, home.path());
+        boxed.remove_sandbox_containers(|container| container.discard());
+        assert_eq!(apple.calls("delete").len(), 1, "{evidence}");
+        apple.forget_calls();
+    };
+    present("id only");
+    record_apple_runtime(home.path());
+    let use_runtime = |runtime| {
+        crate::session::config::update_config(|c| c.sandbox.container_runtime = runtime).unwrap();
+    };
+    // Also with Apple Container selected: its `container` on the `PATH` finds nothing.
+    let selected = [
+        ContainerRuntimeName::Docker,
+        ContainerRuntimeName::AppleContainer,
+    ];
+    for runtime in selected {
+        use_runtime(runtime);
+        for evidence in APPLE_RECORDS {
+            present(evidence);
+        }
+    }
+    // Another `container` that knows no such container is no answer for the recorded one.
+    let wrapper = home.path().join("recorded/container");
+    let offline = wrapper.with_extension("offline");
+    std::fs::rename(&wrapper, &offline).unwrap();
+    for runtime in selected {
+        use_runtime(runtime);
+        for evidence in APPLE_RECORDS {
+            assert_guarded(evidence, "moved", "couldn't check", "Recreate container");
+        }
+    }
+    let replaced = reloaded_with_apple_evidence(&row, "pin, other id", home.path());
+    assert!(replaced.ensure_sandbox_removable().is_ok());
+    let bin = home.path().join("bin/container");
+    std::fs::copy(home.path().join("recorded/real"), &bin).unwrap();
+    use_runtime(ContainerRuntimeName::AppleContainer);
+    let labels = [
+        ("com.agent-of-empires.sandbox-store-generation", "2"),
+        ("com.agent-of-empires.agent-tool", "claude"),
+        ("com.agent-of-empires.shared-credential-mounts", "seen"),
+    ];
+    apple.create_old(&row.id, true, true, &labels);
+    // Even a positive answer from the newly installed CLI cannot speak for the missing route.
+    assert!(crate::containers::ContainerRuntime::apple_container()
+        .does_container_exist("old-container")
+        .unwrap());
+    for evidence in APPLE_RECORDS {
+        let mut row = reloaded_with_apple_evidence(&row, evidence, home.path());
+        let error = row.get_container_for_instance().err().expect(evidence);
+        assert!(
+            error.is::<crate::session::SandboxRefusal>()
+                && error.to_string().contains("could not check"),
+            "{evidence}: {error:#}"
+        );
+    }
+    // Once the saved route answers and its store is safe, launching elsewhere refreshes the pin.
+    std::fs::rename(&offline, &wrapper).unwrap();
+    for evidence in APPLE_RECORDS {
+        let mut row = reloaded_with_apple_evidence(&row, evidence, home.path());
+        row.get_container_for_instance().expect(evidence);
+        let pin = row.sandbox_pin.as_ref().expect("refreshed pin");
+        assert_eq!(
+            pin.runtime.program.canonicalize().unwrap(),
+            bin.canonicalize().unwrap(),
+            "{evidence}"
+        );
+        assert!(row.ensure_sandbox_removable().is_ok(), "{evidence}");
+    }
+    use_runtime(ContainerRuntimeName::Docker);
+
+    let broken = "#!/bin/sh\necho 'XPC connection error: Connection invalid' >&2\nexit 1\n";
+    for program in ["recorded/container", "bin/container"] {
+        std::fs::write(home.path().join(program), broken).unwrap();
+    }
+    let every = || APPLE_RECORDS.into_iter().chain(["id only"]);
+    for evidence in every() {
+        assert_guarded(evidence, "off", "couldn't check", "Recreate container");
+    }
+    let _path = uninstall_apple_container(home.path());
+    std::fs::remove_file(home.path().join("recorded/container")).unwrap();
+    for evidence in every() {
+        assert_guarded(evidence, "missing", "couldn't check", "Recreate container");
+        let row = reloaded_with_apple_evidence(&row, evidence, home.path());
+        let deleted = row.remove_sandbox_containers(|container| container.discard());
+        assert!(
+            matches!(deleted, crate::containers::Teardown::AlreadyGone),
+            "{evidence}: {deleted:?}"
+        );
+        // Stop cannot confirm the launched agent gone once its program is.
+        let stopped = crate::session::worktree_edit::stop_sandbox_container(&row);
+        assert_eq!(
+            stopped.is_err(),
+            evidence.starts_with("launch"),
+            "{evidence}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn a_same_named_apple_container_on_another_route_cannot_hide_the_only_copy() -> anyhow::Result<()> {
+    use crate::containers::{ContainerRuntime, DockerContainer, RuntimeExecutionSnapshot};
+    use crate::session::{test_support, ContainerRuntimeName, SandboxPin, SandboxRefusal, View};
+    use std::{fs, path::Path};
+
+    let home = test_support::isolate_app_dir();
+    let _adapter = test_support::stub_claude_adapter_on_agent_path();
+    let project = test_support::project_dir(home.path());
+    let mut row = Instance::new("same Apple container name", &project);
+    row.source_profile = "default".into();
+    row.tool = "claude".into();
+    row.status = Status::Stopped;
+    let name = DockerContainer::generate_name(&row.id);
+    row.sandbox_info = Some(crate::session::SandboxInfo {
+        container_id: Some(name.clone()),
+        container_name: name.clone(),
+        container_runtime: Some(ContainerRuntimeName::AppleContainer),
+        ..test_support::sandbox_fixture()
+    });
+    row.sandbox_store_generation =
+        crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
+
+    let labels = [
+        ("com.agent-of-empires.sandbox-store-generation", "2"),
+        ("com.agent-of-empires.agent-tool", "claude"),
+        ("com.agent-of-empires.shared-credential-mounts", "seen"),
+    ];
+    let create = |root: &Path, mounted: bool| -> anyhow::Result<_> {
+        let fake = test_support::FakeAppleContainer::new(root);
+        fake.create_old(&row.id, mounted, mounted, &labels);
+        let inspect = root.join("inspect");
+        let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&inspect)?)?;
+        data[0]["id"] = serde_json::json!(name);
+        fs::write(inspect, data.to_string())?;
+        Ok(fake)
+    };
+    let recorded = home.path().join("recorded");
+    let runtime = ContainerRuntime::apple_container();
+    let saved_route = {
+        let _recorded = create(&recorded, false)?;
+        RuntimeExecutionSnapshot::capture(&runtime)?
+    };
+    let selected = home.path();
+    let selected_cli = create(selected, true)?;
+    let selected_route = RuntimeExecutionSnapshot::capture(&runtime)?;
+    let guest_transcript = "guest/root/.claude/projects/p/synthetic.jsonl";
+    let transcript = recorded.join(guest_transcript);
+    let line = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"fixture only\"}}\n";
+    fs::create_dir_all(transcript.parent().unwrap())?;
+    fs::write(&transcript, line)?;
+
+    let launch = serde_json::json!({"launch_id": "recorded-launch", "container": {
+        "runtime": saved_route, "name": name, "id": name, "mounts": [], "shadow_mounts": []
+    }});
+    let mut stored = serde_json::to_value(&row)?;
+    stored["sandbox_launch"] = launch.clone();
+    let mut row: Instance = serde_json::from_value(stored)?;
+    row.source_profile = "default".into();
+    // Both routes return the same ID but reach different stores.
+    let old = row.sandbox_containers().remove(0);
+    let new = DockerContainer::from_session_id(&row.id);
+    for (container, root) in [(&old, recorded.as_path()), (&new, selected)] {
+        assert!(container.exists()?);
+        let inspected = container.inspect()?.expect("fixture container");
+        assert_eq!(inspected.id, name);
+        assert_eq!(
+            Path::new(&inspected.bind_mounts[0].host_path),
+            root.join(".claude/sandbox-v2").join(&row.id),
+        );
+    }
+
+    for (view, pin_route) in [
+        (View::Terminal, saved_route),
+        (View::Structured, selected_route),
+    ] {
+        row.runtime = view;
+        // A pin on the new route also must not hide a launch record on the old route.
+        row.sandbox_pin = Some(SandboxPin {
+            runtime: pin_route,
+            container_id: name.clone(),
+        });
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let storage = Storage::open_unwatched("default")?;
+        let mut starting = storage.load()?.remove(0);
+        let error = starting
+            .get_container_for_instance()
+            .err()
+            .unwrap_or_else(|| panic!("{view:?}: reused a different container with the same name"));
+        let refusal = error
+            .downcast_ref::<SandboxRefusal>()
+            .unwrap_or_else(|| panic!("{view:?}: expected sandbox refusal, got {error:#}"));
+        let reason = refusal.to_string();
+        assert!(
+            reason.contains("conversation is saved only inside"),
+            "{view:?}: {reason}"
+        );
+        assert!(reason.contains(&format!("container cp {name}:/root/.claude/projects")));
+        let store = recorded.join(".claude/sandbox-v2").join(&row.id);
+        assert!(reason.contains(store.to_str().unwrap()));
+        let saved = storage.load()?.remove(0);
+        for unchanged in [&starting, &saved] {
+            assert_eq!(unchanged.sandbox_pin, row.sandbox_pin, "{view:?}");
+            assert_eq!(
+                serde_json::to_value(unchanged)?["sandbox_launch"],
+                launch,
+                "{view:?}"
+            );
+        }
+        for verb in ["start", "run", "delete", "stop"] {
+            assert!(selected_cli.calls(verb).is_empty(), "{view:?}: {verb}");
+        }
+        assert_eq!(fs::read_to_string(&transcript)?, line);
+        assert!(!selected.join(guest_transcript).exists());
+        assert!(!store.join("projects").exists());
+        assert!(recorded.join("inspect").exists());
+    }
+    // Stop reaches the current pin, and still reports the agent's route, whose program is gone.
+    fs::remove_file(recorded.join("bin/container"))?;
+    let stopped = crate::session::worktree_edit::stop_sandbox_container(&row);
+    assert!(stopped.is_err());
+    assert!(!new.is_running()?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn recreate_discards_same_named_apple_guests_on_each_route() -> anyhow::Result<()> {
+    use crate::containers::{ContainerRuntime, DockerContainer, RuntimeExecutionSnapshot};
+    use crate::session::{test_support, SandboxPin};
+    for saved_down in [false, true] {
+        let home = test_support::isolate_app_dir();
+        let _adapter = test_support::stub_claude_adapter_on_agent_path();
+        crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true)?;
+        crate::session::config::update_config(|c| {
+            c.host_hooks.before_start = vec!["echo ANTHROPIC_API_KEY=sk-fixture".into()];
+        })?;
+        let project = test_support::project_dir(home.path());
+        let mut row = Instance::new("recreate two routes", &project);
+        row.source_profile = "default".into();
+        row.runtime = crate::session::View::Structured;
+        crate::server::test_support::select_retained_for_test(&mut row);
+        row.agent_name = Some("claude".into());
+        row.mark_idle_dormant();
+        row.sandbox_info = Some(test_support::sandbox_fixture());
+        row.sandbox_store_generation = 2;
+        let name = DockerContainer::generate_name(&row.id);
+        let saved_root = home.path().join("saved");
+        let saved_cli = test_support::FakeAppleContainer::new(&saved_root);
+        saved_cli.create_old(&row.id, true, false, &[]);
+        let saved_route = RuntimeExecutionSnapshot::capture(&ContainerRuntime::apple_container())?;
+        // Dropping PATH selection does not remove this route's executable or guest.
+        drop(saved_cli);
+        let selected_cli = test_support::FakeAppleContainer::new(home.path());
+        selected_cli.create_old(&row.id, true, false, &[]);
+        for root in [&saved_root, &home.path().to_path_buf()] {
+            let file = root.join("inspect");
+            let mut inspect: serde_json::Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+            inspect[0]["id"] = serde_json::json!(name);
+            std::fs::write(file, inspect.to_string())?;
+        }
+        if saved_down {
+            let script = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\necho 'XPC connection error' >&2\nexit 1\n",
+                saved_root.join("calls").display()
+            );
+            std::fs::write(saved_root.join("bin/container"), script)?;
+        }
+        row.sandbox_info.as_mut().unwrap().container_id = Some(name.clone());
+        row.sandbox_pin = Some(SandboxPin {
+            runtime: saved_route,
+            container_id: name.clone(),
+        });
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        drop(recreate_container(State(state), Path(row.id.clone())).await);
+        let saved_calls = std::fs::read_to_string(saved_root.join("calls"))?;
+        assert!(
+            saved_calls
+                .lines()
+                .any(|call| call.starts_with("delete ") && call.contains(&name)),
+            "{saved_down}: {saved_calls}"
+        );
+        assert!(selected_cli
+            .calls("delete")
+            .iter()
+            .any(|call| call.contains(&name)));
+        assert_eq!(saved_root.join("inspect").exists(), saved_down);
+    }
+    Ok(())
+}
+
+/// Apple Container is gone for good: the start is refused, and Recreate container gets the
+/// session a container on the configured runtime.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn recreate_container_works_without_the_old_apple_runtime() -> anyhow::Result<()> {
+    use crate::session::{test_support, ContainerRuntimeName};
+    let home = test_support::isolate_app_dir();
+    let _apple = test_support::FakeAppleContainer::new(home.path());
+    let docker = home.path().join("docker-calls");
+    let _docker = test_support::install_login_shell_path_command(
+        home.path(),
+        "docker",
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in 'image inspect'*) exit 0 ;; esac\n\
+             echo 'Error: No such container' >&2\nexit 1\n",
+            docker.display()
+        ),
+    );
+    let _path = uninstall_apple_container(home.path());
+    crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true)?;
+    crate::session::config::update_config(|c| {
+        c.sandbox.container_runtime = ContainerRuntimeName::Docker;
+        c.host_hooks.before_start = vec!["echo ANTHROPIC_API_KEY=sk-hook".into()];
+    })?;
+    let project = test_support::project_dir(home.path());
+    for (evidence, structured) in [
+        ("pin", true),
+        ("launch, no id", true),
+        ("launch, no id", false),
+        ("launch, other id", false),
+        ("id only", false),
+    ] {
+        let mut row = Instance::new("no-apple", &project);
+        row.source_profile = "default".into();
+        row.tool = "claude".into();
+        row.status = Status::Stopped;
+        row.sandbox_store_generation = 2;
+        if structured {
+            row.runtime = crate::session::View::Structured;
+            crate::server::test_support::select_retained_for_test(&mut row);
+            row.agent_name = Some("claude".into());
+            row.mark_idle_dormant();
+        }
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "ubuntu:latest", "container_name": "no-apple",
+        }))?);
+        let row = reloaded_with_apple_evidence(&row, evidence, home.path());
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        match std::fs::remove_file(&docker) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        drop(recreate_container(State(state), Path(row.id.clone())).await);
+        let mut stored = crate::session::Storage::open_unwatched("default")?.load()?;
+        let error = stored[0].get_container_for_instance().err();
+        let error = error.expect("the fake runtime creates nothing");
+        assert!(
+            !error.is::<crate::session::SandboxRefusal>(),
+            "{evidence}: {error:#}"
+        );
+        let calls = std::fs::read_to_string(&docker)?;
+        assert!(
+            calls.lines().any(|call| call.starts_with("run ")),
+            "{evidence}: {calls}"
+        );
+    }
+    Ok(())
+}
+
 fn with_pending_reset(row: Instance, structured: bool) -> Instance {
     let pending = serde_json::json!({"pending": true, "generation": null});
     let mut value = serde_json::to_value(&row).unwrap();
@@ -5872,6 +6396,35 @@ fn terminal_fork_source(
     row.agent_session_id = Some(sid.into());
     row.agent_session_binding = Some(binding);
     row
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_terminal_fork_is_refused_while_only_the_source_container_has_the_conversation() {
+    let home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
+    let runtime = crate::session::test_support::FakeAppleContainer::new(home.path());
+    let project = tempfile::tempdir().unwrap();
+    let project = project.path().canonicalize().unwrap();
+    let sid = "11111111-1111-4111-8111-111111111111";
+    let rows = vec![terminal_fork_source("boxed", sid, true, &project)];
+    runtime.create_old("boxed", false, false, &[]);
+    crate::server::test_support::seed_instances_on_disk_for_test("test", rows.clone());
+    let state = crate::server::test_support::build_test_app_state(rows);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    for sandbox in [true, false] {
+        let request = serde_json::json!({
+            "path": project, "tool": "claude", "view": "terminal",
+            "sandbox": sandbox, "fork_from": sid,
+        });
+        let (_, _, body) = post_create_raw(&state, request).await;
+        let reason = body["message"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains("only inside its sandbox container"),
+            "sandbox: {sandbox}: {body}"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -8620,6 +9173,7 @@ async fn container_terminal_refuses_archived_trashed_and_purged_sessions() {
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         });
         let stored = match shelve {
             Some(shelve) => {
@@ -8762,6 +9316,7 @@ async fn sandbox_login_gate_tmux_start_ensure_and_send_are_409() {
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         });
         let id = inst.id.clone();
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
@@ -9735,6 +10290,84 @@ fn moved_worktree_fixture() -> anyhow::Result<(
     row.status = Status::Idle;
     row.worktree_info = Some(worktree("recorded", main.to_string_lossy(), None));
     Ok((root, row, moved, original_mount))
+}
+
+/// The edit removes the container of the runtime the session has on record, whatever runtime is
+/// configured now, so that is the one to ask about the only copy.
+#[tokio::test]
+#[serial_test::serial]
+#[cfg(unix)]
+async fn a_recovered_worktree_edit_keeps_a_recorded_container_with_the_only_copy(
+) -> anyhow::Result<()> {
+    use crate::session::{test_support, ContainerRuntimeName};
+    let _home = test_support::isolate_app_dir();
+    let _tie = test_support::TieWorkdirToNameGuard::set(false);
+    for (record, only_copy) in [("pin", true), ("launch", true), ("launch", false)] {
+        let case = format!("{record}, only copy: {only_copy}");
+        let (root, mut row, _moved, original_mount) = moved_worktree_fixture()?;
+        let apple = test_support::FakeAppleContainer::new(root.path());
+        apple.create_old(&row.id, false, !only_copy, &[]);
+        let _docker = test_support::install_login_shell_path_command(
+            root.path(),
+            "docker",
+            "#!/bin/sh\necho 'Error: No such container' >&2\nexit 1\n",
+        );
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = ContainerRuntimeName::Docker;
+        })?;
+        let (mut pin, _) = test_support::fake_sandbox_pin(root.path(), "old-container", 0, "");
+        pin.runtime.kind = ContainerRuntimeName::AppleContainer;
+        pin.runtime.program = root.path().join("bin/container");
+        let (dev, ino) = crate::process::metadata_identity(&original_mount);
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "container_id": (record == "pin").then_some("old-container"),
+            "image": "fixture", "container_name": "fixture",
+            "workspace_root_identity": { "dev": dev, "ino": ino },
+        }))?);
+        row.runtime = crate::session::View::Structured;
+        if record == "pin" {
+            row.sandbox_pin = Some(pin);
+        } else {
+            let mut value = serde_json::to_value(&row)?;
+            value["sandbox_launch"] = serde_json::json!({"launch_id": "launch-1", "container": {
+                "runtime": pin.runtime, "name": "old-container", "id": "old-container",
+                "mounts": [], "shadow_mounts": [],
+            }});
+            value["sandbox_launch"]["container"]["runtime"]["cwd"] = "/deleted/since".into();
+            let source_profile = std::mem::take(&mut row.source_profile);
+            row = serde_json::from_value(value)?;
+            row.source_profile = source_profile;
+        }
+        let (id, recorded) = (row.id.clone(), row.project_path.clone());
+        let (_storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let body = SetWorktreeNameBody {
+            name: "renamed".into(),
+            rename_branch: true,
+            expected_profile: Some("default".into()),
+        };
+        let response = set_worktree_name(State(state), Path(id), Ok(Json(body)))
+            .await
+            .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let body: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(
+            apple.calls("delete").is_empty(),
+            only_copy,
+            "{case}: {body}"
+        );
+        if !only_copy {
+            assert_eq!(status, StatusCode::OK, "{case}: {body}");
+            continue;
+        }
+        assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+        let told = body["message"].as_str().unwrap_or_default();
+        for step in [recorded.as_str(), "container cp ", "container delete "] {
+            assert!(told.contains(step), "{case}, {step}: {body}");
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -14077,6 +14710,7 @@ async fn recreate_container_removes_the_container_before_the_agent_restarts() ->
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
                 workspace_root_identity: None,
+                container_runtime: None,
             });
         }
         if busy {
@@ -15303,6 +15937,7 @@ async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
                 workspace_root_identity: None,
+                container_runtime: None,
             });
             crate::server::test_support::seed_instances_on_disk_for_test(
                 "default",
@@ -15379,6 +16014,142 @@ async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
     Ok(())
 }
 
+/// A tool switch replaces the sandbox container, so it is refused before anything stops while
+/// that container holds the only copy of the conversation. Recreate container stays allowed.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_tool_switch_keeps_a_container_that_holds_the_only_copy() -> anyhow::Result<()> {
+    let home = crate::session::test_support::isolate_app_dir();
+    let runtime = crate::session::test_support::FakeAppleContainer::new(home.path());
+    // Ends the launch after Recreate container removed the old container.
+    runtime.fail_links();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })?;
+    crate::session::config::update_config(|c| {
+        c.host_hooks.before_start =
+            vec!["echo ANTHROPIC_API_KEY=sk-hook; echo OPENAI_API_KEY=sk-hook".into()];
+    })?;
+    let project = crate::session::test_support::project_dir(home.path());
+    for structured in [false, true] {
+        let mut row = Instance::new("only-copy", &project);
+        row.source_profile = "default".into();
+        row.tool = "claude".into();
+        row.status = Status::Stopped;
+        row.sandbox_store_generation = 2;
+        if structured {
+            row.runtime = crate::session::View::Structured;
+            crate::server::test_support::select_retained_for_test(&mut row);
+            row.agent_name = Some("claude".into());
+            row.mark_idle_dormant();
+        }
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "ubuntu:latest", "container_name": "only-copy",
+        }))?);
+        runtime.create_old(&row.id, false, false, &[]);
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let response = lifecycle::prepare_agent_session(
+            state.clone(),
+            row.id.clone(),
+            Ok(None),
+            lifecycle::AgentPreparation::Restart,
+            Some(Arc::new(crate::daemon::RestartSessionBody {
+                tool: Some("codex".into()),
+                ..Default::default()
+            })),
+        )
+        .await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let body = String::from_utf8_lossy(&body);
+        assert!(runtime.calls("delete").is_empty(), "{structured}: {body}");
+        assert_eq!(status, StatusCode::CONFLICT, "{structured}: {body}");
+        assert!(body.contains("container cp"), "{structured}: {body}");
+        assert!(body.contains("tool_switch_refused"), "{structured}: {body}");
+        let stored = crate::session::Storage::open_unwatched("default")?.load()?;
+        assert_eq!(stored[0].tool, "claude");
+
+        drop(recreate_container(State(state), Path(row.id.clone())).await);
+        assert!(!runtime.calls("delete").is_empty(), "{structured}");
+        runtime.forget_calls();
+    }
+    Ok(())
+}
+
+/// The runtime setting changes after a tool switch checked its containers. An older container on
+/// the new runtime, which no pin names, was never checked, so the switch must not remove it.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_tool_switch_removes_only_the_containers_it_checked() -> anyhow::Result<()> {
+    use crate::session::{test_support, ContainerRuntimeName};
+    let home = test_support::isolate_app_dir();
+    let apple = test_support::FakeAppleContainer::new(home.path());
+    let docker = home.path().join("docker-calls");
+    let _docker = test_support::install_login_shell_path_command(
+        home.path(),
+        "docker",
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\n[ \"$1\" = rm ] || {{ echo 'Error: No such container' >&2; exit 1; }}\n",
+            docker.display()
+        ),
+    );
+    let set_runtime =
+        |runtime| crate::session::config::update_config(|c| c.sandbox.container_runtime = runtime);
+    crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true)?;
+    crate::session::config::update_config(|c| {
+        c.host_hooks.before_start =
+            vec!["echo ANTHROPIC_API_KEY=sk-hook; echo OPENAI_API_KEY=sk-hook".into()];
+    })?;
+    set_runtime(ContainerRuntimeName::Docker)?;
+    let mut row = Instance::new("late", &test_support::project_dir(home.path()));
+    row.source_profile = "default".into();
+    row.tool = "claude".into();
+    row.status = Status::Stopped;
+    row.sandbox_store_generation = 2;
+    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true, "image": "ubuntu:latest", "container_name": "late",
+    }))?);
+    apple.create_old(&row.id, false, false, &[]);
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    let stage = lifecycle::launch_hook_gate::Stage::BeforeSandboxRetirement;
+    let (entered, release) = lifecycle::launch_hook_gate::arm(&row.id, stage);
+    let switch = lifecycle::prepare_agent_session(
+        state.clone(),
+        row.id.clone(),
+        Ok(None),
+        lifecycle::AgentPreparation::Restart,
+        Some(Arc::new(crate::daemon::RestartSessionBody {
+            tool: Some("codex".into()),
+            ..Default::default()
+        })),
+    );
+    let (_, changed) = tokio::join!(Box::pin(switch), async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered).await??;
+        set_runtime(ContainerRuntimeName::AppleContainer)?;
+        release.send(()).expect("the switch waits");
+        anyhow::Ok(())
+    });
+    changed?;
+    let removed = std::fs::read_to_string(docker)?;
+    assert!(
+        removed.lines().any(|call| call.starts_with("rm ")),
+        "{removed}"
+    );
+    assert!(
+        apple.calls("delete").is_empty(),
+        "removed an unchecked container"
+    );
+    Ok(())
+}
+
 /// A restart that changes the tool is admitted on the launch it makes, not on the row it
 /// leaves: the hook runs for the incoming tool, and a restart into a tool without a sandbox
 /// login is not held by the outgoing tool's login.
@@ -15439,6 +16210,7 @@ async fn restart_admission_decides_on_the_incoming_tool() -> anyhow::Result<()> 
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
                 workspace_root_identity: None,
+                container_runtime: None,
             });
             crate::server::test_support::seed_instances_on_disk_for_test(
                 "default",
@@ -17622,6 +18394,198 @@ async fn restart_with(
     (status, body)
 }
 
+/// The id file of the tool a restart leaves says nothing about the conversation it returns to,
+/// also when the old agent writes it while the launch hooks run.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_tool_switch_ignores_the_id_file_of_the_tool_it_leaves() {
+    crate::tmux::test_helpers::require_tmux!();
+    let home = crate::session::test_support::isolate_app_dir();
+    let _agent = crate::session::test_support::install_login_shell_path_command(
+        home.path(),
+        "claude",
+        "#!/bin/sh\nexec sleep 60\n",
+    );
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })
+    .unwrap();
+    let parked = "11111111-2222-3333-4444-555555555555";
+    let mut row = Instance::new("switch-back", home.path().to_str().unwrap());
+    row.source_profile = "default".into();
+    row.tool = "claude".into();
+    row.agent_session_id = Some(parked.into());
+    row.swap_tool("codex");
+    // Codex has launched since.
+    row.session_id_file_tool = None;
+    row.status = Status::Stopped;
+    let _pane =
+        crate::tmux::test_helpers::TmuxTestSession::from_name(row.tmux_session().unwrap().name());
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let body = crate::daemon::RestartSessionBody {
+        tool: Some("claude".into()),
+        ..Default::default()
+    };
+    let (entered, release) =
+        lifecycle::launch_hook_gate::arm(&row.id, lifecycle::launch_hook_gate::Stage::BeforeHooks);
+    let ((status, response), ()) = tokio::join!(restart_with(&state, &row.id, body), async {
+        let entered = tokio::time::timeout(std::time::Duration::from_secs(10), entered);
+        entered.await.unwrap().unwrap();
+        let codex_id = "99999999-2222-3333-4444-555555555555";
+        crate::hooks::write_session_id_via_guard(&row.id, codex_id, None).unwrap();
+        release.send(()).unwrap();
+    });
+
+    crate::hooks::cleanup_hook_status_dir(&row.id);
+    assert!(status.is_success(), "{status}: {response}");
+    let stored = crate::session::Storage::open_unwatched("default").unwrap();
+    let stored = stored.load().unwrap().remove(0);
+    assert_eq!(stored.agent_session_id.as_deref(), Some(parked));
+}
+
+/// A switch that fails before it stops the old agent leaves that agent's id file for a switch back,
+/// and the new tool does not read it.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_failed_tool_switch_keeps_the_id_file_of_the_agent_still_running() {
+    crate::tmux::test_helpers::require_tmux!();
+    let home = crate::session::test_support::isolate_app_dir();
+    let approve_hooks = |approved| {
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = approved;
+        })
+        .unwrap();
+    };
+    approve_hooks(true);
+    let _agent = crate::session::test_support::install_login_shell_path_command(
+        home.path(),
+        "claude",
+        "#!/bin/sh\nexec sleep 60\n",
+    );
+    let (parked, published) = (
+        "11111111-2222-3333-4444-555555555555",
+        "99999999-2222-3333-4444-555555555555",
+    );
+    let mut row = Instance::new("failed-switch", home.path().to_str().unwrap());
+    row.source_profile = "default".into();
+    row.tool = "claude".into();
+    row.agent_session_id = Some(parked.into());
+    row.swap_tool("codex");
+    // Codex has launched since.
+    row.session_id_file_tool = None;
+    row.status = Status::Running;
+    let session = row.tmux_session().unwrap();
+    let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(session.name());
+    session
+        .create(&row.project_path, Some("sleep 60"), "default")
+        .unwrap();
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    crate::hooks::write_session_id_via_guard(&row.id, published, None).unwrap();
+    let stored = || {
+        let storage = crate::session::Storage::open_unwatched("default").unwrap();
+        storage.load().unwrap().remove(0)
+    };
+
+    let to_claude = crate::daemon::RestartSessionBody {
+        tool: Some("claude".into()),
+        ..Default::default()
+    };
+    // The launch is refused after the switch is stored and before the old pane is stopped.
+    let (entered, release) =
+        lifecycle::launch_hook_gate::arm(&row.id, lifecycle::launch_hook_gate::Stage::BeforeHooks);
+    let ((status, _), ()) = tokio::join!(restart_with(&state, &row.id, to_claude), async {
+        let entered = tokio::time::timeout(std::time::Duration::from_secs(10), entered);
+        entered.await.unwrap().unwrap();
+        approve_hooks(false);
+        release.send(()).unwrap();
+    });
+    assert!(!status.is_success(), "{status}");
+    assert!(session.exists());
+    let file = crate::hooks::read_hook_session_id_any_age(&row.id);
+    assert_eq!(file.as_deref(), Some(published));
+    let after = stored();
+    assert_eq!(
+        (after.tool.as_str(), after.agent_session_id.as_deref()),
+        ("claude", Some(parked))
+    );
+    let mut back = after.clone();
+    assert_eq!(back.session_id_file_tool.as_deref(), Some("codex"));
+    back.swap_tool("codex");
+    assert_eq!(back.session_id_file_tool, None);
+
+    approve_hooks(true);
+    let (status, response) = restart_with(&state, &row.id, Default::default()).await;
+    let file = crate::hooks::read_hook_session_id_any_age(&row.id);
+    crate::hooks::cleanup_hook_status_dir(&row.id);
+    assert!(status.is_success(), "{status}: {response}");
+    assert_eq!(stored().agent_session_id.as_deref(), Some(parked));
+    assert_eq!(file, None);
+}
+
+/// An id file the launch could not remove stays unread under every tool, and the next launch
+/// removes it.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_id_file_that_could_not_be_removed_is_never_read() {
+    crate::tmux::test_helpers::require_tmux!();
+    let home = crate::session::test_support::isolate_app_dir();
+    let _agent = crate::session::test_support::install_login_shell_path_command(
+        home.path(),
+        "claude",
+        "#!/bin/sh\nexec sleep 60\n",
+    );
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })
+    .unwrap();
+    let parked = "11111111-2222-3333-4444-555555555555";
+    let mut row = Instance::new("stuck-file", home.path().to_str().unwrap());
+    row.source_profile = "default".into();
+    row.tool = "claude".into();
+    row.agent_session_id = Some(parked.into());
+    row.session_id_file_tool = Some("codex".into());
+    row.status = Status::Stopped;
+    let _pane =
+        crate::tmux::test_helpers::TmuxTestSession::from_name(row.tmux_session().unwrap().name());
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let stored = || {
+        let storage = crate::session::Storage::open_unwatched("default").unwrap();
+        storage.load().unwrap().remove(0)
+    };
+
+    // A directory in its place makes the removal fail, also for root.
+    let file = crate::hooks::ensure_instance_dir_path(&row.id)
+        .unwrap()
+        .join("session_id");
+    std::fs::create_dir(&file).unwrap();
+    let (first, response) = restart_with(&state, &row.id, Default::default()).await;
+    assert!(first.is_success(), "{first}: {response}");
+    let mut back = stored();
+    assert!(back.session_id_file_tool.is_some(), "the owner was dropped");
+    // Claude may have written it since, so Codex must not read it either.
+    back.swap_tool("codex");
+    assert!(back
+        .session_id_file_tool
+        .is_some_and(|owner| owner != "codex"));
+
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, "99999999-2222-3333-4444-555555555555").unwrap();
+    let (second, response) = restart_with(&state, &row.id, Default::default()).await;
+    let left = file.exists();
+    crate::hooks::cleanup_hook_status_dir(&row.id);
+    assert!(second.is_success(), "{second}: {response}");
+    assert!(!left);
+    let stored = stored();
+    assert_eq!(stored.agent_session_id.as_deref(), Some(parked));
+    assert_eq!(stored.session_id_file_tool, None);
+}
+
 #[test]
 #[serial_test::serial]
 fn a_restart_moves_a_pooled_session_to_the_first_free_account_if_any() {
@@ -18404,6 +19368,7 @@ async fn a_sandboxed_restart_onto_a_host_only_agent_is_refused_before_anything_c
         before_start_hook_env: Vec::new(),
         container_workdir: None,
         workspace_root_identity: None,
+        container_runtime: None,
     });
     crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
     let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
@@ -18544,6 +19509,7 @@ async fn a_host_only_agent_declared_after_the_early_check_is_refused_under_the_l
         before_start_hook_env: Vec::new(),
         container_workdir: None,
         workspace_root_identity: None,
+        container_runtime: None,
     });
     crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
     let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
@@ -18647,6 +19613,7 @@ async fn a_host_only_agent_declared_after_the_early_check_leaves_a_structured_wo
         before_start_hook_env: Vec::new(),
         container_workdir: None,
         workspace_root_identity: None,
+        container_runtime: None,
     });
     crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
     let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
@@ -18758,6 +19725,7 @@ async fn shelved_after_the_early_check_gets_the_shelved_refusal(structured: bool
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         });
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);

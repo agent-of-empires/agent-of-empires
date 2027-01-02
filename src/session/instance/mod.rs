@@ -44,7 +44,7 @@ mod execution;
 pub use capture_slot::{Held, Unserved};
 pub use execution::{
     ActiveExecution, CaptureContext, ConversationKey, ConversationState, MintedLaunch,
-    SandboxLaunch, UnwrittenPin,
+    ResumeFailure, SandboxLaunch, UnresolvedLaunch, UnwrittenPin, UnwrittenRetry,
 };
 pub use execution::{
     ConversationBinding, ConversationProvenance, ExecutionBinding, ExecutionLocation,
@@ -112,8 +112,7 @@ pub use resume::{
 };
 pub use resume::{LaunchIndeterminateCause, ManagedResumeCause};
 pub use sid_persist::{
-    persist_session_guarded, persist_session_to_storage, persist_session_with_storage,
-    CaptureCommit, SidPersistOutcome, SidWrite,
+    persist_session_guarded, persist_session_to_storage, CaptureCommit, SidPersistOutcome, SidWrite,
 };
 pub use start::{LaunchSidOutcome, StartOutcome};
 pub use status::PassiveStatusPatch;
@@ -488,6 +487,8 @@ pub struct TerminalHandoffLaunch {
     pub birth_inventory: Option<crate::tmux::utils::PaneBirthInventory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) launch_declaration: Option<LaunchDeclaration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sandbox_launch: Option<SandboxLaunch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -501,6 +502,8 @@ pub struct NativeBirthCheckpoint {
     launch_executable: Option<std::path::PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     launch_declaration: Option<LaunchDeclaration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sandbox_launch: Option<SandboxLaunch>,
     omp_capture_metadata: Option<OmpCaptureMetadata>,
 }
 
@@ -1039,6 +1042,10 @@ pub struct Instance {
     /// Target of the last container this row built or adopted; absent on older rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_pin: Option<SandboxPin>,
+    /// Earlier targets of `sandbox_pin` that still ran, or may have, when a paired terminal moved
+    /// it. The agent's next launch clears them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) older_sandbox_pins: Vec<SandboxPin>,
     /// Filesystem generation used by this container's private agent stores.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub sandbox_store_generation: u8,
@@ -1074,12 +1081,20 @@ pub struct Instance {
     /// without it is unmarked: a restart stops nothing in its container.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sandbox_launch: Option<SandboxLaunch>,
+    /// Set in place of `active_execution` by a plugin's launch that resolved no execution. Kept
+    /// while later launches hand the id to no agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unresolved_launch: Option<UnresolvedLaunch>,
     /// The launch that minted the stored unconfirmed id; gates a capture owner's absence report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) minted_launch: Option<MintedLaunch>,
     /// Set by a capture owner's absence report; consumed by the next launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) unwritten_pin: Option<UnwrittenPin>,
+    /// The tool the `session_id` file belongs to while `tool` has not launched since a switch.
+    /// Empty when a launch could not remove the file, so no tool reads it until one does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id_file_tool: Option<String>,
     /// Poller observations must carry this through the storage CAS to update the sid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omp_capture_generation: Option<String>,
@@ -1105,6 +1120,9 @@ pub struct Instance {
     /// retry that target without a new assertion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_probe_failed_sid: Option<String>,
+    /// Legacy form of a suspended probe failure. New launches never suspend a failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwritten_retry: Option<UnwrittenRetry>,
 
     /// User intent gating `acquire_session_id`. The daemon consumes one-shot
     /// intent under CAS without dropping a persistent pin.
@@ -1121,7 +1139,6 @@ pub struct Instance {
     /// #2609.
     #[serde(skip)]
     pub(crate) force_fresh_next_launch: bool,
-
     /// Runtime-only, launch-scoped: the leading positional words of `extra_args` the
     /// outgoing launch already delivered. `None` strips every positional word;
     /// `Some(words)` drops only those. Set by the restart handler; never serialized.
@@ -1355,6 +1372,10 @@ pub struct Instance {
     /// secret; never persisted, never printed.
     #[serde(skip)]
     launch_admission: Option<container::LaunchAdmission>,
+    /// What to tell the user about this launch's sandbox container; `Some(None)` when its agent
+    /// store is known to be mounted, `None` when nothing checked.
+    #[serde(skip)]
+    pub sandbox_notice: Option<Option<String>>,
     /// The come-up's `before_start` environment was already resolved, ahead of the
     /// destructive steps of this launch: the come-up itself does not mint again.
     #[serde(skip)]

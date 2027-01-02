@@ -229,6 +229,9 @@ pub const PROXY_DEGRADED_NOTICE_KEY: &str = "proxy-degraded";
 /// Key of the notice that reports installing aoe's pinned adapter at a Session start.
 pub const ADAPTER_SETUP_NOTICE_KEY: &str = "adapter-setup";
 
+/// Key of the notice that a reused sandbox container holds the only copy of its conversations.
+pub const SANDBOX_STORE_NOTICE_KEY: &str = "sandbox-store";
+
 /// A keyed notice keeps one id across updates; others are minted from the seq.
 pub fn notice_id(key: Option<&str>, seq: u64) -> String {
     match key {
@@ -2179,7 +2182,8 @@ pub enum Event {
         title: String,
         #[serde(default)]
         description: Option<String>,
-        /// A later notice with the same key replaces this one in place.
+        /// A later notice with the same key replaces this one in place; one with an empty title
+        /// withdraws it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
     },
@@ -3091,8 +3095,14 @@ impl AcpState {
                     title: title.clone(),
                     description: description.clone(),
                 };
-                match self.session_notices.iter_mut().find(|n| n.id == notice.id) {
-                    Some(existing) => *existing = notice,
+                let earlier = self.session_notices.iter().position(|n| n.id == notice.id);
+                match earlier {
+                    // An empty title withdraws the notice.
+                    Some(index) if notice.title.is_empty() => {
+                        self.session_notices.remove(index);
+                    }
+                    Some(index) => self.session_notices[index] = notice,
+                    None if notice.title.is_empty() => {}
                     None => self.session_notices.push(notice),
                 }
                 // The degraded-proxy banner outlives the cap: it stays true
@@ -6023,6 +6033,24 @@ mod tests {
                     options: vec![choice("default"), choice("high")],
                 },
             ],
+        }
+    }
+
+    #[test]
+    fn a_keyed_notice_with_an_empty_title_withdraws_the_earlier_one() {
+        let notice = |title: &str| Event::SessionNotice {
+            severity: "warning".into(),
+            title: title.into(),
+            description: None,
+            key: Some(SANDBOX_STORE_NOTICE_KEY.into()),
+        };
+        for (titles, shown) in [
+            (vec![""], 0),
+            (vec!["Saved inside"], 1),
+            (vec!["Saved inside", ""], 0),
+        ] {
+            let state = applied(titles.iter().map(|title| notice(title)));
+            assert_eq!(state.session_notices.len(), shown, "{titles:?}");
         }
     }
 

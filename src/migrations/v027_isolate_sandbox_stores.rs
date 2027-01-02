@@ -226,7 +226,8 @@ pub(crate) fn runtime_cannot_answer(error: &crate::containers::error::DockerErro
 /// Remove the stopped container of a row whose store has moved, so its next
 /// launch recreates it against the private layout.
 ///
-/// `Ok(false)` means the runtime could not answer, which leaves the row
+/// `Ok(false)` means the runtime could not answer, or the container holds the
+/// only copy of its conversation, which leaves the row
 /// pending for a later pass. A `remove` that fails for any other reason still
 /// aborts: `force=false` is what makes a container that became live after the
 /// probe fail the transition rather than be stopped underneath its agent.
@@ -237,6 +238,14 @@ pub(super) fn reap_migrated_container(
     let name = crate::containers::DockerContainer::generate_name(id);
     match runtime.does_container_exist(&name) {
         Ok(true) => {
+            let container = crate::containers::DockerContainer::new(id, "", runtime.clone());
+            if let Err(refusal) =
+                crate::session::unmounted_store::ensure_removable_by_hand(&container, id)
+            {
+                tracing::warn!(session = id, %refusal, "keeping a sandbox container with its store unmounted");
+                super::progress::sandbox_kept(id, &refusal);
+                return Ok(false);
+            }
             runtime.remove(&name, false)?;
             Ok(true)
         }
@@ -2820,6 +2829,7 @@ mod tests {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             workspace_root_identity: None,
+            container_runtime: None,
         });
         legacy_row.sandbox_store_generation = 0;
         fs::write(
@@ -2910,6 +2920,7 @@ mod tests {
             before_start_hook_env: Vec::new(),
             provider: None,
             workspace_root_identity: None,
+            container_runtime: None,
         });
         let legacy_bytes = serde_json::to_vec(&vec![legacy]).unwrap();
         fs::write(app.join("sessions.json"), &legacy_bytes).unwrap();

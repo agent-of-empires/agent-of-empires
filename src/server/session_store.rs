@@ -115,6 +115,42 @@ impl NativeSessionStore {
         .await?
     }
 
+    /// Shows or withdraws the unmounted store notice, as this launch's container step found it.
+    /// Blocking.
+    pub(crate) fn publish_sandbox_store_notice(&self, instance: &mut Instance) {
+        if let Some(notice) = instance.sandbox_notice.take() {
+            self.publish_sandbox_store_notice_for(&instance.id, notice);
+        }
+    }
+
+    /// Publishes an observed warning or withdrawal under the preparing launch's exclusion.
+    /// Blocking.
+    pub(crate) fn publish_sandbox_store_notice_for(&self, id: &str, notice: Option<String>) {
+        use crate::acp::state::{notice_id, SANDBOX_STORE_NOTICE_KEY};
+        if notice.is_none() {
+            // The stored notice outlasts the capped banner list, which in turn can outlast the
+            // stored one once retention drops it.
+            let stored = self
+                .state
+                .acp_event_store
+                .notice_shown(id, SANDBOX_STORE_NOTICE_KEY);
+            let banner_may_show = || {
+                let shown = notice_id(Some(SANDBOX_STORE_NOTICE_KEY), 0);
+                tokio::runtime::Handle::current()
+                    .block_on(self.state.session_service.fold_control_history(id))
+                    .map_or(true, |state| {
+                        state.session_notices.iter().any(|n| n.id == shown)
+                    })
+            };
+            if !stored.unwrap_or_else(banner_may_show) {
+                return;
+            }
+        }
+        self.state
+            .acp_supervisor
+            .publish_sandbox_store_notice(id, notice);
+    }
+
     fn validate_launch_identity(&self, rows: &[Instance]) -> Result<()> {
         let Some((id, title, generation, provider)) = &self.launch_identity else {
             return Ok(());
@@ -2846,6 +2882,7 @@ mod tests {
                     before_start_hook_env: Vec::new(),
                     container_workdir: None,
                     workspace_root_identity: None,
+                    container_runtime: None,
                 });
                 let mut raw = serde_json::to_value(&row)?;
                 raw["future_field"] = serde_json::json!({"preserved": true});
@@ -3121,6 +3158,7 @@ mod tests {
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
                 workspace_root_identity: None,
+                container_runtime: None,
             });
             owner.update(|rows, _| {
                 rows.push(current.clone());

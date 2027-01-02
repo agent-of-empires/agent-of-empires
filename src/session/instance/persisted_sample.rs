@@ -59,6 +59,7 @@ pub(crate) fn instance() -> Value {
         "active": active,
         "pi_session_path": "/pi",
         "minted_launch": {"session_id": "sid", "launch_id": "l", "confirmed": true},
+        "unresolved_launch": {"launch_id": "l", "plugin": "p", "capture_current": true},
     });
     let scopes = json!([{"state": "owned", "unit": "u"}, {"state": "unscoped"}]);
     let prime = json!({"state": "owned", "runtime": crate::process::prime::persisted_sample()});
@@ -105,6 +106,7 @@ pub(crate) fn instance() -> Value {
             "omp_capture_metadata": omp,
             "confirm_desired_conversation": true,
             "launch_declaration": {"plugin": "agent-of-empires.claude", "command": "claude"},
+            "sandbox_launch": {"launch_id": "l", "container": container},
             "receipt": {"identity": pane, "server": server},
             "birth_inventory": {
                 "socket": "/tmux",
@@ -234,6 +236,9 @@ pub(crate) fn instance() -> Value {
             "provider": "docker",
         },
         "sandbox_pin": {"runtime": crate::containers::persisted_sample(), "container_id": "cid"},
+        "older_sandbox_pins": [
+            {"runtime": crate::containers::persisted_sample(), "container_id": "cid"},
+        ],
         "sandbox_store_generation": 200_u8,
         "sandbox_store_transition_paths": [{"source": "/a", "destination": "/b"}],
         "sandbox_content_policy": 200_u8,
@@ -262,6 +267,7 @@ pub(crate) fn instance() -> Value {
         "sandbox_launch": {"launch_id": "l", "container": container},
         "launch_declaration": {"plugin": "agent-of-empires.claude", "command": "claude"},
         "minted_launch": {"session_id": "sid", "launch_id": "l", "confirmed": true},
+        "unresolved_launch": {"launch_id": "l", "plugin": "p", "capture_current": true},
         "unwritten_pin": {"session_id": "sid", "launch_id": "l"},
         "host_terminal_takeover_owner": "agent-of-empires.prime-agent",
         "omp_capture_generation": "g",
@@ -276,6 +282,7 @@ pub(crate) fn instance() -> Value {
             "capture_started_at": {"secs_since_epoch": 5_000_000_000_u64, "nanos_since_epoch": 0},
             "launch_executable": "/bin/claude",
             "launch_declaration": {"plugin": "agent-of-empires.claude", "command": "claude"},
+            "sandbox_launch": {"launch_id": "l", "container": container},
             "omp_capture_metadata": omp,
         },
         "prior_tool_session_ids": {"claude": {
@@ -283,6 +290,7 @@ pub(crate) fn instance() -> Value {
             "agent_session_binding": conversation,
             "pi_session_path": "/pi",
             "acp_session_id": "acp",
+            "unresolved_launch": {"launch_id": "l", "plugin": "p", "capture_current": true},
         }},
         "resume_probe_failed_sid": "sid",
         "resume_intent": {"kind": "Fork", "value": {"from": "sid"}},
@@ -318,6 +326,10 @@ pub(crate) fn instance() -> Value {
             .extend(part.as_object().unwrap().clone());
     }
     row.as_object_mut().unwrap().insert(
+        "unwritten_retry".to_owned(),
+        json!({"session_id": "sid", "generation": 5_000_000_000_u64}),
+    );
+    row.as_object_mut().unwrap().insert(
         "pending_attach_move".to_owned(),
         json!({
             "from": "/work/primary",
@@ -341,5 +353,6 @@ pub(crate) fn instance() -> Value {
             }
         }),
     );
+    row["session_id_file_tool"] = json!("claude");
     round_trip_sample::<Instance>(row)
 }

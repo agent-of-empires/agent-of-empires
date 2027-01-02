@@ -57,6 +57,7 @@ impl Instance {
             // Decided by context before the backend, so a host Codex pane reads
             // its sidecar instead of falling into a store-backed arm. Claude and
             // the sidecar backend read it in every context, so they land here too.
+            _ if self.session_id_file_is_foreign() => None,
             _ if capture.reads_hook_sidecar(context) => super::execution::hook_session_observation(
                 &self.id,
                 self.active_execution.as_ref(),

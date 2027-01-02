@@ -539,7 +539,7 @@ Native clients classify errors from the status and one `AoE-Error-Code` response
 
 `GET /api/sessions/status/ws` sends `{"kind":"ready"}`, then a `{"kind":"status", id, status, last_idle_at, epoch, revision}` frame after a status move. The frame carries the row as published in the snapshot its cursor names, `last_idle_at` null when never Idle, so a `GET /api/sessions` after it is never older; moves that land before one publication show only the latest status, and a removed row sends none. It also sends `{"kind":"sound_due", id, event}` once a Waiting, Idle or Error status has held for its dwell, and `{"kind":"resync"}` when moves were dropped. Nothing from before `ready` is replayed: read the list after `ready` and after `resync`.
 
-Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; a missing or different value gets `426 protocol_mismatch` before the upgrade, including from the web dashboard. The daemon opens every socket with a `{"kind":"protocol","version":N}` frame. The first data frame must be a valid hello with the matching version, otherwise the client closes. Each `transcript_snapshot` carries `base_seq`, the seq its rows start after, and `has_more_history`, true when that is not the requested `since` and older rows exist to page over `GET /api/sessions/{id}/acp/replay?view=rows&before=base_seq+1`. While `acp.replay_events` is 0, a `since` of 0 or one far behind the head starts at a recent `base_seq`, raw frames included; with a retention cap there are no rungs and the cursor is kept; `bounded=0` replays and forwards everything after `since` instead. A mismatched dashboard cannot open the socket while the protocols differ. After a close, it retries up to seven times and then stops retrying automatically. It does not reload itself; the dashboard update banner offers a reload.
+Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; a missing or different value gets `426 protocol_mismatch` before the upgrade, including from the web dashboard. The daemon opens every socket with a `{"kind":"protocol","version":N}` frame. The first data frame must be a valid hello with the matching version, otherwise the client closes. Each `transcript_snapshot` carries `base_seq`, the seq its rows start after, and `has_more_history`, true when that is not the requested `since` and older rows exist to page over `GET /api/sessions/{id}/acp/replay?view=rows&before=base_seq+1`. When present, `withdrawn` lists the ids of rows to drop from those already held before merging `rows`. While `acp.replay_events` is 0, a `since` of 0 or one far behind the head starts at a recent `base_seq`, raw frames included; with a retention cap there are no rungs and the cursor is kept; `bounded=0` replays and forwards everything after `since` instead. A mismatched dashboard cannot open the socket while the protocols differ. After a close, it retries up to seven times and then stops retrying automatically. It does not reload itself; the dashboard update banner offers a reload.
 
 A session counts as open, and so as used, while this socket is. A client that only previews it adds `preview=1`: the session can then still become [unused](#post-apisessionsarchive-unused), until the client sends `{"opened":true}` because its user opened it, and again after `{"opened":false}`.
 
@@ -1383,8 +1383,10 @@ source's conversation when its agent first starts. Leave `sandbox`,
 `sandbox_image`, `extra_env` and `hook_env` out: `"sandbox": true` is accepted,
 while `"sandbox": false` or any of the other three returns `400
 fork_unsupported`. So do a `tool` other than the source's, a source whose
-sandbox store hasn't moved to its own folder yet or whose conversation is
-waiting to be reset, an agent whose integration names no conversation file, and
+sandbox store hasn't moved to its own folder yet, whose conversation is waiting
+to be reset or is saved only inside an
+[old Apple container](guides/sandbox.md#apple-containers-created-by-an-older-aoe),
+an agent whose integration names no conversation file, and
 a plugin's own adapter or adapter arguments without a user `agent_acp_cmd`. A
 fork of a host session runs on the host, and `"sandbox": true` on it returns `400 fork_unsupported`. For
 `fork_from`, the source is on the host when any session on the host records the
@@ -1710,10 +1712,11 @@ timeout fails that target without starting a replacement pane.
 Disconnecting does not cancel the accepted lot. A confirmed restart refers
 to the published launch generation and a live pane. A failed target can report
 a [managed-resume cause](#native-mutation-completion) as its code.
-A session changed before admission is skipped.
-A target refused because its lifecycle is busy has a definite failure, not
-an unconfirmed result. A lost receipt is not evidence that no sessions
-restarted. Inspect the same Daemon and profile before issuing another restart.
+A session changed before admission is skipped. A target refused because its
+lifecycle is busy or because of its sandbox container (`sandbox_refused`) has a
+definite failure, not an unconfirmed result. A lost receipt is not evidence that
+no sessions restarted. Inspect the same Daemon and profile before issuing another
+restart.
 
 ## POST /api/sessions/archive-unused
 
@@ -1883,6 +1886,21 @@ A structured-view prompt (`POST /api/sessions/{id}/acp/prompt`) that would reviv
 If the session's `host_hooks.before_start` hook fails while that launch is admitted, the prompt is kept the same way and the answer is `502` with `{"error": "before_start_hook_failed", "message", "queued_id"}`. Nothing is held: the next launch that works delivers the queue. `message` is fixed text and never carries the hook's command or output.
 
 `/start`, `/ensure`, `/restart`, `/recreate-container` and `/acp/spawn` refuse a launch that needs the login the same way (`409` `sandbox_login_required`, or `502` `before_start_hook_failed`), without `queued_id`. A restart or recreate is refused before the running agent is stopped or its container is discarded. With Apple Container, which cannot run the login helper, they answer `409` `{"error": "sandbox_login_unsupported", "message"}` instead, and nothing is held. Any other launch (a prompt that revives the session, the reconciler, a terminal send) reports the same message as a launch error, such as the session's startup error, whose `cause` is `{"kind": "sandbox_login_unsupported"}`.
+
+AoE refuses a request that needs a new sandbox container when the current one may hold the only copy of the conversation; see [Apple containers created by an older AoE](guides/sandbox.md#apple-containers-created-by-an-older-aoe). `message` says what to do next. The answer depends on the endpoint:
+
+| Request | Answer |
+| --- | --- |
+| The endpoints above, `/send` when it revives the session, `/container-terminal` and its WebSocket, `/acp/restart`, `/acp/switch-agent`, `/acp/switch-provider` | `409` `sandbox_refused`, as `AoE-Error-Code` too, also when the sandbox could not be set up |
+| `/restart` with another `tool`, refused before anything changed | `409` `tool_switch_refused`; once the new tool is stored, a refusal is `sandbox_refused` |
+| `/restart` with a `tool` and `require_account_carry` | `409` `account_swap_unavailable` |
+| `POST /api/sessions/restart-all` | The target's outcome is `failed` with the code `sandbox_refused`, without the message; restart that session alone to read it |
+| `/acp/disable` (switch to Terminal view) | `409` `sandbox_start_failed` |
+| `PATCH /api/sessions/{id}` and `PATCH /api/sessions/{id}/worktree-name`, when the edit moves the worktree or repairs its recorded path | `409` `worktree_edit_conflict` |
+| `POST /api/sessions/{id}/projects` | `400` `attach_failed`, or `400` `attach_project_refused` for a local client or with `expected_profile`; only a local client gets the reason |
+| Moving a session to the trash | Succeeds and leaves the worktree in place; `outcome.relocation` has the `reason` |
+
+A structured-view prompt, a switch to structured view and the reconciler report the message as the session's startup error.
 
 While [`sandbox.required`](guides/sandbox.md#requiring-a-sandbox) is on, creating a session without a sandbox answers `409` `{"error": "sandbox_required", "message"}`, and so do the endpoints above, the view, agent and provider switches when they would launch an existing host session, a project attachment or session edit that would restart one, and a structured-view prompt, `POST /queue` message or scheduled-prompt change other than `cancel` for one whose agent isn't running or can't be reached. The message is not kept. A `config.toml` that cannot be read refuses those messages with `409` `sandbox_config_unreadable` instead, since it may hold the setting. Nothing is stopped or changed, unless the setting is turned on while the request is running. `POST /api/sessions` treats an omitted `sandbox` as `false`, so it needs `"sandbox": true`, except for a Structured view fork of a sandboxed session, which follows its source.
 
@@ -2137,9 +2155,10 @@ after permitted discovery. Neither cause identifies a missing file on disk or
 another failed attestation. `codex_conversation_unverified` identifies a Codex
 context AoE cannot attest whose conversation could not be verified from its
 local rollout either. `fork_parent_missing` identifies a fork with no
-conversation of its own whose parent conversation is gone. Missing, unknown, or ambiguous cause metadata keeps
-the refusal generic; native clients do not read response bodies to derive that
-reason. See
+conversation of its own whose parent conversation is gone. `plugin_replaced`
+identifies a conversation whose plugin no longer provides the agent.
+Missing, unknown, or ambiguous cause metadata keeps the refusal generic; native
+clients do not read response bodies to derive that reason. See
 [managed resume recovery](guides/session-resume.md#common-managed-resume-and-fork-refusals).
 
 Sandbox preparation failures use `409 sandbox_migration_deferred` or

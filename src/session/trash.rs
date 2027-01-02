@@ -17,7 +17,8 @@ use crate::time::Timestamp;
 
 use crate::git::GitWorktree;
 use crate::session::worktree_edit::{
-    discard_sandbox_container_after_move, ensure_sandbox_container_released,
+    check_sandbox_worktree_move, ensure_sandbox_container_released, release_sandbox_for_restore,
+    WorktreeHold,
 };
 use crate::session::Instance;
 
@@ -28,6 +29,11 @@ use crate::session::Instance;
 /// means `git worktree move` stays a same-filesystem rename rather than a
 /// cross-device copy that git refuses.
 const TRASH_DIR_NAME: &str = ".aoe-trash";
+
+/// Why a sandbox container with the only copy keeps the worktree of a trashed session in place.
+const ONLY_COPY_IN_TRASH: &str = "moving it would delete the session's sandbox container, which may hold the only \
+     copy of the conversation. Deleting the session, emptying the trash or the end of its retention time deletes that \
+     copy. To keep it, first restore the session and start it; AoE then shows how to copy the conversation out";
 
 /// Where a trashed session's worktree is parked. `None` when `original` has no
 /// parent (a filesystem root), in which case relocation is skipped.
@@ -170,10 +176,6 @@ fn is_stranded_checkout(worktree: &Path) -> bool {
     }
 }
 
-fn is_sandboxed(inst: &Instance) -> bool {
-    inst.sandbox_info.as_ref().is_some_and(|s| s.enabled)
-}
-
 /// Move a freshly-trashed session's managed worktree into the holding area and
 /// repoint `project_path`, capturing the original location in
 /// `pre_trash_project_path`. The caller MUST have stopped the live agent first
@@ -225,13 +227,6 @@ pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
             reason: format!("trash holding path {} already exists", target.display()),
         };
     }
-    if ensure_sandbox_container_released(&inst.id, is_sandboxed(inst)) {
-        return RelocateOutcome::Failed {
-            reason: "sandbox container still holds the worktree; stop the session first"
-                .to_string(),
-        };
-    }
-
     let main_repo = inst
         .worktree_info
         .as_ref()
@@ -252,6 +247,22 @@ pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
             };
         }
     }
+    if inst.is_sandboxed() {
+        if let Err(error) = check_sandbox_worktree_move(&git, &current, &target, None) {
+            return RelocateOutcome::Failed {
+                reason: error.to_string(),
+            };
+        }
+        if let Err(hold) = ensure_sandbox_container_released(inst) {
+            return RelocateOutcome::Failed {
+                reason: match hold {
+                    // The refusal's own steps need a session outside the trash.
+                    WorktreeHold::OnlyCopy(_) => ONLY_COPY_IN_TRASH.to_owned(),
+                    _ => hold.to_string(),
+                },
+            };
+        }
+    }
     let warning = match git.move_worktree(&current, &target) {
         Ok(moved) => moved.into_warning(),
         Err(e) => {
@@ -261,7 +272,6 @@ pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
         }
     };
 
-    discard_sandbox_container_after_move(&inst.id, is_sandboxed(inst));
     inst.pre_trash_project_path = Some(inst.project_path.clone());
     inst.project_path = target.to_string_lossy().into_owned();
     tracing::info!(
@@ -385,9 +395,7 @@ pub fn recover_trashed_worktree_move(inst: &mut Instance) -> Option<RelocateOutc
 /// and supplies the source profile. Ownership is rechecked after container stop.
 /// Blocking: container stop and git movement must run off the UI/async thread.
 pub fn prepare_trashed_worktree(inst: &mut Instance) -> RelocateOutcome {
-    if let Err(error) =
-        crate::session::worktree_edit::stop_sandbox_container(&inst.id, is_sandboxed(inst))
-    {
+    if let Err(error) = crate::session::worktree_edit::stop_sandbox_container(inst) {
         tracing::warn!(
             target: "session.trash",
             session = %inst.id,
@@ -402,7 +410,7 @@ fn prepare_trashed_worktree_with(
     inst: &mut Instance,
     stop_container: impl FnOnce(&str, bool),
 ) -> RelocateOutcome {
-    stop_container(&inst.id, is_sandboxed(inst));
+    stop_container(&inst.id, inst.is_sandboxed());
     relocate_worktree_to_trash(inst)
 }
 
@@ -447,12 +455,6 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
         inst.pre_trash_project_path = None;
         return RestoreOutcome::NoChange;
     }
-    if ensure_sandbox_container_released(&inst.id, is_sandboxed(inst)) {
-        return RestoreOutcome::Failed {
-            reason: "sandbox container still holds the worktree; stop the session first"
-                .to_string(),
-        };
-    }
     if original.exists() {
         return RestoreOutcome::Failed {
             reason: format!(
@@ -474,6 +476,18 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
             }
         }
     };
+    if inst.is_sandboxed() {
+        if let Err(error) = check_sandbox_worktree_move(&git, &current, &original, None) {
+            return RestoreOutcome::Failed {
+                reason: error.to_string(),
+            };
+        }
+        if let Err(hold) = release_sandbox_for_restore(inst, &original) {
+            return RestoreOutcome::Failed {
+                reason: hold.to_string(),
+            };
+        }
+    }
     let warning = match git.move_worktree(&current, &original) {
         Ok(moved) => moved.into_warning(),
         Err(e) => {
@@ -482,7 +496,6 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
             }
         }
     };
-    discard_sandbox_container_after_move(&inst.id, is_sandboxed(inst));
     inst.project_path = original.to_string_lossy().into_owned();
     inst.pre_trash_project_path = None;
     tracing::info!(
@@ -1308,6 +1321,367 @@ mod tests {
         assert_eq!(inst.project_path, original);
         assert!(inst.pre_trash_project_path.is_none());
         assert!(PathBuf::from(&original).exists());
+    }
+
+    /// Isolate the product's Git CLI and libgit2 calls without changing the test runner's
+    /// process-global environment or libgit2 configuration.
+    fn with_sandbox_worktree_child(test: &str, run: impl FnOnce(&Path)) {
+        use crate::session::test_support::{isolate_app_dir_at, write_script, EnvGuard};
+
+        const CHILD: &str = "AOE_TRASH_WORKTREE_TEST_ROOT";
+        let Some(root) = std::env::var_os(CHILD) else {
+            let root = tempfile::tempdir_in("/tmp").unwrap();
+            // Match the physical spelling Git records, including on macOS.
+            let dir = root.path().canonicalize().unwrap();
+            let config = dir.join("git-config");
+            std::fs::create_dir(&config).unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            for (key, _) in std::env::vars_os() {
+                if key.to_string_lossy().starts_with("GIT_") {
+                    command.env_remove(key);
+                }
+            }
+            command
+                .args([
+                    "--exact",
+                    &format!("{module}::{test}"),
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, &dir)
+                .env("TMPDIR", &dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_TEMPLATE_DIR", &config)
+                .env("AOE_TMUX_SOCKET", dir.join("tmux.sock"))
+                .env("AOE_HOOK_BASE", dir.join("hooks"))
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE");
+            let output = crate::process::run_with_timeout_process_group(
+                &mut command,
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap()
+            .expect("isolated Trash test timed out");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "exact test {test} did not pass:\n{stdout}\n{stderr}"
+            );
+            return;
+        };
+
+        let root = PathBuf::from(root);
+        let _app = isolate_app_dir_at(&root.join("home"));
+        for level in [
+            git2::ConfigLevel::System,
+            git2::ConfigLevel::Global,
+            git2::ConfigLevel::XDG,
+        ] {
+            // SAFETY: this exact-test child runs no other tests and has not started Git work.
+            unsafe { git2::opts::set_search_path(level, root.join("git-config")) }.unwrap();
+        }
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::os::unix::fs::symlink(
+            which::which("git").expect("fixture needs Git"),
+            bin.join("git"),
+        )
+        .unwrap();
+        write_script(
+            &bin.join("tmux"),
+            "echo 'no server running on fixture socket' >&2; exit 1",
+        );
+        write_script(
+            &bin.join("container"),
+            r#"
+cd "${0%/*}" || exit 1
+printf '%s\n' "$*" >> calls
+case "$*" in --version|'system status') exit 0;; esac
+verb=$1
+for name do :; done
+case "$name" in ''|*[!a-zA-Z0-9_-]*) exit 2;; esac
+case "$verb" in
+  logs|inspect)
+    [ -f "$name.json" ] || { echo 'container not found' >&2; exit 1; }
+    if [ "$verb" = inspect ]; then exec /bin/cat "$name.json"; fi ;;
+  delete) exec /bin/rm -f -- "$name.json" ;;
+  *) exit 2 ;;
+esac
+"#,
+        );
+        // Closed PATH: no fallback to a host runtime, even if the script cannot execute.
+        let _path = EnvGuard::set(&[("PATH", &bin)]);
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::AppleContainer;
+        })
+        .unwrap();
+        run(&bin);
+    }
+
+    struct TrashSandbox {
+        inst: Instance,
+        original: PathBuf,
+        holding: PathBuf,
+        bin: PathBuf,
+        worktree: tempfile::TempDir,
+    }
+
+    impl TrashSandbox {
+        fn new(bin: &Path) -> Self {
+            std::fs::write(bin.join("calls"), "").unwrap();
+            let (worktree, mut inst) = real_worktree_instance();
+            let original = PathBuf::from(&inst.project_path);
+            let holding = trash_holding_path(&original, &inst.id).unwrap();
+            let name = crate::containers::DockerContainer::generate_name(&inst.id);
+            inst.sandbox_info = Some(
+                serde_json::from_value(serde_json::json!({
+                    "enabled": true, "image": "fixture", "container_name": name,
+                }))
+                .unwrap(),
+            );
+            inst.trash();
+            Self {
+                inst,
+                original,
+                holding,
+                bin: bin.to_owned(),
+                worktree,
+            }
+        }
+
+        fn park_checkout(&mut self) {
+            // Build the historical on-disk Restore state without going through the gate under test.
+            let repo = &self.inst.worktree_info.as_ref().unwrap().main_repo_path;
+            std::fs::create_dir_all(self.holding.parent().unwrap()).unwrap();
+            GitWorktree::new(PathBuf::from(repo))
+                .unwrap()
+                .move_worktree(&self.original, &self.holding)
+                .unwrap();
+            self.inst.pre_trash_project_path = Some(self.inst.project_path.clone());
+            self.inst.project_path = self.holding.to_str().unwrap().to_owned();
+        }
+
+        fn guest(&mut self, status: &str, store: GuestStore, worktree: &Path) -> PathBuf {
+            let first = self.inst.sandbox_pin.is_none();
+            let name = if first {
+                self.inst
+                    .sandbox_info
+                    .as_ref()
+                    .unwrap()
+                    .container_name
+                    .clone()
+            } else {
+                format!("aoe-sandbox-{}-older", self.inst.id)
+            };
+            let bind = |source: &Path, destination: &str| {
+                serde_json::json!({"type": {"virtiofs": {}}, "source": source,
+                    "destination": destination, "options": []})
+            };
+            let host_store = self.worktree.path().join("agent-store");
+            std::fs::create_dir_all(&host_store).unwrap();
+            let mut mounts = vec![
+                bind(worktree, "/workspace"),
+                bind(&host_store, "/root/.claude"),
+            ];
+            if matches!(store, GuestStore::OnlyCopy) {
+                // Apple drops the directory mount when a file inside it is also mounted.
+                let onboarding = host_store.join(".claude.json");
+                std::fs::write(&onboarding, "{}").unwrap();
+                mounts.push(bind(&onboarding, "/root/.claude.json"));
+            }
+            let mounts = if matches!(store, GuestStore::Unreadable) {
+                // Running-state and identity probes succeed, but full mount inspection fails.
+                serde_json::Value::Null
+            } else {
+                serde_json::json!(mounts)
+            };
+            let guest = self.bin.join(format!("{name}.json"));
+            std::fs::write(
+                &guest,
+                serde_json::json!([{
+                    "id": name, "status": {"state": status},
+                    "configuration": {"mounts": mounts, "labels": {}},
+                }])
+                .to_string(),
+            )
+            .unwrap();
+            let pin = crate::session::SandboxPin {
+                runtime: crate::containers::RuntimeExecutionSnapshot {
+                    kind: crate::session::ContainerRuntimeName::AppleContainer,
+                    program: self.bin.join("container"),
+                    cwd: self.bin.clone(),
+                    endpoint: "local://apple-container".into(),
+                    local_mounts: true,
+                    routing: Vec::new(),
+                    global_arguments: Vec::new(),
+                },
+                container_id: name,
+            };
+            if first {
+                self.inst.sandbox_pin = Some(pin);
+            } else {
+                self.inst.older_sandbox_pins.push(pin);
+            }
+            guest
+        }
+
+        fn assert_guests_retained(&self, guests: &[&Path]) {
+            let calls = std::fs::read_to_string(self.bin.join("calls")).unwrap();
+            for guest in guests {
+                let name = guest.file_stem().unwrap().to_str().unwrap();
+                assert!(
+                    calls
+                        .lines()
+                        .any(|line| line.strip_prefix("inspect ") == Some(name)),
+                    "guest was not checked: {name}\n{calls}"
+                );
+                assert!(guest.is_file(), "guest was removed: {name}\n{calls}");
+            }
+            assert!(
+                !calls.lines().any(|line| line.starts_with("delete ")),
+                "{calls}"
+            );
+        }
+
+        fn assert_checkout_stayed_parked(&self) {
+            assert_eq!(Path::new(&self.inst.project_path), self.holding.as_path());
+            assert_eq!(
+                self.inst.pre_trash_project_path.as_deref().map(Path::new),
+                Some(self.original.as_path())
+            );
+            assert!(self.holding.join(".git").is_file());
+            assert!(!self.original.exists());
+        }
+    }
+
+    enum GuestStore {
+        Mounted,
+        OnlyCopy,
+        Unreadable,
+    }
+
+    #[test]
+    fn trash_refusal_keeps_earlier_removable_guest_and_checkout() {
+        with_sandbox_worktree_child(
+            "trash_refusal_keeps_earlier_removable_guest_and_checkout",
+            |bin| {
+                for (status, store) in [
+                    ("stopped", GuestStore::OnlyCopy),
+                    ("running", GuestStore::Mounted),
+                    ("unrecognized", GuestStore::Mounted),
+                ] {
+                    let mut fixture = TrashSandbox::new(bin);
+                    let original = fixture.original.clone();
+                    let first = fixture.guest("stopped", GuestStore::Mounted, &original);
+                    let later = fixture.guest(status, store, &original);
+                    let outcome = relocate_worktree_to_trash(&mut fixture.inst);
+                    assert!(
+                        matches!(outcome, RelocateOutcome::Failed { .. }),
+                        "{status}: {outcome:?}"
+                    );
+                    fixture.assert_guests_retained(&[&first, &later]);
+                    assert_eq!(Path::new(&fixture.inst.project_path), original.as_path());
+                    assert!(fixture.inst.pre_trash_project_path.is_none());
+                    assert!(original.join(".git").is_file());
+                    assert!(!fixture.holding.exists());
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn restore_checks_later_running_or_unknown_guest_after_only_copy() {
+        with_sandbox_worktree_child(
+            "restore_checks_later_running_or_unknown_guest_after_only_copy",
+            |bin| {
+                for status in ["running", "unrecognized"] {
+                    let mut fixture = TrashSandbox::new(bin);
+                    fixture.park_checkout();
+                    let original = fixture.original.clone();
+                    let holding = fixture.holding.clone();
+                    let only_copy = fixture.guest("stopped", GuestStore::OnlyCopy, &original);
+                    let later = fixture.guest(status, GuestStore::Mounted, &holding);
+                    let outcome = restore_worktree_location(&mut fixture.inst);
+                    assert!(
+                        matches!(outcome, RestoreOutcome::Failed { .. }),
+                        "{status}: {outcome:?}"
+                    );
+                    fixture.assert_guests_retained(&[&only_copy, &later]);
+                    fixture.assert_checkout_stayed_parked();
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn restore_requires_readable_store_and_exact_original_bind_for_retention() {
+        with_sandbox_worktree_child(
+            "restore_requires_readable_store_and_exact_original_bind_for_retention",
+            |bin| {
+                for (case, store) in [
+                    ("unreadable mounts", GuestStore::Unreadable),
+                    ("wrong bind source", GuestStore::OnlyCopy),
+                ] {
+                    let mut fixture = TrashSandbox::new(bin);
+                    fixture.park_checkout();
+                    let original = fixture.original.clone();
+                    let first = fixture.guest("stopped", GuestStore::Mounted, &original);
+                    let source = if matches!(store, GuestStore::OnlyCopy) {
+                        original.join("child") // A descendant is not the original checkout.
+                    } else {
+                        original
+                    };
+                    let later = fixture.guest("stopped", store, &source);
+                    let outcome = restore_worktree_location(&mut fixture.inst);
+                    assert!(
+                        matches!(outcome, RestoreOutcome::Failed { .. }),
+                        "{case}: {outcome:?}"
+                    );
+                    fixture.assert_guests_retained(&[&first, &later]);
+                    fixture.assert_checkout_stayed_parked();
+                }
+            },
+        );
+    }
+
+    /// Only a restored session can get the only copy out of its container.
+    #[test]
+    fn a_kept_container_holds_the_worktree_but_never_the_restore() {
+        with_sandbox_worktree_child(
+            "a_kept_container_holds_the_worktree_but_never_the_restore",
+            |bin| {
+                let mut fixture = TrashSandbox::new(bin);
+                fixture.park_checkout();
+                let original = fixture.original.clone();
+                let only_copy = fixture.guest("stopped", GuestStore::OnlyCopy, &original);
+
+                let back = restore_worktree_location(&mut fixture.inst);
+                assert!(
+                    matches!(back, RestoreOutcome::Restored { ref to, .. } if to == &original),
+                    "{back:?}"
+                );
+                assert_eq!(Path::new(&fixture.inst.project_path), original.as_path());
+                assert!(fixture.inst.pre_trash_project_path.is_none());
+                assert!(original.join(".git").is_file());
+                assert!(!fixture.holding.exists());
+                fixture.assert_guests_retained(&[&only_copy]);
+
+                let RelocateOutcome::Failed { reason } =
+                    relocate_worktree_to_trash(&mut fixture.inst)
+                else {
+                    panic!("the container is gone or the worktree moved under it");
+                };
+                assert!(reason.contains("restore the session"), "{reason}");
+                assert!(!reason.contains("Recreate"), "{reason}");
+                fixture.assert_guests_retained(&[&only_copy]);
+                assert!(original.join(".git").is_file());
+                assert!(!fixture.holding.exists());
+            },
+        );
     }
 
     /// #3611: an orphaned managed worktree makes `git worktree move` fail with

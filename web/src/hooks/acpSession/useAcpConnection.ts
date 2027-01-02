@@ -59,6 +59,8 @@ type ServerMessage =
       base_seq?: number;
       /** A bounded reset: rows at or below `base_seq` are older history to page over REST. */
       has_more_history?: boolean;
+      /** Ids of held rows to drop before merging `rows`. */
+      withdrawn?: string[];
     }
   | { kind: "transcript_delta"; seq?: number; delta?: TranscriptDelta };
 
@@ -307,7 +309,7 @@ export function useAcpConnection(
     // fallback and live actions wait, so neither lands before the tail.
     let recovering = false;
     let awaitingSnapshot = false;
-    let fallback: { rows: ActivityRow[]; seq?: number } | null = null;
+    let fallback: { rows: ActivityRow[]; seq?: number; withdrawn?: string[] } | null = null;
     let held: { action: Action; seq?: number }[] = [];
     // Head of the committed tail's rows. Deltas at or below it are already rendered, including socket catch-up replays.
     let rowsWatermark = -1;
@@ -325,9 +327,11 @@ export function useAcpConnection(
       tailOldest = 0;
     };
     // A snapshot read at or before the tail's head can hold older copies of rows the tail already has.
-    const snapshotAction = (rows: ActivityRow[], seq?: number): Action => ({
+    const snapshotAction = (rows: ActivityRow[], seq?: number, withdrawn?: string[]): Action => ({
       kind: "transcript_snapshot",
       rows,
+      head: seq,
+      withdrawn,
       keepExisting: seq !== undefined && seq <= rowsWatermark,
     });
     const gated = (action: Action, seq?: number) => {
@@ -359,7 +363,7 @@ export function useAcpConnection(
         // A snapshot ending below the tail (even adjacent to it) would append its older rows after the newer ones.
         const snap = fallback;
         const belowTail = committed && snap?.seq !== undefined && tailOldest > snap.seq;
-        if (snap && !belowTail) dispatch(snapshotAction(snap.rows, snap.seq));
+        if (snap && !belowTail) dispatch(snapshotAction(snap.rows, snap.seq, snap.withdrawn));
         fallback = null;
         // Without the tail, base_seq is the only hint of where older history ends.
         if (unbridged) {
@@ -428,11 +432,13 @@ export function useAcpConnection(
             seq,
             base_seq: baseSeq,
             has_more_history: hasMoreHistory,
+            withdrawn,
           } = data as {
             rows?: TranscriptRow[];
             seq?: number;
             base_seq: number;
             has_more_history?: boolean;
+            withdrawn?: string[];
           };
           const rows = toActivityRows(raw ?? [], sessionId);
           lastActivityRef.current = Date.now();
@@ -444,17 +450,17 @@ export function useAcpConnection(
                 reloadTailAfterBoundedReset(sessionId, lastSeqRef, resetAware, setHasMoreOlder, signal, onCommitted),
               baseSeq,
             );
-            fallback = { rows, seq };
+            fallback = { rows, seq, withdrawn };
             return;
           }
           if (awaitingSnapshot) {
             awaitingSnapshot = false;
             if (recovering) {
-              fallback = { rows, seq };
+              fallback = { rows, seq, withdrawn };
               return;
             }
           }
-          dispatch(snapshotAction(rows, seq));
+          dispatch(snapshotAction(rows, seq, withdrawn));
           return;
         }
         case "transcript_delta": {

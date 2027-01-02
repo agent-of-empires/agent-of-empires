@@ -2,7 +2,6 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::containers::DockerContainer;
 use crate::session::path_identity::{canonicalize_or_raw, CleanupProtection};
 use crate::session::Instance;
 
@@ -430,7 +429,7 @@ pub enum SandboxCleanup {
 }
 
 pub fn cleanup_sandbox_worktree(instance: &Instance) -> SandboxCleanup {
-    let container = DockerContainer::from_session_id(&instance.id);
+    let container = instance.sandbox_container();
     match container.exists() {
         Ok(true) => {}
         Ok(false) => return SandboxCleanup::Absent,
@@ -694,8 +693,9 @@ fn try_sandbox_dir_cleanup(
         }
     }
 
-    let container = DockerContainer::from_session_id(&instance.id);
-    if let crate::containers::Teardown::Failed(error) = container.teardown(&instance.id) {
+    let torn_down =
+        instance.remove_sandbox_containers(|container| container.teardown(&instance.id));
+    if let crate::containers::Teardown::Failed(error) = torn_down {
         tracing::debug!(target: "git.worktree", %error, "container removal failed; cleanup retained");
         return false;
     }
@@ -780,6 +780,7 @@ mod tests {
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
                 workspace_root_identity: None,
+                container_runtime: None,
             });
 
             let git_wt = GitWorktree::new(main_repo.clone()).unwrap();

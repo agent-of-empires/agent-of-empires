@@ -423,6 +423,9 @@ fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {
         // The hook's own failure, in fixed words; a switch queues nothing.
         return crate::server::api::before_start_hook_failed_response(hook);
     }
+    if let Some(refusal) = error.downcast_ref::<crate::session::SandboxRefusal>() {
+        return crate::server::api::sandbox_refused_response(refusal);
+    }
     if error.is::<crate::session::SessionGone>() {
         return session_not_found();
     }
@@ -2031,36 +2034,83 @@ mod tests {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let project = tempfile::tempdir().unwrap();
         let deadline = Duration::from_secs(10);
-        for (index, (dashboard_stop, endpoint)) in [
-            (false, "spawn"),
-            (false, "restart"),
-            (true, "spawn"),
-            (true, "restart"),
+        #[cfg(unix)]
+        const ONLY_COPY: &str = "retry-6640-only-copy";
+        #[cfg(unix)]
+        fn only_copy() -> anyhow::Error {
+            // Obtain the real typed refusal; its constructor is private to core.
+            let mut sandbox = crate::session::Instance::new(ONLY_COPY, "/");
+            sandbox.id = ONLY_COPY.into();
+            sandbox
+                .ensure_sandbox_removable()
+                .err()
+                .expect("only copy in the sandbox")
+                .into()
+        }
+        let typed_fault: Option<fn() -> anyhow::Error> = {
+            #[cfg(unix)]
+            {
+                Some(only_copy)
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        };
+        for (index, (dashboard_stop, endpoint, fault)) in [
+            (false, "spawn", None),
+            (false, "restart", None),
+            (true, "spawn", None),
+            (true, "restart", None),
         ]
         .into_iter()
+        .chain(typed_fault.into_iter().flat_map(|fault| {
+            [
+                (false, "spawn", Some(fault)),
+                (false, "restart", Some(fault)),
+            ]
+        }))
         .enumerate()
         {
             let id = format!("retry-6640-{index}");
             let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
             let state =
                 stored_retry_state(retry_instance(project.path(), &id, Stopped), launcher).await;
-            fail_next_preparation(&id, || {
-                crate::session::SandboxLoginRequired {
-                    tool: "claude".into(),
-                    credential: "/tmp/aoe-6640-credential".into(),
-                    profile: None,
-                    command: None,
-                }
-                .into()
+            let typed = fault.is_some();
+            #[cfg(unix)]
+            let _runtime = typed.then(|| {
+                let runtime =
+                    crate::session::test_support::FakeAppleContainer::new(_app_dir.path());
+                runtime.create_old(ONLY_COPY, false, false, &[]);
+                runtime
             });
+            fail_next_preparation(
+                &id,
+                fault.unwrap_or(|| {
+                    crate::session::SandboxLoginRequired {
+                        tool: "claude".into(),
+                        credential: "/tmp/aoe-6640-credential".into(),
+                        profile: None,
+                        command: None,
+                    }
+                    .into()
+                }),
+            );
             let (prepare, preparing) = RevertGate::arm(&format!("{id}#prepare"));
-            let mut first = Box::pin(spawn_acp(
-                State(state.clone()),
-                Path(id.clone()),
-                retry_request(),
-            ));
+            let (launch_state, launch_id) = (state.clone(), id.clone());
+            let mut first = Box::pin(async move {
+                if typed && endpoint == "restart" {
+                    restart_acp(State(launch_state), Path(launch_id), retry_request())
+                        .await
+                        .into_response()
+                } else {
+                    spawn_acp(State(launch_state), Path(launch_id), retry_request())
+                        .await
+                        .into_response()
+                }
+            });
             tokio::select! {
-                response = &mut first => panic!("first Retry returned before preparation: {}", response.into_response().status()),
+                response = &mut first => panic!("first Retry returned before preparation: {}", response.status()),
                 parked = tokio::time::timeout(deadline, preparing) => {
                     parked.expect("first Retry reaches preparation").expect("gate open");
                 }
@@ -2068,7 +2118,7 @@ mod tests {
             assert_eq!(state.instances.read().await[0].status, Starting);
             let resumed_generation = state.instances.read().await[0].lifecycle_generation;
 
-            let first_status = if dashboard_stop {
+            let response = if dashboard_stop {
                 // Both handlers take submission and instance exclusion. A real Stop
                 // waits here; release preparation before waiting for its HTTP outcome.
                 let (rollback, rolling_back) = RevertGate::arm(&id);
@@ -2089,16 +2139,27 @@ mod tests {
                     .expect("the refused Retry reaches its rollback")
                     .expect("gate open");
                 rollback.release();
-                response.into_response().status()
+                response
             } else {
                 prepare.release();
                 tokio::time::timeout(deadline, first)
                     .await
                     .expect("the refused Retry finishes")
-                    .into_response()
-                    .status()
             };
-            assert_eq!(first_status, StatusCode::CONFLICT);
+            assert_eq!(
+                response.status(),
+                StatusCode::CONFLICT,
+                "{endpoint}, typed={typed}"
+            );
+            if typed {
+                let code = crate::daemon::ApiErrorCode::SandboxRefused.as_str();
+                assert_eq!(response.headers()["aoe-error-code"], code);
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["error"], code);
+            }
             tokio::time::timeout(deadline, state.runtime.work.drain())
                 .await
                 .expect("the first Retry's rollback finishes");
@@ -2184,6 +2245,143 @@ mod tests {
                 [message] if message.contains("second preparation failed")
             ));
         }
+    }
+
+    /// A compatible sandbox can report a keyed warning during preparation, before Spawn
+    /// checks the allowlist. That refusal must leave the next Retry able to own Starting.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_sandbox_store_warning_does_not_strand_retry_after_policy_refusal() {
+        use crate::acp::{state::SANDBOX_STORE_NOTICE_KEY, Event};
+        use crate::server::acp_events::retry_test_gate::{fail_next_preparation, RevertGate};
+        use crate::server::{acp_sandbox::test_support::ConstructionHookCleanup, test_support};
+        use crate::session::{test_support as sandbox, SandboxInfo, Status};
+        use std::{sync::atomic::Ordering, time::Duration};
+
+        let home = sandbox::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true;
+        })
+        .unwrap();
+        let runtime = sandbox::FakeAppleContainer::new(home.path());
+        let id = "retry-sandbox-store-policy";
+        let _hooks = ConstructionHookCleanup(id.into());
+        let mut row = retry_instance(project.path(), id, Status::Stopped);
+        row.agent_name = Some("claude".into());
+        test_support::select_retained_for_test(&mut row);
+        row.tool = "claude".into();
+        row.sandbox_info = Some(SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "alpine:latest".into(),
+            container_name: crate::containers::DockerContainer::generate_name(id),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+            container_runtime: None,
+        });
+        sandbox::admit_sandbox_store(&row);
+        runtime.create_old(
+            id,
+            true,
+            false,
+            &[
+                ("com.agent-of-empires.sandbox-store-generation", "2"),
+                ("com.agent-of-empires.agent-tool", "claude"),
+                ("com.agent-of-empires.shared-credential-mounts", "seen"),
+            ],
+        );
+        let (launcher, launches) = test_support::counting_failing_launcher();
+        let state = stored_retry_state(row, launcher).await;
+        let deadline = Duration::from_secs(10);
+        let request = || {
+            let mut request = retry_request().unwrap();
+            request.0.agent = Some("claude".into());
+            Ok(request)
+        };
+        let (prepare, preparing) = RevertGate::arm(&format!("{id}#prepare"));
+        let mut first = Box::pin(spawn_acp(State(state.clone()), Path(id.into()), request()));
+        tokio::select! {
+            response = &mut first => panic!("Spawn returned before sandbox preparation: {}", response.into_response().status()),
+            parked = tokio::time::timeout(deadline, preparing) => {
+                parked.expect("Spawn reaches preparation").expect("gate open");
+            }
+        }
+        assert_eq!(state.instances.read().await[0].status, Status::Starting);
+        runtime.forget_calls();
+        crate::session::config::update_config(|config| {
+            config.acp.restrict_agents = true;
+            config.acp.allowed_agents = vec!["codex".into()];
+        })
+        .unwrap();
+        prepare.release();
+        let response = tokio::time::timeout(deadline, first)
+            .await
+            .expect("policy-refused Spawn finishes")
+            .into_response();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            SupervisorError::AgentNotAllowed("claude".into()).to_string()
+        );
+        test_support::drain_runtime_work_for_test(&state).await;
+        assert!(
+            runtime.calls("run").is_empty(),
+            "the compatible container is reused"
+        );
+        assert!(runtime
+            .calls("exec")
+            .iter()
+            .any(|call| call.contains("mountinfo")));
+        assert_eq!(state.instances.read().await[0].status, Status::Idle);
+
+        crate::session::config::update_config(|config| config.acp.restrict_agents = false).unwrap();
+        fail_next_preparation(id, || anyhow::anyhow!("second sandbox preparation failed"));
+        let (prepare, preparing) = RevertGate::arm(&format!("{id}#prepare"));
+        let mut retry = Box::pin(spawn_acp(State(state.clone()), Path(id.into()), request()));
+        tokio::select! {
+            response = &mut retry => panic!("Retry returned before sandbox preparation: {}", response.into_response().status()),
+            parked = tokio::time::timeout(deadline, preparing) => {
+                parked.expect("Retry reaches preparation").expect("gate open");
+            }
+        }
+        assert_eq!(state.instances.read().await[0].status, Status::Starting);
+        prepare.release();
+        let response = tokio::time::timeout(deadline, retry)
+            .await
+            .expect("Retry finishes")
+            .into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        test_support::drain_runtime_work_for_test(&state).await;
+        state.acp_supervisor.flush_events();
+        assert_eq!(state.instances.read().await[0].status, Status::Error);
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+        let events = state.acp_event_store.replay_from(id, 0).unwrap();
+        assert!(!events.iter().any(|stored| matches!(
+            stored.event.as_ref(),
+            Event::SessionNotice { key: Some(key), .. } if key == SANDBOX_STORE_NOTICE_KEY
+        )));
+        let failures: Vec<_> = events
+            .iter()
+            .filter_map(|stored| match stored.event.as_ref() {
+                Event::AgentStartupError { message, .. } => Some(message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(matches!(
+            failures.as_slice(),
+            [message] if message.contains("second sandbox preparation failed")
+        ));
     }
 
     /// A refusal before admission and one after it both leave a Retry able to

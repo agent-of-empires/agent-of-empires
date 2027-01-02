@@ -382,6 +382,117 @@ fn fake_container_runtime(root: &Path, prelude: &str) -> (EnvGuard, PathBuf) {
     (path_prepended(&bin), calls)
 }
 
+/// A fake `container` holding one sandbox container, with Apple Container as the configured
+/// runtime. Isolate the app directory first.
+#[cfg(unix)]
+pub struct FakeAppleContainer {
+    root: PathBuf,
+    _path: EnvGuard,
+}
+
+#[cfg(unix)]
+impl FakeAppleContainer {
+    pub fn new(root: &Path) -> Self {
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = super::ContainerRuntimeName::AppleContainer;
+        })
+        .expect("select Apple Container");
+        let script = r#"#!/bin/sh
+cd '@ROOT@' || exit 1
+printf '%s\n' "$*" >> calls
+case "$1" in
+  logs | inspect) [ -e inspect ] || { echo 'container not found' >&2; exit 1; }; cat inspect ;;
+  delete) rm -f inspect ;;
+  stop) sed 's/"running"/"stopped"/' inspect > next && mv next inspect ;;
+  start) sed 's/"stopped"/"running"/' inspect > next && mv next inspect ;;
+  run)
+    mounts= labels=
+    while [ $# -gt 0 ]; do
+      case "$1 $2" in
+        -v\ *:*) mounts="$mounts,{\"type\":{\"virtiofs\":{}},\"source\":\"${2%%:*}\",\"destination\":\"${2#*:}\",\"options\":[]}" ;;
+        --label\ *) labels="$labels,\"${2%%=*}\":\"${2#*=}\"" ;;
+      esac
+      shift
+    done
+    printf '[{"id":"new-container","status":"running","configuration":{"mounts":[%s],"labels":{%s}}}]' \
+      "${mounts#,}" "${labels#,}" > inspect
+    echo new-container ;;
+  exec)
+    case "$*" in
+      *mountinfo*) echo checked ;;
+      *'ln -sfn'*) if [ -e links-fail ]; then echo 'ln: read-only' >&2; exit 1; fi ;;
+    esac ;;
+esac
+"#
+        .replace("@ROOT@", root.to_str().expect("UTF-8 test path"));
+        let _path = install_login_shell_path_command(root, "container", &script);
+        Self {
+            root: root.to_path_buf(),
+            _path,
+        }
+    }
+
+    /// Puts the container there, as an older AoE created it for Claude: its store dropped
+    /// because a file from the store is mounted too, unless `store_mounted`.
+    pub fn create_old(
+        &self,
+        id: &str,
+        running: bool,
+        store_mounted: bool,
+        labels: &[(&str, &str)],
+    ) {
+        let store = self.root.join(".claude/sandbox-v2").join(id);
+        std::fs::create_dir_all(&store).expect("create store");
+        std::fs::write(store.join(".claude.json"), "{}").expect("write home file");
+        let mount = |source: &Path, destination: &str| {
+            serde_json::json!({"type": {"virtiofs": {}}, "source": source,
+                "destination": destination, "options": []})
+        };
+        let mut mounts = vec![mount(&store, "/root/.claude")];
+        if !store_mounted {
+            mounts.push(mount(&store.join(".claude.json"), "/root/.claude.json"));
+        }
+        let labels: std::collections::BTreeMap<_, _> = labels.iter().copied().collect();
+        let inspect = serde_json::json!([{
+            "id": "old-container",
+            "status": if running { "running" } else { "stopped" },
+            "configuration": {"mounts": mounts, "labels": labels},
+        }]);
+        std::fs::write(self.root.join("inspect"), inspect.to_string()).expect("write inspect");
+    }
+
+    pub fn fail_links(&self) {
+        std::fs::write(self.root.join("links-fail"), "").expect("write links-fail");
+    }
+
+    /// The calls whose first word is `verb`, since the last [`Self::forget_calls`].
+    pub fn calls(&self, verb: &str) -> Vec<String> {
+        std::fs::read_to_string(self.root.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.split(' ').next() == Some(verb))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    pub fn forget_calls(&self) {
+        remove_fixture_file(&self.root.join("calls"));
+    }
+
+    /// Takes the container away.
+    pub fn remove(&self) {
+        remove_fixture_file(&self.root.join("inspect"));
+    }
+}
+
+fn remove_fixture_file(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("remove fixture file {}: {error}", path.display()),
+    }
+}
+
 pub fn install_login_shell_path_command(root: &Path, name: &str, script: &str) -> EnvGuard {
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).expect("create test bin directory");
@@ -886,6 +997,7 @@ pub fn sandbox_needing_login(home: &Path, inst: &mut crate::session::Instance) -
         before_start_hook_env: Vec::new(),
         container_workdir: None,
         workspace_root_identity: None,
+        container_runtime: None,
     });
     shared
 }

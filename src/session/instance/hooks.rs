@@ -457,17 +457,14 @@ impl Instance {
                     Some(progress) => {
                         crate::session::config::repo_config::execute_hooks_in_container_streamed(
                             hook_cmds,
-                            &sandbox.container_name,
+                            sandbox,
                             &workdir,
                             Some(progress),
                             &hook_env,
                         )
                     }
                     None => crate::session::config::repo_config::execute_hooks_in_container(
-                        hook_cmds,
-                        &sandbox.container_name,
-                        &workdir,
-                        &hook_env,
+                        hook_cmds, sandbox, &workdir, &hook_env,
                     ),
                 };
                 if let Err(error) = result {
@@ -1977,6 +1974,7 @@ mod tests {
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
                 workspace_root_identity: None,
+                container_runtime: None,
             });
             storage
                 .update(|instances, _groups| {

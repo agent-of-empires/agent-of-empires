@@ -162,6 +162,18 @@ pub struct SandboxInfo {
     /// container built before this field, which is not checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_root_identity: Option<DirectoryIdentity>,
+    /// The runtime this process's last launch picked, so its later steps do not read the
+    /// setting again.
+    #[serde(skip)]
+    pub container_runtime: Option<crate::session::ContainerRuntimeName>,
+}
+
+impl SandboxInfo {
+    /// The launch's runtime, or the configured one when this process launched nothing yet.
+    pub fn runtime(&self) -> crate::containers::ContainerRuntime {
+        self.container_runtime
+            .map_or_else(crate::containers::get_container_runtime, Into::into)
+    }
 }
 
 /// Never prints the `before_start` environment: it holds tokens a host hook minted, and a
@@ -186,6 +198,7 @@ impl std::fmt::Debug for SandboxInfo {
             )
             .field("provider", &self.provider)
             .field("workspace_root_identity", &self.workspace_root_identity)
+            .field("container_runtime", &self.container_runtime)
             .finish()
     }
 }
@@ -212,6 +225,9 @@ pub struct PriorToolSession {
     pub(crate) pi_session_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) acp_session_id: Option<String>,
+    /// The launch that used `agent_session_id` last, when it resolved no execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unresolved_launch: Option<UnresolvedLaunch>,
 }
 
 impl PriorToolSession {

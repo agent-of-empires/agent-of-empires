@@ -107,6 +107,44 @@ This covers sessions started through AoE. It does not restrict someone who can e
 | `<agent config>/sandbox-v2/<instance-id>/` | the agent's config path, e.g. `/root/.claude/` | RW |
 | `~/.claude/sandbox-v2/.credentials.json` | `/root/.claude/.credentials.json` | RW |
 
+On Docker and Podman, Claude's `~/.claude.json` and `~/.sandbox-gitconfig` are file mounts from the session's store. On Apple Container they are links into the mounted store instead, because Apple Container drops a folder's mount when a file directly inside that folder is mounted too ([apple/container#2148](https://github.com/apple/container/issues/2148)). The same happens to your own `extra_volumes`, `~/.gitconfig` or Google Cloud credentials file if you also mount the folder that holds it; AoE logs a warning. If a program in the container replaces a link with a regular file, that file stays on the container's disk and is lost with the container, and what AoE later writes to the store's copy, such as folder trust, does not reach it.
+
+AoE makes no link under one of your own mounts, because the link would replace your file on the host. The mounts the container was created with decide, also after you change the setting. With an `extra_volumes` entry that covers `/root`, for example, the agent uses the `.claude.json` and `.sandbox-gitconfig` of the folder you mounted, if they exist. It then has none of what AoE keeps in its own copies: Claude's completed first-run setup and folder trust, and the git setup that signs in to GitHub with the sandbox's token. AoE logs a warning.
+
+#### Apple containers created by an older AoE
+
+Apple containers that an older AoE created for Claude run without the store: the conversation exists only on the container's disk, and removing or recreating the container deletes it. AoE warns when it reuses one, in the structured view or at the top of the terminal.
+
+AoE never removes such a container on its own. It refuses actions that need a different container: switching the session to another agent, provider or account, moving its worktree (a rename, or the move to the trash), attaching a repo, changing the shared credential mount, and migrating the store of an older AoE. When the old container can no longer be used for the agent's launch, AoE stops it but keeps it, so no agent goes on in it with the old mounts and credentials. Opening a paired container terminal does not stop that agent: if the terminal needs a different container, the refusal leaves the active guest running. AoE can't check whether the store is mounted inside a stopped container, so it can also refuse on an Apple Container version without the bug.
+
+If you change runtimes or move the `container` program, AoE checks the old store through the program and settings the session last used. A container with the same name elsewhere is not proof that it is the old one. If AoE can't check the old store, restore the previous setup or, if you don't need the conversation, choose **Recreate container**. This creates a container on the configured runtime and leaves the old one alone if AoE can't reach it. Two actions can delete the old container and the conversation in it: **Recreate container** and deleting the session. A session in the trash counts as deleted when its retention time ends.
+
+Before removing any container for a worktree move, AoE checks that none are running and that it can verify which ones may be removed. Restoring to the original path can keep a stopped container that holds the only copy and already uses that path, but only if the other containers also pass the checks.
+
+A fork of such a session is refused too, in Structured or Terminal view and into a sandbox or onto the host, because the fork can't read the conversation inside the container.
+
+To keep the conversation, copy it out first. This needs Apple Container 1.0.0 or newer:
+
+1. Wait until the agent is idle.
+2. Run the command from the message on your Mac using the Apple Container setup that reaches the old container. It has this form, where `<container>` is the session's `aoe-sandbox-...` name and `<instance-id>` its full id. `container cp` needs a running container; leave out the first line if it runs already:
+
+   ```sh
+   container start <container>
+   container cp <container>:/root/.claude/projects ~/.claude/sandbox-v2/<instance-id>
+   ```
+
+   Starting the container this way starts no agent. Do not start the session until the copy is done.
+
+3. Check that `~/.claude/sandbox-v2/<instance-id>/projects` holds the `.jsonl` files.
+4. Open the session's context menu in the web dashboard and choose **More > Recreate container**. The new container mounts the store, and the conversation resumes from it. Then repeat the action AoE refused.
+
+If you do not need the conversation, choose **More > Recreate container** without the copy.
+
+Two cases need other steps, and AoE's message gives them:
+
+- A session in the trash has no **Recreate container**. Restore it and start it first. AoE then shows the steps above.
+- `aoe migrate`, and an edit of a session whose worktree was moved outside AoE, ask you to remove the container by hand. After the copy, run `container delete --force <container>` instead of step 4, then try again. If the worktree was moved, move it back to its old folder before step 2, because the container can't start without it.
+
 ### Git config and hooks
 
 Git runs a repo's hooks and config-defined commands (`core.sshCommand`, `credential.helper`, `core.fsmonitor`) on whichever machine invokes it. AoE and your own terminal run git on the host against the same repo the sandbox mounts, so a writable `.git/config` or `.git/hooks` would let code in the container execute on the host. AoE therefore mounts both read-only, over the writable repo mount, for the session's repo, including the main repo of a worktree. Apple Container cannot mount read-only, so it gets no overlays: the repo's `.git` stays writable from the container, and AoE never runs repo hooks on the host on any runtime, `git worktree add` included. Your own terminal still runs hooks the sandbox wrote, so on Apple Container treat the repo's `.git` as untrusted after a session.
@@ -191,6 +229,8 @@ A create can also pull the latest image first, under the same rules: the New Ses
 A session keeps the container it was created with, so pulling a newer image only affects new sessions. To move an existing sandboxed session onto the current local image, open its context menu in the web dashboard and choose **More > Recreate container**, or use **Recreate container** on the structured view's [adapter error screen](../structured-view/troubleshooting.md#an-adapter-is-missing-or-too-old). The container is removed and the session restarts on a new one: anything outside the working directory and the mounted folders is lost, including tools installed inside the container, and a running turn stops. Recreate container is also the recovery when a structured-view launch is refused because the project directory is no longer the one the container was created against (it was replaced, or its device number changed); a workspace identity mismatch itself leaves the container intact. If `extra_volumes` overrides the workspace mount, the launch fails naming the override: correct it first, since recreating with the same configuration fails the same way.
 
 Restarting a sandboxed session stops the old Agent in the container and every process its launch started there, backgrounded ones (dev servers, watchers) included, before the new Agent starts. A process that clears its environment (`env -i`, some daemonizers) isn't found and keeps running, as does anything an earlier launch left behind. If the stop fails, the restart goes ahead and the daemon log names the container; stop what is left with `<runtime> stop <container>`.
+
+Stop, Recreate container and deletion use the container endpoint and ID AoE recorded for Docker or Podman, not a same-named container on the currently configured endpoint. If an automatic replacement finds a different container at the configured name, it refuses before changing either guest. Choose **Recreate container** to deliberately remove the configured target too. For older sessions with no recorded identity, AoE falls back to the session's container name.
 
 ## Custom Docker Images
 

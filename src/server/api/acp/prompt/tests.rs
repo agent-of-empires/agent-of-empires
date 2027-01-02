@@ -5281,6 +5281,7 @@ async fn sandbox_login_hold_origin_by_site_diff_comments_wake() {
         before_start_hook_env: Vec::new(),
         container_workdir: None,
         workspace_root_identity: None,
+        container_runtime: None,
     });
     let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
     let login = &state.session_service.sandbox_login;

@@ -104,6 +104,30 @@ describe("SwitchToolDialog", () => {
     expect(screen.getByRole("dialog").textContent).not.toContain("(current)");
   });
 
+  it.each([
+    ["tool_switch_refused", "Couldn't switch the agent: Kept the container."],
+    // Also sent once the new tool is stored.
+    ["sandbox_refused", "Couldn't switch the agent: Kept the container. The switch may already have applied."],
+  ])("says whether a %s may have applied", async (code, shown) => {
+    const refused = jsonResponse({ error: code, message: "Kept the container." }, 409);
+    refused.headers.set("AoE-Error-Code", code);
+    stubApi(refused);
+    render(
+      <SwitchToolDialog
+        sessionId="s1"
+        sessionTitle="work"
+        currentTool="claude"
+        isSandboxed
+        hasWorktree={false}
+        profile="work-profile"
+        onClose={vi.fn()}
+      />,
+    );
+    fireEvent.click(await screen.findByTestId("switch-tool-option-codex"));
+    fireEvent.click(screen.getByTestId("switch-tool-confirm"));
+    expect((await screen.findByRole("alert")).textContent).toBe(shown);
+  });
+
   it("warns about container loss only for a sandboxed session", async () => {
     stubApi(jsonResponse({}, 200));
     const props = {

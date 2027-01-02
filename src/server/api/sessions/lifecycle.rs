@@ -1693,6 +1693,9 @@ pub(super) enum LifecycleTargetError {
     /// A requested account swap that would not keep the conversation.
     #[error("{0}")]
     AccountSwapRefused(String),
+    /// A tool switch whose container must stay, refused before anything changed.
+    #[error("{0}")]
+    ToolSwitchRefused(String),
     /// A sandboxed restart onto an agent that only runs on the host.
     #[error("{0}")]
     HostOnlyRefused(String),
@@ -1755,6 +1758,12 @@ pub(crate) fn lifecycle_rejection(
                 message.clone(),
             ))
         }
+        Some(LifecycleTargetError::ToolSwitchRefused(message)) => {
+            return Some(crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::ToolSwitchRefused,
+                message.clone(),
+            ))
+        }
         Some(LifecycleTargetError::HostOnlyRefused(message)) => {
             return Some(crate::server::api::api_error_with_code_header(
                 crate::daemon::ApiErrorCode::HostOnlyAgentInSandbox,
@@ -1800,6 +1809,9 @@ pub(crate) fn lifecycle_rejection(
         return Some(crate::server::api::sandbox_login_unsupported_response(
             unsupported,
         ));
+    }
+    if let Some(refusal) = error.downcast_ref::<crate::session::SandboxRefusal>() {
+        return Some(crate::server::api::sandbox_refused_response(refusal));
     }
     if let Some(hook) = error.downcast_ref::<crate::session::BeforeStartHookError>() {
         return Some(crate::server::api::before_start_hook_failed_response(hook));
@@ -4591,6 +4603,7 @@ async fn admit_restart_sandbox_login(
         }
     }
     let (tool, command) = (body.tool.clone(), body.command_override.clone());
+    let (recreate, require_carry) = (body.discard_sandbox_container, body.require_account_carry);
     let expected_profile = body.expected_terminal_profile.clone();
     let recovery = body.recovery.clone();
     let native_state = state.clone();
@@ -4618,6 +4631,19 @@ async fn admit_restart_sandbox_login(
         }
         check_terminal_launch_target(&row, &row.source_profile, expected_profile.as_deref())?;
         check_restart_batch_admission(&row, batch_generation)?;
+        // A tool switch replaces the container.
+        if !recreate && tool.as_deref().is_some_and(|tool| tool != row.tool) {
+            if let Err(refusal) = row.ensure_sandbox_removable() {
+                let refusal = refusal.to_string();
+                // Lets a preferred-account move fall back to the current account.
+                return Err(if require_carry {
+                    LifecycleTargetError::AccountSwapRefused(refusal)
+                } else {
+                    LifecycleTargetError::ToolSwitchRefused(refusal)
+                }
+                .into());
+            }
+        }
         apply_restart_settings(
             &mut row,
             target.as_deref(),
@@ -5205,7 +5231,8 @@ async fn finish_structured_restart(
         };
         reservation.expected_lifecycle_generation = Some(generation);
         let (started, native, reservation) = tokio::task::spawn_blocking(move || {
-            let sandbox_info = started.sandbox_info.take();
+            let built = started.clone();
+            started.sandbox_info = None;
             let ownership =
                 match started.reacquire_launch_locks_after_hooks(&native, generation, hooks) {
                     Ok(ownership) => ownership,
@@ -5214,7 +5241,9 @@ async fn finish_structured_restart(
                         return Err(error);
                     }
                 };
-            started.sandbox_info = sandbox_info;
+            started.adopt_built_sandbox(&built);
+            // The worker starts on the container the hook step left, so nothing checks it again.
+            native.publish_sandbox_store_notice(&mut started);
             let prepared = (|| {
                 supervisor.validate_reserved_resume(reservation.lease())?;
                 if let Some(carry) = carry {
@@ -5229,7 +5258,7 @@ async fn finish_structured_restart(
                         row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation),
                         crate::session::LifecycleReservationError::Superseded
                     );
-                    row.sandbox_info.clone_from(&started.sandbox_info);
+                    row.adopt_built_sandbox(&started);
                     row.agent_session_binding
                         .clone_from(&started.agent_session_binding);
                     row.resume_binding.clone_from(&started.resume_binding);
@@ -6686,6 +6715,8 @@ async fn prepare_agent_session_inner(
                     ) {
                         return Err(duplicate_session_error(&candidate.title));
                     }
+                    // Admission settles it too; a refused restart must not bring it back.
+                    candidate.settle_interrupted_retry(crate::time::Timestamp::now());
                     restart_before = Some(Box::new(candidate.clone()));
                     admit_restart(
                         candidate,
@@ -6845,6 +6876,7 @@ async fn prepare_agent_session_inner(
                         &profile,
                         expected_terminal_profile.as_deref(),
                     )?;
+                    row.settle_interrupted_retry(crate::time::Timestamp::now());
                     restart_before = Some(Box::new(row.clone()));
                     row.source_profile.clone_from(&profile);
                     admit_terminal_recovery(row, &instance, native.storage(), body)?;
@@ -6972,12 +7004,29 @@ async fn prepare_agent_session_inner(
                     .as_ref()
                     .is_some_and(|tool| *tool != instance.tool)
         });
-        if discard_sandbox_container && started.is_structured() {
-            if let Err(error) =
-                started.discard_reserved_restart_container(store, reservation_generation)
-            {
-                restore_replaced_arguments(&mut started, reservation_generation, store);
-                return Err(error);
+        let mut discard = None;
+        if discard_sandbox_container && started.is_sandboxed() {
+            let user_asked = worker_restart
+                .as_ref()
+                .is_some_and(|body| body.discard_sandbox_container);
+            let picked = started
+                .pick_discard_runtime(store, reservation_generation, user_asked)
+                .and_then(|picked| {
+                    if started.is_structured() {
+                        started.discard_reserved_restart_container(
+                            store,
+                            reservation_generation,
+                            &picked,
+                        )?;
+                    }
+                    Ok(picked)
+                });
+            match picked {
+                Ok(picked) => discard = Some(picked),
+                Err(error) => {
+                    restore_replaced_arguments(&mut started, reservation_generation, store);
+                    return Err(error);
+                }
             }
         }
         #[cfg(test)]
@@ -6990,7 +7039,7 @@ async fn prepare_agent_session_inner(
         let reservation = match started.prepare_reserved_launch_hooks(
             store,
             worker_restart.is_none(),
-            discard_sandbox_container,
+            discard.as_deref(),
             crate::session::LaunchReservation {
                 generation: reservation_generation,
                 revival,
@@ -8698,6 +8747,7 @@ mod durable_stop_tests {
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
                 workspace_root_identity: None,
+                container_runtime: None,
             });
             row.sandbox_pin = Some(pin);
             crate::server::test_support::seed_instances_on_disk_for_test(
@@ -8779,6 +8829,7 @@ mod durable_stop_tests {
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         });
         row.sandbox_pin = Some(pin);
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);

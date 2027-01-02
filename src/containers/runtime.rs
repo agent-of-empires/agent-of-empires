@@ -21,6 +21,7 @@ pub enum RuntimeKind {
     Podman,
 }
 
+#[derive(Clone)]
 pub struct ContainerRuntime {
     pub(crate) base: RuntimeBase,
     pub kind: RuntimeKind,
@@ -84,6 +85,34 @@ impl ContainerRuntime {
     /// False when `read_only` volumes are mounted read-write instead.
     pub fn supports_read_only_volumes(&self) -> bool {
         self.base.supports_read_only_volumes
+    }
+
+    /// See `dropped_directory_mounts`.
+    pub fn file_mount_drops_directory(&self) -> bool {
+        self.base.file_mount_drops_directory
+    }
+
+    /// The runtime as a stored row recorded it.
+    pub(super) fn recorded(snapshot: &super::RuntimeExecutionSnapshot) -> Self {
+        let mut runtime = snapshot.runtime();
+        runtime.base.recorded = Some(std::sync::Arc::new(snapshot.clone()));
+        runtime
+    }
+
+    pub fn is_recorded(&self) -> bool {
+        self.recorded_route().is_some()
+    }
+
+    pub(crate) fn recorded_route(&self) -> Option<&super::RuntimeExecutionSnapshot> {
+        self.base.recorded.as_deref()
+    }
+
+    /// Whether the runtime's program is there, without running it.
+    pub fn is_installed(&self) -> bool {
+        match &self.base.recorded {
+            Some(recorded) => recorded.program.is_file(),
+            None => which::which(self.base.binary).is_ok(),
+        }
     }
 
     pub fn is_available(&self) -> bool {
@@ -171,7 +200,7 @@ impl ContainerRuntime {
         mut now: impl FnMut() -> Instant + Send + 'static,
     ) -> image_pull::Waiter {
         let runtime = ContainerRuntime {
-            base: self.base,
+            base: self.base.clone(),
             kind: self.kind,
         };
         let pulled = image.to_string();
@@ -339,8 +368,7 @@ impl ContainerRuntime {
                     return self.base.classify_probe_failure(&stderr);
                 }
 
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                Ok(stdout.trim() == "true")
+                Self::parse_running_output(&output.stdout)
             }
             RuntimeKind::AppleContainer => {
                 cmd.args(["inspect", name]);
@@ -354,29 +382,65 @@ impl ContainerRuntime {
                 let out_json: Value = serde_json::from_slice(&output.stdout)
                     .map_err(|e| DockerError::InspectFailed(e.to_string()))?;
 
-                Self::apple_container_inspect_state(&out_json).map(|state| state == "running")
+                Self::apple_container_inspect_running(&out_json)
             }
         }
     }
 
-    /// Accepts both the 0.12.x bare-string and 1.0.0 object `status`; any other shape is Err
-    /// so a gate never fails open.
-    fn apple_container_inspect_state(out_json: &Value) -> Result<&str> {
-        let Some(status) = out_json.pointer("/0/status") else {
-            return Err(DockerError::InspectFailed(
-                "apple container inspect: exit 0 but no /0/status in output".into(),
-            ));
-        };
-        status
-            .as_str()
-            .or_else(|| status.pointer("/state").and_then(Value::as_str))
-            .ok_or_else(|| {
-                DockerError::InspectFailed(
-                    "apple container inspect: /0/status is neither a string nor \
-                     an object with a string `state`"
-                        .into(),
-                )
-            })
+    fn parse_running_output(stdout: &[u8]) -> Result<bool> {
+        match stdout.trim_ascii() {
+            b"true" => Ok(true),
+            b"false" => Ok(false),
+            _ => Err(DockerError::InspectFailed(
+                "container inspect did not return a State.Running boolean".into(),
+            )),
+        }
+    }
+
+    pub(super) fn podman_worktree_container_running(
+        &self,
+        id: &str,
+        cmd: &mut Command,
+    ) -> Result<bool> {
+        // Unlike Moby, Podman sets State.Running=false while paused. Only stable
+        // stopped states are safe to release.
+        cmd.args(["container", "inspect", "-f", "{{.State.Status}}", id]);
+        let output = self.base.probe_output(cmd)?;
+        if !output.status.success() {
+            return self
+                .base
+                .classify_probe_failure(&String::from_utf8_lossy(&output.stderr));
+        }
+        match output.stdout.trim_ascii() {
+            b"created" | b"stopped" | b"exited" => Ok(false),
+            b"running" | b"paused" | b"restarting" | b"stopping" | b"initialized" | b"removing" => {
+                Ok(true)
+            }
+            _ => Err(DockerError::InspectFailed(
+                "Podman container inspect did not establish the worktree container state".into(),
+            )),
+        }
+    }
+
+    /// Accept both bare-string and object `status`. Treat transitions as live:
+    /// the worktree is not known to be safe to release until the guest is stopped.
+    fn apple_container_inspect_running(out_json: &Value) -> Result<bool> {
+        let status = out_json
+            .as_array()
+            .filter(|entries| entries.len() == 1)
+            .and_then(|entries| entries[0].get("status"))
+            .and_then(|status| {
+                status
+                    .as_str()
+                    .or_else(|| status.get("state").and_then(Value::as_str))
+            });
+        match status {
+            Some("running" | "starting" | "stopping") => Ok(true),
+            Some("stopped" | "created") => Ok(false),
+            _ => Err(DockerError::InspectFailed(
+                "Apple container inspect did not return a recognized container status".into(),
+            )),
+        }
     }
 
     pub(super) fn inspect_container_id(&self, name: &str) -> Result<String> {
@@ -524,7 +588,15 @@ impl ContainerRuntime {
 
     /// Read actual runtime configuration, not desired create arguments.
     pub(crate) fn inspect_container(&self, name_or_id: &str) -> Result<Option<InspectedContainer>> {
-        let mut command = self.base.command();
+        self.inspect_container_with_command(name_or_id, || self.base.command())
+    }
+
+    pub(super) fn inspect_container_with_command(
+        &self,
+        name_or_id: &str,
+        new_command: impl Fn() -> std::process::Command,
+    ) -> Result<Option<InspectedContainer>> {
+        let mut command = new_command();
         match self.kind {
             RuntimeKind::Docker | RuntimeKind::Podman => {
                 command.args(["container", "inspect", name_or_id]);
@@ -547,7 +619,7 @@ impl ContainerRuntime {
         };
         if matches!(self.kind, RuntimeKind::Docker | RuntimeKind::Podman) {
             Self::resolve_docker_volume_mounts(&mut inspected, |name| {
-                let mut command = self.base.command();
+                let mut command = new_command();
                 command.args(["volume", "inspect", name]);
                 let output = self.base.probe_output(&mut command)?;
                 if !output.status.success() {
@@ -718,7 +790,7 @@ impl ContainerRuntime {
             .and_then(Value::as_object)
             .ok_or_else(malformed)?;
         let id = Self::apple_container_inspect_id(value)?.to_owned();
-        let running = Self::apple_container_inspect_state(value)? == "running";
+        let running = Self::apple_container_inspect_running(value)?;
         let mounts = configuration
             .get("mounts")
             .and_then(Value::as_array)
@@ -1111,7 +1183,7 @@ struct RuntimeImages<'a> {
 
 impl super::sandbox_image::ImageSource for RuntimeImages<'_> {
     fn exists_locally(&self, image: &str) -> bool {
-        let base = self.runtime.base;
+        let base = &self.runtime.base;
         let exists = base.image_exists_locally(image);
         if exists {
             tracing::info!(target: "containers.runtime", "Using local {} image '{}'", base.name, image);
@@ -1382,31 +1454,55 @@ mod tests {
     }
 
     #[test]
+    fn running_output_requires_a_single_boolean() {
+        assert!(ContainerRuntime::parse_running_output(b"true\n").unwrap());
+        assert!(!ContainerRuntime::parse_running_output(b"false\r\n").unwrap());
+        for output in [b"".as_slice(), b"<no value>", b"false\ntrue", b"\xff"] {
+            assert!(ContainerRuntime::parse_running_output(output).is_err());
+        }
+    }
+
+    #[test]
     fn test_apple_container_inspect_shapes() {
         use serde_json::json;
         let cases = [
-            (json!([{"status": "running"}]), Some("running")),
-            (json!([{"status": "stopped"}]), Some("stopped")),
+            (json!([{"status": "running"}]), Some(true)),
+            (json!([{"status": "stopped"}]), Some(false)),
+            (json!([{"status": "created"}]), Some(false)),
+            (json!([{"status": "starting"}]), Some(true)),
             (
                 json!([{"status": {"state": "running", "networks": [], "startedDate": "2026-08-04T10:36:08Z"}}]),
-                Some("running"),
+                Some(true),
             ),
-            (json!([{"status": {"state": "stopped"}}]), Some("stopped")),
+            (json!([{"status": {"state": "stopped"}}]), Some(false)),
+            (json!([{"status": {"state": "stopping"}}]), Some(true)),
+            (json!([{"status": {"state": "unknown"}}]), None),
+            (json!([{"status": "bogus"}]), None),
             (json!([{"status": {"state": 3}}]), None),
             (json!([{"status": {"phase": "running"}}]), None),
             (json!([{"status": 3}]), None),
             (json!([{"status": null}]), None),
+            (json!([{"status": "stopped"}, {"status": "running"}]), None),
             (json!([{}]), None),
             (json!([]), None),
         ];
         for (payload, expected) in cases {
-            let result = ContainerRuntime::apple_container_inspect_state(&payload);
-            match expected {
-                Some(state) => {
-                    let parsed = result.unwrap_or_else(|e| panic!("{payload}: {e}"));
-                    assert_eq!(parsed, state);
-                }
-                None => assert!(result.is_err(), "expected Err for {payload}"),
+            let result = ContainerRuntime::apple_container_inspect_running(&payload);
+            assert_eq!(result.ok(), expected, "{payload}");
+            if let Some(status) = payload
+                .as_array()
+                .filter(|entries| entries.len() == 1)
+                .and_then(|entries| entries[0].get("status"))
+            {
+                let full = json!([{
+                    "id": "container-name", "status": status, "configuration": {"mounts": []},
+                }]);
+                let inspected = ContainerRuntime::parse_apple_inspected_container(&full);
+                assert_eq!(
+                    inspected.ok().map(|container| container.running),
+                    expected,
+                    "{full}"
+                );
             }
         }
 

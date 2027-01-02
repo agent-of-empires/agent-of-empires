@@ -120,6 +120,7 @@ impl Instance {
             workspace_info: None,
             sandbox_info: None,
             sandbox_pin: None,
+            older_sandbox_pins: Vec::new(),
             sandbox_store_generation:
                 crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION,
             sandbox_store_transition_paths: Vec::new(),
@@ -131,13 +132,16 @@ impl Instance {
             resume_binding: None,
             active_execution: None,
             sandbox_launch: None,
+            unresolved_launch: None,
             minted_launch: None,
             unwritten_pin: None,
             omp_capture_generation: None,
             lifecycle_generation: 0,
             resume_probe_failed_sid: None,
+            unwritten_retry: None,
             resume_intent: ResumeIntent::Default,
             force_fresh_next_launch: false,
+            session_id_file_tool: None,
             extra_args_delivered_turns: None,
             launched_startup_turns: None,
             replaced_extra_args: None,
@@ -176,6 +180,7 @@ impl Instance {
             agent_mode: None,
             pending_host_env: Vec::new(),
             launch_admission: None,
+            sandbox_notice: None,
             before_start_minted_for_launch: false,
             terminal_destination_preflight: false,
             capture_started_at: None,
@@ -1009,8 +1014,20 @@ impl Instance {
     /// Whether this pane's conversation id is published into its AoE hook sidecar. See
     /// [`crate::agents::SessionCaptureSpec::reads_hook_sidecar`].
     pub(super) fn capture_reads_hook_sidecar(&self) -> bool {
-        self.source_session_support()
-            .is_some_and(|(capture, context)| capture.reads_hook_sidecar(context))
+        !self.session_id_file_is_foreign()
+            && self
+                .source_session_support()
+                .is_some_and(|(capture, context)| capture.reads_hook_sidecar(context))
+    }
+
+    /// Whether capture would read the `session_id` file of a tool this row left, whose agent may
+    /// still run. A launch with an execution reads a file named after itself instead.
+    pub(super) fn session_id_file_is_foreign(&self) -> bool {
+        self.active_execution.is_none()
+            && self
+                .session_id_file_tool
+                .as_ref()
+                .is_some_and(|owner| *owner != self.tool)
     }
 
     pub(super) fn source_capture_backend(&self) -> Option<crate::agents::SessionCaptureBackend> {
@@ -1377,6 +1394,7 @@ impl Instance {
             active: None,
             pi_session_path: None,
             minted_launch: None,
+            unresolved_launch: None,
         })
     }
 
@@ -1974,6 +1992,7 @@ mod tests {
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         });
         sandboxed.agent_session_binding = Some(legacy());
         assert!(!sandboxed.attest_launch_default_store(Some(&observed)));

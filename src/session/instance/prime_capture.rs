@@ -625,14 +625,20 @@ impl Instance {
                 let [store] = execution.binding.stores.as_slice() else {
                     anyhow::bail!("the fork's launch records no single conversation store");
                 };
-                let sandbox = self.sandbox_info.as_ref();
+                let sandbox = self
+                    .sandbox_info
+                    .as_ref()
+                    .context("the fork has no sandbox")?;
                 crate::session::conversation_carry::copy_conversation(
                     parent_store,
                     store,
                     layout,
                     &parent.session_id,
-                    &sandbox.context("the fork has no sandbox")?.image,
-                    crate::session::conversation_carry::selinux_relabel(self),
+                    &crate::session::conversation_carry::Helper {
+                        runtime: sandbox.runtime(),
+                        image: &sandbox.image,
+                        relabel: crate::session::conversation_carry::selinux_relabel(self),
+                    },
                     crate::session::conversation_carry::Existing::Keep,
                 )?;
                 rebound.transcript_path = None;

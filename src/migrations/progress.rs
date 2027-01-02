@@ -7,6 +7,7 @@
 //! no reporter installed every call is a no-op.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -69,7 +70,9 @@ thread_local! {
     /// a migration reports from the thread that runs it, and two can run at
     /// once (the boot pass and a store move from a session launch); a
     /// process-wide slot would route one's events to the other's renderer.
-    static REPORTERS: RefCell<Vec<(u64, Reporter)>> = const { RefCell::new(Vec::new()) };
+    /// The set holds the sandboxes [`sandbox_kept`] reported to that reporter.
+    static REPORTERS: RefCell<Vec<(u64, Reporter, BTreeSet<String>)>> =
+        const { RefCell::new(Vec::new()) };
     static ANNOUNCED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -82,7 +85,7 @@ static NEXT_REPORTER_ID: AtomicU64 = AtomicU64::new(1);
 pub(crate) fn install(reporter: Option<Reporter>) -> ReporterGuard {
     let id = reporter.map(|reporter| {
         let id = NEXT_REPORTER_ID.fetch_add(1, Ordering::Relaxed);
-        REPORTERS.with(|reporters| reporters.borrow_mut().push((id, reporter)));
+        REPORTERS.with(|reporters| reporters.borrow_mut().push((id, reporter, BTreeSet::new())));
         id
     });
     ReporterGuard(id)
@@ -93,7 +96,7 @@ pub(crate) struct ReporterGuard(Option<u64>);
 impl Drop for ReporterGuard {
     fn drop(&mut self) {
         if let Some(id) = self.0.take() {
-            REPORTERS.with(|reporters| reporters.borrow_mut().retain(|(other, _)| *other != id));
+            REPORTERS.with(|reporters| reporters.borrow_mut().retain(|(other, ..)| *other != id));
         }
     }
 }
@@ -119,7 +122,7 @@ pub(crate) fn report(event: Event) {
         reporters
             .borrow()
             .last()
-            .map(|(_, reporter)| reporter.clone())
+            .map(|(_, reporter, _)| reporter.clone())
     });
     if let Some(reporter) = reporter {
         reporter(event);
@@ -138,10 +141,29 @@ pub(crate) fn notice(message: impl Into<String>) {
     report(Event::Notice(message.into()));
 }
 
+/// Reports a sandbox as pending, unless [`sandbox_kept`] already told this run why it is.
 pub(super) fn sandbox_deferred(id: &str, message: impl std::fmt::Display) {
+    let told = REPORTERS.with(|reporters| {
+        let reporters = reporters.borrow();
+        reporters.last().is_some_and(|(.., kept)| kept.contains(id))
+    });
+    if told {
+        return;
+    }
     report(Event::SandboxDeferred {
         id: id.to_owned(),
         message: format!("sandbox {id}: {message}"),
+    });
+}
+
+/// [`sandbox_deferred`] for a container only the user may remove. Later passes of the run meet
+/// the same container and must not report another cause.
+pub(super) fn sandbox_kept(id: &str, refusal: &crate::session::SandboxRefusal) {
+    sandbox_deferred(id, refusal);
+    REPORTERS.with(|reporters| {
+        if let Some((.., kept)) = reporters.borrow_mut().last_mut() {
+            kept.insert(id.to_owned());
+        }
     });
 }
 

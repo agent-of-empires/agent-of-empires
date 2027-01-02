@@ -79,14 +79,14 @@ pub enum SidWrite {
 pub struct CaptureCommit {
     pub(crate) outcome: SidWrite,
     /// Meaningful only when `outcome` is `Applied`; otherwise do not adopt it.
-    pub(crate) failed_sid: Option<String>,
+    pub(crate) failure: ResumeFailure,
 }
 
 impl CaptureCommit {
     pub(crate) fn unapplied(outcome: SidWrite) -> Self {
         Self {
             outcome,
-            failed_sid: None,
+            failure: ResumeFailure::default(),
         }
     }
 }
@@ -269,10 +269,26 @@ impl Instance {
             );
             instance.active_execution = self.active_execution.clone();
             instance
+                .unresolved_launch
+                .clone_from(&self.unresolved_launch);
+            instance
                 .retroactive_capture_excludes
                 .clone_from(&self.retroactive_capture_excludes);
             instance.minted_launch.clone_from(&self.minted_launch);
-            instance.unwritten_pin = None;
+            // A fallback that handed this id to no agent did not consume its absence evidence.
+            let retain_unwritten = instance
+                .unwritten_pin
+                .as_ref()
+                .zip(instance.unresolved_launch.as_ref())
+                .is_some_and(|(pin, launch)| {
+                    !launch.capture_current
+                        && self.unwritten_pin.as_ref() == Some(pin)
+                        && instance.agent_session_id.as_deref() == Some(pin.session_id.as_str())
+                        && pin.launch_id == launch.launch_id
+                });
+            if !retain_unwritten {
+                instance.unwritten_pin = None;
+            }
             instance.resume_intent.clone_from(&committed.intent);
             instance
                 .resume_binding
@@ -306,7 +322,7 @@ impl Instance {
                     if let Ok(insts) = storage.load() {
                         if let Some(disk) = insts.into_iter().find(|i| i.id == self.id) {
                             self.adopt_conversation_state(disk.conversation_state());
-                            self.resume_probe_failed_sid = disk.resume_probe_failed_sid;
+                            self.set_resume_failure(disk.resume_failure());
                         }
                     }
                 }
@@ -318,7 +334,7 @@ impl Instance {
                 Ok(insts) => match insts.into_iter().find(|i| i.id == self.id) {
                     Some(disk) => {
                         self.adopt_conversation_state(disk.conversation_state());
-                        self.resume_probe_failed_sid = disk.resume_probe_failed_sid;
+                        self.set_resume_failure(disk.resume_failure());
                         SidPersistOutcome::Published
                     }
                     None => {
@@ -453,16 +469,25 @@ pub fn persist_session_with_storage(
     observation: &crate::session::poller::SessionIdObservation,
     expected: &ConversationState,
 ) -> CaptureCommit {
-    persist_session_guarded(storage, instance_id, observation, expected, &|_| true)
+    persist_session_guarded(
+        storage,
+        instance_id,
+        observation,
+        expected,
+        &|_| true,
+        |_| {},
+    )
 }
 
-/// [`persist_session_with_storage`], skipped unless `guard` accepts the live row.
+/// `persist_session_with_storage`, skipped unless `guard` accepts the live row. `applied` runs
+/// on that row in the same transaction.
 pub fn persist_session_guarded(
     storage: &dyn crate::session::SessionStore,
     instance_id: &str,
     observation: &crate::session::poller::SessionIdObservation,
     expected: &ConversationState,
     guard: &dyn Fn(&Instance) -> bool,
+    applied: impl Fn(&mut Instance),
 ) -> CaptureCommit {
     let session_id = observation.sid.as_str();
     if !is_valid_session_id(session_id) {
@@ -545,9 +570,10 @@ pub fn persist_session_guarded(
             instance.resume_intent = ResumeIntent::Default;
             instance.resume_binding = None;
         }
+        applied(instance);
         Ok(CaptureCommit {
             outcome: SidWrite::Applied,
-            failed_sid: instance.resume_probe_failed_sid.clone(),
+            failure: instance.resume_failure(),
         })
     });
     match result {
@@ -580,6 +606,7 @@ mod tests {
             active: None,
             pi_session_path: None,
             minted_launch: None,
+            unresolved_launch: None,
         }
     }
 

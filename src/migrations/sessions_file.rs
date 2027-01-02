@@ -9,12 +9,31 @@ use tracing::{debug, warn};
 /// Every profile's `sessions.json`, then the legacy top-level one from the
 /// pre-profiles layout.
 pub(super) fn session_files(app_dir: &Path) -> Result<Vec<PathBuf>> {
+    session_files_with_inventory(app_dir, false)
+}
+
+/// Like `session_files`, but an inaccessible profile must not look absent when proving history.
+pub(super) fn session_files_with_inventory(app_dir: &Path, strict: bool) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     let profiles = app_dir.join("profiles");
-    if profiles.exists() {
+    let profiles_exist = if strict {
+        profiles.try_exists()?
+    } else {
+        profiles.exists()
+    };
+    if profiles_exist {
         for entry in fs::read_dir(&profiles)? {
             let path = entry?.path();
-            if path.is_dir() {
+            let is_dir = if strict {
+                match path.metadata() {
+                    Ok(metadata) => metadata.is_dir(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(error) => return Err(error.into()),
+                }
+            } else {
+                path.is_dir()
+            };
+            if is_dir {
                 paths.push(path.join("sessions.json"));
             }
         }

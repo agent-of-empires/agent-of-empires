@@ -2854,8 +2854,8 @@ impl RetryStartingGuard {
 
     /// The sandbox preparation failed with `error`: for a resumed stop, the Agent's startup error.
     /// Not a refusal the handler answers itself: a superseded or gone row, a blocked start, a
-    /// required sandbox login, or an unavailable store, whose response already tells the waiting
-    /// Client what to do.
+    /// required sandbox login, a sandbox refusal, or an unavailable store, whose response already
+    /// tells the waiting Client what to do.
     pub(crate) fn fail_preparation(
         mut self,
         agent: &str,
@@ -2866,6 +2866,7 @@ impl RetryStartingGuard {
             || error.is::<crate::session::SessionGone>()
             || error.is::<crate::session::StartBlocked>()
             || error.is::<crate::session::SandboxLoginRequired>()
+            || error.is::<crate::session::SandboxRefusal>()
             || error.is::<crate::session::NativeStoreUnavailable>()
         {
             return;

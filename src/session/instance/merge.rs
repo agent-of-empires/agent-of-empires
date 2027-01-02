@@ -87,6 +87,7 @@ impl Instance {
         self.recovered_fork_child = prior.recovered_fork_child;
         self.pending_host_env = prior.pending_host_env;
         self.launch_admission = prior.launch_admission;
+        self.sandbox_notice = prior.sandbox_notice;
         self.before_start_minted_for_launch = prior.before_start_minted_for_launch;
         self.pi_extension_launched = prior.pi_extension_launched;
         self.identity_publisher_launched = prior.identity_publisher_launched;
@@ -94,6 +95,7 @@ impl Instance {
         self.file_watch = self.file_watch.take().or(prior.file_watch);
         if let (Some(fresh), Some(previous)) = (self.sandbox_info.as_mut(), prior.sandbox_info) {
             fresh.before_start_env = previous.before_start_env;
+            fresh.container_runtime = previous.container_runtime;
             // The live container's workdir outranks a stale persisted pin (#4806).
             if fresh.container_name == previous.container_name
                 && (fresh.container_id.is_none() || fresh.container_id == previous.container_id)
@@ -141,6 +143,7 @@ impl Instance {
         self.host_terminal_takeover_owner
             .clone_from(&src.host_terminal_takeover_owner);
         self.sandbox_launch.clone_from(&src.sandbox_launch);
+        self.older_sandbox_pins.clone_from(&src.older_sandbox_pins);
     }
 
     /// Same fields as `merge_post_start`. Resume-probe failure markers are
@@ -152,7 +155,7 @@ impl Instance {
         }
         self.merge_post_start(src);
         if self.agent_session_id == src.agent_session_id {
-            self.resume_probe_failed_sid = src.resume_probe_failed_sid.clone();
+            self.set_resume_failure(src.resume_failure());
         }
     }
 
@@ -171,7 +174,7 @@ impl Instance {
             || self.omp_capture_generation == src.omp_capture_generation;
         self.lifecycle_generation = src.lifecycle_generation;
         let conversation_unchanged = before.conversation_state().matches(self);
-        let marker_unchanged = self.resume_probe_failed_sid == before.resume_probe_failed_sid;
+        let marker_unchanged = self.resume_failure() == before.resume_failure();
 
         if generation_can_merge {
             self.omp_capture_generation = src.omp_capture_generation.clone();
@@ -190,7 +193,7 @@ impl Instance {
         );
         if generation_can_merge && marker_unchanged && self.agent_session_id == src.agent_session_id
         {
-            self.resume_probe_failed_sid = src.resume_probe_failed_sid.clone();
+            self.set_resume_failure(src.resume_failure());
         }
     }
 
@@ -256,6 +259,7 @@ impl Instance {
             (self.sandbox_info.as_mut(), previous.sandbox_info.as_ref())
         {
             reloaded_sandbox.before_start_env = runtime_sandbox.before_start_env.clone();
+            reloaded_sandbox.container_runtime = runtime_sandbox.container_runtime;
         }
     }
 
@@ -291,6 +295,7 @@ impl Instance {
     /// structured view agent switch.
     pub(crate) fn rebind_terminal_tool_fresh(&mut self, new_tool: &str) {
         self.capture_poller.clear();
+        self.leave_session_id_file(new_tool);
         self.adopt_tool(new_tool);
         self.command.clear();
         self.extra_args.clear();
@@ -298,7 +303,8 @@ impl Instance {
         self.resume_intent = ResumeIntent::Default;
         self.resume_binding = None;
         self.active_execution = None;
-        self.sandbox_launch = None;
+        self.unresolved_launch = None;
+        self.retire_sandbox_launch();
         self.terminal_rebind_pending = false;
     }
 
@@ -356,6 +362,10 @@ impl Instance {
                 agent_session_binding: self.agent_session_binding.take(),
                 pi_session_path: self.pi_session_path.take(),
                 acp_session_id: self.acp_session_id.take(),
+                unresolved_launch: self.unresolved_launch.take().map(|mut launch| {
+                    launch.capture_current = false;
+                    launch
+                }),
             };
             if !outgoing.is_empty() {
                 self.prior_tool_session_ids
@@ -371,9 +381,16 @@ impl Instance {
                 restored.pi_session_path,
             );
             self.acp_session_id = restored.acp_session_id;
+            // The parked id may have moved to another row since.
+            self.unresolved_launch = restored
+                .unresolved_launch
+                .filter(|_| self.agent_session_id.is_some());
             self.resume_intent = ResumeIntent::Default;
             self.resume_binding = None;
+        } else {
+            self.unresolved_launch = None;
         }
+        self.leave_session_id_file(new_tool);
         self.adopt_tool(new_tool);
 
         self.acp_load_session_capable = None;
@@ -382,7 +399,7 @@ impl Instance {
         // Both name a launch of the outgoing tool, which says nothing about a restored conversation.
         self.unwritten_pin = None;
         self.launch_declaration = None;
-        self.sandbox_launch = None;
+        self.retire_sandbox_launch();
         self.acp_effort = None;
         self.acp_model_config.clear();
         self.agent_model = None;
@@ -437,6 +454,16 @@ impl Instance {
         // A carried transcript permits a new probe under the selected account.
         self.resume_probe_failed_sid = None;
         self.acp_load_session_capable = None;
+    }
+
+    /// Keep naming the tool that last launched, so a switch back before `new_tool` launches reads
+    /// its file again. An unknown owner stays unknown.
+    fn leave_session_id_file(&mut self, new_tool: &str) {
+        let owner = self
+            .session_id_file_tool
+            .take()
+            .unwrap_or_else(|| self.tool.clone());
+        self.session_id_file_tool = (owner != new_tool).then_some(owner);
     }
 
     /// Take on `new_tool`'s identity: the name plus the `agent_detect_as`
@@ -724,6 +751,16 @@ mod tests {
         }
         live.swap_tool("codex");
         assert_eq!(live.sandbox_launch, None);
+
+        // The tool changed, but an Apple container it ran in may still hold the conversation.
+        let mut launch = record("launch-3");
+        launch.container.runtime.kind = crate::session::ContainerRuntimeName::AppleContainer;
+        let id = launch.container.id.clone();
+        live.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+        live.sandbox_launch = Some(launch);
+        live.rebind_terminal_tool_fresh("codex");
+        assert_eq!(live.sandbox_launch, None);
+        assert_eq!(live.sandbox_containers()[0].name, id);
     }
 
     fn patch(
@@ -1374,6 +1411,7 @@ mod tests {
             PriorToolSession {
                 agent_session_id: Some("stale-on-the-other-account".to_string()),
                 acp_session_id: None,
+                unresolved_launch: None,
                 agent_session_binding: None,
                 pi_session_path: None,
             },
@@ -1413,6 +1451,7 @@ mod tests {
             PriorToolSession {
                 agent_session_id: Some("keep-me".to_string()),
                 acp_session_id: None,
+                unresolved_launch: None,
                 agent_session_binding: None,
                 pi_session_path: None,
             },
