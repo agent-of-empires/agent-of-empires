@@ -94,8 +94,7 @@ impl RunnerCapture {
                 Self::CancelledBeforeBirth { .. } => {}
                 Self::Unresolved { .. } => unreachable!(),
             }
-            let record = load(session_id)
-                .map_err(|error| anyhow::anyhow!("worker registry is unreadable: {error:#}"))?;
+            let record = load(session_id).context("worker registry is unreadable")?;
             let peer_pid = peer_pid(session_id).map_err(|error| {
                 anyhow::anyhow!("runner socket identity is unreadable: {error:#}")
             })?;
