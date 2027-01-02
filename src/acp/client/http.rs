@@ -131,6 +131,10 @@ pub struct HttpClient {
 pub enum HttpError {
     #[error("daemon HTTP request or response failed")]
     Transport,
+    #[error("the local Daemon is unavailable")]
+    LocalDaemonUnavailable,
+    #[error("plugin update information is unavailable in CityHall mode")]
+    PluginUpdatesCityhall,
     #[error("plugin command not sent")]
     NotSent,
     #[error("structured view session {0} not found on the daemon")]
@@ -298,6 +302,17 @@ impl From<reqwest::Error> for HttpError {
 }
 
 impl HttpClient {
+    /// Target the native API directly, without discovery overrides or auto-start.
+    pub fn local() -> Result<Self, HttpError> {
+        let path = crate::daemon::host_transport::local_socket_path()
+            .map_err(|_| HttpError::LocalDaemonUnavailable)?;
+        Self::local_at(path)
+    }
+
+    pub fn local_at(path: std::path::PathBuf) -> Result<Self, HttpError> {
+        Self::new(crate::daemon::local_unix_endpoint(path, None))
+    }
+
     pub fn new(endpoint: DaemonEndpoint) -> Result<Self, HttpError> {
         let url = crate::daemon::sessions_url(&endpoint.base_url)?;
         let token = endpoint.bearer_token();
@@ -1642,6 +1657,53 @@ impl HttpClient {
         Ok(crate::daemon::decode_json(response).await?)
     }
 
+    /// Checks every installed plugin and reports whether the Daemon saved the results.
+    pub async fn check_plugin_updates(
+        &self,
+    ) -> Result<(Vec<crate::plugin::update_check::UpdateStatus>, bool), HttpError> {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            updates: Vec<crate::plugin::update_check::UpdateStatus>,
+            saved: bool,
+        }
+        let url = format!("{}/api/plugins/updates", self.endpoint.base_url);
+        let request = self.http.get(&url).timeout(PLUGIN_PREVIEW_TIMEOUT);
+        let res = check_plugin_updates_status(self.execute(request).await?)?;
+        let body = crate::daemon::decode_json::<Body>(res).await?;
+        Ok((body.updates, body.saved))
+    }
+
+    /// The last check's per-plugin statuses, including updates whose notices were dismissed.
+    pub async fn cached_plugin_update_statuses(
+        &self,
+    ) -> Result<Vec<crate::plugin::update_check::UpdateStatus>, HttpError> {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            updates: Vec<crate::plugin::update_check::UpdateStatus>,
+        }
+        let url = format!("{}/api/plugins/updates/cached", self.endpoint.base_url);
+        let response = check_plugin_updates_status(self.execute(self.http.get(&url)).await?)?;
+        Ok(crate::daemon::decode_json::<Body>(response).await?.updates)
+    }
+
+    /// The plugin updates the Daemon's last check says to announce. No network on its side.
+    pub async fn pending_plugin_updates(
+        &self,
+    ) -> Result<Vec<crate::plugin::update_check::PendingUpdate>, HttpError> {
+        let url = format!("{}/api/plugins/updates/cached", self.endpoint.base_url);
+        decode_pending(self.execute(self.http.get(&url)).await?).await
+    }
+
+    pub async fn dismiss_plugin_updates(
+        &self,
+        updates: &[crate::plugin::update_check::PendingUpdate],
+    ) -> Result<(), HttpError> {
+        let url = format!("{}/api/plugins/updates/dismiss", self.endpoint.base_url);
+        let body = serde_json::json!({ "updates": updates });
+        check_plugin_updates_status(self.execute(self.http.post(&url).json(&body)).await?)?;
+        Ok(())
+    }
+
     pub async fn preview_plugin_update(
         &self,
         id: &str,
@@ -1997,6 +2059,48 @@ fn sanitize_cause(text: &str) -> String {
                 )
         })
         .collect()
+}
+
+/// [`HttpClient::pending_plugin_updates`] for a caller that already has a connection to
+/// the Daemon: it connects to that `peer` under the same authority and sends only the
+/// given `headers`, with no login or proxy of its own.
+pub async fn pending_plugin_updates_via(
+    base_url: &str,
+    peer: std::net::SocketAddr,
+    headers: header::HeaderMap,
+) -> Result<Vec<crate::plugin::update_check::PendingUpdate>, HttpError> {
+    let url = reqwest::Url::parse(&format!("{base_url}/api/plugins/updates/cached"))
+        .map_err(|_| HttpError::Transport)?;
+    let authenticated =
+        headers.contains_key(header::AUTHORIZATION) || headers.contains_key(header::COOKIE);
+    let host = url.host_str().ok_or(HttpError::Transport)?;
+    let http = crate::daemon::native_http_client_builder(&url, authenticated)?
+        .no_proxy()
+        .resolve_to_addrs(host, &[peer])
+        .build()
+        .map_err(|_| HttpError::Transport)?;
+    let request = http.get(url).headers(headers).build()?;
+    decode_pending(crate::daemon::transport::execute(&http, request).await?).await
+}
+
+async fn decode_pending(
+    res: reqwest::Response,
+) -> Result<Vec<crate::plugin::update_check::PendingUpdate>, HttpError> {
+    #[derive(serde::Deserialize)]
+    struct Body {
+        pending: Vec<crate::plugin::update_check::PendingUpdate>,
+    }
+    let res = check_plugin_updates_status(res)?;
+    Ok(crate::daemon::decode_json::<Body>(res).await?.pending)
+}
+
+fn check_plugin_updates_status(res: reqwest::Response) -> Result<reqwest::Response, HttpError> {
+    if crate::daemon::ApiErrorCode::from_headers(res.status(), res.headers(), false)
+        == Some(crate::daemon::ApiErrorCode::CityhallMode)
+    {
+        return Err(HttpError::PluginUpdatesCityhall);
+    }
+    check_global_status(res)
 }
 
 fn check_global_status(res: reqwest::Response) -> Result<reqwest::Response, HttpError> {

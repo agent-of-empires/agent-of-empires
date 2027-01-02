@@ -7,6 +7,7 @@ use super::bindings::{self, ActionId};
 use crate::containers::image_pull::PullFailureReason;
 use crate::containers::image_update::ImageUpdate;
 use crate::containers::pull_progress::{ProgressSnapshot, PullPhase};
+use crate::plugin::update_check::PendingUpdate;
 use crate::update::UpdateInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -20,11 +21,12 @@ pub(crate) enum UpdateBar<'a> {
     /// The Daemon's live sandbox line; there is nothing to dismiss.
     Live(&'a str),
     AppUpdate(&'a UpdateInfo),
+    PluginUpdates(&'a [PendingUpdate]),
     ImageUpdate(&'a ImageUpdate),
 }
 
 impl<'a> UpdateBar<'a> {
-    /// Status first, then a pull, the live line, the AoE update, and the sandbox image, which
+    /// Status first, then a pull, the live line, the AoE update, plugin updates, and the sandbox image, which
     /// stays hidden while a pull runs or its outcome waits, even a hidden one, so its pull key
     /// can't re-arm into a no-op.
     pub(crate) fn pick(
@@ -32,6 +34,7 @@ impl<'a> UpdateBar<'a> {
         pull: Option<&'a PullLine>,
         live: Option<&'a str>,
         app_update: Option<&'a UpdateInfo>,
+        plugin_updates: &'a [PendingUpdate],
         image_update: Option<&'a ImageUpdate>,
         pull_in_flight: bool,
     ) -> Option<Self> {
@@ -46,6 +49,9 @@ impl<'a> UpdateBar<'a> {
         }
         if let Some(info) = app_update {
             return Some(Self::AppUpdate(info));
+        }
+        if !plugin_updates.is_empty() {
+            return Some(Self::PluginUpdates(plugin_updates));
         }
         image_update
             .filter(|_| !pull_in_flight)
@@ -62,6 +68,7 @@ pub(crate) enum DrawnBar {
     Pull(DrawnPull),
     Live,
     AppUpdate { version: String },
+    PluginUpdates(Vec<PendingUpdate>),
     ImageUpdate { digest: String },
 }
 
@@ -86,6 +93,7 @@ impl DrawnBar {
             UpdateBar::AppUpdate(info) => Self::AppUpdate {
                 version: info.latest_version.clone(),
             },
+            UpdateBar::PluginUpdates(updates) => Self::PluginUpdates(updates.to_vec()),
             UpdateBar::ImageUpdate(update) => Self::ImageUpdate {
                 digest: update.remote_digest.clone(),
             },

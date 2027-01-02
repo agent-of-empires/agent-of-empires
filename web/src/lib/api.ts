@@ -922,6 +922,8 @@ export interface PluginView {
   needs_reapproval: boolean;
   /** The installed commit or file hash, null when none is recorded. A reinstall can change it but not `version`. */
   revision: string | null;
+  /** Opaque identity of this installation, null when no lock is recorded. */
+  installation_id: string | null;
 }
 
 export interface PluginListResponse {
@@ -971,13 +973,19 @@ export function fetchPluginCommands(): Promise<PluginCommandsResponse | null> {
 export interface PluginUpdateStatus {
   id: string;
   source: string;
+  /** Identity of the installed lock snapshot checked by the Daemon. */
+  installation_id: string | null;
+  /** When the Daemon started the check that produced this verdict. */
+  checked_at?: string | null;
   current: string;
   available: string | null;
   needs_update: boolean;
   error: string | null;
 }
 
-export type PluginUpdatesResult = { kind: "ok"; updates: PluginUpdateStatus[] } | { kind: "error"; message: string };
+export type PluginUpdatesResult =
+  | { kind: "ok"; updates: PluginUpdateStatus[]; saved: boolean }
+  | { kind: "error"; message: string };
 
 /** Check installed plugins for updates. Returns a discriminated result (like
  *  discoverPlugins) so this explicit action can report why it failed instead of
@@ -987,11 +995,41 @@ export async function fetchPluginUpdates(): Promise<PluginUpdatesResult> {
     return await kindRequest(
       "/api/plugins/updates",
       { headers: ACCEPT_JSON },
-      (p) => (Array.isArray(p.updates) ? { kind: "ok" as const, updates: p.updates as PluginUpdateStatus[] } : null),
+      (p) =>
+        Array.isArray(p.updates)
+          ? { kind: "ok" as const, updates: p.updates as PluginUpdateStatus[], saved: p.saved === true }
+          : null,
       "Update check failed",
     );
   } catch {
     return { kind: "error", message: "Network error." };
+  }
+}
+
+/** An update the Daemon's last check says to announce. */
+export interface PluginUpdateNotice {
+  id: string;
+  source: string;
+  version: string;
+}
+
+export interface CachedPluginUpdates {
+  updates: PluginUpdateStatus[];
+  pending: PluginUpdateNotice[];
+  checked_at: string | null;
+}
+
+/** The Daemon's last plugin update check, with no network on its side; null when it can't be read. */
+export async function fetchCachedPluginUpdates(): Promise<CachedPluginUpdates | null> {
+  const res = await fetchJson<CachedPluginUpdates>("/api/plugins/updates/cached");
+  return res && Array.isArray(res.updates) && Array.isArray(res.pending) ? res : null;
+}
+
+export async function dismissPluginUpdateNotice(updates: PluginUpdateNotice[]): Promise<boolean> {
+  try {
+    return await fetchOk("/api/plugins/updates/dismiss", jsonInit("POST", { updates }));
+  } catch {
+    return false;
   }
 }
 
@@ -1239,6 +1277,8 @@ export interface PluginUpdateConsent {
   id: string;
   from_version: string;
   to_version: string;
+  notice_version: string;
+  notice_source: string;
   prior_capabilities: string[];
   new_capabilities: string[];
   added_capabilities: string[];
@@ -1435,9 +1475,17 @@ export type PluginDismissResult = { kind: "ok" } | { kind: "error"; message: str
 
 /** Record an in-app decline of an available update so it stops nagging until the
  *  next version. */
-export async function dismissPluginUpdate(id: string, fingerprint: string): Promise<PluginDismissResult> {
+export async function dismissPluginUpdate(
+  id: string,
+  fingerprint: string,
+  version: string,
+  source: string,
+): Promise<PluginDismissResult> {
   try {
-    const res = await fetch(`/api/plugins/${encodeURIComponent(id)}/update/dismiss`, jsonInit("POST", { fingerprint }));
+    const res = await fetch(
+      `/api/plugins/${encodeURIComponent(id)}/update/dismiss`,
+      jsonInit("POST", { fingerprint, version, source }),
+    );
     if (res.ok) return { kind: "ok" };
     const payload = (await res.json().catch(() => null)) as Payload | null;
     return { kind: "error", message: stringField(payload, "message") ?? `Dismiss failed (HTTP ${res.status}).` };

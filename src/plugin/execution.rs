@@ -1,23 +1,27 @@
 //! Fixed plugin Git/build budget and incarnation-bound writer settlement.
+use std::future::Future;
 use std::io::Read;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
+use tokio_util::sync::CancellationToken;
 
 /// Git progress and error text is diagnostic only; commit identities and ref
 /// listings are never truncated, they feed the resolved commit.
 pub(super) const DIAGNOSTIC_LIMIT: usize = 64 * 1024;
 
-#[derive(Clone, Copy)]
 pub(super) struct Budget {
     deadline: Instant,
-    #[cfg(test)]
-    expired: Option<&'static std::sync::atomic::AtomicBool>,
+    shutdown: Option<CancellationToken>,
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("plugin Git/build execution exhausted its two-hour operation budget")]
+#[error("plugin update check cancelled")]
+pub(super) struct Cancelled;
+
+#[derive(Debug, thiserror::Error)]
+#[error("plugin Git/build execution ran out of time")]
 pub(super) struct Exhausted;
 
 #[derive(Debug, thiserror::Error)]
@@ -40,43 +44,75 @@ pub(super) fn catch_panic<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
 
 impl Budget {
     pub(super) fn new() -> Self {
+        Self::lasting(super::EXECUTION_BUDGET)
+    }
+
+    pub(super) fn lasting(limit: Duration) -> Self {
         Self {
-            deadline: Instant::now() + super::EXECUTION_BUDGET,
-            #[cfg(test)]
-            expired: None,
+            deadline: Instant::now() + limit,
+            shutdown: None,
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn controlled_for_test(expired: &'static std::sync::atomic::AtomicBool) -> Self {
+    pub(super) fn stopped_by(self, shutdown: &CancellationToken) -> Self {
         Self {
-            expired: Some(expired),
-            ..Self::new()
+            shutdown: Some(shutdown.clone()),
+            ..self
         }
     }
 
-    fn is_expired(self) -> bool {
-        #[cfg(test)]
-        if let Some(expired) = self.expired {
-            return expired.load(std::sync::atomic::Ordering::SeqCst);
+    pub(super) fn check_shutdown(&self) -> Result<()> {
+        if self
+            .shutdown
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(Cancelled.into());
         }
-        Instant::now() >= self.deadline
+        Ok(())
     }
 
-    pub(super) fn run(self, command: &mut Command) -> Result<Output> {
+    pub(super) async fn network<T>(&self, request: impl Future<Output = Result<T>>) -> Result<T> {
+        match &self.shutdown {
+            Some(shutdown) => shutdown
+                .run_until_cancelled(request)
+                .await
+                .ok_or(Cancelled)?,
+            None => request.await,
+        }
+    }
+
+    /// Race a single network transfer against shutdown and the shared deadline.
+    pub(super) async fn network_within<T>(&self, request: impl Future<Output = T>) -> Result<T> {
+        self.network(async {
+            self.check()?;
+            tokio::time::timeout_at(self.deadline.into(), request)
+                .await
+                .map_err(|_| Exhausted.into())
+        })
+        .await
+    }
+
+    fn check(&self) -> Result<()> {
+        self.check_shutdown()?;
+        if Instant::now() >= self.deadline {
+            return Err(Exhausted.into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn run(&self, command: &mut Command) -> Result<Output> {
         self.run_captured(command, true)
     }
 
     /// Clone and checkout stdout is discarded by every caller, so it must not
     /// be buffered. Diagnostics stay bounded either way.
-    pub(super) fn run_discarding_stdout(self, command: &mut Command) -> Result<Output> {
+    pub(super) fn run_discarding_stdout(&self, command: &mut Command) -> Result<Output> {
         self.run_captured(command, false)
     }
 
-    fn run_captured(self, command: &mut Command, keep_stdout: bool) -> Result<Output> {
-        if self.is_expired() {
-            return Err(Exhausted.into());
-        }
+    fn run_captured(&self, command: &mut Command, keep_stdout: bool) -> Result<Output> {
+        self.check()?;
         let mut child = crate::process::OwnedProcessGroup::spawn(command)
             .context("spawning plugin command process group")?;
         let pid = child.id();
@@ -121,14 +157,15 @@ impl Budget {
         }
         let stdout = reader(stdout, keep_stdout.then_some(usize::MAX));
         let stderr = reader(stderr, Some(DIAGNOSTIC_LIMIT));
-        let mut timed_out = false;
+        let mut interrupted = Ok(());
         let mut next_census = Instant::now() + Duration::from_secs(1);
         loop {
             #[cfg(any(test, debug_assertions))]
             if let Some(dir) = command.get_current_dir() {
                 super::fetch::test_gate::reach(dir, "command-observe");
             }
-            let expired = self.is_expired();
+            let check = self.check();
+            let expired = check.is_err();
             if expired || Instant::now() >= next_census {
                 if let Err(error) = descendants.refresh() {
                     std::mem::forget(descendants);
@@ -145,7 +182,7 @@ impl Budget {
                 next_census = Instant::now() + Duration::from_secs(1);
             }
             if expired {
-                timed_out = true;
+                interrupted = check;
                 break;
             }
             #[cfg(any(test, debug_assertions))]
@@ -202,9 +239,8 @@ impl Budget {
                 format!("\n[plugin diagnostics truncated at {DIAGNOSTIC_LIMIT} bytes]").as_bytes(),
             );
         }
-        if timed_out {
-            return Err(Exhausted.into());
-        }
+        interrupted?;
+        self.check_shutdown()?;
         Ok(Output {
             status,
             stdout,
@@ -223,20 +259,12 @@ pub(super) fn needs_recovery<T>(result: &Result<T>) -> bool {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[tokio::test]
     #[cfg(target_os = "linux")]
     async fn leader_exit_during_census_does_not_require_manual_recovery() {
-        static EXPIRED: AtomicBool = AtomicBool::new(false);
-        EXPIRED.store(false, Ordering::SeqCst);
-        struct ExpireOnDrop;
-        impl Drop for ExpireOnDrop {
-            fn drop(&mut self) {
-                EXPIRED.store(true, Ordering::SeqCst);
-            }
-        }
-        let _expire = ExpireOnDrop;
+        let shutdown = CancellationToken::new();
+        let _cancel = shutdown.clone().drop_guard();
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("leader-pid");
         let release = dir.path().join("release-leader");
@@ -254,9 +282,8 @@ mod tests {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        let task = tokio::task::spawn_blocking(move || {
-            Budget::controlled_for_test(&EXPIRED).run(&mut command)
-        });
+        let budget = Budget::new().stopped_by(&shutdown);
+        let task = tokio::task::spawn_blocking(move || budget.run(&mut command));
         tokio::time::timeout(Duration::from_secs(5), &mut observe.entered)
             .await
             .unwrap()
@@ -287,7 +314,7 @@ mod tests {
             }
         }
         let _cleanup = Cleanup(crate::process::CapturedProcessTree::capture(pid).unwrap());
-        EXPIRED.store(true, Ordering::SeqCst);
+        shutdown.cancel();
         std::fs::write(release, b"finish").unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             while !process.exited().unwrap() {
@@ -305,8 +332,8 @@ mod tests {
         observe.release();
         let error = task.await.unwrap().unwrap_err();
         assert!(
-            error.downcast_ref::<Exhausted>().is_some(),
-            "a completed leader needs ordinary deadline settlement, not manual recovery: {error:#}"
+            error.downcast_ref::<Cancelled>().is_some(),
+            "a completed leader needs ordinary settlement, not manual recovery: {error:#}"
         );
     }
 
@@ -362,15 +389,8 @@ mod tests {
 
     #[tokio::test]
     async fn late_same_group_child_settles_before_normal_result() {
-        static EXPIRED: AtomicBool = AtomicBool::new(false);
-        EXPIRED.store(false, Ordering::SeqCst);
-        struct ExpireOnDrop;
-        impl Drop for ExpireOnDrop {
-            fn drop(&mut self) {
-                EXPIRED.store(true, Ordering::SeqCst);
-            }
-        }
-        let _expire = ExpireOnDrop;
+        let shutdown = CancellationToken::new();
+        let _cancel = shutdown.clone().drop_guard();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let mut observe = super::super::fetch::test_gate::install(&root, "leader-exit-observe");
@@ -381,9 +401,8 @@ mod tests {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        let task = tokio::task::spawn_blocking(move || {
-            Budget::controlled_for_test(&EXPIRED).run(&mut command)
-        });
+        let budget = Budget::new().stopped_by(&shutdown);
+        let task = tokio::task::spawn_blocking(move || budget.run(&mut command));
         tokio::time::timeout(Duration::from_secs(5), &mut observe.entered)
             .await
             .unwrap()

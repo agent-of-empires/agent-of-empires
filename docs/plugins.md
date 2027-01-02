@@ -288,6 +288,15 @@ remains disabled and does not need repair.
 
 `aoe plugin list` and `aoe plugin info <id>` show each plugin's validation (`builtin`, `featured`, `community`, `local`, or `dev`) and whether it is granted.
 
+The Daemon checks installed plugins every 24 hours unless
+`updates.update_check_mode` is `off`. The terminal app, dashboard, `aoe list`
+and `aoe status` read notices from the Daemon they use. If that Daemon refuses
+or cannot serve its cache, Clients do not show a cached notice. A read-only
+Daemon runs no scheduled check. Dismissing hides a version; nothing installs.
+While a check is talking to GitHub, another plugin operation can be refused with
+"AoE is checking or changing plugins right now"; try again in a few minutes. A
+Git step ends after two minutes or when the Daemon shuts down.
+
 `aoe plugin outdated` and the dashboard's update check only report a release this
 build can install. When a reserved-namespace featured plugin tracks releases
 with no explicit `@ref` and the latest upstream release is not pinned in this

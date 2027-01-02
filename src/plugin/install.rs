@@ -644,6 +644,11 @@ pub fn recover_stale_publication() -> Result<()> {
     publication::recover(&app)
 }
 
+/// The plugin operation lock is held elsewhere.
+#[derive(Debug, thiserror::Error)]
+#[error("AoE is checking or changing plugins right now. Nothing was changed. Try again in a few minutes.")]
+pub struct OperationBusy;
+
 pub fn begin_operation() -> Result<Arc<StorageFlock>> {
     let root = crate::session::get_app_dir()?;
     #[cfg(any(test, debug_assertions))]
@@ -658,7 +663,7 @@ pub fn begin_operation() -> Result<Arc<StorageFlock>> {
         if std::fs::symlink_metadata(root.join(RECOVERY_MARKER)).is_ok() {
             return Err(RecoveryPending("plugin recovery is required".into()).into());
         }
-        bail!("another plugin operation is running; inspect its outcome before retrying");
+        return Err(OperationBusy.into());
     };
     let pending = |marker| RecoveryPending(format!("cannot recover from {marker}"));
     publication::recover(&root).map_err(|error| error.context(pending(publication::MARKER)))?;
@@ -898,6 +903,13 @@ pub struct UpdateConsent {
     pub id: String,
     pub from_version: String,
     pub to_version: String,
+    /// What the update notice calls this candidate, sent back on decline.
+    /// Absent from a Daemon older than this field.
+    #[serde(default)]
+    pub notice_version: String,
+    /// The source a decline's notice dismissal is bound to.
+    #[serde(default)]
+    pub notice_source: String,
     pub prior_capabilities: Vec<String>,
     pub new_capabilities: Vec<String>,
     pub added_capabilities: Vec<String>,
@@ -1213,7 +1225,7 @@ fn settle_install(
         &p.fetched.manifest,
         node_env,
         log,
-        p.fetched.budget,
+        &p.fetched.budget,
     )
     .and_then(|()| {
         ensure_build_kept_adapter_inputs(&p.id, final_dir, &p.fetched.manifest, &p.adapter_digests)
@@ -2104,6 +2116,12 @@ fn consent_of(p: &Prepared, changelog: UpdateChangelog) -> UpdateConsent {
         id: p.id.clone(),
         from_version: p.from_version.clone(),
         to_version: p.fetched.manifest.version.clone(),
+        notice_version: super::update_check::notice_version(
+            &p.source_str,
+            &p.fetched.manifest.version,
+            p.fetched.resolved_commit.as_deref(),
+        ),
+        notice_source: p.source_str.clone(),
         prior_capabilities: p
             .prior_grant
             .as_ref()
@@ -2481,6 +2499,12 @@ fn remove_external(id: &str) -> Result<()> {
     let dir = super::plugins_dir()?.join(id);
     remove_owned_tree(&dir).with_context(|| format!("removing {}", dir.display()))?;
     update_config(|config| config.plugins.remove(id))?;
+    // A dismissed version says nothing about whatever is installed here next.
+    if let Err(e) =
+        crate::session::update_app_state(|state| state.dismissed_plugin_updates.remove(id))
+    {
+        tracing::warn!(target: "plugin.install", plugin = %id, "its dismissed update is kept: {e:#}");
+    }
     if let Ok(app_dir) = crate::session::get_app_dir() {
         crate::acp::adapters::remove_plugin_adapters(&app_dir, id);
     }
@@ -2655,6 +2679,7 @@ pub(super) async fn resolve_featured_update_tag(
     installed_version: Option<&str>,
     include_equal: bool,
     operation: Option<Arc<StorageFlock>>,
+    budget: super::execution::Budget,
 ) -> Result<FeaturedReleaseResolution> {
     let PluginSource::Github {
         owner,
@@ -2712,12 +2737,16 @@ pub(super) async fn resolve_featured_update_tag(
             expected_version: None,
         });
     };
-    let matched_tags = tokio::task::spawn_blocking(move || {
-        fetch::ls_remote_matching_tags(&url, &candidates, operation)
+    // Git owns a staging lease until it settles. Await the worker even when
+    // its budget is cancelled or expires; only the HTTP transfers may be dropped.
+    let (matched_tags, budget) = tokio::task::spawn_blocking(move || {
+        fetch::ls_remote_matching_tags(&url, &candidates, operation, &budget)
+            .map(|tags| (tags, budget))
     })
     .await
     .context("ls-remote task failed")??;
-    let matched = fetch::first_published_release_tag(owner, repo, matched_tags).await?;
+    budget.check_shutdown()?;
+    let matched = fetch::first_published_release_tag(owner, repo, matched_tags, &budget).await?;
     match matched {
         Some(matched) => Ok(FeaturedReleaseResolution::UseTag {
             tag: matched.tag,
@@ -2755,8 +2784,16 @@ async fn resolve_update_source(
             expected_version: None,
         }
     } else {
-        resolve_featured_update_tag(id, &source, &latest_tag, installed_version, true, operation)
-            .await?
+        resolve_featured_update_tag(
+            id,
+            &source,
+            &latest_tag,
+            installed_version,
+            true,
+            operation,
+            super::execution::Budget::new(),
+        )
+        .await?
     };
     let (tag, notice, expected_version) = match resolution {
         FeaturedReleaseResolution::UseTag {
@@ -3409,7 +3446,7 @@ fn build_in_place(
     manifest: &PluginManifest,
     node_env: &NodeEnv,
     log: &OperationLog,
-    budget: super::execution::Budget,
+    budget: &super::execution::Budget,
 ) -> Result<()> {
     run_build(plugin_id, dir, build_steps(manifest), node_env, log, budget)?;
     if let Some(RuntimeSpec::Command {
@@ -3474,7 +3511,7 @@ fn run_build(
     steps: &[BuildStep],
     node_env: &NodeEnv,
     log: &OperationLog,
-    budget: super::execution::Budget,
+    budget: &super::execution::Budget,
 ) -> Result<()> {
     let os = std::env::consts::OS;
     let resolver = super::launch::OsLaunchResolver::new(node_env.clone());
@@ -3557,7 +3594,7 @@ fn replace_and_build(
                 &fetched.manifest,
                 node_env,
                 log,
-                fetched.budget,
+                &fetched.budget,
             )?;
             #[cfg(any(test, debug_assertions))]
             fetch::test_gate::reach(final_dir, "metadata-commit");
@@ -3671,6 +3708,7 @@ fn write_lock(id: &str, fetched: &FetchedPlugin, manifest_hash: &str, trust: &st
             version: fetched.manifest.version.clone(),
             manifest_hash: manifest_hash.to_string(),
             tree_hash: fetched.tree_hash.clone(),
+            installation_id: Some(uuid::Uuid::new_v4().to_string()),
             trust: trust.to_string(),
             release_tag: fetched.release_tag.clone(),
             asset_name: fetched.asset_name.clone(),
@@ -6080,7 +6118,7 @@ primitive_schema_version = 3
         for error in [install, update] {
             assert!(error
                 .to_string()
-                .contains("another plugin operation is running"));
+                .contains("checking or changing plugins right now"));
         }
         // The holder can be another process whose operation ended in recovery.
         let marker = crate::session::get_app_dir().unwrap().join(RECOVERY_MARKER);
@@ -6092,18 +6130,10 @@ primitive_schema_version = 3
 
     #[tokio::test]
     #[serial]
-    async fn budget_timeout_settles_descendant_before_rollback_and_lease_release() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+    async fn budget_cancellation_settles_descendant_before_rollback_and_lease_release() {
         use std::time::Duration;
-        static EXPIRED: AtomicBool = AtomicBool::new(false);
-        EXPIRED.store(false, Ordering::SeqCst);
-        struct ExpireOnDrop;
-        impl Drop for ExpireOnDrop {
-            fn drop(&mut self) {
-                EXPIRED.store(true, Ordering::SeqCst);
-            }
-        }
-        let _expire = ExpireOnDrop;
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let _cancel = shutdown.clone().drop_guard();
         let _reload = super::super::ReloadRegistryOnDrop;
         let _home = isolate_app_dir();
         let source = tempfile::tempdir().unwrap();
@@ -6158,7 +6188,7 @@ else:
         let mut prepared = prepare_update("acme.budget", true, Some(operation.clone()))
             .await
             .unwrap();
-        prepared.fetched.budget = super::super::execution::Budget::controlled_for_test(&EXPIRED);
+        prepared.fetched.budget = super::super::execution::Budget::new().stopped_by(&shutdown);
         let mut rollback = fetch::test_gate::install(&final_dir, "rollback");
         let log_path = effects.path().join("operation.log");
         let log = OperationLog::file(&log_path).unwrap();
@@ -6203,8 +6233,7 @@ else:
             crate::process::CapturedProcessTree::capture(pid).unwrap(),
         ));
         assert!(begin_operation().is_err());
-        // Trigger deadline only after the controlled descendant has begun writing.
-        EXPIRED.store(true, Ordering::SeqCst);
+        shutdown.cancel();
         tokio::time::timeout(Duration::from_secs(10), &mut rollback.entered)
             .await
             .unwrap()
@@ -6225,7 +6254,7 @@ else:
         let error = task.await.unwrap().unwrap_err();
         assert!(
             error
-                .downcast_ref::<super::super::execution::Exhausted>()
+                .downcast_ref::<super::super::execution::Cancelled>()
                 .is_some(),
             "{error:#}"
         );

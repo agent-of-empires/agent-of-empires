@@ -202,10 +202,7 @@ fn decide(body: &AgentExtensionDecision, profile: &str) -> Result<(), DecisionEr
                 .any(|cause| cause.is::<companion_extension::ConflictRefusal>())
             {
                 Err(DecisionError::Refused(format!("{error:#}")))
-            } else if error
-                .to_string()
-                .contains("another plugin operation is running")
-            {
+            } else if error.is::<crate::plugin::install::OperationBusy>() {
                 Err(DecisionError::Busy)
             } else {
                 Err(DecisionError::Other(error))
@@ -484,6 +481,25 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert!(body.contains("changed since the prompt opened"), "{body}");
         assert!(!fixture.target(FIRST).exists());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_decision_during_another_plugin_operation_answers_busy() {
+        let fixture = fixture("1.0.0");
+        let app = build_router_for_test(state_for_decision());
+        let path = fixture.project().display().to_string();
+        let _held = crate::plugin::install::begin_operation().unwrap();
+
+        for action in ["install", "skip"] {
+            let (status, body) =
+                send(&app, decision(&fixture, "acme.omp", "1.0.0", action, &path)).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert!(
+                body.contains("another plugin operation is running"),
+                "{body}"
+            );
+        }
     }
 
     #[tokio::test]

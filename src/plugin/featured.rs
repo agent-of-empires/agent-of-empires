@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
-const EMBEDDED: &str = include_str!("../../plugins/featured.toml");
+pub(super) const EMBEDDED: &str = include_str!("../../plugins/featured.toml");
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]

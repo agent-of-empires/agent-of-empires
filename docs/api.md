@@ -663,6 +663,47 @@ elevation. `POST /api/cityhall/apply` with `[[plugins]]` shares the same admissi
 it answers `409` with `AoE-Error-Code: plugin_job_active` while another plugin
 operation is running. See [plugin consent and job recovery](plugins.md#installing-external-plugins).
 
+## Plugin update checks
+
+None of these install anything. All four return 403 in `cityhall_mode`.
+Both GET routes can return HTTP 500 with JSON `error: "config_error"` for
+an unreadable plugin configuration or lockfile. If the manual check cannot
+read the lockfile at the start, it returns HTTP 200 with per-plugin errors
+and `saved: false` instead.
+
+- `GET /api/plugins/updates` checks now and returns `{"updates": [status],
+  "saved": bool}`. Checks include installed plugins even when the running build
+  cannot load them. Clients ignore results with no corresponding row.
+  A status is `{"id", "source", "installation_id", "checked_at",
+  "current", "available", "needs_update", "error"}`. `installation_id` is the opaque identity
+  of the installation actually checked, or `null` when it could not be read.
+  Match it against the same field on `GET /api/plugins`; a reinstall changes it
+  even when the revision stays the same. Never infer it from a Client's list.
+  An error without an identity is a check-level failure, not a row verdict.
+  A listed plugin also has `null` while its loaded manifest is not the one the
+  installed lock records, for example partway through an update.
+  `saved` is `false` on a read-only Daemon, which
+  keeps its cache unchanged, and when the cache could not be written. A check
+  interrupted by Daemon shutdown returns `503`. For a saved check, read the
+  shared cache for the current verdict: another check can have superseded it,
+  or a reinstall can have made its result obsolete. A successful cache read
+  that omits an installation does not authorize restoring that old verdict.
+- `GET /api/plugins/updates/cached` reads the last check with no network:
+  `{"updates": [status], "pending": [{"id", "source", "version"}],
+  "checked_at": timestamp | null}`. `pending` lists the updates to announce and
+  is empty when update checks are off. Each status has its own `checked_at`, the
+  time its check started. Use that time for verdict ordering. The top-level
+  `checked_at` is the oldest cached check, for display only.
+- `POST /api/plugins/updates/dismiss` takes `{"updates": [{"id", "source",
+  "version"}]}` from `pending`. An entry whose `source` is no longer the
+  installed one is ignored. A dismissal covers that `id`, `source` and
+  `version` only, and never undoes another. It returns `{"ok": true}`.
+  Refused on a read-only Daemon.
+- `POST /api/plugins/{id}/update/dismiss` declines a previewed update with
+  `{"fingerprint", "version", "source"}`, the last two from the consent's
+  `notice_version` and `notice_source`. Without them only the preview is
+  declined and the update notice stays. It needs the same access as apply.
+
 ## Sandbox login
 
 With `sandbox.shared_credential = "separate_login"`, these endpoints run the same login as [`aoe sandbox login`](cli/reference.md#aoe-sandbox-login) for the daemon's profile, or for the `profile` a request names. One login runs at a time. The sign-in link and the code never appear in logs or error text.

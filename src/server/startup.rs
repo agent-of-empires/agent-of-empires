@@ -614,10 +614,8 @@ pub(crate) async fn start_server(
         }
     }
 
-    // Single live `FileWatchService` per daemon. The token is the one
-    // `state.shutdown.cancel()` fires, created here so the dispatcher can
-    // watch it before `SessionService` exists.
-    let shutdown = CancellationToken::new();
+    // Propagate signals even before the listeners and shutdown task start.
+    let shutdown = terminated.child_token();
     let file_watch = FileWatchService::new_with_shutdown(shutdown.clone()).unwrap_or_else(|e| {
         tracing::warn!(
             target: "server.file_watch",
@@ -1606,6 +1604,11 @@ pub(crate) async fn start_server(
     // Signal completion so bundle provisioning can wait out the sweep before taking the
     // plugin storage lock.
     let (auto_update_complete_tx, auto_update_complete_rx) = tokio::sync::oneshot::channel::<()>();
+    let update_check_shutdown = state.shutdown.clone();
+    // CityHall manages plugins itself and serves no plugin update routes.
+    // A read-only Daemon saves nothing, so it has no check to keep.
+    let read_only = state.read_only;
+    let announce_plugin_updates = !state.read_only && (!state.cityhall_mode);
     let update_notifier = state
         .plugin_host
         .clone()
@@ -1614,12 +1617,17 @@ pub(crate) async fn start_server(
         .runtime
         .work
         .spawn("server.plugin_auto_update", async move {
-            let _ = crate::plugin::auto_update::run_if_enabled(
+            crate::plugin::auto_update::run_if_enabled(
                 &crate::session::Config::load_or_warn(),
                 update_notifier,
+                read_only,
+                &update_check_shutdown,
             )
             .await;
             _ = auto_update_complete_tx.send(());
+            if announce_plugin_updates {
+                refresh_plugin_updates_loop(&update_check_shutdown).await;
+            }
         });
 
     rate_limiter.spawn_cleanup_task(state.shutdown.clone());
@@ -1878,6 +1886,30 @@ fn browser_url(
         candidates.find(|(kind, _)| *kind == IpKind::Loopback)
     };
     chosen.map(|(_, url)| url.as_str())
+}
+
+/// Keeps the cached plugin update check fresh for every Client. A tick costs no
+/// network until a result is older than the AoE update interval.
+async fn refresh_plugin_updates_loop(shutdown: &CancellationToken) {
+    // Not at once: the first check holds the plugin lock, and whatever started
+    // this Daemon may be about to take it.
+    let mut tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+        std::time::Duration::from_secs(3600),
+    );
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            _ = tick.tick() => {}
+        }
+        if crate::session::get_update_settings()
+            .update_check_mode
+            .is_enabled()
+        {
+            crate::plugin::update_check::refresh_stale(shutdown).await;
+        }
+    }
 }
 
 /// Only `--remote` rotates: tailnet-only serving is not public exposure and

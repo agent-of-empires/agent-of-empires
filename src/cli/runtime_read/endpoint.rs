@@ -130,6 +130,17 @@ pub(crate) fn select_endpoint(source: &ReadRequestSource) -> Result<SelectedEndp
     })
 }
 
+/// The HTTP base of a selected read request, for REST calls to the same Daemon.
+pub(super) fn http_base(uri: &tokio_tungstenite::tungstenite::http::Uri) -> Option<String> {
+    let scheme = if uri.scheme_str() == Some("wss") {
+        "https"
+    } else {
+        "http"
+    };
+    let path = uri.path().strip_suffix("/api/runtime/read/ws")?;
+    Some(format!("{scheme}://{}{path}", uri.authority()?))
+}
+
 /// An explicit flag wins even when empty. Empty inputs select the default; whitespace remains a name.
 pub(crate) fn selected_profile_source(source: &ReadRequestSource) -> ProfileSource<'_> {
     if let Some(value) = source.explicit_profile.as_deref() {

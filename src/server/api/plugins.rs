@@ -102,14 +102,6 @@ async fn update_source_gate(id: &str, principal: Option<&Principal>) -> Result<(
     Ok(())
 }
 
-#[derive(Serialize)]
-struct ListedPlugin {
-    #[serde(flatten)]
-    view: plugin::view::PluginView,
-    /// The installed revision, which retires an update check made before a reinstall.
-    revision: Option<String>,
-}
-
 /// `GET /api/plugins`: every known plugin plus load errors.
 pub async fn list_plugins(State(state): State<std::sync::Arc<AppState>>) -> Response {
     if let Some(resp) = super::cityhall_block(&state) {
@@ -124,10 +116,7 @@ pub async fn list_plugins(State(state): State<std::sync::Arc<AppState>>) -> Resp
     let plugins: Vec<_> = registry
         .all()
         .iter()
-        .map(|p| ListedPlugin {
-            view: p.view(),
-            revision: lock.get(p.id()).map(|l| l.revision().to_string()),
-        })
+        .map(|p| p.locked_view(&lock))
         .collect();
     Json(json!({
         "plugins": plugins,
@@ -849,13 +838,91 @@ fn annotate_entry_plugin_names(body: &mut serde_json::Value) {
 /// `GET /api/plugins/updates`: which installed external plugins have an update
 /// available. An explicit, on-demand network check (the dashboard "Check for
 /// updates" button), kept off the always-on `GET /api/plugins` list path so a
-/// settings render never blocks on git/network. Allowed in read-only mode: it
-/// reads remote state and mutates nothing.
+/// settings render never blocks on git/network. Allowed in read-only mode, where
+/// the result is returned and not saved.
 pub async fn plugin_updates(State(state): State<std::sync::Arc<AppState>>) -> Response {
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
-    Json(json!({ "updates": plugin::update_check::outdated().await })).into_response()
+    let shutdown = state.shutdown.clone();
+    let save = !state.read_only;
+    let (updates, saved) = match state
+        .runtime
+        .work
+        .run("server.plugin_update_check", async move {
+            plugin::update_check::check_now(&shutdown, save).await
+        })
+        .await
+    {
+        Ok(_) if state.shutdown.is_cancelled() => {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => {
+            tracing::warn!(target: "plugin.install", "could not check plugins for updates: {error:#}");
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "config_error",
+                "Cannot read plugin configuration or lockfile",
+            );
+        }
+        Err(crate::runtime_work::RuntimeWorkError::ShuttingDown) => {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        Err(crate::runtime_work::RuntimeWorkError::Interrupted) => {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    // `saved`: the cache now holds this check, or a newer one.
+    Json(json!({ "updates": updates, "saved": saved })).into_response()
+}
+
+/// `GET /api/plugins/updates/cached`: the Daemon's last check, with no network,
+/// and `pending`: the updates to announce (checks on, not dismissed).
+pub async fn cached_plugin_updates(State(state): State<std::sync::Arc<AppState>>) -> Response {
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    match tokio::task::spawn_blocking(plugin::update_check::snapshot).await {
+        Ok(Ok(snapshot)) => Json(snapshot).into_response(),
+        Ok(Err(error)) => {
+            tracing::warn!(target: "plugin.install", "could not read cached plugin updates: {error:#}");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "config_error",
+                "Cannot read plugin configuration or lockfile",
+            )
+        }
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct DismissUpdatesBody {
+    pub updates: Vec<plugin::update_check::PendingUpdate>,
+}
+
+/// `POST /api/plugins/updates/dismiss`: hide the update notice for these versions.
+/// A display preference like the AoE update dismissal, so no elevation.
+pub async fn dismiss_plugin_update_notice(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<DismissUpdatesBody>,
+) -> Response {
+    if state.read_only {
+        return super::read_only_response();
+    }
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    match tokio::task::spawn_blocking(move || plugin::update_check::dismiss(&body.updates)).await {
+        Ok(Ok(())) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Ok(Err(e)) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "save_failed",
+            format!("{e:#}"),
+        ),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1567,6 +1634,10 @@ pub async fn apply_plugin_update(
 pub struct DismissUpdateBody {
     /// The fingerprint of the update the user declined, from the preview.
     pub fingerprint: String,
+    /// The consent's `notice_version` and `notice_source`, so its notice is
+    /// dismissed too. A tab loaded before a Daemon update sends neither.
+    pub version: Option<String>,
+    pub source: Option<String>,
 }
 
 /// `POST /api/plugins/{id}/update/dismiss`: record that the user declined an
@@ -1584,13 +1655,23 @@ pub async fn dismiss_plugin_update(
         return resp;
     }
     let plugin = id.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        plugin::install::dismiss_update(&id, &body.fingerprint)
-    })
-    .await;
+    let fingerprint = body.fingerprint;
+    let result =
+        tokio::task::spawn_blocking(move || plugin::install::dismiss_update(&id, &fingerprint))
+            .await;
     match result {
         Ok(Ok(())) => {
             tracing::debug!(target: "plugin.host", %plugin, "plugin update dismissed");
+            if let (Some(version), Some(source)) = (body.version, body.source) {
+                let notice = plugin::update_check::PendingUpdate {
+                    id: plugin.clone(),
+                    version,
+                    source,
+                };
+                if let Err(e) = plugin::update_check::dismiss(&[notice]) {
+                    tracing::warn!(target: "plugin.host", %plugin, "its update notice stays: {e:#}");
+                }
+            }
             (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
         }
         Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, "plugin_error", format!("{e:#}")),
@@ -2246,6 +2327,39 @@ mod tests {
     use crate::plugin::install::UpdatePreview;
     use crate::session::{update_config, CapabilityGrant, Config, PluginConfig};
     use aoe_plugin_api::{PluginManifest, UiSlot};
+
+    /// A tab loaded before a Daemon update still sends the fingerprint alone.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_update_is_declined_with_and_without_the_notice_fields() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        update_config(|config| {
+            config.plugins.insert(
+                "acme.kit".into(),
+                PluginConfig {
+                    source: Some("gh:acme/kit".into()),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        for (fingerprint, body) in [
+            ("old", r#"{"fingerprint":"old"}"#),
+            (
+                "new",
+                r#"{"fingerprint":"new","version":"2.0.0","source":"gh:acme/kit"}"#,
+            ),
+        ] {
+            let body = Json(serde_json::from_str(body).unwrap());
+            let id = Path("acme.kit".to_string());
+            let response = dismiss_plugin_update(State(state.clone()), None, None, id, body).await;
+            assert_eq!(response.status(), StatusCode::OK, "{fingerprint}");
+            let config = Config::load().unwrap();
+            let dismissed = config.plugins["acme.kit"].dismissed_update.as_deref();
+            assert_eq!(dismissed, Some(fingerprint));
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]

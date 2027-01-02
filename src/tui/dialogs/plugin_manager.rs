@@ -5,7 +5,7 @@
 //! the consent popup the CLI and web modals render. The twin of `aoe plugin`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -15,6 +15,7 @@ use ratatui::widgets::*;
 use tokio::sync::oneshot;
 
 use super::{centered_rect, DialogResult};
+use crate::acp::client::{HttpClient, HttpError};
 use crate::plugin::changelog::{ChangelogEntry, UpdateChangelog};
 use crate::plugin::discover::{DiscoveryBadge, DiscoveryResult};
 use crate::plugin::install::{
@@ -88,7 +89,7 @@ enum Mode {
 /// A network task polled by [`PluginManagerDialog::tick`], spawned so a dead
 /// remote cannot freeze the UI.
 enum Pending {
-    Updates(oneshot::Receiver<Vec<UpdateStatus>>),
+    Updates(oneshot::Receiver<Result<CheckedUpdates, String>>),
     Discover(oneshot::Receiver<Result<Vec<DiscoveryResult>, String>>),
     Preview(oneshot::Receiver<Result<(crate::acp::client::HttpClient, UpdatePreview), String>>),
     Apply(tokio::sync::watch::Receiver<UpdateObservation>),
@@ -97,6 +98,21 @@ enum Pending {
     InstallPreview(oneshot::Receiver<Result<InstallConsent, String>>),
     InstallApply(oneshot::Receiver<Result<String, String>>),
     Uninstall(oneshot::Receiver<Result<String, String>>),
+}
+
+#[derive(Debug)]
+struct CheckedUpdates {
+    statuses: Vec<UpdateStatus>,
+    saved: bool,
+    shared: Option<Result<Vec<UpdateStatus>, HttpError>>,
+}
+
+// Independent of the task that owns the UI for an explicit action.
+enum InitialUpdateCache {
+    NotRequested,
+    Reading(oneshot::Receiver<Result<Vec<UpdateStatus>, HttpError>>),
+    Unavailable(&'static str),
+    Done,
 }
 
 #[derive(Clone, Default)]
@@ -192,8 +208,14 @@ pub struct PluginManagerDialog {
     #[cfg(test)]
     observation_finished: Option<oneshot::Receiver<()>>,
     loading: Option<&'static str>,
-    /// Update statuses from the last `c` check, driving the per-row marker.
+    /// Update statuses from the last check, driving the per-row marker.
     updates: HashMap<String, UpdateStatus>,
+    /// Successful verdicts not yet confirmed by the shared cache.
+    unsaved_updates: HashSet<String>,
+    check_errors: Vec<String>,
+    /// Source and installation identity of each row when the list was loaded.
+    installations: HashMap<String, (String, String)>,
+    initial_update_cache: InitialUpdateCache,
     discover_rows: Vec<DiscoveryResult>,
     discover_selected: usize,
     discover_query: String,
@@ -471,6 +493,10 @@ impl PluginManagerDialog {
             observation_finished: None,
             loading: None,
             updates: HashMap::new(),
+            unsaved_updates: HashSet::new(),
+            check_errors: Vec::new(),
+            installations: HashMap::new(),
+            initial_update_cache: InitialUpdateCache::NotRequested,
             discover_rows: Vec::new(),
             discover_selected: 0,
             discover_query: String::new(),
@@ -528,8 +554,28 @@ impl PluginManagerDialog {
         // Only a config-mutating action reloads, so flag the mutation here.
         self.mutated = true;
         let registry = crate::plugin::reload_registry();
-        self.rows = registry.all().iter().map(|p| p.view()).collect();
+        // Unreadable: no row has an identity, and a check reports why.
+        let lock = crate::plugin::lockfile::Lockfile::load().unwrap_or_default();
+        self.rows = registry
+            .all()
+            .iter()
+            .map(|p| p.locked_view(&lock))
+            .collect();
         self.load_errors = registry.load_errors().to_vec();
+        self.installations = self
+            .rows
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    row.id.clone(),
+                    (row.source.clone()?, row.installation_id.clone()?),
+                ))
+            })
+            .collect();
+        self.updates.clear();
+        self.unsaved_updates.clear();
+        self.check_errors.clear();
+        self.initial_update_cache = InitialUpdateCache::NotRequested;
         if self.selected >= self.rows.len() {
             self.selected = self.rows.len().saturating_sub(1);
         }
@@ -635,8 +681,10 @@ impl PluginManagerDialog {
             }
             // An external `aoe plugin` may have changed it meanwhile.
             KeyCode::Char('r') => {
-                self.reload();
-                self.info = Some("Refreshed.".to_string());
+                if !matches!(self.pending, Some(Pending::Updates(_))) {
+                    self.reload();
+                    self.info = Some("Refreshed.".to_string());
+                }
                 DialogResult::Continue
             }
             _ => DialogResult::Continue,
@@ -743,6 +791,21 @@ impl PluginManagerDialog {
                             // resyncs and cannot clobber the dismissal.
                             self.mutated = true;
                             self.info = Some(format!("Declined update for {}.", review.id));
+                            // The Daemon that previewed it, not whatever the environment names.
+                            if let (Some(consent), Some(client)) =
+                                (&review.consent, self.update_client.clone())
+                            {
+                                let notice = crate::plugin::update_check::PendingUpdate {
+                                    id: review.id.clone(),
+                                    version: consent.notice_version.clone(),
+                                    source: consent.notice_source.clone(),
+                                };
+                                tokio::spawn(async move {
+                                    if client.dismiss_plugin_updates(&[notice]).await.is_err() {
+                                        tracing::warn!(target: "plugin.host", "a declined update's notice stays");
+                                    }
+                                });
+                            }
                         }
                         Err(e) => self.error = Some(format!("{e:#}")),
                     }
@@ -986,13 +1049,38 @@ impl PluginManagerDialog {
         if self.pending.is_some() {
             return;
         }
+        self.initial_update_cache = InitialUpdateCache::Done;
+        self.info = None;
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
-            _ = tx.send(crate::plugin::update_check::outdated().await);
+            let result = async {
+                let endpoint = crate::cli::daemon_start::require_local_read_daemon()
+                    .await
+                    .map_err(|e| format!("Update check failed: {e}"))?;
+                let client = crate::acp::client::HttpClient::new(endpoint)
+                    .map_err(|e| format!("Update check failed: {e}"))?;
+                let (statuses, saved) = client
+                    .check_plugin_updates()
+                    .await
+                    .map_err(|e| format!("Update check failed: {e}"))?;
+                let shared = if saved || statuses.iter().any(|status| status.error.is_some()) {
+                    Some(client.cached_plugin_update_statuses().await)
+                } else {
+                    None
+                };
+                Ok(CheckedUpdates {
+                    statuses,
+                    saved,
+                    shared,
+                })
+            }
+            .await;
+            _ = tx.send(result);
         });
         self.pending = Some(Pending::Updates(rx));
         self.loading = Some("Checking for updates…");
         self.error = None;
+        self.check_errors.clear();
     }
 
     fn start_preview(&mut self, id: String) {
@@ -1206,31 +1294,311 @@ impl PluginManagerDialog {
         }
     }
 
-    /// Poll an in-flight task; true when the result landed.
+    /// Drops what a Daemon that is gone said; the next tick reads the current one.
+    pub fn forget_updates(&mut self) {
+        if matches!(self.pending, Some(Pending::Updates(_))) {
+            self.pending = None;
+            self.loading = None;
+            self.error = Some("Lost the Daemon during the check. Press c to check again.".into());
+        }
+        self.info = None;
+        self.updates.clear();
+        self.unsaved_updates.clear();
+        self.check_errors.clear();
+        self.initial_update_cache = InitialUpdateCache::NotRequested;
+    }
+
+    fn matches_installation(&self, status: &UpdateStatus) -> bool {
+        self.installations
+            .get(&status.id)
+            .is_some_and(|(source, id)| {
+                status.source == *source && status.installation_id.as_deref() == Some(id.as_str())
+            })
+    }
+
+    fn finish_update_check(&mut self, checked: CheckedUpdates) {
+        let CheckedUpdates {
+            mut statuses,
+            saved,
+            shared,
+        } = checked;
+        let checked_any = !statuses.is_empty();
+        let has_visible_lock_error = |dialog: &Self, status: &UpdateStatus| {
+            status.installation_id.is_none()
+                && status.error.is_some()
+                && (dialog
+                    .installations
+                    .get(&status.id)
+                    .is_some_and(|(source, _)| source == &status.source)
+                    || dialog
+                        .plugin(&status.id)
+                        .and_then(|row| row.source.as_deref())
+                        == Some(status.source.as_str()))
+        };
+        // A non-null verdict can signal a replacement only if we know what it replaced.
+        statuses.retain(|status| {
+            if status.installation_id.is_some() {
+                self.installations.contains_key(&status.id)
+            } else {
+                has_visible_lock_error(self, status)
+            }
+        });
+        let shared_unavailable = matches!(&shared, Some(Err(_)));
+        let shared_available = matches!(&shared, Some(Ok(_)));
+        let changed = statuses
+            .iter()
+            .any(|status| status.installation_id.is_some() && !self.matches_installation(status));
+        let mut unsaved_known = HashMap::new();
+        for status in &statuses {
+            if status.error.is_some()
+                && self.unsaved_updates.contains(&status.id)
+                && self.matches_installation(status)
+            {
+                if let Some(known) = self.updates.remove(&status.id).filter(|known| {
+                    known.source == status.source && known.installation_id == status.installation_id
+                }) {
+                    unsaved_known.insert(status.id.clone(), known);
+                }
+            }
+        }
+        let mut shared_lock_errors = Vec::new();
+        if let Some(shared) = shared {
+            match shared {
+                Ok(mut statuses) => {
+                    // Visible lock errors cannot be bound to a verdict in `updates`.
+                    shared_lock_errors
+                        .extend(statuses.extract_if(.., |s| has_visible_lock_error(self, s)));
+                    self.updates = statuses
+                        .into_iter()
+                        .filter(|s| self.matches_installation(s))
+                        .map(|s| (s.id.clone(), s))
+                        .collect();
+                    self.unsaved_updates.clear();
+                }
+                Err(_) => {
+                    if saved {
+                        for status in &statuses {
+                            if status.error.is_none() || !self.matches_installation(status) {
+                                self.updates.remove(&status.id);
+                                self.unsaved_updates.remove(&status.id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // A failed first check has no cache entry to confirm.
+        let unconfirmed = saved
+            && shared_available
+            && statuses.iter().any(|status| {
+                status.error.is_none()
+                    && self.matches_installation(status)
+                    && !self.updates.contains_key(&status.id)
+            });
+        // Only successful checks date verdicts. A saved failure may leave no shared verdict.
+        let prefer_unsaved = |known: &UpdateStatus, shared: &UpdateStatus| match (
+            known.checked_at,
+            shared.checked_at,
+        ) {
+            (Some(known), Some(shared)) => known > shared,
+            _ => !saved,
+        };
+        for (id, known) in unsaved_known {
+            if !shared_available
+                || self
+                    .updates
+                    .get(&id)
+                    .is_none_or(|shared| prefer_unsaved(&known, shared))
+            {
+                self.unsaved_updates.insert(id.clone());
+                self.updates.insert(id, known);
+            }
+        }
+        if !saved {
+            // A completed check enumerates installed targets. Omission retires
+            // even a stale shared badge; an explicit failure is still a target.
+            let returned: HashSet<_> = statuses.iter().map(|status| status.id.as_str()).collect();
+            self.updates.retain(|id, _| returned.contains(id.as_str()));
+            self.unsaved_updates
+                .retain(|id| self.updates.contains_key(id));
+            shared_lock_errors.retain(|s| returned.contains(s.id.as_str()));
+        }
+        let mut check_errors = Vec::new();
+        let mut error_ids = HashSet::new();
+        let mut report_error = |s: &UpdateStatus| {
+            let Some(error) = &s.error else { return };
+            if !error_ids.insert(s.id.clone()) {
+                return;
+            }
+            let detail = if s.installation_id.is_some() {
+                "Update check failed. Press c to try again."
+            } else if error.starts_with("no lockfile entry for ") {
+                "No lockfile entry; reinstall the plugin to record one."
+            } else {
+                "Could not read the installation lock. Repair plugins.lock or reinstall the plugin, then check again."
+            };
+            check_errors.push(format!("{}: {detail}", s.id));
+        };
+        for mut status in statuses {
+            if status.installation_id.is_none() {
+                report_error(&status);
+                continue;
+            }
+            if !self.matches_installation(&status) {
+                if !saved {
+                    self.updates.remove(&status.id);
+                    self.unsaved_updates.remove(&status.id);
+                }
+                continue;
+            }
+            if status.error.is_some() {
+                report_error(&status);
+                if let Some(known) = self.updates.get_mut(&status.id).filter(|known| {
+                    known.source == status.source && known.installation_id == status.installation_id
+                }) {
+                    known.error = status.error;
+                } else if !saved {
+                    self.unsaved_updates.remove(&status.id);
+                    status.checked_at = None;
+                    self.updates.insert(status.id.clone(), status);
+                }
+            } else if !saved
+                && (!shared_available
+                    || self
+                        .updates
+                        .get(&status.id)
+                        .is_none_or(|shared| prefer_unsaved(&status, shared)))
+            {
+                self.unsaved_updates.insert(status.id.clone());
+                self.updates.insert(status.id.clone(), status);
+            }
+        }
+        // The shared read can contain failures superseded by a newer successful
+        // verdict, or stale rows omitted by an unsaved check. Report only the
+        // reconciled failures, after the explicit failures from this check.
+        if shared_available {
+            let mut shared_errors: Vec<_> = self
+                .updates
+                .values()
+                .filter(|s| s.error.is_some() && self.matches_installation(s))
+                .chain(&shared_lock_errors)
+                .collect();
+            shared_errors.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+            for status in shared_errors {
+                report_error(status);
+            }
+        }
+        let errors = check_errors.len();
+        if shared_unavailable {
+            check_errors
+                .push("Could not reload shared plugin updates. Press c to check again.".into());
+        }
+        self.check_errors = check_errors;
+        let outdated = self
+            .updates
+            .values()
+            .filter(|status| status.needs_update && self.matches_installation(status))
+            .count();
+        self.info = Some(if changed {
+            "Plugins changed during the check. Press r to refresh, then c to check again.".into()
+        } else if shared_unavailable || unconfirmed {
+            if errors == 0 {
+                "Could not confirm shared plugin updates. Press c to check again.".into()
+            } else {
+                format!("Could not confirm shared plugin updates; {errors} check error(s). Press c to check again.")
+            }
+        } else if outdated == 0
+            && errors == 0
+            && !self
+                .updates
+                .values()
+                .any(|status| status.error.is_none() && self.matches_installation(status))
+        {
+            if !checked_any
+                && self.installations.is_empty()
+                && self.rows.iter().all(|row| row.builtin)
+            {
+                "No external plugins installed.".into()
+            } else {
+                "No update results for the listed plugins.".into()
+            }
+        } else {
+            match (outdated, errors) {
+                (0, 0) => "All plugins up to date.".into(),
+                (n, 0) => format!("{n} plugin(s) have updates available."),
+                (n, e) => format!("{n} update(s) available, {e} check error(s)."),
+            }
+        });
+    }
+
+    fn poll_initial_update_cache(&mut self) -> bool {
+        use oneshot::error::TryRecvError;
+        let answer = match &mut self.initial_update_cache {
+            InitialUpdateCache::NotRequested => {
+                let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                    return false;
+                };
+                let (tx, rx) = oneshot::channel();
+                runtime.spawn(async move {
+                    let answer = match HttpClient::local() {
+                        Ok(client) => client.cached_plugin_update_statuses().await,
+                        Err(error) => Err(error),
+                    };
+                    _ = tx.send(answer);
+                });
+                self.initial_update_cache = InitialUpdateCache::Reading(rx);
+                return true;
+            }
+            InitialUpdateCache::Reading(rx) => rx.try_recv(),
+            _ => return false,
+        };
+        self.initial_update_cache = match answer {
+            Ok(Ok(statuses)) => {
+                self.updates = statuses
+                    .into_iter()
+                    .filter(|s| self.matches_installation(s))
+                    .map(|s| (s.id.clone(), s))
+                    .collect();
+                InitialUpdateCache::Done
+            }
+            Ok(Err(HttpError::PluginUpdatesCityhall)) => InitialUpdateCache::Unavailable(
+                "Cached plugin updates are unavailable in CityHall mode.",
+            ),
+            Ok(Err(HttpError::Unauthorized | HttpError::ReadOnly))
+            | Ok(Err(HttpError::Server {
+                status: reqwest::StatusCode::FORBIDDEN,
+                ..
+            })) => {
+                InitialUpdateCache::Unavailable("The local Daemon refused cached plugin updates.")
+            }
+            Err(TryRecvError::Empty) => return false,
+            _ => InitialUpdateCache::Unavailable(
+                "Could not load cached plugin updates. Press c to check.",
+            ),
+        };
+        true
+    }
+
+    /// Poll the initial cache and any user action independently.
     pub fn tick(&mut self) -> bool {
+        self.poll_initial_update_cache() | self.poll_pending()
+    }
+
+    fn poll_pending(&mut self) -> bool {
         use oneshot::error::TryRecvError;
         let Some(pending) = &mut self.pending else {
             return false;
         };
         match pending {
             Pending::Updates(rx) => match rx.try_recv() {
-                Ok(statuses) => {
-                    let outdated = statuses.iter().filter(|s| s.needs_update).count();
-                    let errors = statuses.iter().filter(|s| s.error.is_some()).count();
-                    // outdated() skips builtins, so an empty result means no
-                    // external plugins; "all up to date" would read as if the
-                    // builtin rows had been checked.
-                    let empty = statuses.is_empty();
-                    self.updates = statuses.into_iter().map(|s| (s.id.clone(), s)).collect();
-                    self.info = Some(if empty {
-                        "No external plugins installed.".to_string()
-                    } else {
-                        match (outdated, errors) {
-                            (0, 0) => "All plugins up to date.".to_string(),
-                            (n, 0) => format!("{n} plugin(s) have updates available."),
-                            (n, e) => format!("{n} update(s) available, {e} check error(s)."),
-                        }
-                    });
+                Ok(Err(message)) => {
+                    self.error = Some(message);
+                    self.pending = None;
+                    self.loading = None;
+                    true
+                }
+                Ok(Ok(checked)) => {
+                    self.finish_update_check(checked);
                     self.pending = None;
                     self.loading = None;
                     true
@@ -2185,17 +2553,33 @@ impl PluginManagerDialog {
     }
 
     fn render_browse(&self, f: &mut Frame, area: Rect, theme: &Theme) {
+        let cache_message = match (&self.mode, &self.initial_update_cache) {
+            (Mode::Browse, InitialUpdateCache::NotRequested | InitialUpdateCache::Reading(_)) => {
+                Some(("Loading cached plugin updates…", theme.waiting))
+            }
+            (Mode::Browse, InitialUpdateCache::Unavailable(message)) => {
+                Some((*message, theme.error))
+            }
+            _ => None,
+        };
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Min(3),
-                Constraint::Length(if self.load_errors.is_empty() { 0 } else { 2 }),
+                Constraint::Length(
+                    if self.load_errors.is_empty() && self.check_errors.is_empty() {
+                        0
+                    } else {
+                        3
+                    },
+                ),
                 // The settings screen shows the key hints in its own footer.
                 Constraint::Length(if self.embedded && self.shows_hints() {
                     0
                 } else {
                     2
                 }),
+                Constraint::Length(if cache_message.is_some() { 2 } else { 0 }),
             ])
             .split(area);
 
@@ -2268,14 +2652,29 @@ impl PluginManagerDialog {
         f.render_stateful_widget(list, chunks[0], &mut state);
         self.record_list(chunks[0], state.offset());
 
-        if !self.load_errors.is_empty() {
-            let errors = Paragraph::new(self.load_errors.join("; "))
-                .style(Style::default().fg(theme.error))
-                .wrap(Wrap { trim: true });
+        if !self.load_errors.is_empty() || !self.check_errors.is_empty() {
+            let errors = Paragraph::new(
+                self.load_errors
+                    .iter()
+                    .chain(&self.check_errors)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )
+            .style(Style::default().fg(theme.error))
+            .wrap(Wrap { trim: true });
             f.render_widget(errors, chunks[1]);
         }
 
         self.render_footer(f, chunks[2], theme);
+        if let Some((message, color)) = cache_message {
+            f.render_widget(
+                Paragraph::new(message)
+                    .style(Style::default().fg(color))
+                    .wrap(Wrap { trim: true }),
+                chunks[3],
+            );
+        }
     }
 
     fn render_discover_list(&self, f: &mut Frame, area: Rect, theme: &Theme) {
@@ -2414,6 +2813,839 @@ impl PluginManagerDialog {
 }
 
 #[cfg(test)]
+mod cached_updates_tests {
+    use super::*;
+    use crate::server::test_support::{
+        build_router_for_test, build_test_app_state_with_policy_configured,
+        serve_owner_router_for_test,
+    };
+    use crate::session::test_support::{isolate_app_dir, EnvGuard};
+    use crate::tui::dialogs::test_render::{draw, find};
+    use std::time::Duration;
+
+    async fn seed_cached_update() -> tempfile::TempDir {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(
+            source.path().join("aoe-plugin.toml"),
+            "id = 'acme.demo'\nname = 'Demo'\nversion = '1.0.0'\napi_version = 2\n",
+        )
+        .unwrap();
+        crate::plugin::install::install(source.path().to_str().unwrap(), true, false)
+            .await
+            .unwrap();
+        std::fs::write(source.path().join("changed"), "new").unwrap();
+        let (updates, saved) = crate::plugin::update_check::check_now(
+            &tokio_util::sync::CancellationToken::new(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(
+            saved
+                && updates
+                    .iter()
+                    .any(|u| u.id == "acme.demo" && u.needs_update)
+        );
+        source
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn manager_only_shows_cached_updates_accepted_by_the_local_daemon() {
+        let _home = isolate_app_dir();
+        let _override = EnvGuard::set(&[("AOE_DAEMON_URL", "http://127.0.0.1:0")]);
+        let _source = seed_cached_update().await;
+        let socket = crate::daemon::host_transport::local_socket_path().unwrap();
+        for (cityhall, message) in [
+            (Some(false), None),
+            (Some(true), Some("CityHall mode")),
+            (None, Some("Could not load cached plugin updates")),
+        ] {
+            let server = if let Some(cityhall) = cityhall {
+                let state = build_test_app_state_with_policy_configured(
+                    Vec::new(),
+                    vec!["localhost".into()],
+                    Vec::new(),
+                    None,
+                    |state| state.cityhall_mode = cityhall,
+                );
+                Some(serve_owner_router_for_test(&socket, build_router_for_test(state)).await)
+            } else {
+                None
+            };
+            for mut dialog in [PluginManagerDialog::new(), PluginManagerDialog::embedded()] {
+                assert!(dialog.updates.is_empty());
+                dialog.tick();
+                assert!(dialog.pending.is_none());
+                tokio::time::timeout(Duration::from_secs(8), async {
+                    while !dialog.tick() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("cached read must finish");
+                if let Some(message) = message {
+                    assert!(dialog.updates.is_empty());
+                    let buffer = draw(80, 20, |f, theme| {
+                        if dialog.embedded {
+                            dialog.render_inline(f, f.area(), theme, true);
+                        } else {
+                            dialog.render(f, f.area(), theme);
+                        }
+                    });
+                    find(&buffer, message);
+                } else {
+                    assert!(
+                        matches!(dialog.initial_update_cache, InitialUpdateCache::Done),
+                        "cache read should succeed on a writable Daemon"
+                    );
+                    assert!(dialog.updates["acme.demo"].needs_update);
+                    dialog.reload();
+                    assert!(dialog.updates.is_empty());
+                    assert!(matches!(
+                        dialog.initial_update_cache,
+                        InitialUpdateCache::NotRequested
+                    ));
+                }
+            }
+            if let Some(server) = server {
+                server.abort();
+                assert!(server.await.unwrap_err().is_cancelled());
+            }
+        }
+        assert!(!socket.exists());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn starting_a_manual_check_discards_the_queued_initial_cache() {
+        let _home = isolate_app_dir();
+        let mut dialog = PluginManagerDialog::new();
+        let (tx, rx) = oneshot::channel();
+        dialog.initial_update_cache = InitialUpdateCache::Reading(rx);
+        tx.send(Err(HttpError::PluginUpdatesCityhall)).unwrap();
+
+        // This current-thread runtime has not polled the spawned request yet.
+        dialog.start_update_check();
+        let (tx, rx) = oneshot::channel();
+        dialog.pending = Some(Pending::Updates(rx));
+        dialog.handle_key(KeyEvent::new(
+            KeyCode::Char('r'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        tx.send(Ok(CheckedUpdates {
+            statuses: Vec::new(),
+            saved: false,
+            shared: None,
+        }))
+        .unwrap();
+        dialog.tick();
+
+        assert!(matches!(
+            dialog.initial_update_cache,
+            InitialUpdateCache::Done
+        ));
+        assert_eq!(
+            dialog.info.as_deref(),
+            Some("No external plugins installed.")
+        );
+    }
+
+    fn known_update() -> UpdateStatus {
+        UpdateStatus {
+            id: "acme.demo".into(),
+            source: "gh:acme/demo".into(),
+            installation_id: Some("installation-a".into()),
+            checked_at: None,
+            current: "1.0.0".into(),
+            available: Some("1.1.0".into()),
+            needs_update: true,
+            error: None,
+        }
+    }
+
+    fn unbound_row(id: &str) -> crate::plugin::PluginView {
+        crate::plugin::PluginView {
+            id: id.into(),
+            name: id.into(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            icon: None,
+            icon_asset_url: None,
+            enabled: true,
+            builtin: false,
+            validation: "valid".into(),
+            source: Some("gh:acme/demo".into()),
+            capabilities: Vec::new(),
+            ui_contributions: Vec::new(),
+            granted: true,
+            needs_reapproval: false,
+            revision: None,
+            installation_id: None,
+        }
+    }
+
+    #[test]
+    fn mixed_update_results_only_report_verdicts_for_bound_plugins() {
+        let _home = isolate_app_dir();
+        let mut dialog = PluginManagerDialog::new();
+        dialog.rows.push(unbound_row("acme.unbound"));
+        dialog.installations.insert(
+            "acme.demo".into(),
+            ("gh:acme/demo".into(), "installation-a".into()),
+        );
+        let skipped = vec![
+            UpdateStatus {
+                id: "acme.unlisted".into(),
+                ..known_update()
+            },
+            UpdateStatus {
+                id: "acme.unlisted-error".into(),
+                installation_id: None,
+                error: Some("no lockfile entry for acme.unlisted-error".into()),
+                ..known_update()
+            },
+            UpdateStatus {
+                id: "acme.unbound".into(),
+                ..known_update()
+            },
+        ];
+        let mut mixed = skipped.clone();
+        mixed.push(known_update());
+        dialog.finish_update_check(CheckedUpdates {
+            statuses: mixed.clone(),
+            saved: true,
+            shared: Some(Ok(mixed)),
+        });
+        assert_eq!(
+            dialog.info.as_deref(),
+            Some("1 plugin(s) have updates available.")
+        );
+        assert!(dialog.check_errors.is_empty());
+        assert_eq!(dialog.updates.len(), 1);
+        assert!(dialog.updates["acme.demo"].needs_update);
+
+        dialog.finish_update_check(CheckedUpdates {
+            statuses: skipped.clone(),
+            saved: true,
+            shared: Some(Ok(skipped.clone())),
+        });
+        assert!(dialog.updates.is_empty());
+        assert!(dialog.check_errors.is_empty());
+        assert_eq!(
+            dialog.info.as_deref(),
+            Some("No update results for the listed plugins.")
+        );
+
+        let mut replaced = skipped;
+        replaced.push(UpdateStatus {
+            installation_id: Some("installation-b".into()),
+            ..known_update()
+        });
+        dialog.finish_update_check(CheckedUpdates {
+            statuses: replaced,
+            saved: false,
+            shared: None,
+        });
+        assert!(dialog.updates.is_empty());
+        assert!(dialog
+            .info
+            .as_deref()
+            .unwrap()
+            .starts_with("Plugins changed"));
+    }
+
+    #[test]
+    fn a_failed_check_keeps_only_the_same_installations_known_badge() {
+        let _home = isolate_app_dir();
+        for (installation, source, keep) in [
+            ("installation-a", "gh:acme/demo", true),
+            ("installation-b", "gh:acme/demo", false),
+            ("installation-a", "gh:acme/other", false),
+        ] {
+            let mut dialog = PluginManagerDialog::new();
+            dialog
+                .installations
+                .insert("acme.demo".into(), (source.into(), installation.into()));
+            dialog.updates.insert("acme.demo".into(), known_update());
+            let (tx, rx) = oneshot::channel();
+            dialog.pending = Some(Pending::Updates(rx));
+            let failed = UpdateStatus {
+                source: source.into(),
+                installation_id: Some(installation.into()),
+                available: None,
+                needs_update: false,
+                error: Some("offline".into()),
+                ..known_update()
+            };
+            assert!(tx
+                .send(Ok(CheckedUpdates {
+                    statuses: vec![failed],
+                    saved: false,
+                    shared: None,
+                }))
+                .is_ok());
+
+            dialog.tick();
+
+            assert_eq!(dialog.updates["acme.demo"].needs_update, keep);
+            assert_eq!(
+                dialog.updates["acme.demo"].error.as_deref(),
+                Some("offline")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_unsaved_check_recovers_known_badge_while_initial_read_is_pending() {
+        let _home = isolate_app_dir();
+        let mut dialog = PluginManagerDialog::new();
+        dialog.installations.insert(
+            "acme.demo".into(),
+            ("gh:acme/demo".into(), "installation-a".into()),
+        );
+        let (initial, rx) = oneshot::channel();
+        dialog.initial_update_cache = InitialUpdateCache::Reading(rx);
+        dialog.start_update_check();
+        assert!(initial.send(Ok(vec![known_update()])).is_err());
+        let (tx, rx) = oneshot::channel();
+        dialog.pending = Some(Pending::Updates(rx));
+        tx.send(Ok(CheckedUpdates {
+            statuses: vec![UpdateStatus {
+                available: None,
+                needs_update: false,
+                error: Some("offline".into()),
+                ..known_update()
+            }],
+            saved: false,
+            shared: Some(Ok(vec![known_update()])),
+        }))
+        .unwrap();
+
+        dialog.tick();
+
+        assert!(dialog.updates["acme.demo"].needs_update);
+        assert_eq!(
+            dialog.updates["acme.demo"].error.as_deref(),
+            Some("offline")
+        );
+        assert_eq!(dialog.check_errors.len(), 1);
+    }
+
+    #[test]
+    fn saved_check_uses_newer_shared_verdicts_and_absence_without_manual_resurrection() {
+        let _home = isolate_app_dir();
+        for (manual, shared) in [
+            (vec![known_update()], Vec::new()),
+            (
+                vec![known_update()],
+                vec![UpdateStatus {
+                    available: None,
+                    needs_update: false,
+                    ..known_update()
+                }],
+            ),
+            (Vec::new(), vec![known_update()]),
+            (
+                vec![known_update()],
+                vec![UpdateStatus {
+                    available: None,
+                    needs_update: false,
+                    error: Some("concurrent failure".into()),
+                    ..known_update()
+                }],
+            ),
+        ] {
+            let mut dialog = PluginManagerDialog::new();
+            dialog.installations.insert(
+                "acme.demo".into(),
+                ("gh:acme/demo".into(), "installation-a".into()),
+            );
+            dialog.updates.insert("acme.demo".into(), known_update());
+            dialog.unsaved_updates.insert("acme.demo".into());
+            let expected = shared.first().map(|status| status.needs_update);
+            let unconfirmed = !manual.is_empty() && shared.is_empty();
+            let shared_failed = shared.iter().any(|status| status.error.is_some());
+            dialog.finish_update_check(CheckedUpdates {
+                statuses: manual,
+                saved: true,
+                shared: Some(Ok(shared)),
+            });
+            assert_eq!(
+                dialog.updates.get("acme.demo").map(|s| s.needs_update),
+                expected
+            );
+            assert!(dialog.unsaved_updates.is_empty());
+            if unconfirmed {
+                assert!(dialog
+                    .info
+                    .as_deref()
+                    .unwrap()
+                    .contains("Could not confirm"));
+            }
+            if shared_failed {
+                assert!(dialog.info.as_deref().unwrap().contains("1 check error"));
+                assert!(dialog.check_errors[0].contains("Update check failed"));
+            }
+        }
+    }
+
+    #[test]
+    fn saved_check_with_unavailable_shared_results_does_not_claim_success() {
+        let _home = isolate_app_dir();
+        let mut dialog = PluginManagerDialog::new();
+        dialog.installations.insert(
+            "acme.demo".into(),
+            ("gh:acme/demo".into(), "installation-a".into()),
+        );
+        dialog.updates.insert("acme.demo".into(), known_update());
+        dialog.unsaved_updates.insert("acme.demo".into());
+        dialog.finish_update_check(CheckedUpdates {
+            statuses: vec![UpdateStatus {
+                available: None,
+                needs_update: false,
+                ..known_update()
+            }],
+            saved: true,
+            shared: Some(Err(HttpError::Unauthorized)),
+        });
+        assert!(dialog.updates.is_empty());
+        assert!(dialog.unsaved_updates.is_empty());
+        assert!(dialog
+            .info
+            .as_deref()
+            .unwrap()
+            .contains("Could not confirm"));
+        let buffer = draw(100, 20, |f, theme| dialog.render(f, f.area(), theme));
+        find(&buffer, "Could not reload shared plugin updates");
+    }
+
+    #[test]
+    fn unsaved_check_of_replacement_removes_the_previous_installations_badge() {
+        let _home = isolate_app_dir();
+        let mut dialog = PluginManagerDialog::new();
+        dialog.installations.insert(
+            "acme.demo".into(),
+            ("gh:acme/demo".into(), "installation-a".into()),
+        );
+        dialog.updates.insert("acme.demo".into(), known_update());
+        dialog.finish_update_check(CheckedUpdates {
+            statuses: vec![UpdateStatus {
+                installation_id: Some("installation-b".into()),
+                ..known_update()
+            }],
+            saved: false,
+            shared: None,
+        });
+        assert!(dialog.updates.is_empty());
+        assert!(dialog.info.as_deref().unwrap().contains("Plugins changed"));
+    }
+
+    #[test]
+    fn successful_unsaved_verdict_survives_failed_checks_with_stale_shared_results() {
+        let _home = isolate_app_dir();
+        let at = crate::time::Timestamp::parse_rfc3339("2026-12-30T12:00:00Z").unwrap();
+        // Equal instants with different offsets must compare as timestamps.
+        let equal = crate::time::Timestamp::parse_rfc3339("2026-12-30T13:00:00+01:00").unwrap();
+        for saved in [false, true] {
+            for needs_update in [false, true] {
+                for (known_at, shared_at, keep_unsaved) in [
+                    (Some(at), Some(at - crate::time::Duration::seconds(1)), true),
+                    (Some(at), Some(equal), false),
+                    (
+                        Some(at),
+                        Some(at + crate::time::Duration::seconds(1)),
+                        false,
+                    ),
+                    (None, None, !saved),
+                    (Some(at), None, !saved),
+                    (None, Some(at), !saved),
+                ] {
+                    let mut dialog = PluginManagerDialog::new();
+                    dialog.installations.insert(
+                        "acme.demo".into(),
+                        ("gh:acme/demo".into(), "installation-a".into()),
+                    );
+                    dialog.finish_update_check(CheckedUpdates {
+                        statuses: vec![UpdateStatus {
+                            checked_at: known_at,
+                            needs_update,
+                            available: needs_update.then(|| "1.1.0".into()),
+                            ..known_update()
+                        }],
+                        saved: false,
+                        shared: Some(Ok(vec![UpdateStatus {
+                            checked_at: Some(at - crate::time::Duration::hours(1)),
+                            needs_update: !needs_update,
+                            available: (!needs_update).then(|| "1.1.0".into()),
+                            ..known_update()
+                        }])),
+                    });
+                    assert_eq!(dialog.updates["acme.demo"].needs_update, needs_update);
+                    let shared = UpdateStatus {
+                        checked_at: shared_at,
+                        needs_update: !needs_update,
+                        available: (!needs_update).then(|| "1.1.0".into()),
+                        ..known_update()
+                    };
+                    for _ in 0..2 {
+                        dialog.finish_update_check(CheckedUpdates {
+                            statuses: vec![UpdateStatus {
+                                checked_at: Some(at + crate::time::Duration::hours(1)),
+                                available: None,
+                                needs_update: false,
+                                error: Some("offline".into()),
+                                ..known_update()
+                            }],
+                            saved,
+                            shared: Some(Ok(vec![shared.clone()])),
+                        });
+                        let retained = &dialog.updates["acme.demo"];
+                        assert_eq!(
+                            retained.needs_update,
+                            if keep_unsaved {
+                                needs_update
+                            } else {
+                                !needs_update
+                            }
+                        );
+                        assert_eq!(retained.error.as_deref(), Some("offline"));
+                        assert_eq!(
+                            retained.checked_at,
+                            if keep_unsaved { known_at } else { shared_at }
+                        );
+                        assert_eq!(dialog.unsaved_updates.contains("acme.demo"), keep_unsaved);
+                        assert_eq!(dialog.check_errors.len(), 1);
+                        assert!(dialog.check_errors[0].contains("Update check failed"));
+                        assert!(dialog.info.as_deref().unwrap().contains("1 check error(s)"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn saved_failure_with_empty_shared_cache_keeps_unsaved_verdict() {
+        let _home = isolate_app_dir();
+        let mut dialog = PluginManagerDialog::new();
+        let known = UpdateStatus {
+            checked_at: Some(
+                crate::time::Timestamp::parse_rfc3339("2026-12-30T12:00:00Z").unwrap(),
+            ),
+            ..known_update()
+        };
+        dialog.installations.insert(
+            known.id.clone(),
+            (known.source.clone(), known.installation_id.clone().unwrap()),
+        );
+        dialog.finish_update_check(CheckedUpdates {
+            statuses: vec![known.clone()],
+            saved: false,
+            shared: Some(Ok(Vec::new())),
+        });
+        dialog.finish_update_check(CheckedUpdates {
+            statuses: vec![UpdateStatus {
+                checked_at: known
+                    .checked_at
+                    .map(|at| at + crate::time::Duration::hours(1)),
+                available: None,
+                needs_update: false,
+                error: Some("offline".into()),
+                ..known.clone()
+            }],
+            saved: true,
+            shared: Some(Ok(Vec::new())),
+        });
+
+        let retained = &dialog.updates[&known.id];
+        assert!(retained.needs_update);
+        assert_eq!(retained.available, known.available);
+        assert_eq!(retained.checked_at, known.checked_at);
+        assert_eq!(retained.error.as_deref(), Some("offline"));
+        assert!(dialog.unsaved_updates.contains(&known.id));
+        assert_eq!(dialog.check_errors.len(), 1);
+        assert!(dialog.check_errors[0].contains("Update check failed"));
+        assert_eq!(
+            dialog.info.as_deref(),
+            Some("1 update(s) available, 1 check error(s).")
+        );
+    }
+
+    #[test]
+    fn mixed_unsaved_check_reports_only_failures_that_survive_reconciliation() {
+        let _home = isolate_app_dir();
+        let at = crate::time::Timestamp::parse_rfc3339("2026-12-30T12:00:00Z").unwrap();
+        for (saved, shared_offset, cached_failure_is_current) in
+            [(false, -1, false), (false, 1, true), (true, -1, true)]
+        {
+            let mut dialog = PluginManagerDialog::new();
+            dialog.initial_update_cache = InitialUpdateCache::Done;
+            for id in ["acme.demo", "acme.failed", "acme.omitted"] {
+                let mut row = unbound_row(id);
+                row.installation_id = Some("installation-a".into());
+                dialog.rows.push(row);
+                dialog
+                    .installations
+                    .insert(id.into(), ("gh:acme/demo".into(), "installation-a".into()));
+            }
+            let success = UpdateStatus {
+                checked_at: Some(at),
+                available: None,
+                needs_update: false,
+                ..known_update()
+            };
+            let cached_failure = UpdateStatus {
+                checked_at: Some(at + crate::time::Duration::seconds(shared_offset)),
+                error: Some("cached failure".into()),
+                ..success.clone()
+            };
+            let mut shared = vec![cached_failure.clone()];
+            if !saved {
+                shared.push(UpdateStatus {
+                    id: "acme.omitted".into(),
+                    ..cached_failure
+                });
+            }
+            let (tx, rx) = oneshot::channel();
+            dialog.pending = Some(Pending::Updates(rx));
+            tx.send(Ok(CheckedUpdates {
+                statuses: vec![
+                    success.clone(),
+                    UpdateStatus {
+                        id: "acme.failed".into(),
+                        error: Some("offline".into()),
+                        ..success
+                    },
+                ],
+                saved,
+                shared: Some(Ok(shared)),
+            }))
+            .unwrap();
+
+            assert!(dialog.tick());
+
+            let buffer = draw(100, 20, |f, theme| dialog.render(f, f.area(), theme));
+            find(&buffer, "acme.failed: Update check failed");
+            if cached_failure_is_current {
+                find(&buffer, "0 update(s) available, 2 check error(s).");
+                find(&buffer, "acme.demo: Update check failed");
+            } else {
+                find(&buffer, "0 update(s) available, 1 check error(s).");
+                assert!(!dialog
+                    .check_errors
+                    .iter()
+                    .any(|e| e.starts_with("acme.demo:")));
+            }
+            assert!(!dialog
+                .check_errors
+                .iter()
+                .any(|e| e.starts_with("acme.omitted:")));
+        }
+    }
+
+    #[test]
+    fn completed_unsaved_check_retires_omitted_badges_but_keeps_explicit_failed_evidence() {
+        let _home = isolate_app_dir();
+        let at = crate::time::Timestamp::parse_rfc3339("2026-12-30T12:00:00Z").unwrap();
+        for stale_shared in [false, true] {
+            let mut dialog = PluginManagerDialog::new();
+            dialog.initial_update_cache = InitialUpdateCache::Done;
+            let statuses: Vec<_> = ["acme.demo", "acme.failed"]
+                .into_iter()
+                .map(|id| {
+                    let mut row = unbound_row(id);
+                    row.installation_id = Some("installation-a".into());
+                    dialog.rows.push(row);
+                    dialog
+                        .installations
+                        .insert(id.into(), ("gh:acme/demo".into(), "installation-a".into()));
+                    UpdateStatus {
+                        id: id.into(),
+                        checked_at: Some(at),
+                        ..known_update()
+                    }
+                })
+                .collect();
+            dialog.finish_update_check(CheckedUpdates {
+                statuses: statuses.clone(),
+                saved: false,
+                shared: None,
+            });
+            let (tx, rx) = oneshot::channel();
+            dialog.pending = Some(Pending::Updates(rx));
+            tx.send(Ok(CheckedUpdates {
+                // The first plugin was uninstalled externally. The second was
+                // checked but failed, so it still has known update evidence.
+                statuses: vec![UpdateStatus {
+                    id: "acme.failed".into(),
+                    checked_at: Some(at + crate::time::Duration::hours(1)),
+                    available: None,
+                    needs_update: false,
+                    error: Some("offline".into()),
+                    ..known_update()
+                }],
+                saved: false,
+                shared: stale_shared.then(|| {
+                    Ok(statuses
+                        .into_iter()
+                        .map(|status| UpdateStatus {
+                            checked_at: Some(at - crate::time::Duration::hours(1)),
+                            ..status
+                        })
+                        .collect())
+                }),
+            }))
+            .unwrap();
+
+            assert!(dialog.tick());
+
+            assert!(!dialog.updates.contains_key("acme.demo"));
+            assert!(!dialog.unsaved_updates.contains("acme.demo"));
+            let retained = &dialog.updates["acme.failed"];
+            assert!(retained.needs_update);
+            assert_eq!(retained.checked_at, Some(at));
+            assert_eq!(retained.error.as_deref(), Some("offline"));
+            assert!(dialog.unsaved_updates.contains("acme.failed"));
+            assert_eq!(dialog.check_errors.len(), 1);
+            assert_eq!(
+                dialog.info.as_deref(),
+                Some("1 update(s) available, 1 check error(s).")
+            );
+            let buffer = draw(100, 20, |f, theme| dialog.render(f, f.area(), theme));
+            find(&buffer, "1 update(s) available, 1 check error(s).");
+            find(&buffer, "Update check failed");
+            for (id, badge) in [("acme.demo", false), ("acme.failed", true)] {
+                let rendered = (0..buffer.area.height)
+                    .map(|y| {
+                        (0..buffer.area.width)
+                            .map(|x| buffer[(x, y)].symbol())
+                            .collect::<String>()
+                    })
+                    .find(|line| line.contains(&format!("{id} v1.0.0")))
+                    .expect("installed row remains visible until refresh");
+                assert_eq!(rendered.contains("update!"), badge);
+            }
+        }
+    }
+
+    #[test]
+    fn failed_check_errors_remain_visible_when_shared_cache_cannot_bind_them() {
+        let _home = isolate_app_dir();
+        for (identity, error, expected, saved) in [
+            (
+                None,
+                "no lockfile entry for acme.demo; reinstall to record one",
+                "reinstall",
+                false,
+            ),
+            (
+                None,
+                "no lockfile entry for acme.demo; reinstall to record one",
+                "reinstall",
+                true,
+            ),
+            (
+                Some("installation-a".into()),
+                "private raw cause",
+                "Update check failed",
+                true,
+            ),
+        ] {
+            let mut dialog = PluginManagerDialog::new();
+            if identity.is_some() {
+                dialog.installations.insert(
+                    "acme.demo".into(),
+                    ("gh:acme/demo".into(), "installation-a".into()),
+                );
+                dialog.updates.insert("acme.demo".into(), known_update());
+            } else {
+                dialog.rows.push(unbound_row("acme.demo"));
+            }
+            dialog.finish_update_check(CheckedUpdates {
+                statuses: vec![UpdateStatus {
+                    installation_id: identity,
+                    available: None,
+                    needs_update: false,
+                    error: Some(error.into()),
+                    ..known_update()
+                }],
+                saved,
+                shared: Some(Ok(Vec::new())),
+            });
+            assert!(dialog.updates.is_empty());
+            assert!(!dialog
+                .info
+                .as_deref()
+                .unwrap()
+                .contains("Could not confirm"));
+            let buffer = draw(100, 20, |f, theme| dialog.render(f, f.area(), theme));
+            find(&buffer, expected);
+            assert!(dialog
+                .check_errors
+                .iter()
+                .all(|e| !e.contains("private raw cause")));
+        }
+    }
+
+    #[test]
+    fn cached_and_manual_checks_of_another_installation_do_not_badge_the_list() {
+        let _home = isolate_app_dir();
+        let mut dialog = PluginManagerDialog::new();
+        dialog.installations.insert(
+            "acme.demo".into(),
+            ("gh:acme/demo".into(), "installation-b".into()),
+        );
+        let (tx, rx) = oneshot::channel();
+        dialog.initial_update_cache = InitialUpdateCache::Reading(rx);
+        tx.send(Ok(vec![known_update()])).unwrap();
+        dialog.tick();
+        assert!(dialog.updates.is_empty());
+
+        let (tx, rx) = oneshot::channel();
+        dialog.pending = Some(Pending::Updates(rx));
+        assert!(tx
+            .send(Ok(CheckedUpdates {
+                statuses: vec![known_update()],
+                saved: false,
+                shared: None,
+            }))
+            .is_ok());
+        dialog.tick();
+        assert!(dialog.updates.is_empty());
+        assert!(dialog.info.as_deref().unwrap().contains("Plugins changed"));
+    }
+
+    #[test]
+    fn a_lost_daemon_takes_the_badges_and_the_running_check_with_it() {
+        let _home = isolate_app_dir();
+        let mut dialog = PluginManagerDialog::new();
+        dialog.updates.insert("acme.demo".into(), known_update());
+        dialog.unsaved_updates.insert("acme.demo".into());
+        let (late, rx) = oneshot::channel();
+        dialog.pending = Some(Pending::Updates(rx));
+        let (late_cache, rx) = oneshot::channel();
+        dialog.initial_update_cache = InitialUpdateCache::Reading(rx);
+
+        dialog.forget_updates();
+
+        assert!(dialog.updates.is_empty() && dialog.pending.is_none());
+        assert!(dialog.unsaved_updates.is_empty());
+        assert!(late_cache.send(Ok(vec![known_update()])).is_err());
+        assert!(late
+            .send(Ok(CheckedUpdates {
+                statuses: Vec::new(),
+                saved: true,
+                shared: Some(Ok(Vec::new())),
+            }))
+            .is_err());
+        assert!(matches!(
+            dialog.initial_update_cache,
+            InitialUpdateCache::NotRequested
+        ));
+    }
+}
+
+#[cfg(test)]
 mod popup_scroll_tests {
     use super::{PluginManagerDialog, PopupContent};
     use crate::tui::dialogs::test_render::{draw, find};
@@ -2499,6 +3731,8 @@ mod mouse_tests {
                         id: "acme.notice".into(),
                         from_version: "1.0.0".into(),
                         to_version: "2.0.0".into(),
+                        notice_version: "2.0.0".into(),
+                        notice_source: String::new(),
                         prior_capabilities: vec![],
                         new_capabilities: vec![],
                         added_capabilities: vec![],

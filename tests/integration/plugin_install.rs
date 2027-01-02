@@ -13,6 +13,7 @@ use agent_of_empires::plugin::{auto_update, update_check};
 use agent_of_empires::session::Config;
 use serial_test::serial;
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 
 fn isolate() -> crate::common::TestHome {
     let mut home = crate::common::setup_temp_home();
@@ -297,21 +298,78 @@ api_version = 2
     );
 
     let needs_update = || async {
-        update_check::outdated()
+        update_check::check_now(&CancellationToken::new(), true)
             .await
+            .unwrap()
+            .0
             .into_iter()
             .find(|s| s.id == "acme.local")
             .expect("present")
             .needs_update
     };
+    let shutdown = CancellationToken::new();
+    update_check::refresh_stale(&shutdown).await;
+    assert!(
+        update_check::snapshot().unwrap().updates.is_empty(),
+        "periodic checks do not probe local sources"
+    );
     assert!(!needs_update().await, "fresh install is current");
     // Editing the local source tree diverges its re-hash from the lock.
     std::fs::write(dir.join("added.txt"), "changed").unwrap();
     assert!(needs_update().await, "local tree change detected");
 
+    std::fs::remove_file(dir.join("added.txt")).unwrap();
+    update_check::refresh_stale(&shutdown).await;
+    assert!(
+        update_check::snapshot().unwrap().updates[0].needs_update,
+        "periodic checks keep the last valid manual verdict"
+    );
+
     install::uninstall("acme.local").unwrap();
     assert!(load_registry().get("acme.local").is_none());
     assert!(Lockfile::load().unwrap().get("acme.local").is_none());
+    install::install(dir.to_str().unwrap(), true, false)
+        .await
+        .unwrap();
+    let reinstalled = Lockfile::load().unwrap();
+    let reinstalled = reinstalled.get("acme.local").unwrap();
+    assert_eq!(locked.revision(), reinstalled.revision());
+    assert_eq!(locked.tree_hash, reinstalled.tree_hash);
+    assert!(locked.installation_id.is_some());
+    assert_ne!(locked.installation_id, reinstalled.installation_id);
+    let identity = reinstalled.identity();
+    assert!(update_check::snapshot().unwrap().updates.is_empty());
+    let status = status_of("acme.local").await;
+    assert!(!status.needs_update);
+    assert_eq!(status.installation_id.as_deref(), Some(identity.as_str()));
+
+    let state = agent_of_empires::server::test_support::build_test_app_state(Vec::new());
+    let response =
+        agent_of_empires::server::api::plugins::list_plugins(axum::extract::State(state)).await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let listed = list["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "acme.local")
+        .unwrap();
+    assert_eq!(
+        listed["installation_id"].as_str(),
+        status.installation_id.as_deref()
+    );
+    assert_eq!(listed["source"].as_str(), Some(status.source.as_str()));
+
+    let absent = dir.with_extension("absent");
+    std::fs::rename(&dir, &absent).unwrap();
+    let failed = status_of("acme.local").await;
+    std::fs::rename(&absent, &dir).unwrap();
+    assert!(failed.error.is_some());
+    assert_eq!(failed.installation_id.as_deref(), Some(identity.as_str()));
+    install::uninstall("acme.local").unwrap();
 }
 
 /// Install refuses a manifest in the reserved `aoe.` namespace and one that
@@ -390,6 +448,20 @@ capabilities = ["net"]
         .unwrap()
         .needs_reapproval());
 
+    let checked = || async {
+        let shutdown = CancellationToken::new();
+        update_check::check_now(&shutdown, true).await.unwrap().0
+    };
+    let lock = Lockfile::load().unwrap();
+    let before = load_registry();
+    assert!(before
+        .get("acme.regrant")
+        .unwrap()
+        .locked_view(&lock)
+        .installation_id
+        .is_none());
+    assert_eq!(checked().await[0].id, "acme.regrant");
+
     let consent = install::reapprove_consent("acme.regrant").unwrap();
     assert_eq!(consent.capabilities, vec!["net", "notifications"]);
     assert!(consent.agent_integrations.is_empty());
@@ -410,6 +482,26 @@ capabilities = ["net"]
     let plugin = reg.get("acme.regrant").unwrap();
     assert!(plugin.active(), "re-approval must reactivate the plugin");
     assert!(!plugin.needs_reapproval());
+    let listed = plugin
+        .locked_view(&Lockfile::load().unwrap())
+        .installation_id;
+    assert!(listed.is_some());
+    assert_eq!(checked().await[0].installation_id, listed);
+
+    // An AoE upgrade can leave an installed manifest that this build refuses to load.
+    let text = std::fs::read_to_string(&installed).unwrap().replace(
+        "api_version = 2",
+        "api_version = 2\naoe_version = \"<0.1.0\"",
+    );
+    std::fs::write(&installed, &text).unwrap();
+    assert!(agent_of_empires::plugin::reload_registry()
+        .get("acme.regrant")
+        .is_none());
+    assert_eq!(checked().await[0].installation_id, listed);
+    assert_eq!(
+        update_check::snapshot().unwrap().updates[0].id,
+        "acme.regrant"
+    );
 
     // A builtin is always granted; re-approval is meaningless for it. Only
     // checkable when a builtin is compiled in, and `aoe.web` needs `web`.
@@ -521,11 +613,154 @@ async fn unverified_github_sources_require_confirmation_without_yes() {
 }
 
 async fn status_of(id: &str) -> agent_of_empires::plugin::update_check::UpdateStatus {
-    update_check::outdated()
+    update_check::check_now(&CancellationToken::new(), true)
         .await
+        .unwrap()
+        .0
         .into_iter()
         .find(|s| s.id == id)
         .unwrap_or_else(|| panic!("{id} is present"))
+}
+
+#[tokio::test]
+#[serial]
+async fn invalid_config_refuses_update_checks_without_erasing_the_cache() {
+    use agent_of_empires::server::{
+        api::{cached_plugin_updates, plugin_updates},
+        test_support::build_test_app_state_configured,
+    };
+    use axum::{extract::State, http::StatusCode};
+
+    let _home = isolate();
+    let src = tempfile::tempdir().unwrap();
+    let dir = write_plugin_dir(src.path(), PLAIN_MANIFEST);
+    install::install(dir.to_str().unwrap(), true, false)
+        .await
+        .unwrap();
+    let shutdown = CancellationToken::new();
+    let (fresh, saved) = update_check::check_now(&shutdown, true).await.unwrap();
+    assert!(saved && !fresh[0].needs_update && fresh[0].error.is_none());
+    let before = update_check::snapshot().unwrap();
+    assert!(fresh[0].checked_at.is_some());
+    assert_eq!(before.updates[0].checked_at, fresh[0].checked_at);
+    let state = build_test_app_state_configured(Vec::new(), |state| state.read_only = false);
+    let config = agent_of_empires::session::config::config_path().unwrap();
+    let original = std::fs::read(&config).unwrap();
+    std::fs::write(&config, "[plugins\n").unwrap();
+
+    assert!(update_check::outdated_unsaved().await.is_err());
+    assert_eq!(
+        plugin_updates(State(state.clone())).await.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(
+        cached_plugin_updates(State(state.clone())).await.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    update_check::refresh_stale(&shutdown).await;
+    std::fs::write(&config, original).unwrap();
+
+    let lock = agent_of_empires::session::get_app_dir()
+        .unwrap()
+        .join("plugins.lock");
+    let original = std::fs::read(&lock).unwrap();
+    std::fs::write(&lock, "[plugins\n").unwrap();
+    assert_eq!(
+        cached_plugin_updates(State(state)).await.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    std::fs::write(&lock, original).unwrap();
+
+    let restored = update_check::snapshot().unwrap();
+    assert_eq!(restored.checked_at, before.checked_at);
+    assert_eq!(restored.updates[0].id, "acme.upd");
+    assert!(!restored.updates[0].needs_update && restored.updates[0].error.is_none());
+}
+
+#[tokio::test]
+#[serial]
+async fn config_broken_during_probe_does_not_replace_the_cache() {
+    use axum::{http::StatusCode, routing::get, Router};
+
+    let _home = isolate();
+    let base = tempfile::tempdir().unwrap();
+    make_bare_repo(
+        base.path(),
+        "acme",
+        "upd",
+        &[("aoe-plugin.toml", PLAIN_MANIFEST)],
+    );
+    tag_bare_repo(base.path(), "acme", "upd", "v1.0.0", false);
+    let release = spawn_latest_release("acme", "upd", "v1.0.0").await;
+    install::install("gh:acme/upd", true, false).await.unwrap();
+    assert!(!status_of("acme.upd").await.needs_update);
+    release.abort();
+
+    let config = agent_of_empires::session::config::config_path().unwrap();
+    let original = std::fs::read(&config).unwrap();
+    let handler = {
+        let config = config.clone();
+        move || async move {
+            // The check has read config to reach this probe, but hasn't saved yet.
+            std::fs::write(config, "[plugins\n").unwrap();
+            StatusCode::NOT_FOUND
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    std::env::set_var(
+        "AOE_UPDATE_API_BASE",
+        format!("http://{}", listener.local_addr().unwrap()),
+    );
+    let router = Router::new().route("/repos/acme/upd/releases/latest", get(handler));
+    let release = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let cache = agent_of_empires::session::get_app_dir()
+        .unwrap()
+        .join("plugin_update_cache.json");
+    let old_cache = std::fs::read(&cache).unwrap();
+    let result = update_check::check_now(&CancellationToken::new(), true).await;
+    release.abort();
+
+    assert!(result.is_err());
+    std::fs::write(config, original).unwrap();
+    assert_eq!(std::fs::read(cache).unwrap(), old_cache);
+    let restored = update_check::snapshot().unwrap();
+    assert_eq!(restored.updates[0].id, "acme.upd");
+    assert!(!restored.updates[0].needs_update && restored.updates[0].error.is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+async fn an_outdated_check_that_cannot_write_the_cache_says_so() {
+    use agent_of_empires::plugin::update_check;
+    use std::os::unix::fs::PermissionsExt;
+
+    if nix::unistd::geteuid().is_root() {
+        return; // root writes into a read-only directory
+    }
+    let _home = isolate();
+    let src = tempfile::tempdir().unwrap();
+    let manifest = "id = \"acme.local\"\nname = \"Local\"\nversion = \"0.1.0\"\napi_version = 2\n";
+    let dir = write_plugin_dir(src.path(), manifest);
+    install::install(dir.to_str().unwrap(), true, false)
+        .await
+        .unwrap();
+    let shutdown = CancellationToken::new();
+    assert!(update_check::check_now(&shutdown, true).await.unwrap().1);
+
+    std::fs::write(dir.join("changed"), "new").unwrap();
+    let app = agent_of_empires::session::get_app_dir().unwrap();
+    let mode = |bits| std::fs::set_permissions(&app, std::fs::Permissions::from_mode(bits));
+    mode(0o500).unwrap();
+    let result = update_check::check_now(&shutdown, true).await;
+    mode(0o700).unwrap();
+    let (fresh, saved) = result.unwrap();
+
+    assert!(fresh[0].needs_update && !saved, "{fresh:?} saved={saved}");
+    assert!(
+        !update_check::snapshot().unwrap().updates[0].needs_update,
+        "the old entry stays"
+    );
 }
 
 /// Only a release this build pins by version and tree hash counts as an
@@ -882,6 +1117,21 @@ async fn featured_update_fallback_refuses_tag_pointing_to_older_pinned_version()
         "retagged fallback release must be refused: {err:#}"
     );
     fallback_server.abort();
+
+    // The same tag and commit now come from latest, with no fallback version
+    // constraint. The periodic refresh must not reuse the fallback refusal.
+    let cache_path = agent_of_empires::session::get_app_dir()
+        .unwrap()
+        .join("plugin_update_cache.json");
+    let mut cache: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
+    cache["entries"][id]["checked_at"] = "2000-01-01T00:00:00Z".into();
+    std::fs::write(cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+    let v30_server = fixture.serve("v0.30.0", &[]).await;
+    update_check::refresh_stale(&CancellationToken::new()).await;
+    let status = &update_check::snapshot().unwrap().updates[0];
+    assert_eq!(status.available.as_deref(), Some("0.28.0"), "{status:?}");
+    v30_server.abort();
 
     // Update to 0.29.0 via normal latest release, then verify fallback refuses
     // downgrading 0.29.0 to 0.28.0 when v0.30.0 points to 0.28.0.
@@ -1260,11 +1510,57 @@ command = ["false"]
     )
     .unwrap();
 
-    let err = install::update("acme.upd", true)
+    let prior = Lockfile::load().unwrap().get("acme.upd").unwrap().clone();
+    let mut rollback = agent_of_empires::plugin::fetch::test_gate::install(&installed, "rollback");
+    let update = tokio::spawn(install::update("acme.upd", true));
+    tokio::time::timeout(std::time::Duration::from_secs(90), &mut rollback.entered)
         .await
-        .unwrap_err()
-        .to_string();
+        .expect("failed build reaches rollback")
+        .unwrap();
+    // A replacement is visible on disk while its predecessor still owns the
+    // lock identity. A registry loaded now must not borrow that identity.
+    let transient = agent_of_empires::plugin::reload_registry();
+    assert_eq!(transient.get("acme.upd").unwrap().manifest.version, "0.2.0");
+    let state = agent_of_empires::server::test_support::build_test_app_state(Vec::new());
+    let response =
+        agent_of_empires::server::api::plugins::list_plugins(axum::extract::State(state.clone()))
+            .await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let listed = list["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plugin| plugin["id"] == "acme.upd")
+        .unwrap();
+    assert!(listed["installation_id"].is_null());
+    rollback.release();
+    let err = update.await.unwrap().unwrap_err().to_string();
     assert!(err.contains("build step"), "got: {err}");
+
+    agent_of_empires::plugin::reload_registry();
+    let response =
+        agent_of_empires::server::api::plugins::list_plugins(axum::extract::State(state)).await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let listed = list["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plugin| plugin["id"] == "acme.upd")
+        .unwrap();
+    assert_eq!(listed["version"], "0.1.0");
+    assert_eq!(listed["revision"].as_str(), Some(prior.revision()));
+    assert_eq!(
+        listed["installation_id"].as_str(),
+        Some(prior.identity().as_str())
+    );
 
     // The prior install is intact: directory, artifact, and recorded version.
     assert!(
@@ -1481,6 +1777,116 @@ api_version = 2
 
 #[tokio::test]
 #[serial]
+async fn shutdown_settles_git_in_read_only_manual_plugin_update_check() {
+    use agent_of_empires::server::{
+        api::plugin_updates, test_support::build_test_app_state_configured,
+    };
+    use axum::{extract::State, http::StatusCode};
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+
+    let _home = isolate();
+    let base = tempfile::tempdir().unwrap();
+    make_bare_repo(
+        base.path(),
+        "acme",
+        "upd",
+        &[("aoe-plugin.toml", PLAIN_MANIFEST)],
+    );
+    install::install("gh:acme/upd@main", true, false)
+        .await
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    std::env::set_var(
+        "AOE_GITHUB_CLONE_BASE",
+        format!("git://{}", listener.local_addr().unwrap()),
+    );
+    let state = build_test_app_state_configured(Vec::new(), |state| state.read_only = true);
+
+    let (response, mut git) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(plugin_updates(State(state.clone())), async {
+            let (mut git, _) = listener.accept().await.unwrap();
+            // Git has sent its upload-pack request and is waiting for our reply.
+            let mut length = [0; 4];
+            git.read_exact(&mut length).await.unwrap();
+            let length = usize::from_str_radix(std::str::from_utf8(&length).unwrap(), 16).unwrap();
+            let mut request = vec![0; length - 4];
+            git.read_exact(&mut request).await.unwrap();
+            assert!(request.starts_with(b"git-upload-pack /acme/upd.git\0"));
+            state.shutdown.cancel();
+            git
+        })
+    })
+    .await
+    .expect("manual check must finish after shutdown, not wait for Git's deadline");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), git.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0,
+        "Git must close its transport"
+    );
+    assert!(
+        install::begin_operation().is_ok(),
+        "manual check must release its staging lease before responding"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn shutdown_awaits_featured_fallback_git_before_returning() {
+    use agent_of_empires::plugin::{fetch::test_gate, plugins_dir};
+    use std::time::Duration;
+
+    let _home = isolate();
+    let mut fixture = PluginReleaseRepo::new("aoe.settle", "acme", "settle", "Settle");
+    let v1 = fixture.commit_tag("1.0.0", "v1.0.0");
+    let v2 = fixture.commit_tag("2.0.0", "v2.0.0");
+    fixture.pin(&[("1.0.0", &v1), ("2.0.0", &v2)]);
+    let installed = fixture.serve("v1.0.0", &[]).await;
+    install::install(&fixture.source(), true, false)
+        .await
+        .unwrap();
+    installed.abort();
+    let releases = fixture
+        .serve("v3.0.0", &[ReleaseSpec::published("v2.0.0")])
+        .await;
+
+    let mut git = test_gate::install(&plugins_dir().unwrap(), "command-observe");
+    let shutdown = CancellationToken::new();
+    let check = update_check::check_now(&shutdown, false);
+    tokio::pin!(check);
+    tokio::time::timeout(Duration::from_secs(90), async {
+        tokio::select! {
+            result = &mut check => panic!("check returned before fallback Git started: {result:?}"),
+            entered = &mut git.entered => entered.unwrap(),
+        }
+    })
+    .await
+    .expect("fallback Git must reach the settlement gate");
+
+    shutdown.cancel();
+    assert!(
+        futures_util::poll!(&mut check).is_pending(),
+        "check must await the Git worker after cancellation"
+    );
+    git.release();
+    let (updates, saved) = tokio::time::timeout(Duration::from_secs(15), check)
+        .await
+        .expect("fallback Git must settle after shutdown")
+        .unwrap();
+    assert!(updates.is_empty() && !saved);
+    assert!(
+        install::begin_operation().is_ok(),
+        "Git must release its lease"
+    );
+    releases.abort();
+}
+
+#[tokio::test]
+#[serial]
 async fn auto_update_applies_clean_github_update() {
     let _home = isolate();
     let base = tempfile::tempdir().unwrap();
@@ -1496,7 +1902,8 @@ async fn auto_update_applies_clean_github_update() {
     install::install("gh:acme/upd@main", true, false)
         .await
         .unwrap();
-    let before = update_check::outdated().await;
+    let shutdown = CancellationToken::new();
+    let (before, _) = update_check::check_now(&shutdown, true).await.unwrap();
     let s = before.iter().find(|s| s.id == "acme.upd").expect("present");
     assert!(
         !s.needs_update && s.error.is_none(),
@@ -1505,12 +1912,12 @@ async fn auto_update_applies_clean_github_update() {
 
     // A clean (no consent change) newer version on the remote.
     push_new_commit(base.path(), "acme", "upd", &[("aoe-plugin.toml", &v2)]);
-    let after = update_check::outdated().await;
+    let (after, _) = update_check::check_now(&shutdown, true).await.unwrap();
     let s = after.iter().find(|s| s.id == "acme.upd").expect("present");
     assert!(s.needs_update, "new commit detected: {s:?}");
     let rec = std::sync::Arc::new(RecordingNotifier::default());
     let notifier: std::sync::Arc<dyn auto_update::UpdateNotifier> = rec.clone();
-    let summary = auto_update::sweep(Some(&notifier)).await;
+    let summary = auto_update::sweep(Some(&notifier), false, &shutdown).await;
     assert_eq!(summary.applied, vec!["acme.upd".to_string()], "{summary:?}");
     assert_eq!(
         rec.applied.lock().unwrap().as_slice(),
@@ -1650,7 +2057,8 @@ async fn sweep_notifies_then_respects_a_dismissal() {
     // First sweep: not dismissed, so the consent-needed skip notifies.
     let rec = std::sync::Arc::new(RecordingNotifier::default());
     let notifier: std::sync::Arc<dyn auto_update::UpdateNotifier> = rec.clone();
-    auto_update::sweep(Some(&notifier)).await;
+    let shutdown = CancellationToken::new();
+    auto_update::sweep(Some(&notifier), false, &shutdown).await;
     assert_eq!(
         rec.needs_approval.lock().unwrap().as_slice(),
         ["acme.upd".to_string()],
@@ -1670,7 +2078,7 @@ async fn sweep_notifies_then_respects_a_dismissal() {
     install::dismiss_update("acme.upd", &fingerprint).unwrap();
     let rec2 = std::sync::Arc::new(RecordingNotifier::default());
     let notifier2: std::sync::Arc<dyn auto_update::UpdateNotifier> = rec2.clone();
-    auto_update::sweep(Some(&notifier2)).await;
+    auto_update::sweep(Some(&notifier2), false, &shutdown).await;
     assert!(
         rec2.needs_approval.lock().unwrap().is_empty(),
         "a dismissed version does not re-notify",
