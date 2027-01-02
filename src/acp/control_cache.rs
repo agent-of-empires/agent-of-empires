@@ -527,6 +527,35 @@ impl ControlStateCache {
         }
     }
 
+    /// Save a cached fold whose checkpoint is behind, even after a short tail.
+    /// Blocking, like the checkpoint write itself.
+    pub fn checkpoint_if_behind(&self, store: &EventStore, session_id: &str) {
+        {
+            let slot = self.slot(session_id);
+            let mut session = lock_slot(&slot);
+            let Some(cached) = session.cached.as_mut() else {
+                return;
+            };
+            if cached.last_seq <= cached.checkpointed_seq {
+                return;
+            }
+            cached.checkpoint_due = true;
+        }
+        if let Some(due) = self.take_due_checkpoint(session_id) {
+            let written = due.gate.write(|| {
+                store.write_checkpoint(
+                    session_id,
+                    due.last_seq,
+                    due.sidebar_status,
+                    &due.state_json,
+                )
+            });
+            if written == Some(CheckpointWrite::Refused) {
+                self.rearm_checkpoint(session_id, &due);
+            }
+        }
+    }
+
     /// Record the launch failure `event` reports, or retire it once the launch starts. A bare
     /// `AgentStartupError` doesn't replace its own launch's richer report, which it often follows.
     pub fn record_start_error(&self, session_id: &str, event: &Event) {

@@ -2023,7 +2023,11 @@ pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::Join
                 }
             }
         }
-        seed_owned_acp_status(&state, &id).await;
+        seed_acp_status(&state, &id, true).await;
+        // A historical fold is checkpointable even when it cannot update the live row.
+        let store = Arc::clone(&state.acp_event_store);
+        let cache = Arc::clone(&state.acp_control_cache);
+        _ = tokio::task::spawn_blocking(move || cache.checkpoint_if_behind(&store, &id)).await;
     }
     // No worker runs yet, so these heads are the logs this daemon did not see.
     let store = Arc::clone(&state.acp_event_store);
@@ -2319,6 +2323,10 @@ async fn boot_head_evidence(
 }
 
 pub(crate) async fn seed_owned_acp_status(state: &AppState, id: &str) {
+    seed_acp_status(state, id, false).await;
+}
+
+async fn seed_acp_status(state: &AppState, id: &str, boot: bool) {
     let Some(mut observation) =
         recoverable_sidebar_observation(&state.session_service, id, &state.retry_starting).await
     else {
@@ -2331,7 +2339,12 @@ pub(crate) async fn seed_owned_acp_status(state: &AppState, id: &str) {
             let old = inst.status;
             let status_fence =
                 apply_retry_projection(state, inst, observation.seq, observation.status, |inst| {
-                    apply_status_seed(inst, observation.status, &state.status_tx)
+                    if boot {
+                        commit_status_seed(inst, observation.status)
+                            .and_then(|prev| publish_boot_seed(&state.status_tx, inst, prev))
+                    } else {
+                        apply_status_seed(inst, observation.status, &state.status_tx)
+                    }
                 });
             if old != inst.status {
                 state.note_row_mutation();
@@ -5890,6 +5903,51 @@ mod tests {
             }
         }
         assert_eq!(rows_read, [0, 0]);
+    }
+
+    #[tokio::test]
+    async fn boot_checkpoints_a_handshake_tail_once_after_a_stopped_turn() {
+        use crate::acp::state::test_support::{prompt, stopped};
+        use crate::acp::state::{Event, ModeInfo};
+        let inst = stopped_structured_instance();
+        let id = inst.id.clone();
+        let state = test_support::build_test_app_state(vec![inst]);
+        let store = &state.acp_event_store;
+        let history = EventMetadata::history();
+        store.record(&id, 1, &prompt("go"), &history).unwrap();
+        store
+            .record(&id, 2, &stopped("end_turn"), &history)
+            .unwrap();
+        state.session_service.fold_control_state(&id).await.unwrap();
+        assert_eq!(store.load_checkpoint(&id).unwrap().last_seq, 2);
+
+        let tail = [
+            Event::AcpSessionAssigned {
+                acp_session_id: "resumed-session".into(),
+                connection_ready: false,
+                native_subject: None,
+            },
+            Event::ModesAvailable {
+                current_mode_id: "default".into(),
+                modes: vec![ModeInfo {
+                    id: "default".into(),
+                    name: "Default".into(),
+                    description: None,
+                }],
+            },
+        ];
+        for (seq, event) in (3..).zip(tail) {
+            store.record(&id, seq, &event, &history).unwrap();
+        }
+        for expected_reads in [2, 0] {
+            state.acp_control_cache.forget(&id);
+            let before = store.rows_read();
+            seed_acp_statuses(state.clone()).await.await.unwrap();
+            assert_eq!(store.rows_read() - before, expected_reads);
+            assert_eq!(store.load_checkpoint(&id).unwrap().last_seq, 4);
+            assert_eq!(state.instances.read().await[0].status, Status::Stopped);
+            assert_eq!(state.acp_control_cache.is_hydrated(&id), expected_reads > 0);
+        }
     }
 
     #[tokio::test]
