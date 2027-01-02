@@ -39,6 +39,10 @@ impl InternalEventReader {
         self.source.as_ref().expect("reader source not set").waker()
     }
 
+    /// Polls for an `InternalEvent` that matches the filter within the given duration.
+    ///
+    /// `None` waits until an event is available, and so does a timeout too long for
+    /// [`PollTimeout`].
     pub(crate) fn poll<F>(&mut self, timeout: Option<Duration>, filter: &F) -> io::Result<bool>
     where
         F: Filter,
@@ -62,7 +66,8 @@ impl InternalEventReader {
         let poll_timeout = PollTimeout::new(timeout);
 
         loop {
-            let maybe_event = match event_source.try_read(poll_timeout.leftover()) {
+            // A huge timed poll waits indefinitely without consuming an EventStream wake.
+            let maybe_event = match event_source.try_read(poll_timeout.leftover().or(timeout)) {
                 Ok(None) => None,
                 Ok(Some(event)) => {
                     if filter.eval(&event) {
@@ -158,6 +163,43 @@ mod tests {
         assert!(reader
             .poll(Some(Duration::from_secs(10)), &InternalEventFilter)
             .is_err());
+    }
+
+    #[cfg(all(unix, feature = "event-stream", not(feature = "use-dev-tty")))]
+    #[test]
+    fn long_timed_poll_does_not_consume_a_pending_stream_wake() -> io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        use crate::event::{source::unix::UnixInternalEventSource, KeyCode};
+        use crate::terminal::sys::file_descriptor::FileDesc;
+
+        let (input, mut peer) = UnixStream::pair()?;
+        #[cfg(feature = "libc")]
+        let input = {
+            use std::os::fd::IntoRawFd;
+            FileDesc::new(input.into_raw_fd(), true)
+        };
+        #[cfg(not(feature = "libc"))]
+        let input = FileDesc::Owned(input.into());
+        let mut source = UnixInternalEventSource::from_file_descriptor(input)?;
+        source.waker().wake()?;
+        assert_eq!(source.try_read(Some(Duration::ZERO))?, None);
+        peer.write_all(b"x")?;
+        let mut reader = InternalEventReader {
+            source: Some(Box::new(source)),
+            events: VecDeque::new(),
+            skipped_events: Vec::new(),
+        };
+
+        assert!(reader.poll(Some(Duration::MAX), &InternalEventFilter)?);
+        assert_eq!(
+            reader.read(&InternalEventFilter)?,
+            InternalEvent::Event(Event::Key(KeyCode::Char('x').into()))
+        );
+        peer.write_all(b"y")?;
+        assert!(!reader.poll(None, &InternalEventFilter)?);
+        Ok(())
     }
 
     #[test]

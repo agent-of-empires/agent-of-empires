@@ -71,7 +71,7 @@ def main():
 
     suites = [
         ("forced_batch_", EXPECTED_TESTS),
-        ("event::read::tests::", 16),
+        ("event::read::tests::", 17),
         ("event::stream::tests::", 2),
         ("terminal_query_poll_error_", 2 + int(sys.platform.startswith("linux"))),
     ]
