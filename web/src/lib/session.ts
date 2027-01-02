@@ -27,6 +27,20 @@ export const STATUS_TEXT_CLASS: Record<SessionStatus, string> = {
   Creating: "text-status-starting",
 };
 
+/** Remaining-time label shown by the sidebar's snooze chip. */
+export function formatSnoozeRemainingShort(snoozedUntilIso: string, now = Date.now()): string {
+  const target = Date.parse(snoozedUntilIso);
+  if (!Number.isFinite(target)) return "snoozed";
+  const remainingMs = target - now;
+  if (remainingMs <= 0) return "soon";
+  const minutes = Math.floor(remainingMs / 60_000);
+  if (minutes < 1) return "<1m";
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
+}
+
 /** Null unless Idle with a non-future `idle_entered_at`. */
 export function idleAgeMs(session: Pick<SessionResponse, "status" | "idle_entered_at">): number | null {
   if (session.status !== "Idle") return null;

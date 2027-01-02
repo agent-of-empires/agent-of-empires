@@ -12,8 +12,8 @@ import type { SessionResponse } from "../lib/types";
 const plugins = vi.hoisted(() => ({ pages: [] as PluginPage[], entries: [] as PluginUiEntry[] }));
 vi.mock("../lib/pluginUiContext", async (original) => ({
   ...(await original<typeof import("../lib/pluginUiContext")>()),
+  usePluginPageCountEntries: () => plugins.entries,
   usePluginPages: () => plugins.pages,
-  usePluginUiEntries: () => plugins.entries,
 }));
 
 const session = (overrides: Partial<SessionResponse>) => ({ id: "s", status: "Idle", ...overrides }) as SessionResponse;

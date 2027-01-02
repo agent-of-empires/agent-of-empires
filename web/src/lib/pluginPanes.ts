@@ -1,17 +1,18 @@
+import { useMemo } from "react";
 import type { LucideIcon } from "lucide-react";
 
-import { usePluginUiEntries } from "./pluginUiContext";
-import { lucideIcon, sessionEntries } from "./pluginUi";
+import { usePluginPaneEntries } from "./pluginUiContext";
+import { lucideIcon } from "./pluginUi";
 import type { PluginUiEntry } from "./api";
 import type { DockLocation } from "./panes";
 
 /** Id namespaces plugin and entry so it never collides with built-in panes; `icon` is an allowlisted lucide name. */
 export interface PluginPane {
   id: string;
+  pluginId: string;
   title: string;
   defaultDock: DockLocation;
   icon: LucideIcon | undefined;
-  entry: PluginUiEntry;
 }
 
 export const PLUGIN_PANE_PREFIX = "plugin:";
@@ -39,13 +40,16 @@ export function resolvePaneIcon(
 
 /** Stable (plugin_id, entry id) order. */
 export function usePluginPanes(sessionId: string | null): PluginPane[] {
-  const entries = usePluginUiEntries();
-  if (!sessionId) return [];
-  return sessionEntries(entries, "pane", sessionId).map((entry) => ({
-    id: `${PLUGIN_PANE_PREFIX}${entry.plugin_id}:${entry.id}`,
-    title: paneTitle(entry),
-    defaultDock: defaultDock(entry),
-    icon: lucideIcon(typeof entry.payload["icon"] === "string" ? entry.payload["icon"] : undefined),
-    entry,
-  }));
+  const entries = usePluginPaneEntries(sessionId);
+  return useMemo(
+    () =>
+      entries.map((entry) => ({
+        id: `${PLUGIN_PANE_PREFIX}${entry.plugin_id}:${entry.id}`,
+        pluginId: entry.plugin_id,
+        title: paneTitle(entry),
+        defaultDock: defaultDock(entry),
+        icon: lucideIcon(typeof entry.payload["icon"] === "string" ? entry.payload["icon"] : undefined),
+      })),
+    [entries],
+  );
 }

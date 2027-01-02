@@ -1,7 +1,8 @@
 import { Component, createRef, Fragment, useState, type ReactNode } from "react";
 import { useLazyPane } from "../../hooks/useLazyPane";
 import type { PluginUiEntry } from "../../lib/api";
-import { usePluginUiRefreshing } from "../../lib/pluginUiContext";
+import { usePluginUiEntries, usePluginUiRefreshing } from "../../lib/pluginUiContext";
+import { PLUGIN_PANE_PREFIX } from "../../lib/pluginPanes";
 import { lucideIcon, payloadStr, toneTextClass, validTone } from "../../lib/pluginUi";
 import { DetailBlock } from "./paneBlocks";
 import { Spinner } from "./SlotChrome";
@@ -79,6 +80,20 @@ class PaneScroller extends Component<ScrollerProps> {
       </div>
     );
   }
+}
+
+/** Resolve the current payload at the leaf, without subscribing the pane layout to body changes. */
+export function SessionPluginPaneBody({ paneId, sessionId }: { paneId: string; sessionId: string | null }) {
+  const entries = usePluginUiEntries();
+  const entry = sessionId
+    ? entries.find(
+        (entry) =>
+          entry.slot === "pane" &&
+          entry.session_id === sessionId &&
+          `${PLUGIN_PANE_PREFIX}${entry.plugin_id}:${entry.id}` === paneId,
+      )
+    : undefined;
+  return entry ? <PluginPaneBody entry={entry} /> : null;
 }
 
 /** The scrollable body of one plugin pane: a `blocks` list or the simple

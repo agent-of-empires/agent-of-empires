@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchAbout, type ReplacedBinaryStatus, type ServerAbout } from "../lib/api";
 import { onDaemonChanged } from "../lib/connectionState";
 import { currentWebBuildId, isWebUpdateAvailable } from "../lib/webBuildId";
@@ -21,9 +21,19 @@ export interface AboutWatch {
   refresh(): Promise<ServerAbout | null>;
 }
 
+function sameReplacementStatus(previous: ReplacedBinaryStatus, current: ReplacedBinaryStatus): boolean {
+  // The replacement report is a flat JSON object, not a cursor: its fields can change under the same report ID.
+  const keys = Object.keys(current) as (keyof ReplacedBinaryStatus)[];
+  return (
+    keys.length === Object.keys(previous).length &&
+    keys.every((key) => Object.hasOwn(previous, key) && previous[key] === current[key])
+  );
+}
+
 export function useAboutWatch(): AboutWatch {
   const [updatedTo, setUpdatedTo] = useState<string | null>(null);
-  const [about, setAbout] = useState<ServerAbout | null>(null);
+  const [replaced, setReplaced] = useState<AboutWatch["replaced"]>(null);
+  const publishedReplacement = useRef<AboutWatch["replaced"]>(null);
   const [restartRequested, setRestartRequestedState] = useState(false);
   const restartRequestedRef = useRef(false);
   const lastCheckRef = useRef(0);
@@ -45,8 +55,25 @@ export function useAboutWatch(): AboutWatch {
       if (cancelled) return null;
       if (id !== newestReadRef.current) return newestReadingRef.current;
       if (!answer) return null;
-      setAbout(answer);
-      if (restartRequestedRef.current && !answer.replaced_binary?.restarting) setRestartRequested(false);
+      const status = answer.replaced_binary;
+      const published = publishedReplacement.current;
+      if (status) {
+        const restartable = !answer.read_only && !answer.cityhall_mode;
+        if (
+          !published ||
+          published.daemonVersion !== answer.version ||
+          published.restartable !== restartable ||
+          !sameReplacementStatus(published.status, status)
+        ) {
+          const next = { status, daemonVersion: answer.version, restartable };
+          publishedReplacement.current = next;
+          setReplaced(next);
+        }
+      } else if (published) {
+        publishedReplacement.current = null;
+        setReplaced(null);
+      }
+      if (restartRequestedRef.current && !status?.restarting) setRestartRequested(false);
       // Vite dev server (no hashed entry): nothing to compare.
       if (ownId && isWebUpdateAvailable(ownId, answer.web_build_id)) {
         setUpdatedTo(answer.version);
@@ -90,7 +117,7 @@ export function useAboutWatch(): AboutWatch {
     };
   }, [setRestartRequested]);
 
-  const restarting = restartRequested || about?.replaced_binary?.restarting === true;
+  const restarting = restartRequested || replaced?.status.restarting === true;
   useEffect(() => {
     if (!restarting) return;
     let stopped = false;
@@ -112,12 +139,6 @@ export function useAboutWatch(): AboutWatch {
   }, [setRestartRequested]);
 
   const refresh = useCallback(() => readRef.current(true), []);
-
-  const replaced = useMemo(() => {
-    const status = about?.replaced_binary;
-    if (!about || !status) return null;
-    return { status, daemonVersion: about.version, restartable: !about.read_only && !about.cityhall_mode };
-  }, [about]);
 
   return { dashboardVersion: updatedTo, replaced, restartRequested, restartAccepted, refresh };
 }

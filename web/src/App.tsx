@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ComponentProps,
   type ReactNode,
 } from "react";
@@ -15,7 +16,6 @@ import {
   Archive,
   ArchiveRestore,
   Copy,
-  ExternalLink,
   FileDiff,
   FolderTree,
   Pin,
@@ -45,6 +45,7 @@ import { diffSelectionStale, selectedFileRevision } from "./lib/diffSelection";
 import { lazyView, withOpener } from "./lib/lazyView";
 import { CloseOnEscape } from "./components/diff/comments/CloseOnEscape";
 import { useSessions } from "./hooks/useSessions";
+import { createSessionPinActions } from "./hooks/useSidebarTriage";
 import { useNeedsYouCount, usePhoneNeedsYou } from "./hooks/useNeedsYouCount";
 import { useStatusSounds } from "./hooks/useStatusSounds";
 import { closeModals, shownModals } from "./hooks/useFocusTrap";
@@ -76,8 +77,6 @@ import { SCRATCH_GROUP_ID } from "./hooks/useRepoGroups";
 import { useSendFailures } from "./hooks/app/useSendFailures";
 import { useSidebarModel } from "./hooks/app/useSidebarModel";
 import { PluginUiProvider, usePluginPages, usePluginUiEntries } from "./lib/pluginUiContext";
-import { pluginLinkProps } from "./components/plugin/slotPayload";
-import { recordLinkLabel, sessionRecordLinks } from "./lib/pluginUi";
 import { buildPluginPageActions, buildPluginSearchGroups, pluginPagePath } from "./lib/pluginPages";
 import type { SidebarGroup } from "./lib/sidebarGroups";
 import { useProjects } from "./hooks/useProjects";
@@ -127,7 +126,7 @@ import {
   terminalPlacements,
 } from "./lib/paneLayout";
 import { isPluginPaneId, resolvePaneIcon, usePluginPanes, type PluginPane } from "./lib/pluginPanes";
-import { PluginPaneBody } from "./components/plugin/PluginPane";
+import { SessionPluginPaneBody } from "./components/plugin/PluginPane";
 import { SuggestionsView } from "./components/SuggestionsView";
 import { PluginSessionMenu, type SessionMenuRequest } from "./components/plugin/PluginSessionMenu";
 import {
@@ -149,7 +148,6 @@ import {
   deleteProject,
   setSessionUnread,
   killTerminal,
-  setSessionPin,
   setSessionArchive,
   setSessionSnooze,
   trashSession,
@@ -346,9 +344,21 @@ const SendCommentsDialog = lazyView(
 );
 const loadCommandPalette = () => import("./components/command-palette/CommandPalette");
 const LazyCommandPalette = lazyView(() => loadCommandPalette().then((m) => m.CommandPalette), null);
-// Mounted only while open; the chunk is prefetched 2 s after mount.
-function CommandPalette(props: ComponentProps<typeof LazyCommandPalette>) {
-  return props.open ? <LazyCommandPalette {...props} /> : null;
+// Keep plugin keybinds and their picker alive while closed; only the palette chunk is lazy.
+function CommandPalette({
+  activeSessionId,
+  ...props
+}: ComponentProps<typeof LazyCommandPalette> & {
+  activeSessionId: string | null;
+}) {
+  const entries = usePluginUiEntries();
+  const { actions, overlay } = usePluginCommands(entries, activeSessionId);
+  return (
+    <>
+      {props.open && <LazyCommandPalette {...props} actions={[...props.actions, ...actions]} />}
+      {overlay}
+    </>
+  );
 }
 import { type DockControls, type PaneDisplay } from "./components/Dock";
 import { DockGroups, type DockGroupView } from "./components/DockGroups";
@@ -548,8 +558,6 @@ const noop = (): void => {};
 
 // "snooze" opens the picker, counted when a duration is picked; trash and restore are core.
 const SESSION_STATE_FEATURE: Partial<Record<SessionStateAction, FeatureUse>> = {
-  pin: "pin_toggle",
-  unpin: "pin_toggle",
   archive: "archive_toggle",
   unarchive: "archive_toggle",
   unsnooze: "snooze_toggle",
@@ -654,6 +662,8 @@ function AppContent({
     orderingSaving,
     changeSidebarView,
     onSharedRead,
+    onSessionRead,
+    onTrashRead,
     error,
     loaded: sessionsLoaded,
     trashedCount,
@@ -678,6 +688,9 @@ function AppContent({
     retry: retrySessions,
     applyPushedStatus,
   } = useSessions();
+  const [sessionPins] = useState(createSessionPinActions);
+  useEffect(() => onSessionRead(sessionPins.confirmRead), [onSessionRead, sessionPins]);
+  useEffect(() => onTrashRead(sessionPins.confirmRead), [onTrashRead, sessionPins]);
   const aboutWatch = useAboutWatch();
   const workspaces = useWorkspaces(sessions);
   // Creates whose outcome the wizard never learned keep reconciling here, past its unmount. A focus window cannot
@@ -763,7 +776,6 @@ function AppContent({
 
   useOrphanSweep(sessions, sessionsLoaded, error, sessionsIncomplete, trashedCount);
 
-  const pluginUiEntries = usePluginUiEntries();
   const readSurfaceCapability = useSurfaceCapabilityReader();
   const openPluginPage = pluginPageMatch
     ? pluginPages?.find(
@@ -934,7 +946,7 @@ function AppContent({
     (id: string): PaneDisplay => {
       const plugin = pluginPaneById.get(id);
       if (plugin) {
-        const identity = pluginIdentityById[plugin.entry.plugin_id];
+        const identity = pluginIdentityById[plugin.pluginId];
         const icon = resolvePaneIcon(plugin.icon, identity?.icon) ?? Puzzle;
         // A plugin's real logo outranks any lucide glyph, including a
         // per-pane runtime icon a worker chose before icon_asset existed.
@@ -2551,9 +2563,12 @@ function AppContent({
         await handleRestoreSession([id]);
         return;
       }
-      const run: Record<Exclude<SessionStateAction, "snooze" | "untrash">, () => Promise<SessionResponse | null>> = {
-        pin: () => setSessionPin(id, true),
-        unpin: () => setSessionPin(id, false),
+      if (action === "pin" || action === "unpin") {
+        const result = await sessionPins.pin(id, action === "pin");
+        if (!result.ok && !result.skipped) reportError(`Failed to ${action} session`);
+        return;
+      }
+      const run: Record<typeof action, () => Promise<SessionResponse | null>> = {
         archive: () => setSessionArchive(id, true),
         unarchive: () => setSessionArchive(id, false),
         unsnooze: () => setSessionSnooze(id, null),
@@ -2565,7 +2580,7 @@ function AppContent({
       if (result) applySession(result);
       else reportError(`Failed to ${action} session`);
     },
-    [applySession, handleRestoreSession],
+    [applySession, handleRestoreSession, sessionPins],
   );
 
   // A phone keeps the Session's other views in the header's ⋯, as Claude's app does: the agent fills the screen,
@@ -2596,6 +2611,8 @@ function AppContent({
     <PluginSessionMenu
       request={request}
       workspaces={workspaces}
+      onSessionRead={onSessionRead}
+      sessionPins={sessionPins}
       readOnly={caps.readOnly}
       observedById={observedById}
       runtimeEpoch={runtimeEpoch}
@@ -2611,9 +2628,13 @@ function AppContent({
     />
   );
   const cycleTap = useCycleModeTap(refreshSessions, activeSession?.id, activeSession?.agent_mode);
-  const phoneSessionItems = useMemo<OverflowItem[] | undefined>(() => {
+  const phonePin = useSyncExternalStore(sessionPins.subscribe, () =>
+    singlePane && activeSession ? sessionPins.getSnapshot().get(activeSession.id)?.pinned : undefined,
+  );
+  const phoneSessionItems = useMemo<ComponentProps<typeof TopBar>["sessionItems"]>(() => {
     if (!singlePane || !activeSession) return undefined;
     const s = activeSession;
+    const beforeLinks: OverflowItem[] = [];
     const items: OverflowItem[] = [];
     if (caps.readOnly) return undefined;
     // Its keys reach the agent through the terminal the agent view shows.
@@ -2624,20 +2645,16 @@ function AppContent({
             onSent: () => cycleTap.onSent(s.id, s.agent_mode),
           })
         : undefined;
-    if (cycle) items.push(cycle);
+    if (cycle) beforeLinks.push(cycle);
     if (s.branch) {
       const branch = s.branch;
-      items.push({
+      beforeLinks.push({
         label: "Copy branch",
         detail: branch,
         icon: Copy,
         onClick: () =>
           void writeClipboard(branch).then((ok) => (ok ? reportInfo("Branch copied") : reportError("Couldn't copy"))),
       });
-    }
-    // The links the row menu lists for this Session, which a phone would otherwise reach only from its title.
-    for (const link of sessionRecordLinks(pluginUiEntries, s.id)) {
-      items.push({ id: link.key, label: recordLinkLabel(link), icon: ExternalLink, ...pluginLinkProps(link.url) });
     }
     if (sessionActionEligible("switchView", s) || (deviceSurface.canChoose && !s.structured_view_off)) {
       // A pane (terminal runtime) waits for the surfaces read before offering, so a pending read
@@ -2666,7 +2683,7 @@ function AppContent({
       }
     }
     items.push(
-      s.pinned_at != null
+      (phonePin ?? s.pinned_at != null)
         ? { label: "Unpin", icon: PinOff, onClick: () => void handleSessionStateAction(s.id, "unpin") }
         : { label: "Pin", icon: Pin, onClick: () => void handleSessionStateAction(s.id, "pin") },
       s.snoozed_until != null
@@ -2682,9 +2699,13 @@ function AppContent({
     if (!s.trashed_at) {
       items.push({ label: "Move to Trash", icon: Trash2, onClick: () => void handleSessionStateAction(s.id, "trash") });
     }
-    // Cycle mode is the agent's, a group of its own above the Session's actions.
-    if (cycle && items[1]) items[1] = { ...items[1], separated: true };
-    return items;
+    return {
+      beforeLinks,
+      afterLinks: items,
+      recordSessionId: s.id,
+      // Cycle mode is the agent's, a group of its own above the Session's actions.
+      separateAfter: cycle ? 1 : undefined,
+    };
   }, [
     singlePane,
     activeSession,
@@ -2692,6 +2713,7 @@ function AppContent({
     caps.canUseTerminal,
     rightPanelView,
     cycleTap,
+    phonePin,
     handleSessionStateAction,
     handleStopSession,
     deviceSurface.canChoose,
@@ -2699,7 +2721,6 @@ function AppContent({
     deviceSurface.read,
     surface,
     handleSwitchView,
-    pluginUiEntries,
   ]);
 
   const commandActions = useCommandActions({
@@ -2743,10 +2764,6 @@ function AppContent({
     daemonPlatform: serverAbout?.platform,
     onOpenSettingsTab: openSettingsTab,
   });
-  const { actions: pluginCommandActions, overlay: pluginLinkPicker } = usePluginCommands(
-    pluginUiEntries,
-    activeSessionId,
-  );
 
   // Conversation-content search for the palette (#2515). paletteQuery is
   // declared above (near showPalette) so the keyboard handlers can clear it
@@ -2819,7 +2836,7 @@ function AppContent({
     // constructed inside the dock, not threaded through a prop object.
     const renderPaneBody = (id: string): ReactNode => {
       const plugin = pluginPaneById.get(id);
-      if (plugin) return <PluginPaneBody entry={plugin.entry} />;
+      if (plugin) return <SessionPluginPaneBody paneId={plugin.id} sessionId={activeSessionId} />;
       if (id === "agents") {
         return (
           <BackgroundAgentsPanel
@@ -3394,22 +3411,26 @@ function AppContent({
     else requestNavigate("/terminal");
   }, [readMissingCreating, activeSessionId, revealShell]);
   // On a plugin's page the header's ⋯ leads to that plugin's settings.
-  const headerMenuItems = useMemo<OverflowItem[]>(() => {
-    const items = [...(phoneSessionItems ?? [])];
+  const headerMenuItems = useMemo<NonNullable<ComponentProps<typeof TopBar>["sessionItems"]>>(() => {
+    const beforeLinks = [...(phoneSessionItems?.beforeLinks ?? [])];
+    const afterLinks = [...(phoneSessionItems?.afterLinks ?? [])];
+    let separateAfter = phoneSessionItems?.separateAfter;
     // A Session's own Terminal is among its views, so this one names the computer there.
-    if (singlePane && homeTerminalOffered && !missingCreating)
-      items.unshift({
+    if (singlePane && homeTerminalOffered && !missingCreating) {
+      beforeLinks.unshift({
         label: activeSessionId ? HOME_TERMINAL.title : "Terminal",
         icon: SquareTerminal,
         onClick: openPhoneTerminal,
       });
+      if (separateAfter !== undefined) separateAfter++;
+    }
     if (openPageSettings)
-      items.push({
+      afterLinks.push({
         label: "Plugin settings",
         icon: SlidersHorizontal,
         onClick: () => requestNavigate(pluginSettingsPath(openPageSettings)),
       });
-    return items;
+    return { beforeLinks, afterLinks, recordSessionId: phoneSessionItems?.recordSessionId, separateAfter };
   }, [
     phoneSessionItems,
     openPageSettings,
@@ -3625,6 +3646,8 @@ function AppContent({
                     menuItems={appMenu}
                     runtimeEpoch={runtimeEpoch}
                     onSessionMutation={applySessionMutation}
+                    onSessionRead={onSessionRead}
+                    sessionPins={sessionPins}
                     groupBy={sidebar.groupBy}
                     sort={sidebar.sort}
                     onGroupByChange={sidebar.selectGroupBy}
@@ -3933,6 +3956,7 @@ function AppContent({
               )}
 
               <CommandPalette
+                activeSessionId={activeSessionId}
                 open={showPalette}
                 onClose={() => {
                   setShowPalette(false);
@@ -3944,15 +3968,12 @@ function AppContent({
                   ...pluginPageActions,
                   suggestionsAction,
                   ...settingsCommands,
-                  ...pluginCommandActions,
                 ]}
                 onSearchChange={setPaletteQuery}
                 searching={conversationSearching}
                 plugins={pluginSearchGroups}
                 pluginsSearching={pluginsSearching}
               />
-
-              {pluginLinkPicker}
 
               {snoozeTargetId && (
                 <SnoozeModal

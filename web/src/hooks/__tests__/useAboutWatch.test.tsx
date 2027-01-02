@@ -71,6 +71,42 @@ describe("useAboutWatch re-reads", () => {
     expect(result.current.replaced?.status.report_id).toBe(7);
   });
 
+  it.each([null, reportWith()])("does not commit an unchanged About poll (%j)", async (report) => {
+    const fetchAbout = vi.spyOn(api, "fetchAbout").mockImplementation(async () => aboutWith(report && { ...report }));
+    const { result } = renderHook(() => useAboutWatch());
+    await advance(0);
+    expect(result.current.replaced?.status ?? null).toEqual(report);
+    const before = result.current;
+
+    await advance(60_000);
+    expect(fetchAbout).toHaveBeenCalledTimes(2);
+    expect(result.current).toBe(before);
+  });
+
+  it("publishes changed restart details under the same report ID, then clears the report", async () => {
+    const report = reportWith();
+    const changed = reportWith({ restart_failure: "exec failed", can_restart: false });
+    const latest = aboutWith(changed);
+    vi.spyOn(api, "fetchAbout")
+      .mockResolvedValueOnce(aboutWith(report))
+      .mockResolvedValueOnce(latest)
+      .mockResolvedValueOnce(aboutWith({ ...changed }, { version: "1.22.2", read_only: true }))
+      .mockResolvedValueOnce(aboutWith(null));
+    const { result } = renderHook(() => useAboutWatch());
+    await advance(0);
+    expect(result.current.replaced?.status).toBe(report);
+
+    await act(async () => {
+      expect(await result.current.refresh()).toBe(latest);
+    });
+    expect(result.current.replaced).toEqual({ status: changed, daemonVersion: "1.22.1", restartable: true });
+
+    await advance(60_000);
+    expect(result.current.replaced).toEqual({ status: changed, daemonVersion: "1.22.2", restartable: false });
+    await advance(60_000);
+    expect(result.current.replaced).toBeNull();
+  });
+
   it("does not poll while the tab is hidden", async () => {
     vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
     const fetchAbout = vi.spyOn(api, "fetchAbout").mockResolvedValue(aboutWith(reportWith({ restarting: true })));

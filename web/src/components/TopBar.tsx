@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { setHeaderPageSlot } from "../lib/headerSlot";
-import { ChevronLeft, Folder, LayoutGrid, Menu, type LucideIcon } from "lucide-react";
+import { ChevronLeft, ExternalLink, Folder, LayoutGrid, Menu, type LucideIcon } from "lucide-react";
 import { countText } from "../lib/countText";
 import { pageBackRef } from "../lib/pageBackFocus";
 import { getStatusTextClass } from "../lib/session";
@@ -23,6 +23,9 @@ import { StatusGlyph } from "./StatusGlyph";
 import { Tooltip } from "./Tooltip";
 import { LiveSlowNotice } from "./LiveSlowNotice";
 import { LiveUpdatesStatus, type LiveUpdatesStatusProps } from "./LiveUpdatesStatus";
+import { usePluginUiEntries } from "../lib/pluginUiContext";
+import { recordLinkLabel, sessionRecordLinks } from "../lib/pluginUi";
+import { pluginLinkProps } from "./plugin/slotPayload";
 
 export interface PhoneViewChoice {
   id: RightPanelView;
@@ -38,7 +41,14 @@ interface Props {
   /** The terminal toggle: the open Session's, or the page panel's. Omitted where none can open. */
   terminal?: TerminalToggleProps;
   /** The open Session's actions for the overflow menu (a phone's only way to them); omitted on desktop. */
-  sessionItems?: OverflowItem[];
+  sessionItems?: {
+    beforeLinks: OverflowItem[];
+    afterLinks: OverflowItem[];
+    /** Omitted outside a writable phone Session. */
+    recordSessionId?: string;
+    /** The first action after the agent's cycle-mode group. */
+    separateAfter?: number;
+  };
   /** Opens the Session's actions, as a long press on its row does; a phone's title calls it when tapped. */
   onOpenSessionMenu?: (x: number, y: number) => void;
   /** A phone page with the session drawer: the header heads the page in its flow, with ☰ for the drawer. */
@@ -117,6 +127,7 @@ export function TopBar({
   rightColumnVisible,
   liveUpdatesDelayed,
 }: Props) {
+  const pluginEntries = usePluginUiEntries();
   // Its folder, left out where it repeats the title, as a worktree named after its Session does.
   const project = activeSession ? projectName(activeSession.project_path) : "";
   // A phone's menu: the Session's views, then its actions, then the app's items.
@@ -136,11 +147,22 @@ export function TopBar({
         onClick: phoneViews.onMore,
       });
     }
-    const groups = [views, sessionItems ?? [], appMenu].filter((g) => g.length > 0);
+    const links: OverflowItem[] = sessionItems?.recordSessionId
+      ? sessionRecordLinks(pluginEntries, sessionItems.recordSessionId).map((link) => ({
+          id: link.key,
+          label: recordLinkLabel(link),
+          icon: ExternalLink,
+          ...pluginLinkProps(link.url),
+        }))
+      : [];
+    const actions = [...(sessionItems?.beforeLinks ?? []), ...links, ...(sessionItems?.afterLinks ?? [])];
+    const separated = sessionItems?.separateAfter;
+    if (separated !== undefined && actions[separated]) actions[separated] = { ...actions[separated], separated: true };
+    const groups = [views, actions, appMenu].filter((g) => g.length > 0);
     return groups.flatMap((group, g) =>
       group.map((item, i) => (g > 0 && i === 0 ? { ...item, separated: true } : item)),
     );
-  }, [phoneViews, sessionItems, appMenu]);
+  }, [phoneViews, sessionItems, appMenu, pluginEntries]);
   const phoneFloat = phoneFloating && !onExitFocusMode;
   const idleDecayWindowMs = useIdleDecayWindowMs();
 

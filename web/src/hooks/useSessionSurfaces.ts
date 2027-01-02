@@ -5,8 +5,8 @@ import { useLatestReader } from "./useLatestRef";
 import { fetchSessionSurfaces, type SessionSurfaces } from "../lib/api";
 import {
   usePluginUiConfigRevision,
-  usePluginUiEntries,
   usePluginUiGeneration,
+  usePluginUiPluginIdsKey,
   usePluginUiRegistryRevision,
 } from "../lib/pluginUiContext";
 import {
@@ -58,34 +58,20 @@ interface ReadCursor {
   attempt: number;
 }
 
-/**
- * The plugins the document's declaration comes from. Every poll delivers fresh entries, so
- * this is a string: it re-reads when a plugin is installed or removed, not on each poll.
- */
-function pluginKey(entries: readonly { plugin_id: string }[]): string {
-  return [...new Set(entries.map((entry) => entry.plugin_id))].sort().join("\u0000");
-}
-
 type SurfaceRecoveryListener = (identity: string, document: SessionSurfaces, capability: string) => void;
 const surfaceRecoveryListeners = new Set<SurfaceRecoveryListener>();
 
-export function surfaceCapabilityRevision(
-  entries: readonly { plugin_id: string }[],
-  generation: number,
-  registryRevision: number,
-  configRevision: number,
-): string {
-  return `${pluginKey(entries)}\u0000${generation}\u0000${registryRevision}\u0000${configRevision}`;
-}
-
-/** Reads the current surface capability revision without re-rendering callers that only compare it later. */
-export function useSurfaceCapabilityReader(): () => string {
-  const entries = usePluginUiEntries();
+function useSurfaceCapabilityRevision(): string {
+  const pluginIdsKey = usePluginUiPluginIdsKey();
   const generation = usePluginUiGeneration();
   const registryRevision = usePluginUiRegistryRevision();
   const configRevision = usePluginUiConfigRevision();
-  const revision = surfaceCapabilityRevision(entries, generation, registryRevision, configRevision);
-  return useLatestReader(revision);
+  return `${pluginIdsKey}\u0000${generation}\u0000${registryRevision}\u0000${configRevision}`;
+}
+
+/** Returns a stable callback that reads the latest committed surface capability revision. */
+export function useSurfaceCapabilityReader(): () => string {
+  return useLatestReader(useSurfaceCapabilityRevision());
 }
 
 export function sessionSurfaceIdentity(session: SessionResponse | null): string | null {
@@ -110,14 +96,10 @@ export function publishSessionSurfaces(session: SessionResponse, document: Sessi
  * device's cards away. A failed read is retried.
  */
 export function useSessionSurfaces(session: SessionResponse | null): SessionSurfacesState {
-  const plugins = usePluginUiEntries();
-  const generation = usePluginUiGeneration();
-  const registryRevision = usePluginUiRegistryRevision();
-  const configRevision = usePluginUiConfigRevision();
+  const trigger = useSurfaceCapabilityRevision();
   const identity = sessionSurfaceIdentity(session);
   const expectedRuntime: SessionSurfaces["runtime"] =
     session !== null && sessionRuntime(session) === "structured" ? "worker" : "pane";
-  const trigger = surfaceCapabilityRevision(plugins, generation, registryRevision, configRevision);
   const id = session?.id ?? null;
   const [cursor, setCursor] = useState<ReadCursor>({
     identity,

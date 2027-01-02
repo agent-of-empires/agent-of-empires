@@ -11,7 +11,8 @@ import { computeSessionRowTag, useSessionRowTagMode } from "../../lib/sessionRow
 import { FoldChevron } from "../icons";
 import { PluginRowLine } from "../plugin/PluginSlots";
 import { workspaceQueuedReason } from "./sessionQueuedReason";
-import { formatDurationSecondsShort, formatSnoozeRemainingShort, subagentSummaryId } from "./format";
+import { formatSnoozeRemainingShort } from "../../lib/session";
+import { formatDurationSecondsShort, subagentSummaryId } from "./format";
 import type { RowModel, SubagentGroup } from "./rowModel";
 
 const CHIP = "inline-flex shrink-0 items-center rounded border px-1 py-0 md:text-meta max-md:text-[12px]";

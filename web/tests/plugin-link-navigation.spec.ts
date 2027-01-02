@@ -42,6 +42,40 @@ const UI_ENTRIES = [
 ];
 
 test.describe("Plugin UI link navigation (#4089)", () => {
+  test("plugin keybinds use republished links without ever opening the palette", async ({ page }) => {
+    const entries = [{ ...UI_ENTRIES[1]!, payload: { text: "Old PR", href: "https://example.com/old" } }];
+    await mockApis(page, entries);
+    await page.route("**/api/plugins/commands", (route) =>
+      route.fulfill({
+        json: {
+          commands: [
+            {
+              fqid: "plugin.acme.kit.open",
+              plugin_id: "acme.kit",
+              id: "open",
+              title: "Open PR",
+              description: "",
+              keybinds: ["Ctrl+G"],
+              action: { kind: "open-ui-link", slot: "row-badge", id: "external-link" },
+            },
+          ],
+        },
+      }),
+    );
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const commands = page.waitForResponse("**/api/plugins/commands");
+    await page.goto("/session/sess-a");
+    await commands;
+    await expect(page.getByRole("link", { name: "Old PR", exact: true })).toBeVisible();
+    entries[0] = { ...entries[0]!, payload: { text: "Fresh PR", href: "https://example.com/fresh" } };
+    await expect(page.getByRole("link", { name: "Fresh PR", exact: true })).toBeVisible();
+    await expect(page.getByPlaceholder("Search actions, sessions, settings…")).toHaveCount(0);
+    await page.getByRole("button", { name: "More options", exact: true }).focus();
+    const [opened] = await Promise.all([page.context().waitForEvent("page"), page.keyboard.press("Control+g")]);
+    await expect(opened).toHaveURL("https://example.com/fresh");
+    await expect(page.getByPlaceholder("Search actions, sessions, settings…")).toHaveCount(0);
+  });
+
   test("an external link opens a new tab; an internal relative link routes without a page load", async ({ page }) => {
     await mockApis(page, UI_ENTRIES);
     let documentRequests = 0;

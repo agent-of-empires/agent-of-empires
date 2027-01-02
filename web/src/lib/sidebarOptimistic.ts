@@ -78,13 +78,20 @@ export interface RowOptimistic extends OptimisticTriage {
 }
 
 /** The overrides a row may render: a pending action belongs only to the session it was issued for. */
-export function optimisticForRow(map: ReadonlyMap<string, OptimisticTriage>, workspace: Workspace): RowOptimistic {
+export function optimisticForRow(
+  map: ReadonlyMap<string, OptimisticTriage>,
+  workspace: Workspace,
+  pins?: ReadonlyMap<string, OptimisticTriage>,
+): RowOptimistic {
+  if (map.size === 0 && !pins?.size) return EMPTY_OPTIMISTIC;
   const untargeted = map.get(optimisticKey(workspace.id, null));
   if (untargeted) return untargeted;
   const bySession = new Map<string, OptimisticTriage>();
   for (const session of workspace.sessions) {
     const override = map.get(optimisticKey(workspace.id, session.id));
-    if (override) bySession.set(session.id, override);
+    const pin = pins?.get(session.id);
+    if (override) bySession.set(session.id, pin ? { ...override, pinned: pin.pinned } : override);
+    else if (pin) bySession.set(session.id, pin);
   }
   if (bySession.size === 0) return EMPTY_OPTIMISTIC;
   // Keep the stored entry as the row's identity while it is the only one pending.
@@ -117,6 +124,54 @@ function snoozeCaughtUp(override: string | null | undefined, server: string | nu
   if (override === undefined) return false;
   if (override === null) return server == null;
   return server != null && snoozeTimestampCloseEnough(override, server);
+}
+
+function reconcileOverride(
+  override: OptimisticTriage,
+  serverPinned: boolean,
+  serverArchived: boolean,
+  serverSnoozedUntil: string | null,
+  serverUnread: boolean,
+): OptimisticTriage | null {
+  const pinned = fieldCaughtUp(override.pinned, serverPinned) ? null : override.pinned;
+  const archived = fieldCaughtUp(override.archived, serverArchived) ? null : override.archived;
+  const snoozedUntil = snoozeCaughtUp(override.snoozedUntil, serverSnoozedUntil) ? undefined : override.snoozedUntil;
+  const unread = fieldCaughtUp(override.unread, serverUnread) ? null : override.unread;
+  if (pinned === null && archived === null && snoozedUntil === undefined && unread === null) return null;
+  if (
+    pinned === override.pinned &&
+    archived === override.archived &&
+    snoozedUntil === override.snoozedUntil &&
+    unread === override.unread
+  )
+    return override;
+  return withOverride(override, { pinned, archived, snoozedUntil, unread });
+}
+
+/** A read can confirm an override even when it leaves the rendered snapshot unchanged. */
+export function reconcileSessionRead(
+  map: Map<string, OptimisticTriage>,
+  sessions: readonly SessionResponse[],
+): Map<string, OptimisticTriage> {
+  if (map.size === 0) return map;
+  const byId = new Map(sessions.map((s) => [s.id, s]));
+  let next: Map<string, OptimisticTriage> | undefined;
+  for (const [key, override] of map) {
+    const row = override.sessionId == null ? undefined : byId.get(override.sessionId);
+    if (!row) continue;
+    const reconciled = reconcileOverride(
+      override,
+      row.pinned_at != null,
+      row.archived_at != null,
+      row.snoozed_until ?? null,
+      row.unread === true,
+    );
+    if (reconciled === override) continue;
+    next ??= new Map(map);
+    if (reconciled) next.set(key, reconciled);
+    else next.delete(key);
+  }
+  return next ?? map;
 }
 
 /** Drop overrides the server caught up to. Returns the same map when nothing changed, avoiding render loops. */
@@ -156,23 +211,9 @@ export function reconcileOptimistic(
       ? (target.snoozed_until ?? null)
       : (all.find((s) => s.snoozed_until)?.snoozed_until ?? null);
     const serverUnread = target ? target.unread === true : all.some((s) => s.unread === true);
-    const pinned = fieldCaughtUp(override.pinned, serverPinned) ? null : override.pinned;
-    const archived = fieldCaughtUp(override.archived, serverArchived) ? null : override.archived;
-    const snoozedUntil = snoozeCaughtUp(override.snoozedUntil, serverSnoozedUntil) ? undefined : override.snoozedUntil;
-    const unread = fieldCaughtUp(override.unread, serverUnread) ? null : override.unread;
-    if (
-      pinned !== override.pinned ||
-      archived !== override.archived ||
-      snoozedUntil !== override.snoozedUntil ||
-      unread !== override.unread
-    ) {
-      changed = true;
-    }
-    if (pinned === null && archived === null && snoozedUntil === undefined && unread === null) {
-      changed = true;
-      continue;
-    }
-    next.set(key, { pinned, archived, sessionId: override.sessionId, snoozedUntil, unread });
+    const reconciled = reconcileOverride(override, serverPinned, serverArchived, serverSnoozedUntil, serverUnread);
+    if (reconciled !== override) changed = true;
+    if (reconciled) next.set(key, reconciled);
   }
   return changed ? next : (map as Map<string, OptimisticTriage>);
 }

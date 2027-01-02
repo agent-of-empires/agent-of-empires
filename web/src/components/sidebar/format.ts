@@ -23,19 +23,5 @@ export function formatDurationSecondsShort(seconds: number): string {
   return remM === 0 ? `${h}h` : `${h}h ${remM}m`;
 }
 
-/** Static remaining-time label for the snooze chip; computed per render, no ticker. */
-export function formatSnoozeRemainingShort(snoozedUntilIso: string): string {
-  const target = Date.parse(snoozedUntilIso);
-  if (!Number.isFinite(target)) return "snoozed";
-  const remainingMs = target - Date.now();
-  if (remainingMs <= 0) return "soon";
-  const minutes = Math.floor(remainingMs / 60_000);
-  if (minutes < 1) return "<1m";
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h`;
-  return `${Math.floor(hours / 24)}d`;
-}
-
 /** The id of the subagent summary a Session link is described by. */
 export const subagentSummaryId = (sessionId: string) => `subagent-summary-${sessionId}`;
