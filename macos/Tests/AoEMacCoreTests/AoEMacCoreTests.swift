@@ -228,7 +228,7 @@ final class DaemonControllerTests: XCTestCase {
         )
         let probe = ProbeCounter()
         _ = try controller.start(tailnetProbe: { probe.bump(); return true })
-        _ = try controller.restart(tailnetProbe: { probe.bump(); return true })
+        _ = try controller.restart(tailnetProbe: { probe.bump(); return true }, expectedPid: 77)
         XCTAssertEqual(probe.calls, 0)
     }
 
@@ -262,6 +262,13 @@ final class DaemonControllerTests: XCTestCase {
         runner.handler = { invocation in
             if invocation.arguments == ["serve", "--status"] {
                 return self.runningStatus
+            }
+            if invocation.arguments == ["service", "status", "--json"] {
+                return CommandResult(
+                    stdout: "{\"installed\":false,\"active\":false,\"supervised\":false}",
+                    stderr: "",
+                    exitCode: 0
+                )
             }
             if let index = invocation.arguments.firstIndex(of: "--launch-report"),
                index + 1 < invocation.arguments.count {
@@ -511,7 +518,8 @@ final class StorageTests: XCTestCase {
             homeDirectory: home,
             pathEnvironment: "/usr/bin",
             fileExists: fileExists,
-            isExecutable: { _ in true }
+            isExecutable: { _ in true },
+            isRegularFile: { _ in true }
         )
         XCTAssertEqual(found?.path, "/Users/ada/.local/bin/aoe")
 
@@ -520,7 +528,8 @@ final class StorageTests: XCTestCase {
             homeDirectory: home,
             pathEnvironment: "/usr/bin",
             fileExists: fileExists,
-            isExecutable: { $0 != "/Users/ada/.local/bin/aoe" }
+            isExecutable: { $0 != "/Users/ada/.local/bin/aoe" },
+            isRegularFile: { _ in true }
         )
         XCTAssertEqual(executable?.path, "/usr/local/bin/aoe")
 
@@ -529,7 +538,8 @@ final class StorageTests: XCTestCase {
             homeDirectory: home,
             pathEnvironment: "/usr/bin",
             fileExists: { $0 == "/Applications/Agent of Empires.app/Contents/Resources/bin/aoe" },
-            isExecutable: { _ in true }
+            isExecutable: { _ in true },
+            isRegularFile: { _ in true }
         )
         XCTAssertEqual(
             bundled?.path,

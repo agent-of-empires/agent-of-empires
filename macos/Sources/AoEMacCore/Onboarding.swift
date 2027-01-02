@@ -184,6 +184,7 @@ public struct OnboardingProbe: @unchecked Sendable {
     private let pathEnvironment: String?
     private let fileExists: (String) -> Bool
     private let isExecutable: (String) -> Bool
+    private let isRegularFile: (String) -> Bool
     private let fileContents: (String) -> Data?
     private let keychainHas: (String) -> Bool
     private let declaredAgents: [AgentCandidate]?
@@ -197,6 +198,11 @@ public struct OnboardingProbe: @unchecked Sendable {
         isExecutable: @escaping (String) -> Bool = {
             FileManager.default.isExecutableFile(atPath: $0)
         },
+        isRegularFile: @escaping (String) -> Bool = { path in
+            var isDirectory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
+                && !isDirectory.boolValue
+        },
         fileContents: @escaping (String) -> Data? = { FileManager.default.contents(atPath: $0) },
         keychainHas: @escaping (String) -> Bool = KeychainPresence.hasGenericPassword,
         declaredAgents: [AgentCandidate]? = nil
@@ -207,6 +213,7 @@ public struct OnboardingProbe: @unchecked Sendable {
         self.pathEnvironment = pathEnvironment
         self.fileExists = fileExists
         self.isExecutable = isExecutable
+        self.isRegularFile = isRegularFile
         self.fileContents = fileContents
         self.keychainHas = keychainHas
         self.declaredAgents = declaredAgents
@@ -255,7 +262,8 @@ public struct OnboardingProbe: @unchecked Sendable {
             extraDirectories: override == nil ? extraDirectories() : [],
             pathEnvironment: override ?? pathEnvironment,
             fileExists: { self.fileExists($0) && self.isExecutable($0) },
-            isExecutable: { _ in true }
+            isExecutable: { _ in true },
+            isRegularFile: self.isRegularFile
         )
     }
 
@@ -310,7 +318,8 @@ public struct OnboardingProbe: @unchecked Sendable {
             homeDirectory: homeDirectory,
             pathEnvironment: pathEnvironment,
             fileExists: fileExists,
-            isExecutable: isExecutable
+            isExecutable: isExecutable,
+            isRegularFile: isRegularFile
         ) ?? locate("aoe")
     }
 
