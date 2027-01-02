@@ -94,7 +94,46 @@ If you installed shell completions as a static file, regenerate it afterwards so
 
 If an upgrade stops at a schema or Daemon check, see [Upgrades and recovery](upgrading.md).
 
+## Run as a login service
+
+On macOS and Linux, `aoe` can run its Daemon as a login service: a launchd
+agent on macOS, a systemd user unit on Linux. The service runs
+`aoe serve --foreground --no-open` at login (with `--core-only` when the Web
+dashboard is disabled) and does not restart on its own when it exits. It always passes `-p <profile>` for the profile installed, so a
+later change to the default profile does not retarget the service. Debug builds
+use a separate name and do not replace the release service.
+
+```bash
+aoe service install       # write, load and start the service
+aoe service status        # show the service file and whether it is running
+aoe service uninstall     # stop and remove the service
+```
+
+`aoe service install --no-start` stages the definition outside the service
+manager's load path without loading or starting it; Clients can still start a
+local Daemon until you run `aoe service install` again to publish and activate
+the staged definition. Activation refuses while a local Daemon is running, so
+stop it with `aoe serve --stop` first. It also accepts
+`--binary PATH` to point the service at another `aoe` executable. Run the command
+with the binary you want the service to use. A Homebrew Cellar path is replaced
+by the stable `bin/aoe` link when that link exists. The macOS agent loads at
+login, so `aoe serve --stop` leaves it stopped. The systemd unit uses
+`Type=notify` and sets `KillMode=process` so a stop keeps the tmux server and
+its panes alive.
+
+Run `aoe service install` again after an update to restart a running service
+with the new binary; for a non-default profile pass it too, as in
+`aoe -p work service install`. If you installed with `--binary PATH`, repeat
+that option to keep it; otherwise reinstall uses the running executable, or its
+stable Homebrew link. Installation refuses when a Daemon is already running and
+holds the app directory; stop it with `aoe serve --stop` first. The service
+only creates and removes files marked as its own. To replace or remove a
+hand-written unit at the same path, pass `--adopt`.
+
 ## Uninstalling
+
+Before `aoe uninstall`, run `aoe service uninstall` for each profile that has a
+login service. The service runs the binary that `aoe uninstall` removes.
 
 ```bash
 aoe uninstall

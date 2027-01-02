@@ -6,6 +6,713 @@ use std::fs;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 
+pub mod service {
+    use std::fmt::Write as _;
+    use std::path::{Path, PathBuf};
+
+    use anyhow::{bail, Result};
+
+    use super::super::service::{
+        BuildNamespace, CommandOutput, CommandRunner, LoadFailure, ServiceBackend,
+        ServiceDefinition, SystemRunner,
+    };
+
+    pub const MANAGED_MARKER: &str = "# aoe-managed-service";
+    const UNIT_RELEASE: &str = "aoe";
+    const UNIT_DEBUG: &str = "aoe-dev";
+
+    pub struct LinuxBackend<R = SystemRunner> {
+        runner: R,
+    }
+
+    impl LinuxBackend<SystemRunner> {
+        pub fn system() -> Self {
+            Self {
+                runner: SystemRunner,
+            }
+        }
+    }
+
+    fn systemd_escape(value: &str) -> String {
+        let mut out = String::new();
+        for byte in value.bytes() {
+            if byte.is_ascii_alphanumeric() || byte == b'_' {
+                out.push(byte as char);
+            } else {
+                _ = write!(out, "\\x{byte:02x}");
+            }
+        }
+        out
+    }
+
+    fn systemd_escape_value(value: &str) -> String {
+        value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('%', "%%")
+    }
+
+    fn systemd_quote(value: &str) -> String {
+        let plain = !value.is_empty()
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./:@+,".contains(c));
+        if plain {
+            return value.to_string();
+        }
+        format!("\"{}\"", systemd_escape_value(value).replace('$', "$$"))
+    }
+
+    fn unit_name(namespace: BuildNamespace, profile: &str, is_default_profile: bool) -> String {
+        let base = match namespace {
+            BuildNamespace::Release => UNIT_RELEASE,
+            BuildNamespace::Debug => UNIT_DEBUG,
+        };
+        if is_default_profile {
+            format!("{base}.service")
+        } else {
+            format!("{base}@{}.service", systemd_escape(profile))
+        }
+    }
+
+    fn program_args(definition: &ServiceDefinition) -> Vec<String> {
+        let mut args = vec![definition.binary.display().to_string()];
+        // Always pass the recorded profile explicitly so a default change
+        // does not retarget the service at next login.
+        args.push("-p".to_string());
+        args.push(definition.profile.clone());
+        args.push("serve".to_string());
+        args.push("--foreground".to_string());
+        // `--no-open` conflicts with `--core-only`, which never opens a browser.
+        if definition.core_only {
+            args.push("--core-only".to_string());
+        } else {
+            args.push("--no-open".to_string());
+        }
+        args
+    }
+
+    fn render_unit(definition: &ServiceDefinition) -> String {
+        let exec: Vec<String> = program_args(definition)
+            .iter()
+            .map(|arg| systemd_quote(arg))
+            .collect();
+        let mut environment = String::new();
+        if let Some(path) = &definition.path_env {
+            _ = writeln!(
+                environment,
+                "Environment=\"PATH={}\"",
+                systemd_escape_value(path)
+            );
+        }
+        if let Some(xdg) = &definition.xdg_config_home {
+            _ = writeln!(
+                environment,
+                "Environment=\"XDG_CONFIG_HOME={}\"",
+                systemd_escape_value(xdg)
+            );
+        }
+        format!(
+            "{MANAGED_MARKER}\n\
+             [Unit]\n\
+             Description=Agent of Empires daemon\n\
+             After=network-online.target\n\
+             Wants=network-online.target\n\
+             \n\
+             [Service]\n\
+             Type=notify\n\
+             ExecStart={exec}\n\
+             TimeoutStartSec=120\n\
+             TimeoutStopSec=30\n\
+             KillMode=process\n\
+             {environment}\n\
+             [Install]\n\
+             WantedBy=default.target\n",
+            exec = exec.join(" "),
+        )
+    }
+
+    fn failure_detail(output: &CommandOutput) -> String {
+        let stderr = output.stderr.trim();
+        if stderr.is_empty() {
+            "the service manager returned an error".to_string()
+        } else {
+            stderr.to_string()
+        }
+    }
+
+    impl<R: CommandRunner> LinuxBackend<R> {
+        #[cfg(test)]
+        fn with_runner(runner: R) -> Self {
+            Self { runner }
+        }
+
+        fn run_checked(&self, args: &[&str]) -> Result<CommandOutput> {
+            let output = self.runner.run("systemctl", args)?;
+            if !output.success {
+                bail!(
+                    "systemctl {} failed: {}",
+                    args.join(" "),
+                    failure_detail(&output)
+                );
+            }
+            Ok(output)
+        }
+
+        fn show_property(&self, name: &str, property: &str) -> Result<CommandOutput> {
+            let property = format!("--property={property}");
+            let output = self
+                .runner
+                .run("systemctl", &["--user", "show", &property, "--value", name])?;
+            if !output.success {
+                bail!(
+                    "could not query {property} for {name}: {}",
+                    failure_detail(&output)
+                );
+            }
+            Ok(output)
+        }
+
+        fn active_state(&self, name: &str) -> Result<String> {
+            Ok(self
+                .show_property(name, "ActiveState")?
+                .stdout
+                .trim()
+                .to_string())
+        }
+
+        fn same_path(left: &Path, right: &Path) -> bool {
+            left == right
+                || match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+                    (Ok(left), Ok(right)) => left == right,
+                    _ => false,
+                }
+        }
+    }
+
+    impl<R: CommandRunner> ServiceBackend for LinuxBackend<R> {
+        fn platform_name(&self) -> &'static str {
+            "systemd"
+        }
+
+        fn name(
+            &self,
+            namespace: BuildNamespace,
+            profile: &str,
+            is_default_profile: bool,
+        ) -> String {
+            unit_name(namespace, profile, is_default_profile)
+        }
+
+        fn unit_path(
+            &self,
+            namespace: BuildNamespace,
+            profile: &str,
+            is_default_profile: bool,
+            _home: &Path,
+            xdg_config_base: &Path,
+        ) -> PathBuf {
+            xdg_config_base.join("systemd/user").join(self.name(
+                namespace,
+                profile,
+                is_default_profile,
+            ))
+        }
+
+        fn render(&self, definition: &ServiceDefinition) -> String {
+            render_unit(definition)
+        }
+
+        fn managed_marker(&self) -> &'static str {
+            MANAGED_MARKER
+        }
+
+        fn check_job_origin(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()> {
+            if adopt {
+                return Ok(());
+            }
+            let fragment = self.show_property(name, "FragmentPath")?.stdout;
+            let fragment = fragment.trim();
+            if fragment.is_empty() {
+                // An empty FragmentPath does not say which definition owns the
+                // job. Accept it only when the manager reports the job inactive.
+                let state = self.active_state(name)?;
+                if matches!(state.as_str(), "inactive" | "failed") {
+                    return Ok(());
+                }
+                bail!(
+                    "Refusing to replace or stop {name}: systemd did not report which unit file defines the running job. Pass --adopt to replace it."
+                );
+            }
+            let fragment = Path::new(fragment);
+            if !Self::same_path(fragment, unit_path) {
+                bail!(
+                    "Refusing to replace or stop {name}: the loaded job comes from {}, not {}. Pass --adopt to replace it.",
+                    fragment.display(),
+                    unit_path.display()
+                );
+            }
+            Ok(())
+        }
+
+        fn load(
+            &self,
+            name: &str,
+            unit_path: &Path,
+            adopt: bool,
+        ) -> std::result::Result<(), LoadFailure> {
+            self.run_checked(&["--user", "daemon-reload"])
+                .map_err(LoadFailure::BeforeStart)?;
+            self.check_job_origin(name, unit_path, adopt)
+                .map_err(LoadFailure::BeforeStart)?;
+            // Enable by absolute path so the running user manager finds the
+            // unit even when the caller's XDG_CONFIG_HOME is not its own.
+            let unit = unit_path.display().to_string();
+            self.run_checked(&["--user", "enable", &unit])
+                .map_err(LoadFailure::BeforeStart)?;
+            self.run_checked(&["--user", "daemon-reload"])
+                .map_err(LoadFailure::BeforeStart)?;
+            // `restart` also starts an inactive unit, so an applying install
+            // replaces any old process without a separate state query.
+            self.run_checked(&["--user", "restart", name])
+                .map_err(LoadFailure::StartAttempted)?;
+            Ok(())
+        }
+
+        fn has_running_or_pending_job(&self, name: &str) -> Result<bool> {
+            // Read both properties in one manager snapshot so an inactive unit
+            // with a queued job cannot slip past between two queries.
+            let output = self.runner.run(
+                "systemctl",
+                &[
+                    "--user",
+                    "show",
+                    "--property=ActiveState",
+                    "--property=Job",
+                    name,
+                ],
+            )?;
+            if !output.success {
+                bail!(
+                    "could not query ActiveState and Job for {name}: {}",
+                    failure_detail(&output)
+                );
+            }
+            let mut active = None;
+            let mut job = None;
+            for line in output.stdout.lines() {
+                if let Some(value) = line.strip_prefix("ActiveState=") {
+                    active = Some(value.trim());
+                } else if let Some(value) = line.strip_prefix("Job=") {
+                    job = Some(value.trim());
+                }
+            }
+            let active = active
+                .ok_or_else(|| anyhow::anyhow!("systemd did not report ActiveState for {name}"))?;
+            let job =
+                job.ok_or_else(|| anyhow::anyhow!("systemd did not report Job for {name}"))?;
+            if !matches!(active, "inactive" | "failed") {
+                return Ok(true);
+            }
+            // systemd reports no job as "/" (or an empty value on older
+            // releases). Any other path must name a concrete job id.
+            if job.is_empty() || job == "/" {
+                return Ok(false);
+            }
+            let id = job.rsplit('/').next().unwrap_or_default();
+            match id.parse::<u64>() {
+                Ok(0) => Ok(false),
+                Ok(_) => Ok(true),
+                Err(_) => bail!(
+                    "could not determine whether {name} has a pending job: unexpected Job {job:?}"
+                ),
+            }
+        }
+
+        fn stop_and_disable(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()> {
+            self.check_job_origin(name, unit_path, adopt)?;
+            let output = self
+                .runner
+                .run("systemctl", &["--user", "disable", "--now", name])?;
+            if !output.success {
+                let load_state = self.show_property(name, "LoadState")?;
+                let active_state = self.active_state(name)?;
+                // A failed disable is acceptable only when the manager says the
+                // definition is gone and the job is explicitly inactive. An
+                // active or transitioning job, or an unreadable state, keeps the
+                // removal record so the caller can retry.
+                let absent = load_state.stdout.trim() == "not-found";
+                if !absent || active_state != "inactive" {
+                    bail!(
+                        "systemctl --user disable --now {name} failed: {}",
+                        failure_detail(&output)
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        fn reload(&self) -> Result<()> {
+            self.run_checked(&["--user", "daemon-reload"])?;
+            Ok(())
+        }
+
+        fn is_active(&self, name: &str) -> Result<bool> {
+            // Only a fully running unit counts as active. Activating and
+            // deactivating units are transitional, not running.
+            match self.active_state(name)?.as_str() {
+                "active" => Ok(true),
+                "inactive" | "failed" | "activating" | "reloading" | "deactivating" => Ok(false),
+                state => bail!(
+                    "unexpected ActiveState {state:?} for {name}; cannot determine whether the job is active"
+                ),
+            }
+        }
+
+        fn scheduled_at_login(&self, name: &str, _unit_path: &Path) -> Result<bool> {
+            let output = self
+                .runner
+                .run("systemctl", &["--user", "is-enabled", name])?;
+            if output.success {
+                return Ok(true);
+            }
+            let state = output.stdout.trim();
+            if matches!(
+                state,
+                "disabled"
+                    | "masked"
+                    | "static"
+                    | "indirect"
+                    | "transient"
+                    | "generated"
+                    | "alias"
+                    | "linked"
+            ) {
+                return Ok(false);
+            }
+            bail!(
+                "could not determine whether {name} starts at login: {}",
+                failure_detail(&output)
+            )
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::cell::RefCell;
+
+        use super::*;
+
+        fn output(success: bool, stdout: &str, stderr: &str) -> CommandOutput {
+            CommandOutput {
+                success,
+                stdout: stdout.to_string(),
+                stderr: stderr.to_string(),
+            }
+        }
+
+        struct TestRunner {
+            calls: RefCell<Vec<String>>,
+            script: Box<dyn Fn(&str, &[&str]) -> Result<CommandOutput>>,
+        }
+
+        impl CommandRunner for TestRunner {
+            fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+                self.calls
+                    .borrow_mut()
+                    .push(format!("{program} {}", args.join(" ")));
+                (self.script)(program, args)
+            }
+        }
+
+        fn definition(profile: &str, is_default_profile: bool) -> ServiceDefinition {
+            ServiceDefinition {
+                namespace: BuildNamespace::Release,
+                profile: profile.to_string(),
+                is_default_profile,
+                binary: PathBuf::from("/opt/homebrew/bin/aoe"),
+                home: PathBuf::from("/home/ada"),
+                log_path: PathBuf::from("/home/ada/.agent-of-empires/service.log"),
+                path_env: Some("/usr/local/bin:/usr/bin:/bin".to_string()),
+                xdg_config_home: None,
+                run_at_load: true,
+                core_only: false,
+            }
+        }
+
+        #[test]
+        fn names_reserve_a_debug_namespace() {
+            let backend = LinuxBackend::system();
+            assert_eq!(
+                backend.name(BuildNamespace::Release, "main", true),
+                "aoe.service"
+            );
+            assert_eq!(
+                backend.name(BuildNamespace::Debug, "main", true),
+                "aoe-dev.service"
+            );
+            assert_eq!(
+                backend.name(BuildNamespace::Release, "my-app", false),
+                "aoe@my\\x2dapp.service"
+            );
+            assert_eq!(
+                backend.name(BuildNamespace::Debug, "my-app", false),
+                "aoe-dev@my\\x2dapp.service"
+            );
+            assert_eq!(
+                backend.unit_path(
+                    BuildNamespace::Release,
+                    "main",
+                    true,
+                    Path::new("/home/ada"),
+                    Path::new("/home/ada/.config")
+                ),
+                PathBuf::from("/home/ada/.config/systemd/user/aoe.service")
+            );
+        }
+
+        #[test]
+        fn unit_preserves_tmux_and_the_config_directory() {
+            let mut definition = definition("main", true);
+            definition.xdg_config_home = Some("/home/ada/custom".to_string());
+            let unit = LinuxBackend::system().render(&definition);
+            assert!(unit.starts_with(MANAGED_MARKER));
+            assert!(unit.contains("Type=notify"));
+            assert!(unit.contains("KillMode=process"));
+            assert!(!unit.contains("Restart="));
+            assert!(unit
+                .contains("ExecStart=/opt/homebrew/bin/aoe -p main serve --foreground --no-open"));
+            assert!(unit.contains("Environment=\"PATH=/usr/local/bin:/usr/bin:/bin\""));
+            assert!(unit.contains("Environment=\"XDG_CONFIG_HOME=/home/ada/custom\""));
+            assert!(unit.contains("WantedBy=default.target"));
+        }
+
+        #[test]
+        fn core_only_unit_omits_the_browser_flag() {
+            let mut definition = definition("main", true);
+            definition.core_only = true;
+            let unit = LinuxBackend::system().render(&definition);
+            assert!(
+                unit.contains(
+                    "ExecStart=/opt/homebrew/bin/aoe -p main serve --foreground --core-only"
+                ),
+                "unit:\n{unit}"
+            );
+            assert!(!unit.contains("--no-open"), "unit:\n{unit}");
+        }
+
+        #[test]
+        fn exec_start_quotes_paths_and_keeps_dollars_literal() {
+            let mut definition = definition("${USER}", false);
+            definition.binary = PathBuf::from("/home/Ad a/aoe");
+            definition.path_env = Some("100%".to_string());
+            let unit = LinuxBackend::system().render(&definition);
+            assert!(
+                unit.contains(
+                    "ExecStart=\"/home/Ad a/aoe\" -p \"$${USER}\" serve --foreground --no-open"
+                ),
+                "unit:\n{unit}"
+            );
+            assert!(unit.contains("Environment=\"PATH=100%%\""));
+            assert_eq!(
+                systemd_escape_value("100% \"x\"\\y"),
+                "100%% \\\"x\\\"\\\\y"
+            );
+        }
+
+        #[test]
+        fn load_restarts_the_job_after_enabling_the_absolute_unit() {
+            let runner = TestRunner {
+                calls: RefCell::new(Vec::new()),
+                script: Box::new(|_, args| {
+                    if args.contains(&"--property=FragmentPath") {
+                        Ok(output(true, "/tmp/aoe.service\n", ""))
+                    } else {
+                        Ok(output(true, "", ""))
+                    }
+                }),
+            };
+            let backend = LinuxBackend::with_runner(runner);
+            backend
+                .load("aoe.service", Path::new("/tmp/aoe.service"), false)
+                .unwrap();
+            let calls = backend.runner.calls.borrow();
+            assert_eq!(calls[0], "systemctl --user daemon-reload");
+            assert_eq!(
+                calls[1],
+                "systemctl --user show --property=FragmentPath --value aoe.service"
+            );
+            assert_eq!(calls[2], "systemctl --user enable /tmp/aoe.service");
+            assert_eq!(calls[3], "systemctl --user daemon-reload");
+            assert_eq!(calls[4], "systemctl --user restart aoe.service");
+        }
+
+        #[test]
+        fn empty_fragment_refuses_an_active_job_but_accepts_an_inactive_one() {
+            let active_runner = || TestRunner {
+                calls: RefCell::new(Vec::new()),
+                script: Box::new(|_, args| {
+                    if args.contains(&"--property=FragmentPath") {
+                        Ok(output(true, "\n", ""))
+                    } else if args.contains(&"--property=ActiveState") {
+                        Ok(output(true, "active\n", ""))
+                    } else {
+                        Ok(output(true, "", ""))
+                    }
+                }),
+            };
+            let backend = LinuxBackend::with_runner(active_runner());
+            let error = backend
+                .stop_and_disable("aoe.service", Path::new("/tmp/aoe.service"), false)
+                .unwrap_err();
+            assert!(error.to_string().contains("--adopt"));
+            assert!(backend
+                .runner
+                .calls
+                .borrow()
+                .iter()
+                .all(|call| !call.contains("disable")));
+
+            let runner = TestRunner {
+                calls: RefCell::new(Vec::new()),
+                script: Box::new(|_, args| {
+                    if args.contains(&"--property=FragmentPath") {
+                        Ok(output(true, "\n", ""))
+                    } else if args.contains(&"--property=ActiveState") {
+                        Ok(output(true, "inactive\n", ""))
+                    } else if args.contains(&"--property=LoadState") {
+                        Ok(output(true, "not-found\n", ""))
+                    } else {
+                        Ok(output(false, "", "Failed to disable the unit"))
+                    }
+                }),
+            };
+            let backend = LinuxBackend::with_runner(runner);
+            backend
+                .stop_and_disable("aoe.service", Path::new("/tmp/aoe.service"), false)
+                .unwrap();
+        }
+
+        #[test]
+        fn load_refuses_a_job_registered_from_another_definition() {
+            let runner = TestRunner {
+                calls: RefCell::new(Vec::new()),
+                script: Box::new(|_, args| {
+                    if args.contains(&"--property=FragmentPath") {
+                        Ok(output(
+                            true,
+                            "/home/ada/.config/systemd/user/aoe.service\n",
+                            "",
+                        ))
+                    } else {
+                        Ok(output(true, "", ""))
+                    }
+                }),
+            };
+            let backend = LinuxBackend::with_runner(runner);
+            let error = backend
+                .load("aoe.service", Path::new("/custom/aoe.service"), false)
+                .unwrap_err();
+            assert!(error.to_string().contains("--adopt"));
+            assert!(backend
+                .runner
+                .calls
+                .borrow()
+                .iter()
+                .all(|call| !call.contains("enable") && !call.contains("restart")));
+        }
+
+        #[test]
+        fn inactive_unit_with_a_pending_job_is_still_running_or_pending() {
+            let backend_for = |job: &'static str| {
+                let runner = TestRunner {
+                    calls: RefCell::new(Vec::new()),
+                    script: Box::new(move |_, _| {
+                        Ok(output(
+                            true,
+                            &format!("ActiveState=inactive\nJob={job}\n"),
+                            "",
+                        ))
+                    }),
+                };
+                LinuxBackend::with_runner(runner)
+            };
+            assert!(backend_for("/org/freedesktop/systemd1/job/42")
+                .has_running_or_pending_job("aoe.service")
+                .unwrap());
+            assert!(!backend_for("/org/freedesktop/systemd1/job/0")
+                .has_running_or_pending_job("aoe.service")
+                .unwrap());
+            assert!(!backend_for("/")
+                .has_running_or_pending_job("aoe.service")
+                .unwrap());
+        }
+
+        #[test]
+        fn removal_failure_is_an_error_and_an_absent_unit_is_ok() {
+            let runner = TestRunner {
+                calls: RefCell::new(Vec::new()),
+                script: Box::new(|_, args| {
+                    if args.contains(&"--property=LoadState") {
+                        Ok(output(true, "not-found\n", ""))
+                    } else if args.contains(&"--property=ActiveState") {
+                        Ok(output(true, "active\n", ""))
+                    } else if args.contains(&"--property=FragmentPath") {
+                        Ok(output(true, "/tmp/aoe.service\n", ""))
+                    } else {
+                        Ok(output(false, "", "Failed to connect to bus"))
+                    }
+                }),
+            };
+            let backend = LinuxBackend::with_runner(runner);
+            let error = backend
+                .stop_and_disable("aoe.service", Path::new("/tmp/aoe.service"), false)
+                .unwrap_err();
+            assert!(error.to_string().contains("disable --now"));
+
+            let runner = TestRunner {
+                calls: RefCell::new(Vec::new()),
+                script: Box::new(|_, args| {
+                    if args.contains(&"--property=LoadState") {
+                        Ok(output(true, "not-found\n", ""))
+                    } else if args.contains(&"--property=ActiveState") {
+                        Ok(output(true, "inactive\n", ""))
+                    } else if args.contains(&"--property=FragmentPath") {
+                        Ok(output(true, "/tmp/aoe.service\n", ""))
+                    } else {
+                        Ok(output(false, "", "Unit aoe.service not loaded"))
+                    }
+                }),
+            };
+            let backend = LinuxBackend::with_runner(runner);
+            backend
+                .stop_and_disable("aoe.service", Path::new("/tmp/aoe.service"), false)
+                .unwrap();
+        }
+
+        #[test]
+        fn removal_refuses_a_query_error_after_failed_disable() {
+            let runner = TestRunner {
+                calls: RefCell::new(Vec::new()),
+                script: Box::new(|_, args| {
+                    if args.contains(&"--property=FragmentPath") {
+                        Ok(output(true, "/tmp/aoe.service\n", ""))
+                    } else if args.contains(&"--property=LoadState") {
+                        Ok(output(true, "not-found\n", ""))
+                    } else {
+                        Ok(output(false, "", "Failed to connect to bus"))
+                    }
+                }),
+            };
+            let backend = LinuxBackend::with_runner(runner);
+            let error = backend
+                .stop_and_disable("aoe.service", Path::new("/tmp/aoe.service"), false)
+                .unwrap_err();
+            assert!(error.to_string().contains("ActiveState"));
+        }
+    }
+}
+
 pub(super) use super::unix::{
     close_frozen_payload, configure_process_group, exec_command, kill_process_group,
     restore_environment_value, terminate_process_group, try_wait_status_hook,
@@ -16,6 +723,24 @@ pub(super) fn supervisor_signals() -> super::SupervisorSignals {
         container_init: std::process::id() == 1,
         ..Default::default()
     }
+}
+
+pub(super) fn own_service_name() -> Option<String> {
+    if !super::systemd::notify::requested() {
+        return None;
+    }
+    let parent = std::os::unix::process::parent_id();
+    let by_manager = parent == 1
+        || std::env::var("MANAGERPID")
+            .ok()
+            .and_then(|pid| pid.parse::<u32>().ok())
+            == Some(parent);
+    if !by_manager {
+        return None;
+    }
+    fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|cgroup| super::systemd::unit_from_cgroup(&cgroup))
 }
 
 /// Mount points of this mount namespace; an error when `/proc` is unavailable.

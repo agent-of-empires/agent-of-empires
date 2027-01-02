@@ -28,6 +28,7 @@ pub mod runtime_read;
 pub mod sandbox;
 pub mod send;
 pub mod serve;
+pub mod service;
 pub mod session;
 pub mod session_move;
 pub mod settings;

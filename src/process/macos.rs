@@ -11,6 +11,687 @@ pub(super) use super::unix::{
 
 use super::unix::mark_close_on_exec;
 
+pub mod service {
+    use std::fmt::Write as _;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    use anyhow::{anyhow, bail, Context as _, Result};
+
+    use super::super::service::{
+        BuildNamespace, CommandOutput, CommandRunner, LoadFailure, ServiceBackend,
+        ServiceDefinition, SystemRunner,
+    };
+
+    pub const MANAGED_MARKER: &str = "<!-- aoe-managed-service -->";
+    const LABEL_RELEASE: &str = "com.agentofempires.daemon";
+    // A segment no sanitized release profile can produce, so the namespaces
+    // never share a label or plist path.
+    const LABEL_DEBUG: &str = "com.agentofempires.dev.daemon";
+    const UNLOAD_DEADLINE: Duration = Duration::from_secs(10);
+    const UNLOAD_POLL: Duration = Duration::from_millis(200);
+
+    enum JobState {
+        Absent,
+        Loaded(CommandOutput),
+    }
+
+    pub struct MacosBackend<R = SystemRunner> {
+        runner: R,
+    }
+
+    impl MacosBackend<SystemRunner> {
+        pub fn system() -> Self {
+            Self {
+                runner: SystemRunner,
+            }
+        }
+    }
+
+    impl<R: CommandRunner> MacosBackend<R> {
+        #[cfg(test)]
+        fn with_runner(runner: R) -> Self {
+            Self { runner }
+        }
+
+        fn target(&self, name: &str) -> String {
+            format!("gui/{}/{}", nix::unistd::getuid().as_raw(), name)
+        }
+
+        fn print(&self, target: &str) -> Result<CommandOutput> {
+            self.runner.run("launchctl", &["print", target])
+        }
+
+        fn job_state(&self, target: &str) -> Result<JobState> {
+            let output = self.print(target)?;
+            if output.success {
+                return Ok(JobState::Loaded(output));
+            }
+            let text = format!("{}\n{}", output.stdout, output.stderr);
+            if text.contains("Could not find service") || text.contains("service not found") {
+                return Ok(JobState::Absent);
+            }
+            bail!(
+                "launchctl print {target} failed: {}",
+                failure_detail(&output)
+            );
+        }
+
+        fn wait_until_unloaded(&self, target: &str) -> Result<bool> {
+            let deadline = Instant::now() + UNLOAD_DEADLINE;
+            loop {
+                if matches!(self.job_state(target)?, JobState::Absent) {
+                    return Ok(true);
+                }
+                if Instant::now() >= deadline {
+                    return Ok(false);
+                }
+                std::thread::sleep(UNLOAD_POLL);
+            }
+        }
+
+        fn same_path(left: &Path, right: &Path) -> bool {
+            left == right
+                || match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+                    (Ok(left), Ok(right)) => left == right,
+                    _ => false,
+                }
+        }
+    }
+
+    fn printed_plist_path(print_output: &str) -> Option<&str> {
+        print_output.lines().find_map(|line| {
+            line.trim()
+                .strip_prefix("path = ")
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty())
+        })
+    }
+
+    fn label(namespace: BuildNamespace, profile: &str, is_default_profile: bool) -> String {
+        let base = match namespace {
+            BuildNamespace::Release => LABEL_RELEASE,
+            BuildNamespace::Debug => LABEL_DEBUG,
+        };
+        if is_default_profile {
+            return base.to_string();
+        }
+        let escaped: String = profile
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        format!("{base}.{escaped}")
+    }
+
+    fn program_args(definition: &ServiceDefinition) -> Vec<String> {
+        let mut args = vec![
+            definition.binary.display().to_string(),
+            "-p".to_string(),
+            definition.profile.clone(),
+            "serve".to_string(),
+            "--foreground".to_string(),
+        ];
+        // `--no-open` conflicts with `--core-only`, which never opens a browser.
+        if definition.core_only {
+            args.push("--core-only".to_string());
+        } else {
+            args.push("--no-open".to_string());
+        }
+        args
+    }
+
+    /// Reads a string value rendered by `render_plist`, undoing its XML escapes.
+    fn plist_string_value(contents: &str, key: &str) -> Option<String> {
+        let after_key = contents
+            .split_once(&format!("<key>{key}</key>"))
+            .map(|(_, rest)| rest)?;
+        let (_, after_open) = after_key.split_once("<string>")?;
+        let (value, _) = after_open.split_once("</string>")?;
+        Some(
+            value
+                .replace("&apos;", "'")
+                .replace("&quot;", "\"")
+                .replace("&gt;", ">")
+                .replace("&lt;", "<")
+                .replace("&amp;", "&"),
+        )
+    }
+
+    fn xml_escape(value: &str) -> String {
+        value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    }
+
+    fn render_plist(definition: &ServiceDefinition) -> String {
+        let label = label(
+            definition.namespace,
+            &definition.profile,
+            definition.is_default_profile,
+        );
+        let mut args = String::new();
+        for arg in program_args(definition) {
+            _ = writeln!(args, "    <string>{}</string>", xml_escape(&arg));
+        }
+        let mut variables = Vec::new();
+        if let Some(path) = &definition.path_env {
+            variables.push(("PATH", path.as_str()));
+        }
+        if let Some(xdg) = &definition.xdg_config_home {
+            variables.push(("XDG_CONFIG_HOME", xdg.as_str()));
+        }
+        let environment = if variables.is_empty() {
+            String::new()
+        } else {
+            let mut block = String::from("  <key>EnvironmentVariables</key>\n  <dict>\n");
+            for (key, value) in variables {
+                _ = writeln!(
+                    block,
+                    "    <key>{key}</key>\n    <string>{}</string>",
+                    xml_escape(value)
+                );
+            }
+            block.push_str("  </dict>\n");
+            block
+        };
+        let log = xml_escape(&definition.log_path.display().to_string());
+        let run_at_load = if definition.run_at_load {
+            "  <key>RunAtLoad</key>\n  <true/>\n"
+        } else {
+            ""
+        };
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+             \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+             {MANAGED_MARKER}\n\
+             <plist version=\"1.0\">\n\
+             <dict>\n\
+             \x20 <key>Label</key>\n\
+             \x20 <string>{}</string>\n\
+             \x20 <key>ProgramArguments</key>\n\
+             \x20 <array>\n\
+             {args}\
+             \x20 </array>\n\
+             {run_at_load}\x20 <key>WorkingDirectory</key>\n\
+             \x20 <string>{}</string>\n\
+             \x20 <key>StandardOutPath</key>\n\
+             \x20 <string>{log}</string>\n\
+             \x20 <key>StandardErrorPath</key>\n\
+             \x20 <string>{log}</string>\n\
+             {environment}\
+             </dict>\n\
+             </plist>\n",
+            xml_escape(&label),
+            xml_escape(&definition.home.display().to_string()),
+        )
+    }
+
+    fn launchd_reports_running(print_output: &str) -> bool {
+        print_output.lines().any(|line| {
+            line.trim()
+                .strip_prefix("state = ")
+                .is_some_and(|value| value.trim() == "running")
+        })
+    }
+
+    fn failure_detail(output: &CommandOutput) -> String {
+        let stderr = output.stderr.trim();
+        if stderr.is_empty() {
+            "the service manager returned an error".to_string()
+        } else {
+            stderr.to_string()
+        }
+    }
+
+    impl<R: CommandRunner> ServiceBackend for MacosBackend<R> {
+        fn platform_name(&self) -> &'static str {
+            "launchd"
+        }
+
+        fn name(
+            &self,
+            namespace: BuildNamespace,
+            profile: &str,
+            is_default_profile: bool,
+        ) -> String {
+            label(namespace, profile, is_default_profile)
+        }
+
+        fn unit_path(
+            &self,
+            namespace: BuildNamespace,
+            profile: &str,
+            is_default_profile: bool,
+            home: &Path,
+            _xdg_config_base: &Path,
+        ) -> PathBuf {
+            home.join("Library/LaunchAgents").join(format!(
+                "{}.plist",
+                self.name(namespace, profile, is_default_profile)
+            ))
+        }
+
+        fn render(&self, definition: &ServiceDefinition) -> String {
+            render_plist(definition)
+        }
+
+        fn managed_marker(&self) -> &'static str {
+            MANAGED_MARKER
+        }
+
+        fn managed_app_dir(&self, contents: &str) -> Option<PathBuf> {
+            let log = plist_string_value(contents, "StandardOutPath")?;
+            Path::new(&log).parent().map(Path::to_path_buf)
+        }
+
+        fn check_job_origin(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()> {
+            if adopt {
+                return Ok(());
+            }
+            let target = self.target(name);
+            let JobState::Loaded(output) = self.job_state(&target)? else {
+                return Ok(());
+            };
+            match printed_plist_path(&output.stdout) {
+                Some(path) if Self::same_path(Path::new(path), unit_path) => Ok(()),
+                Some(path) => bail!(
+                    "Refusing to replace or stop {name}: the loaded job comes from {}, not {}. Pass --adopt to replace it.",
+                    path,
+                    unit_path.display()
+                ),
+                None => bail!(
+                    "Refusing to replace or stop {name}: launchd did not report which plist defines the loaded job. Pass --adopt to replace it."
+                ),
+            }
+        }
+
+        fn load(
+            &self,
+            name: &str,
+            unit_path: &Path,
+            adopt: bool,
+        ) -> std::result::Result<(), LoadFailure> {
+            self.check_job_origin(name, unit_path, adopt)
+                .map_err(LoadFailure::BeforeStart)?;
+            let target = self.target(name);
+            let state = self.job_state(&target).map_err(LoadFailure::BeforeStart)?;
+            if matches!(state, JobState::Loaded(_)) {
+                let output = self
+                    .runner
+                    .run("launchctl", &["bootout", &target])
+                    .map_err(LoadFailure::BeforeStart)?;
+                let state = self.job_state(&target).map_err(LoadFailure::BeforeStart)?;
+                if !output.success && matches!(state, JobState::Loaded(_)) {
+                    return Err(LoadFailure::BeforeStart(anyhow!(
+                        "launchctl bootout {target} failed: {}",
+                        failure_detail(&output)
+                    )));
+                }
+                if !self
+                    .wait_until_unloaded(&target)
+                    .map_err(LoadFailure::BeforeStart)?
+                {
+                    return Err(LoadFailure::BeforeStart(anyhow!(
+                        "launchd did not remove the old job {name}. Run `aoe service install` again."
+                    )));
+                }
+            }
+            let domain = format!("gui/{}", nix::unistd::getuid().as_raw());
+            let path = unit_path.display().to_string();
+            let output = self
+                .runner
+                .run("launchctl", &["bootstrap", &domain, &path])
+                .map_err(LoadFailure::StartAttempted)?;
+            if !output.success {
+                let stderr = output.stderr.trim();
+                if !stderr.contains("already loaded") && !stderr.contains("already bootstrapped") {
+                    return Err(LoadFailure::StartAttempted(anyhow!(
+                        "launchctl bootstrap {path} failed: {}",
+                        failure_detail(&output)
+                    )));
+                }
+            }
+            Ok(())
+        }
+
+        fn has_running_or_pending_job(&self, name: &str) -> Result<bool> {
+            let target = self.target(name);
+            Ok(matches!(self.job_state(&target)?, JobState::Loaded(_)))
+        }
+
+        fn stop_and_disable(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()> {
+            self.check_job_origin(name, unit_path, adopt)?;
+            let target = self.target(name);
+            let output = self.runner.run("launchctl", &["bootout", &target])?;
+            if !output.success && matches!(self.job_state(&target)?, JobState::Loaded(_)) {
+                bail!(
+                    "launchctl bootout {target} failed: {}",
+                    failure_detail(&output)
+                );
+            }
+            if !self.wait_until_unloaded(&target)? {
+                bail!(
+                    "launchd did not remove the job {name}. The service file was kept; run `aoe service uninstall` again."
+                );
+            }
+            Ok(())
+        }
+
+        fn reload(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn is_active(&self, name: &str) -> Result<bool> {
+            let target = self.target(name);
+            Ok(match self.job_state(&target)? {
+                JobState::Loaded(output) => launchd_reports_running(&output.stdout),
+                JobState::Absent => false,
+            })
+        }
+
+        fn scheduled_at_login(&self, _name: &str, unit_path: &Path) -> Result<bool> {
+            match std::fs::read_to_string(unit_path) {
+                Ok(text) => Ok(text.contains("<key>RunAtLoad</key>")),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => {
+                    Err(error).with_context(|| format!("reading {}", unit_path.display()))
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::cell::RefCell;
+
+        use super::*;
+
+        fn output(success: bool, stdout: &str, stderr: &str) -> CommandOutput {
+            CommandOutput {
+                success,
+                stdout: stdout.to_string(),
+                stderr: stderr.to_string(),
+            }
+        }
+
+        struct TestRunner {
+            calls: RefCell<Vec<String>>,
+            script: Box<dyn Fn(&str, &[&str]) -> Result<CommandOutput>>,
+        }
+
+        impl CommandRunner for TestRunner {
+            fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+                self.calls
+                    .borrow_mut()
+                    .push(format!("{program} {}", args.join(" ")));
+                (self.script)(program, args)
+            }
+        }
+
+        fn definition(profile: &str, is_default_profile: bool) -> ServiceDefinition {
+            ServiceDefinition {
+                namespace: BuildNamespace::Release,
+                profile: profile.to_string(),
+                is_default_profile,
+                binary: PathBuf::from("/opt/homebrew/bin/aoe"),
+                home: PathBuf::from("/Users/ada"),
+                log_path: PathBuf::from("/Users/ada/.agent-of-empires/service.log"),
+                path_env: Some("/opt/homebrew/bin:/usr/bin:/bin".to_string()),
+                xdg_config_home: Some("/Users/ada/custom".to_string()),
+                run_at_load: true,
+                core_only: false,
+            }
+        }
+
+        #[test]
+        fn names_reserve_a_debug_namespace() {
+            let backend = MacosBackend::system();
+            assert_eq!(
+                backend.name(BuildNamespace::Release, "main", true),
+                "com.agentofempires.daemon"
+            );
+            assert_eq!(
+                backend.name(BuildNamespace::Debug, "main", true),
+                "com.agentofempires.dev.daemon"
+            );
+            assert_eq!(
+                backend.name(BuildNamespace::Release, "work box", false),
+                "com.agentofempires.daemon.work-box"
+            );
+            assert_eq!(
+                backend.name(BuildNamespace::Debug, "work box", false),
+                "com.agentofempires.dev.daemon.work-box"
+            );
+            assert_ne!(
+                backend.name(BuildNamespace::Debug, "main", true),
+                backend.name(BuildNamespace::Release, "dev", false)
+            );
+        }
+
+        #[test]
+        fn core_only_plist_omits_the_browser_flag() {
+            let mut definition = definition("main", true);
+            definition.core_only = true;
+            let plist = MacosBackend::system().render(&definition);
+            assert!(plist.contains("<string>--core-only</string>"), "{plist}");
+            assert!(!plist.contains("--no-open"), "{plist}");
+        }
+
+        #[test]
+        fn managed_plist_records_its_app_dir() {
+            let backend = MacosBackend::system();
+            let definition = definition("main", true);
+            let plist = backend.render(&definition);
+            assert_eq!(
+                backend.managed_app_dir(&plist),
+                Some(PathBuf::from("/Users/ada/.agent-of-empires"))
+            );
+            let mut escaped = definition;
+            escaped.log_path = PathBuf::from("/Users/a&b/.agent-of-empires/service.log");
+            let plist = backend.render(&escaped);
+            assert_eq!(
+                backend.managed_app_dir(&plist),
+                Some(PathBuf::from("/Users/a&b/.agent-of-empires"))
+            );
+        }
+
+        #[test]
+        fn plist_runs_at_login_without_a_restart_loop() {
+            let backend = MacosBackend::system();
+            let plist = backend.render(&definition("main", true));
+            assert!(plist.contains(MANAGED_MARKER));
+            assert!(plist.contains("<key>RunAtLoad</key>\n  <true/>"));
+            assert!(!plist.contains("KeepAlive"));
+            assert!(plist.contains("<string>--foreground</string>"));
+            assert!(plist
+                .contains("<key>PATH</key>\n    <string>/opt/homebrew/bin:/usr/bin:/bin</string>"));
+            assert!(plist
+                .contains("<key>XDG_CONFIG_HOME</key>\n    <string>/Users/ada/custom</string>"));
+            assert!(plist.contains("/Users/ada/.agent-of-empires/service.log"));
+            let mut staged = definition("main", true);
+            staged.run_at_load = false;
+            let staged_plist = backend.render(&staged);
+            assert!(!staged_plist.contains("RunAtLoad"));
+            let other = backend.render(&definition("work box", false));
+            assert!(other.contains("<string>-p</string>\n    <string>work box</string>"));
+            assert!(plist.contains("<string>-p</string>\n    <string>main</string>"));
+        }
+
+        #[test]
+        fn running_state_requires_a_running_job() {
+            assert!(launchd_reports_running("state = running\npid = 42"));
+            assert!(!launchd_reports_running("state = waiting\npid = 42"));
+            assert!(!launchd_reports_running("last exit code = 1"));
+        }
+
+        fn stateful_runner(loaded: bool) -> TestRunner {
+            let loaded = std::rc::Rc::new(RefCell::new(loaded));
+            TestRunner {
+                calls: RefCell::new(Vec::new()),
+                script: Box::new(move |_, args| match args.first().copied() {
+                    Some("print") => Ok(if *loaded.borrow() {
+                        output(true, "path = /tmp/aoe.plist\nstate = running\npid = 42", "")
+                    } else {
+                        output(false, "", "Could not find service")
+                    }),
+                    Some("bootout") => {
+                        *loaded.borrow_mut() = false;
+                        Ok(output(true, "", ""))
+                    }
+                    Some("bootstrap") => {
+                        *loaded.borrow_mut() = true;
+                        Ok(output(true, "", ""))
+                    }
+                    _ => unreachable!(),
+                }),
+            }
+        }
+
+        #[test]
+        fn load_restarts_a_loaded_job_before_bootstrap() {
+            let backend = MacosBackend::with_runner(stateful_runner(true));
+            backend
+                .load(
+                    "com.agentofempires.daemon",
+                    Path::new("/tmp/aoe.plist"),
+                    false,
+                )
+                .unwrap();
+            let calls = backend.runner.calls.borrow();
+            assert!(calls[0].starts_with("launchctl print "));
+            assert!(calls[1].starts_with("launchctl print "));
+            assert!(calls[2].starts_with("launchctl bootout "));
+            assert!(calls[3].starts_with("launchctl print "));
+            assert!(calls[4].starts_with("launchctl bootstrap "));
+        }
+
+        #[test]
+        fn load_starts_an_absent_job_directly() {
+            let backend = MacosBackend::with_runner(stateful_runner(false));
+            backend
+                .load(
+                    "com.agentofempires.daemon",
+                    Path::new("/tmp/aoe.plist"),
+                    false,
+                )
+                .unwrap();
+            let calls = backend.runner.calls.borrow();
+            assert!(calls[0].starts_with("launchctl print "));
+            assert!(calls[1].starts_with("launchctl print "));
+            assert!(calls[2].starts_with("launchctl bootstrap "));
+            assert_eq!(calls.len(), 3);
+        }
+
+        #[test]
+        fn load_refuses_a_job_registered_from_another_plist() {
+            let runner = TestRunner {
+                calls: RefCell::new(Vec::new()),
+                script: Box::new(|_, args| match args.first().copied() {
+                    Some("print") => Ok(output(
+                        true,
+                        "path = /Users/ada/Library/LaunchAgents/other.plist\nstate = running",
+                        "",
+                    )),
+                    _ => unreachable!(),
+                }),
+            };
+            let backend = MacosBackend::with_runner(runner);
+            let error = backend
+                .load(
+                    "com.agentofempires.daemon",
+                    Path::new("/tmp/aoe.plist"),
+                    false,
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("--adopt"));
+            assert!(backend
+                .runner
+                .calls
+                .borrow()
+                .iter()
+                .all(|call| !call.contains("bootout")));
+        }
+
+        #[test]
+        fn manager_query_errors_are_not_treated_as_absence() {
+            let runner = TestRunner {
+                calls: RefCell::new(Vec::new()),
+                script: Box::new(|_, args| match args.first().copied() {
+                    Some("bootout") => Ok(output(false, "", "Bootstrap failed: 5")),
+                    Some("print") => Ok(output(false, "", "Operation not permitted")),
+                    _ => unreachable!(),
+                }),
+            };
+            let backend = MacosBackend::with_runner(runner);
+            let error = backend
+                .stop_and_disable(
+                    "com.agentofempires.daemon",
+                    Path::new("/tmp/aoe.plist"),
+                    false,
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("launchctl print"));
+        }
+
+        #[test]
+        fn removal_failure_is_an_error_and_an_absent_job_is_ok() {
+            let runner = TestRunner {
+                calls: RefCell::new(Vec::new()),
+                script: Box::new(|_, args| match args.first().copied() {
+                    Some("bootout") => Ok(output(false, "", "Bootstrap failed: 5")),
+                    Some("print") => Ok(output(true, "path = /tmp/aoe.plist\nstate = running", "")),
+                    _ => unreachable!(),
+                }),
+            };
+            let backend = MacosBackend::with_runner(runner);
+            let error = backend
+                .stop_and_disable(
+                    "com.agentofempires.daemon",
+                    Path::new("/tmp/aoe.plist"),
+                    false,
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("bootout"));
+
+            let runner = TestRunner {
+                calls: RefCell::new(Vec::new()),
+                script: Box::new(|_, args| match args.first().copied() {
+                    Some("bootout") => Ok(output(false, "", "Could not find service")),
+                    Some("print") => Ok(output(false, "", "Could not find service")),
+                    _ => unreachable!(),
+                }),
+            };
+            let backend = MacosBackend::with_runner(runner);
+            backend
+                .stop_and_disable(
+                    "com.agentofempires.daemon",
+                    Path::new("/tmp/aoe.plist"),
+                    false,
+                )
+                .unwrap();
+        }
+
+        #[test]
+        fn paths_and_values_are_escaped() {
+            assert_eq!(xml_escape("a&b<c>\"'"), "a&amp;b&lt;c&gt;&quot;&apos;");
+            let mut definition = definition("main", true);
+            definition.home = PathBuf::from("/Users/A&d a");
+            let plist = MacosBackend::system().render(&definition);
+            assert!(plist.contains("<string>/Users/A&amp;d a</string>"));
+        }
+    }
+}
+
 /// Has libnotify set itself up. Every forked child waits for that, and macOS kills the child if
 /// another thread was in the middle of it at the fork (#8566).
 pub(super) fn prepare_to_fork() {
@@ -26,6 +707,14 @@ pub(super) fn supervisor_signals() -> super::SupervisorSignals {
         xpc_service_name: std::env::var_os("XPC_SERVICE_NAME"),
         ..Default::default()
     }
+}
+
+pub(super) fn own_service_name() -> Option<String> {
+    if std::os::unix::process::parent_id() != 1 {
+        return None;
+    }
+    let name = std::env::var("XPC_SERVICE_NAME").ok()?;
+    (!name.is_empty() && name != "0" && !name.starts_with("application.")).then_some(name)
 }
 
 /// A fixed-size disk image. The caller owns the recovery marker and must settle
