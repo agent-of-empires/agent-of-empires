@@ -16,6 +16,8 @@
   },
   "devDependencies": {
     "mdast-util-from-markdown": "2.1.0",
+    "mdast-util-gfm-footnote": "2.1.0",
+    "micromark-extension-gfm-footnote": "2.1.0",
     "parse5": "8.0.0"
   }
 }

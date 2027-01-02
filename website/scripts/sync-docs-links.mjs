@@ -1,6 +1,8 @@
 import { lstatSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fromMarkdown } from "mdast-util-from-markdown";
+import { gfmFootnoteFromMarkdown } from "mdast-util-gfm-footnote";
+import { gfmFootnote } from "micromark-extension-gfm-footnote";
 import { parseFragment } from "parse5";
 
 const GITHUB_BASE =
@@ -191,7 +193,9 @@ function transformLinks(content, resolveTarget) {
   const htmlSpans = new WeakMap();
   const sourceBase = content.charCodeAt(0) === 0xfeff ? 1 : 0; // micromark skips a BOM.
   const tree = fromMarkdown(content, {
-    mdastExtensions: [{
+    // Astro renders indented GFM footnote bodies as Markdown, not code.
+    extensions: [gfmFootnote()],
+    mdastExtensions: [gfmFootnoteFromMarkdown(), {
       beforeEnter(token) {
         if (token.type === "resourceDestinationString" ||
             token.type === "definitionDestinationString") {
@@ -232,8 +236,10 @@ function transformLinks(content, resolveTarget) {
   }
   function visitHtml(node, input, sourceOffset, markdownText) {
     for (const attr of node.attrs ?? []) {
-      if (attr.name !== "href") continue;
-      const location = node.sourceCodeLocation?.attrs?.[attr.name];
+      // parse5 keeps the prefix separate inside SVG, but not on an isolated tag.
+      const name = attr.prefix ? `${attr.prefix}:${attr.name}` : attr.name;
+      if (name !== "href" && name !== "xlink:href") continue;
+      const location = node.sourceCodeLocation?.attrs?.[name];
       if (!location) continue;
       if (markdownText) {
         let tagStart = sourceOffset(node.sourceCodeLocation.startOffset);

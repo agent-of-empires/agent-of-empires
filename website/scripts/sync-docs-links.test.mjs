@@ -239,6 +239,30 @@ test("reports missing Markdown when the HTML href splits the extension", (t) => 
   }
 });
 
+test("rewrites and validates links in indented GFM footnotes", (t) => {
+  const rewrite = fixture(t);
+  const path = "../pub%6Cished.md";
+  const input = `See the note[^details].\n\n[^details]: Context.\n\n    [Published](${path}?raw=1&amp;x=2#part)\n`;
+  const rewritten = rewrite(input);
+  assert.equal(rewritten, input.replace(path, "/docs/published/"));
+  assert.equal(remapLinks(rewritten, { "/docs/published/": "/docs/published.md" }),
+    input.replace(path, "/docs/published.md"));
+  assert.throws(() => rewrite(input.replace(path, "../missing.md")), /missing\.md is not a file/);
+});
+
+test("rewrites and validates qualified hrefs in inline SVG", (t) => {
+  const rewrite = fixture(t);
+  const path = "../pub&#9;lished.md";
+  const link = `<a XLINK:HREF=' \t${path}&#63;raw=1&amp;x=2#part '>Published</a>`;
+  for (const input of [`See <svg>${link}</svg>.`, `<svg>\n${link}\n</svg>\n`]) {
+    const rewritten = rewrite(input);
+    assert.equal(rewritten, input.replace(path, "/docs/published/"));
+    assert.equal(remapLinks(rewritten, { "/docs/published/": "/docs/published.md" }),
+      input.replace(path, "/docs/published.md"));
+    assert.throws(() => rewrite(input.replace(path, "../miss&#9;ing.md")), /missing\.md is not a file/);
+  }
+});
+
 test("rewrites multiline HTML blocks and inline tags inside Markdown containers", (t) => {
   const rewrite = fixture(t);
   const block = [
