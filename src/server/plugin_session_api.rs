@@ -1978,6 +1978,7 @@ fn map_send_error(e: SendTurnError) -> DispatchError {
         ),
         SendTurnError::WorkerNotReady
         | SendTurnError::AgentChanged
+        | SendTurnError::RecoveryRetryRefused
         | SendTurnError::WorkerLostAfterPublish => DispatchError::with_kind(
             codes::SERVICE_UNAVAILABLE,
             "worker_not_ready",
@@ -2341,6 +2342,8 @@ mod tests {
                 .expect("live status must be published before simulating a stale row");
                 listener.abort();
                 state.acp_control_cache.forget(&id);
+                // Exercise the deferred boot path, regardless of earlier checkpoint timing.
+                state.acp_event_store.delete_checkpoint(&id);
                 {
                     let mut rows = state.instances.write().await;
                     rows.iter_mut().find(|row| row.id == id).unwrap().status =

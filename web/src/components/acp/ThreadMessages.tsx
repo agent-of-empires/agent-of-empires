@@ -22,6 +22,7 @@ import { DiffCommentsUserCard } from "../diff/comments/DiffCommentsUserCard";
 import { isDiffCommentsCardPayload, parseDiffCommentsSentinel } from "../diff/comments/buildPrompt";
 import {
   type GroupReasoning,
+  MESSAGE_MEDIA_NAME,
   OUTCOME_UNKNOWN,
   SUBAGENT_TASK_NAME,
   TODO_GROUP_NAME,
@@ -38,6 +39,7 @@ import { AsyncSubagentCard, SubagentCard, ToolGroupCard } from "./GroupToolCards
 import { TodoGroupCard } from "./TodoCards";
 import { ToolCard } from "./ToolCards";
 import { WithheldReply } from "./ToolCardChrome";
+import { ToolOutputBlockView } from "./ToolOutputMedia";
 
 // True while the parts render inside one shared bubble, so text drops its own.
 const SharedBubbleContext = createContext(false);
@@ -383,11 +385,26 @@ export function AssistantMessage() {
       <MessageTime />
       <div className="text-sm text-text-primary leading-relaxed">
         <MessagePrimitive.Parts
-          components={{ Text: AssistantText, Reasoning: AssistantReasoning, tools: { Override: AssistantToolCall } }}
+          components={{
+            Text: AssistantText,
+            Reasoning: AssistantReasoning,
+            tools: { Override: AssistantToolCall },
+            data: { by_name: { [MESSAGE_MEDIA_NAME]: AssistantMedia } },
+          }}
         />
       </div>
       <MessageCopyMenu />
     </MessagePrimitive.Root>
+  );
+}
+
+function AssistantMedia({ data }: { data: ToolOutputBlock[] }) {
+  return (
+    <div className="my-2 space-y-2">
+      {data.map((block, i) => (
+        <ToolOutputBlockView key={i} block={block} />
+      ))}
+    </div>
   );
 }
 
