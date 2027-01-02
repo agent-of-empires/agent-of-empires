@@ -164,7 +164,19 @@ mod tests {
         set_version(94)?;
         run_migrations()?;
         assert_eq!(get_current_version(), CURRENT_VERSION);
-        assert_eq!(get_current_version(), 95);
+        // Check the registered step before a direct repeat can hide a missed upgrade.
+        {
+            let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let remaining: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM acp_events
+                 WHERE session_id = 'mixed' AND transcript_grouping IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(remaining, 0, "registered migration left a stale seed");
+            assert_eq!(retained_rows(&conn)?, old_rows);
+            assert_eq!(turn_ids(&conn)?, old_ids);
+        }
         // Running the transformation again on the same legacy result is harmless.
         migrate_database(&path)?;
         let store = EventStore::open(&path, 0, Default::default())?;
