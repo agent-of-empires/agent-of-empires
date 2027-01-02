@@ -110,7 +110,8 @@ content. It is denser and quieter than the marketing site.
   needs-you counts otherwise. `running` is work in progress, `warning` a plain
   warning and `error` an error. The accent is the main action, never a state.
   `statusWaitingUses.test.ts` keeps `status-waiting` to its uses. A plugin
-  page's name, icon and count take it while its count is above zero, and so
+  page's name, icon and count take it while its count is above zero, as do the
+  rows under it, which then speak for it while they are unfolded; and so
   do a phone's ☰, whose count adds the pages', and the header's "+N" while such
   a page is folded into it.
 - Primary and secondary text meet WCAG AAA (7:1) against every surface they
@@ -167,7 +168,10 @@ content. It is denser and quieter than the marketing site.
 - The sidebar reads like Claude Code desktop's: **New session** and **Search**
   rows first, one List options button by the Sessions label, quiet sentence-case
   section labels, inset rounded rows, and the open session as a soft filled
-  pill with brighter text. Space separates its sections, not lines. The header
+  pill with brighter text. Space separates its sections, not lines. Plugin pages
+  sit above its footer; the rows a page lists are indented under its own, with
+  the fold arrow at the end, and they scroll by themselves before they crowd out
+  the Sessions. The header
   names the open session as `project / title`, and has a search field only on a
   page without the sidebar.
 - Errors are never toasts. `reportError` puts one red line in the banners' slot

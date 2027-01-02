@@ -1370,6 +1370,33 @@ A worker may push state for a page with `ui.state.set` (`slot = "page"`, `id` = 
 
 The top-level key `aoe` of that payload is reserved for AoE, the only part of it that AoE reads. `"aoe": { "count": 7, "label": "7 need you" }` shows a count on the page's sidebar row, its row in a phone's session drawer and its TopBar button, also while the page is closed. `count` is a whole number; 0 shows nothing, and over 99 shows "99+". Count only what waits for the user: the row is drawn in the waiting colour while the count is above 0, and a phone's **☰** adds it to the sessions that need you. List in `sessions` the ids of the sessions your page speaks for (`"sessions": ["a1b2"]`), also with a `count` of 0: **☰** leaves them out, so that they do not count beside your page. The counts of several pages are added up as they are. `label`, up to 80 characters, joins the page's title in the tooltip and accessible name ("Desks, 7 need you"); the number when left out. A malformed `aoe` is ignored.
 
+##### Rows in the sidebar
+
+A page with `deep_link = true` can list its places, such as its boards or projects, under its own row in the sidebar and in a phone's session drawer, also while it is closed. `aoe.rows` is an array, of which the first 50 good rows are drawn, in its order:
+
+| Key | Type | Required | Notes |
+|---|---|---|---|
+| `link` | string | yes | The place's [deep link](#deep-links) value, unique in the list. |
+| `title` | string | yes | 1 to 80 characters, shown as text. |
+| `icon` | string | no | A lucide name, as a page's `icon`. |
+| `count` | integer | no | From 0. What waits for the user there, drawn as the page's `count` is. |
+| `label` | string | no | Up to 80 characters. The count in words, for the tooltip and accessible name. Without a count it is drawn at the end of the row, as a note such as "Paused". |
+
+```json
+"aoe": {
+  "count": 4,
+  "label": "4 need you",
+  "rows": [
+    { "link": "build", "title": "Build", "icon": "hammer", "count": 4, "label": "4 need you" },
+    { "link": "releases", "title": "Releases", "icon": "package", "label": "Paused" }
+  ]
+}
+```
+
+A row that breaks a rule is left out, and `rows` that is not an array is ignored. A click opens the page on the row's `link`, and keeps the session in its split pane. An arrow beside the page's own row folds the list, and the browser remembers that. Folded, and on the narrow sidebar, the page's row shows `aoe.count`; the dashboard does not add up the rows, so send both. The page's own row opens the page without a link, and pushes `link: null` also when the page moved on by itself: show the start then.
+
+The open page's row is the one whose `link` equals `selected` in its last [`header.tabs`](#header-tabs), and until it has sent one, the `link` in the address. So a page that moves between its places by itself uses the rows' links as its tabs' ids. When no row matches, the page's own row is marked. The terminal view shows the page's row alone.
+
 #### Page files
 
 With `files` (`api_version >= 63`), a page can load parts of itself when it needs them, and the browser keeps them:
@@ -1448,7 +1475,7 @@ The dashboard pushes `{ "aoeBridge": 1, "event", "data" }` messages, with no `id
 - `context`, after `ready`, and again whenever `readOnly`, `cityhall`, `pageUpdated` or `speech` changes while the page is open (for example once the dashboard learns the server is writable): `{ "readOnly", "cityhall", "pageUpdated", "pluginId", "pageId", "bridgeVersion", "link", "webLinks", "webImages", "inputBridge", "headerTabs", "inlineMedia", "workerRequests", "speech" }`. `pageUpdated` is `true` once another version of the page's file is installed, see [Page updates](#page-updates); older hosts omit it. `link` is the page's [deep link](#deep-links) value, or `null`; hosts without deep links omit it. `webLinks` is `true` when the page's own [web links](#web-links) open, `webImages` when it may load [web images](#web-images), `inputBridge` `true` when the host accepts the input hints above, `headerTabs` when it accepts `header.tabs`, `inlineMedia` when the page may play `data:` and `blob:` video and audio, `workerRequests` when it accepts `request`, which a read-only or CityHall dashboard still refuses, and `speech` when the page can [dictate](#dictation) now; older hosts omit them.
 - `theme`, after `ready` and on every theme change: `{ "appearance": "dark" | "light", "cssVars": { "--name": "value" } }`, the dashboard's resolved CSS variables.
 - `selection`, after `ready` and whenever either field changes: `{ "sessionId", "splitView" }`. `sessionId` is the session in the split pane, or `null`. `splitView` is `true` while `openSession` would show the session in the pane, and `false` when it navigates instead: the window is too narrow, or the page does not declare `split_view`. With a `null` `sessionId` the page has its full size, which is how it starts and what the viewer gets back by closing the pane, so open a session when the viewer asks for one, not on hearing `true`. It does not say whether the pane is below or beside. An older host omits `splitView`; there the pane also stays open without a session, and `openSession` fills it only while the viewer has the header's Split view toggle on.
-- `link`, whenever the deep link changes while the page is open, and each time the user opens the same one again: `{ "link" }`, the value or `null`.
+- `link`, whenever the deep link changes while the page is open, and each time the user opens the same one again, or the page itself: `{ "link" }`, the value or `null`.
 - `blur`, when a drawer gesture should drop the page keyboard: `{}`. The bridge script blurs the active element.
 - `tab`, when the user picks one of the page's [header tabs](#header-tabs), the selected one included: `{ "id" }`.
 - `tabMoved`, when the user drags a `movable` header tab to the place of another one: `{ "id", "to" }`, both tabs' ids. It goes where that one was, and the movable tabs between them make room; the others keep their places.

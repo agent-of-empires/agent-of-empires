@@ -2,7 +2,8 @@ import { PluginIdentityIcon } from "../components/settings/PluginIdentityIcon";
 import type { CommandAction, PluginSearchGroup } from "../components/command-palette/types";
 import type { PluginSearchAnswer } from "../hooks/usePluginSearch";
 import type { PluginPage, PluginUiEntry, PluginUiTone } from "./api";
-import { isRecord } from "./pluginBridge";
+import { isBounded, isCount, isRecord, optional } from "./pluginBridge";
+import { isDeepLinkValue } from "./pluginHref";
 import { lucideIcon, toneText } from "./pluginUi";
 import { requestNavigate } from "./sessionRoute";
 
@@ -47,6 +48,46 @@ export function pageCount(entries: PluginUiEntry[], page: PluginPage): { count: 
 export function pageName(entries: PluginUiEntry[], page: PluginPage): string {
   const count = pageCount(entries, page);
   return count ? `${page.title}, ${count.label}` : page.title;
+}
+
+/** A place in a page that its pushed state lists, drawn under the page's own row. */
+export interface PageRow {
+  link: string;
+  title: string;
+  icon?: string;
+  count?: number;
+  /** The count in words, or without one a note such as "Paused". */
+  label?: string;
+}
+
+const MAX_ROWS = 50;
+
+const isPageRow = (v: unknown): v is PageRow =>
+  isRecord(v) &&
+  isDeepLinkValue(v.link) &&
+  isBounded(v.title, 1, 80) &&
+  optional(v.icon, (i) => typeof i === "string") &&
+  optional(v.count, isCount) &&
+  optional(v.label, (l) => isBounded(l, 0, 80));
+
+/** The rows a page's `aoe.rows` lists. Only a page that hears its link can have them. */
+export function pageRows(entries: PluginUiEntry[], page: PluginPage): PageRow[] {
+  const aoe = pageAoe(entries, page);
+  if (!page.deep_link || !isRecord(aoe) || !Array.isArray(aoe.rows)) return [];
+  const links = new Set<string>();
+  return aoe.rows
+    .filter((row): row is PageRow => isPageRow(row) && !links.has(row.link) && !!links.add(row.link))
+    .slice(0, MAX_ROWS);
+}
+
+/** A row's address, which keeps the session beside its page if that one is open. */
+export function pageRowPath(page: PluginPage, link: string): string {
+  const path = pluginPagePath(page);
+  const query = new URLSearchParams({ link });
+  const { pathname, search } = window.location;
+  const session = pathname === path ? new URLSearchParams(search).get("session") : null;
+  if (session) query.set("session", session);
+  return `${path}?${query}`;
 }
 
 export function buildPluginPageActions(pages: PluginPage[] | null): CommandAction[] {

@@ -135,7 +135,7 @@ const isFiniteNum = (v: unknown): v is number => typeof v === "number" && Number
 
 const isBool = (v: unknown): v is boolean => typeof v === "boolean";
 
-const isBounded = (v: unknown, min: number, max: number): v is string =>
+export const isBounded = (v: unknown, min: number, max: number): v is string =>
   typeof v === "string" && v.length >= min && v.length <= max;
 
 const isPhase = (v: unknown): v is "start" | "move" | "end" | "cancel" =>
@@ -152,14 +152,16 @@ const parseContextMenu: Parse = ({ id, x, y, items }) => {
   return { method: "session.contextMenu", sessionId: id, x, y, items: items ?? [] };
 };
 
-const optional = (v: unknown, valid: (v: unknown) => boolean) => v === undefined || valid(v);
+export const optional = (v: unknown, valid: (v: unknown) => boolean) => v === undefined || valid(v);
+
+export const isCount = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
 
 const isTab = (v: unknown): v is PageTab =>
   isRecord(v) &&
   isBounded(v.id, 1, 128) &&
   isBounded(v.title, 1, 80) &&
   optional(v.icon, isText) &&
-  optional(v.count, (n) => Number.isSafeInteger(n) && (n as number) >= 0) &&
+  optional(v.count, isCount) &&
   optional(v.mark, (m) => isRecord(m) && isText(m.icon) && (m.tone === "muted" || m.tone === "warning")) &&
   optional(v.label, (l) => isBounded(l, 0, 200)) &&
   optional(v.iconOnly, isBool) &&

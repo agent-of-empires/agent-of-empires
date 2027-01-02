@@ -7,7 +7,7 @@ import type { ResolvedTheme } from "../../../lib/theme";
 import { setResolvedTheme } from "../../../lib/theme";
 import { setHeaderPageSlot } from "../../../lib/headerSlot";
 import { useEffect, useState, type ReactNode } from "react";
-import { PageRowCount } from "../PluginPageButtons";
+import { PageRowTitle } from "../PluginPageButtons";
 import { PluginPageView } from "../PluginPageView";
 import { PluginUiProvider } from "../../../lib/pluginUiContext";
 import { feedDrawerSwipe, useDrawerSwipe } from "../../../hooks/useDrawerSwipe";
@@ -261,7 +261,7 @@ describe("PluginPageView", () => {
     h.uiState.mockReturnValueOnce(new Promise((r) => (answerPoll = r))).mockResolvedValue(counted(2));
     const { request } = await readyFrame(
       <PluginUiProvider>
-        <PageRowCount page={board} />
+        <PageRowTitle page={board} />
         <Host />
       </PluginUiProvider>,
     );
@@ -401,7 +401,9 @@ describe("PluginPageView", () => {
       act(() => window.dispatchEvent(new CustomEvent("aoe-navigate", { detail: { path } })));
     for (const path of ["board?link=two", "other?link=two", "board?link=three"]) open(`/plugins/acme.kit/${path}`);
     rerender(<Host link={null} />);
-    expect(pushes(port, "link")).toEqual([{ link: "two" }, { link: "two" }, { link: null }]);
+    // Nor does choosing the page itself, which may have moved on since.
+    for (const path of ["board", "board?link=two"]) open(`/plugins/acme.kit/${path}`);
+    expect(pushes(port, "link")).toEqual([{ link: "two" }, { link: "two" }, { link: null }, { link: null }]);
     expect(screen.getByTestId("plugin-page-frame")).toBe(frame);
   });
 

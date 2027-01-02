@@ -26,6 +26,7 @@ import { isDeepLinkValue } from "../../lib/pluginHref";
 import { usePluginPages, usePluginUiRead } from "../../lib/pluginUiContext";
 import type { SessionMenuRequest } from "./PluginSessionMenu";
 import { NAVIGATE_EVENT, openSessionTab, requestOpenSession } from "../../lib/sessionRoute";
+import { setPagePlace } from "../../lib/pagePlace";
 import { pluginPagePath } from "../../lib/pluginPages";
 import { reorderTabs } from "../../lib/reorderTabs";
 import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
@@ -229,7 +230,8 @@ export function PluginPageView({
   const readUiState = usePluginUiRead();
   const page = pages?.find((p) => p.plugin_id === pluginId && p.id === pageId);
   const opensLinks = page?.capabilities.includes("browser_open") ?? false;
-  const link = page?.deep_link && isDeepLinkValue(rawLink) ? rawLink : null;
+  const hearsLink = page?.deep_link ?? false;
+  const link = hearsLink && isDeepLinkValue(rawLink) ? rawLink : null;
   const linkRef = useRef(link);
   const [attempt, setAttempt] = useState(0);
   // Keyed by URL, not the page object, which a poll replaces whenever any plugin's pages change.
@@ -373,17 +375,25 @@ export function PluginPageView({
       const { path } = (event as CustomEvent<{ path: string }>).detail;
       const target = new URL(path, window.location.origin);
       const here = target.pathname === pluginPagePath({ plugin_id: pluginId, id: pageId });
-      if (link && here && target.searchParams.get("link") === link) {
+      if (!here) return;
+      setMaximized(false);
+      if (hearsLink && target.searchParams.get("link") === link) {
         port.current?.postMessage(bridgePush("link", { link }));
       }
     };
     window.addEventListener(NAVIGATE_EVENT, openedAgain);
     return () => window.removeEventListener(NAVIGATE_EVENT, openedAgain);
-  }, [link, pluginId, pageId]);
+  }, [link, hearsLink, pluginId, pageId]);
 
   // The tabs the open channel asked for; closing it drops them.
   const [tabs, setTabs] = useState<PageTabList | null>(null);
   const latestTabs = useLatestRef(tabs);
+  const place = tabs?.selected ?? link;
+  // Before paint, so no other row of the sidebar is marked first.
+  useLayoutEffect(() => {
+    setPagePlace(place);
+    return () => setPagePlace(null);
+  }, [place]);
   const pickTab = (id: string) => {
     setMaximized(false);
     setTabs((list) => list && { ...list, selected: id });
