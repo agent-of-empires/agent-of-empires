@@ -72,7 +72,8 @@ struct ServiceRecord {
     unit_path: PathBuf,
     binary: PathBuf,
     /// Whether the manager owns the Daemon lifecycle. A `--no-start` definition
-    /// is staged only and does not block Client autostart.
+    /// is staged only, but still blocks Client autostart so a manager child
+    /// cannot race a Client into starting an unmanaged Daemon.
     supervised: bool,
 }
 
@@ -81,7 +82,6 @@ struct ServicePaths {
     xdg_config_base: PathBuf,
     app_dir: PathBuf,
     path_env: Option<String>,
-    xdg_config_home: Option<String>,
     namespace: BuildNamespace,
     current_exe: Option<PathBuf>,
 }
@@ -91,16 +91,11 @@ impl ServicePaths {
         let home = dirs::home_dir().context("Cannot find home directory")?;
         let xdg_config_base = crate::session::xdg_config_base()?;
         let app_dir = crate::session::get_app_dir()?;
-        let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .map(|path| path.display().to_string());
         Ok(Self {
             home,
             xdg_config_base,
             app_dir,
             path_env: std::env::var("PATH").ok().filter(|path| !path.is_empty()),
-            xdg_config_home,
             namespace: BuildNamespace::current(),
             current_exe: std::env::current_exe().ok(),
         })
@@ -295,20 +290,56 @@ impl Drop for ServiceOperationLock {
     }
 }
 
+/// The directory entry that was at the unit path before install replaced it.
+enum PreviousUnit {
+    Absent,
+    File(Vec<u8>),
+    Symlink(PathBuf),
+}
+
+fn capture_previous_unit(path: &Path) -> Result<PreviousUnit> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Ok(PreviousUnit::Symlink(
+            std::fs::read_link(path).with_context(|| format!("reading {}", path.display()))?,
+        )),
+        Ok(metadata) if metadata.file_type().is_file() => Ok(PreviousUnit::File(
+            std::fs::read(path).with_context(|| format!("reading {}", path.display()))?,
+        )),
+        Ok(_) => bail!(
+            "Refusing to replace {}: it is not a file or symlink.",
+            path.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(PreviousUnit::Absent),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn restore_previous_unit(path: &Path, previous: &PreviousUnit) -> Result<()> {
+    match previous {
+        PreviousUnit::Absent => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("removing {}", path.display())),
+        },
+        PreviousUnit::File(contents) => write_atomic(path, contents),
+        PreviousUnit::Symlink(target) => {
+            _ = std::fs::remove_file(path);
+            std::os::unix::fs::symlink(target, path)
+                .with_context(|| format!("restoring {}", path.display()))
+        }
+    }
+}
+
 /// Removes a fresh install's definition and reservation after a failed start,
-/// keeping the record when the definition cannot be removed.
+/// restoring a definition that adoption replaced, and keeping the record when
+/// the definition cannot be removed.
 fn rollback_fresh_install(
     backend: &dyn ServiceBackend,
     unit_path: &Path,
     record_path: &Path,
+    previous: &PreviousUnit,
 ) -> Result<()> {
-    match std::fs::remove_file(unit_path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error).with_context(|| format!("removing {}", unit_path.display()))
-        }
-    }
+    restore_previous_unit(unit_path, previous)?;
     match std::fs::remove_file(record_path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -417,7 +448,7 @@ fn install_with_reserved(
         home: paths.home.clone(),
         log_path: paths.app_dir.join(SERVICE_LOG),
         path_env: paths.path_env.clone(),
-        xdg_config_home: paths.xdg_config_home.clone(),
+        xdg_config_home: Some(paths.xdg_config_base.display().to_string()),
         run_at_load: if args.no_start {
             earlier_supervised
         } else {
@@ -442,12 +473,14 @@ fn install_with_reserved(
             true
         },
     };
+    let previous_unit = capture_previous_unit(&unit_path)?;
     // Persist the ownership reservation before the definition exists, so a
     // failed record write never leaves a RunAtLoad job that no record covers.
     write_record_locked(&record_path, &record)?;
     if let Err(error) = write_atomic(&unit_path, rendered.as_bytes()) {
         match &existing_record {
             None => {
+                _ = restore_previous_unit(&unit_path, &previous_unit);
                 _ = std::fs::remove_file(&record_path);
             }
             Some(previous) => {
@@ -481,7 +514,7 @@ fn install_with_reserved(
         if !login_start_remains && !job_remains {
             match &existing_record {
                 None => {
-                    _ = rollback_fresh_install(backend, &unit_path, &record_path);
+                    _ = rollback_fresh_install(backend, &unit_path, &record_path, &previous_unit);
                 }
                 Some(previous) if !previous.supervised => {
                     _ = write_record(&record_path, previous);
@@ -765,6 +798,7 @@ fn login_service_core_only() -> Result<bool> {
 /// Whether a managed login service is installed for this build namespace.
 /// Clients must not start an unmanaged Daemon while the service manager owns
 /// the lifecycle.
+#[cfg(test)]
 pub(crate) fn service_installed() -> Result<bool> {
     let paths = ServicePaths::from_env()?;
     let backend = backend()?;
@@ -772,6 +806,37 @@ pub(crate) fn service_installed() -> Result<bool> {
         read_record(&paths.record_path(), &*backend, paths.namespace)?
             .is_some_and(|record| record.supervised),
     )
+}
+
+/// Whether any managed login service record exists for this install,
+/// including a staged `--no-start` definition. A Client must not start an
+/// unmanaged Daemon while a record exists: a manager child may be starting at
+/// the same time.
+pub(crate) fn service_defined() -> Result<bool> {
+    let paths = ServicePaths::from_env()?;
+    let backend = backend()?;
+    Ok(read_record(&paths.record_path(), &*backend, paths.namespace)?.is_some())
+}
+
+/// Refuse a profile rename while a login service runs the profile, so the
+/// installed definition and record never point at a missing profile.
+pub(crate) fn ensure_profile_rename_allowed(profile: &str, new_name: &str) -> Result<()> {
+    let paths = ServicePaths::from_env()?;
+    let backend = backend()?;
+    let Some(record) = read_record(&paths.record_path(), &*backend, paths.namespace)? else {
+        return Ok(());
+    };
+    if record.profile == profile && record.supervised {
+        bail!(
+            "The login service {} runs profile '{}'. Run `aoe -p {} service uninstall`, rename the profile to '{}', then run `aoe -p {} service install` again.",
+            record.name,
+            profile,
+            profile,
+            new_name,
+            new_name
+        );
+    }
+    Ok(())
 }
 
 /// A Daemon that a service manager started records that supervision, so a
@@ -878,7 +943,7 @@ fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
             std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))
         });
     if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
+        _ = std::fs::remove_file(&temp);
     }
     result
 }
@@ -1012,11 +1077,12 @@ mod tests {
 
         fn render(&self, definition: &ServiceDefinition) -> String {
             format!(
-                "{}\nprofile={}\nbin={}\ncore_only={}\n",
+                "{}\nprofile={}\nbin={}\ncore_only={}\nxdg={}\n",
                 self.marker,
                 definition.profile,
                 definition.binary.display(),
-                definition.core_only
+                definition.core_only,
+                definition.xdg_config_home.as_deref().unwrap_or("")
             )
         }
 
@@ -1096,7 +1162,6 @@ mod tests {
             xdg_config_base: root.join("config"),
             app_dir: root.join("app"),
             path_env: Some("/usr/bin:/bin".to_string()),
-            xdg_config_home: Some("/tmp/custom".to_string()),
             namespace: BuildNamespace::Release,
             current_exe: Some(exe.clone()),
         };
@@ -1130,9 +1195,12 @@ mod tests {
         )
         .unwrap();
         let unit = paths.home.join("fake-units/fake-release-work.unit");
-        assert!(std::fs::read_to_string(&unit)
-            .unwrap()
-            .starts_with("# fake-service"));
+        let rendered = std::fs::read_to_string(&unit).unwrap();
+        assert!(rendered.starts_with("# fake-service"));
+        assert!(
+            rendered.contains(&format!("xdg={}", paths.xdg_config_base.display())),
+            "{rendered}"
+        );
         let record = read_record(&paths.record_path(), &backend, BuildNamespace::Release)
             .unwrap()
             .unwrap();
@@ -1199,6 +1267,42 @@ mod tests {
         assert!(std::fs::read_to_string(&unit)
             .unwrap()
             .starts_with("# fake-service"));
+    }
+
+    #[test]
+    fn failed_adoption_restores_the_previous_unmanaged_definition() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, _) = setup(temp.path());
+        let backend = FakeBackend::new();
+        let unit = backend.unit_path(
+            BuildNamespace::Release,
+            "main",
+            true,
+            &paths.home,
+            &paths.xdg_config_base,
+        );
+        std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+        std::fs::write(&unit, "hand-written\n").unwrap();
+        backend.load_fails.set(true);
+        backend.load_start_attempted.set(false);
+        backend.job_present.set(false);
+        backend.scheduled_at_login.set(false);
+        let adopt = InstallArgs {
+            adopt: true,
+            ..install_args()
+        };
+        let error = install_with(
+            &backend,
+            &paths,
+            "main",
+            "main",
+            &adopt,
+            DaemonStatus::Absent,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("load failed"));
+        assert_eq!(std::fs::read_to_string(&unit).unwrap(), "hand-written\n");
+        assert!(!paths.record_path().exists());
     }
 
     #[test]
@@ -1710,6 +1814,7 @@ mod tests {
         };
         write_record(&app_dir.join(RECORD_FILE), &record).unwrap();
         assert!(!service_installed().unwrap());
+        assert!(service_defined().unwrap());
         bind_running_supervision_with(Some(&name)).unwrap();
         assert!(service_installed().unwrap());
         let client = tokio::spawn(crate::cli::serve::ensure_local_daemon(Some(""), true));
@@ -1718,6 +1823,31 @@ mod tests {
         tokio::task::yield_now().await;
         let error = client.await.unwrap().unwrap_err().to_string();
         assert!(error.contains("login service is installed"), "{error}");
+    }
+
+    #[test]
+    fn profile_rename_refuses_while_the_login_service_runs_the_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let backend = backend().unwrap();
+        let namespace = BuildNamespace::current();
+        let name = backend.name(namespace, "work", false);
+        let record = ServiceRecord {
+            schema: RECORD_SCHEMA,
+            platform: backend.platform_name().to_string(),
+            namespace: namespace.as_str().to_string(),
+            profile: "work".to_string(),
+            is_default_profile: false,
+            name,
+            unit_path: home.path().join("unit"),
+            binary: home.path().join("aoe"),
+            supervised: true,
+        };
+        write_record(&app_dir.join(RECORD_FILE), &record).unwrap();
+        let error = ensure_profile_rename_allowed("work", "job").unwrap_err();
+        assert!(error.to_string().contains("service uninstall"), "{error}");
+        ensure_profile_rename_allowed("other", "job").unwrap();
     }
 
     #[test]
@@ -1741,8 +1871,10 @@ mod tests {
         };
         write_record(&app_dir.join(RECORD_FILE), &record).unwrap();
 
-        // The Client takes admission first and still sees a staged service.
+        // The Client takes admission first and sees the staged service, so it
+        // waits for the manager instead of starting an unmanaged Daemon.
         let admission = ServiceAdmissionLock::acquire().unwrap();
+        assert!(service_defined().unwrap());
         assert!(!service_installed().unwrap());
         let (attempting, attempted) = std::sync::mpsc::channel();
         let (finished, done) = std::sync::mpsc::channel();
@@ -1755,7 +1887,7 @@ mod tests {
         });
         attempted.recv().unwrap();
         // The manager child cannot publish supervision while Client admission
-        // is held; the Client's spawn decision stays unmanaged in this order.
+        // is held; the Client sees the staged record and does not spawn.
         assert!(done
             .recv_timeout(std::time::Duration::from_millis(100))
             .is_err());

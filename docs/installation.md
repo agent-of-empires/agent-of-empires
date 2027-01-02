@@ -109,8 +109,11 @@ aoe service status        # show the service file and whether it is running
 aoe service uninstall     # stop and remove the service
 ```
 
-`aoe service install --no-start` writes the file without loading it, and
-`--binary PATH` points the service at another `aoe` executable. Run the command
+`aoe service install --no-start` writes the file without loading or starting it.
+While the definition exists, Clients wait for the service instead of starting
+a separate Daemon; run `aoe service install` again to activate it.
+It also accepts
+`--binary PATH` to point the service at another `aoe` executable. Run the command
 with the binary you want the service to use. A Homebrew Cellar path is replaced
 by the stable `bin/aoe` link when that link exists. The macOS agent loads at
 login, so `aoe serve --stop` leaves it stopped. The systemd unit uses

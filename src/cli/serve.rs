@@ -1825,7 +1825,8 @@ async fn wait_for_service_daemon() -> Result<u32> {
                 if tokio::time::Instant::now() >= deadline {
                     bail!(
                         "The aoe login service is installed, so aoe did not start a separate Daemon. \
-                         Its Daemon is not running; check `aoe service status` and `aoe logs`."
+                         Its Daemon is not running. Run `aoe service install` to activate a staged \
+                         install, or check `aoe service status` and `aoe logs`."
                     );
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -1874,7 +1875,7 @@ pub(crate) async fn ensure_local_daemon(
         None
     };
     let service_installed = if existing.is_none() {
-        crate::cli::service::service_installed()?
+        crate::cli::service::service_defined()?
     } else {
         false
     };
