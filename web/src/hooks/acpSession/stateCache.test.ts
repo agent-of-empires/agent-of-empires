@@ -19,17 +19,20 @@ import {
   PENDING_KEY_PREFIX,
   QUEUE_CLEAR_PAUSE_KEY_PREFIX,
   STORAGE_KEY_PREFIX,
+  UNSENT_KEY_PREFIX,
 } from "../../lib/acpStateStorage";
 import {
   cacheGet,
   cacheSet,
   clearAcpCache,
+  dropPendingRow,
   evictOldestPersistedAcpState,
   flushPersist,
   isQueuedReplayBlocked,
   loadPersistedState,
   persistQueueClearPause,
   persistState,
+  releaseUnsentText,
   useBackgroundAgents,
 } from "./stateCache";
 import { withOptimisticRows } from "../../components/acp/optimisticRows";
@@ -44,6 +47,18 @@ function writeEntry(id: string, state: Record<string, unknown> = { ...emptyAcpSt
 }
 
 const quotaError = () => new DOMException("The quota has been exceeded.", "QuotaExceededError");
+
+/** From now on, storage refuses what doesn't fit into `chars` more characters. */
+function leaveRoom(chars: number) {
+  const used = () => Object.entries(localStorage).reduce((sum, [k, v]) => sum + k.length + v.length, 0);
+  const limit = used() + chars;
+  const { setItem } = Storage.prototype;
+  vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, k, value) {
+    const old = this.getItem(k);
+    if (used() - (old === null ? 0 : k.length + old.length) + k.length + value.length > limit) throw quotaError();
+    setItem.call(this, k, value);
+  });
+}
 
 beforeEach(() => localStorage.clear());
 afterEach(() => vi.restoreAllMocks());
@@ -429,6 +444,81 @@ describe("pending queued rows", () => {
     expect(pendingKeys("pr-edit")).toEqual([]);
   });
 
+  it("stores a row in place of its own transcript when storage is full", () => {
+    persistState("pr-full", withRows());
+    leaveRoom(0);
+    cacheSet("pr-full", withRows(row("a", { text: "x".repeat(400) })));
+    expect(localStorage.getItem(key("pr-full"))).toBeNull();
+    expect(loadedIds("pr-full")).toEqual(["a"]);
+  });
+
+  it("leaves the stored row as it is when storage refuses an edit, also one another tab saves meanwhile", async () => {
+    cacheSet("pr-tabs", withRows(row("a", { text: "deploy" })));
+    vi.resetModules();
+    const otherTab = await import("./stateCache");
+    const loaded = otherTab.loadPersistedState("pr-tabs")!;
+    const edited = withRows(row("a", { text: "deploy to staging" }));
+    leaveRoom(0);
+    cacheSet("pr-tabs", edited);
+    expect(loadedPending("pr-tabs")).toEqual([{ id: "a", text: "deploy" }]);
+    otherTab.cacheSet("pr-tabs", { ...loaded, queuedPrompts: [row("a", { text: "wait" })] });
+    cacheSet("pr-tabs", { ...edited, lastSeq: 2 });
+    expect(loadedPending("pr-tabs")).toEqual([{ id: "a", text: "wait" }]);
+  });
+
+  it("lets no other tab send or bring back a removed row whose mark has no room", async () => {
+    cacheSet("pr-emptied", withRows(row("a", { text: "deploy" })));
+    vi.resetModules();
+    const otherTab = await import("./stateCache");
+    const loaded = otherTab.loadPersistedState("pr-emptied")!;
+    leaveRoom(0);
+    dropPendingRow("pr-emptied", "a");
+    expect(otherTab.isQueuedReplayBlocked("pr-emptied", "a")).toBe(true);
+    otherTab.cacheSet("pr-emptied", { ...loaded, queuedPrompts: [row("a", { text: "go" })] });
+    expect(loadedIds("pr-emptied") ?? []).toEqual([]);
+  });
+
+  it("doesn't bring back a row that another tab settles while an edit makes room", () => {
+    const text = "x".repeat(400);
+    cacheSet("pr-settled", withRows(row("a", { text })));
+    persistState("pr-other", withRows());
+    leaveRoom(0);
+    const { removeItem } = Storage.prototype;
+    vi.spyOn(Storage.prototype, "removeItem").mockImplementationOnce(function (this: Storage, k) {
+      removeItem.call(this, k);
+      dropPendingRow("pr-settled", "a", text);
+    });
+    cacheSet("pr-settled", withRows(row("a", { text: text + "!" })));
+    expect(localStorage.getItem(key("pr-other"))).toBeNull();
+    expect(loadPersistedState("pr-settled")).toMatchObject({ queuedPrompts: [], optimisticRows: [{ id: "a", text }] });
+  });
+
+  it("doesn't bring back a row that had no room here once another tab stored and settled it", () => {
+    leaveRoom(0);
+    cacheSet("pr-late", withRows(row("a")));
+    vi.restoreAllMocks();
+    writeRow("pr-late", row("a"));
+    dropPendingRow("pr-late", "a", "a");
+    cacheSet("pr-late", { ...withRows(row("a")), lastSeq: 2 });
+    expect(loadPersistedState("pr-late")).toMatchObject({
+      queuedPrompts: [],
+      optimisticRows: [{ id: "a", text: "a" }],
+    });
+  });
+
+  it("keeps a waiting row in its transcript once the row's own entry is too old to load", async () => {
+    cacheSet("pr-week", withRows(row("a"), row("b")));
+    // Another tab edited this one, so its text here is outdated.
+    writeRow("pr-week", row("b", { text: "edited" }));
+    vi.setSystemTime(T + 8 * DAY_MS);
+    persistState("pr-week", withRows(row("a"), row("b")));
+    expect(pendingKeys("pr-week")).toEqual(["a", "b"]);
+    expect(evictOldestPersistedAcpState("")).toBe(false);
+    vi.resetModules();
+    const reloaded = await import("./stateCache");
+    expect(reloaded.loadPersistedState("pr-week")?.queuedPrompts.map((q) => q.id)).toEqual(["a"]);
+  });
+
   it("migrates pending rows from an older transcript before a flush strips them", () => {
     writeEntry("pr-up", withRows(row("a")), T);
     expect(loadedIds("pr-up")).toEqual(["a"]);
@@ -485,6 +575,73 @@ describe("pending queued rows", () => {
     cacheSet("pr-quota", withRows(row("a")));
     expect(pendingKeys("pr-quota")).toEqual(["a"]);
     spy.mockRestore();
+  });
+
+  const rejection = { id: "rejected-7", text: "again", reason: "", rejectedAt: "" };
+  const rejected = { ...withRows(), rejectedPrompts: [rejection] };
+
+  it("evicts a transcript only when a replay or entries of their own can bring everything back", () => {
+    const { rejectedPrompts: _none, ...older } = withRows(row("a"));
+    writeEntry("pr-row", older);
+    // An older dashboard marked the dismissal, and saved the transcript again later.
+    localStorage.setItem(UNSENT_KEY_PREFIX + "pr-label:d", JSON.stringify({ savedAt: T - 1, dismissed: true }));
+    writeEntry("pr-label", { ...withRows(), dismissedLabels: ["d"] }, T);
+    writeEntry("pr-rejected", rejected);
+    // Dismissed here, and still reported by the Daemon.
+    const notice = { id: "n", severity: "warning", title: "", at: "" } as const;
+    writeEntry("pr-notice", { ...withRows(), sessionNotices: [notice], dismissedNoticeIds: ["n"] });
+    writeEntry("pr-notice-gone", { ...withRows(), dismissedNoticeIds: ["n"] });
+    // Too old to load again, so it holds nothing.
+    writeEntry("pr-expired", rejected, Date.now() - 8 * DAY_MS);
+    writeEntry("pr-malformed", { queuedPrompts: [null] });
+    cacheSet("pr-stored", { ...withRows(row("b")), dismissedLabels: ["d"] });
+    flushPersist("pr-stored");
+    while (evictOldestPersistedAcpState(""));
+    const left = Object.keys(localStorage).filter((k) => k.startsWith(STORAGE_KEY_PREFIX));
+    expect(left.sort()).toEqual(["pr-label", "pr-notice", "pr-rejected", "pr-row"].map(key));
+    expect(loadPersistedState("pr-stored")).toMatchObject({ queuedPrompts: [{ id: "b" }], dismissedLabels: ["d"] });
+  });
+
+  it("keeps a transcript that shows a rejected prompt, and evicts it once Retry is saved", () => {
+    persistState("pr-retry", rejected);
+    expect(evictOldestPersistedAcpState("")).toBe(false);
+    persistState("pr-retry", withRows());
+    expect(evictOldestPersistedAcpState("")).toBe(true);
+    expect(loadPersistedState("pr-retry")).toBeUndefined();
+  });
+
+  it.each([
+    ["saves an only copy in", ["race-old"]],
+    ["removes, then saves,", ["race-new", "race-old"]],
+  ])("takes no other than it must when another tab %s the oldest one meanwhile", (_, left) => {
+    writeEntry("race-old", undefined, Date.now() - 2000);
+    writeEntry("race-new", undefined, Date.now() - 1000);
+    const { getItem } = Storage.prototype;
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, k) {
+      if (k === key("race-new") && left.length > 1) localStorage.removeItem(key("race-old"));
+      else if (k === key("race-new")) writeEntry("race-old", rejected);
+      const found = getItem.call(this, k);
+      if (found === null && k === key("race-old")) writeEntry("race-old");
+      return found;
+    });
+    expect(evictOldestPersistedAcpState("")).toBe(true);
+    expect(Object.keys(localStorage).sort()).toEqual(left.map(key));
+  });
+
+  it("keeps an edit that another tab saves while its transcript is evicted", async () => {
+    vi.resetModules();
+    const otherTab = await import("./stateCache");
+    persistState("pr-race", withRows());
+    const { removeItem } = Storage.prototype;
+    leaveRoom(0);
+    // The transcript is read for the last time, and not yet removed.
+    vi.spyOn(Storage.prototype, "removeItem").mockImplementationOnce(function (this: Storage, k) {
+      otherTab.cacheSet("pr-race", withRows(row("a", { pendingEdit: true })));
+      otherTab.flushPersist("pr-race");
+      removeItem.call(this, k);
+    });
+    expect(evictOldestPersistedAcpState("")).toBe(true);
+    expect(loadedIds("pr-race")).toEqual(["a"]);
   });
 
   it("never stores attachment rows, and clearAcpCache removes the entries", () => {
@@ -626,6 +783,78 @@ describe("Not sent and Not confirmed rows", () => {
       ]);
     },
   );
+
+  it("stores a Not sent row in place of saved transcripts when storage is full", async () => {
+    for (const id of ["old-1", "old-2"]) persistState(id, emptyAcpState());
+    leaveRoom(0);
+    const text = "x".repeat(localStorage.getItem(key("old-1"))!.length);
+    cacheSet("labelled-full", withOptimistic([labelled("p1", "notSent", { text })]));
+    expect((await reload()).loadPersistedState("labelled-full")?.optimisticRows).toMatchObject([{ id: "p1", text }]);
+  });
+
+  /** A page whose waiting prompt "p1" was refused while storage was full, so that only its first entry has the text. */
+  async function refusedInFullStorage(id: string) {
+    const page = await reload();
+    const waiting = { id: "p1", text: "deploy", queuedAt: "2026-12-16T10:00:00.000Z", pending: true };
+    page.cacheSet(id, { ...emptyAcpState(), queuedPrompts: [waiting] });
+    const queued = await reload();
+    queued.loadPersistedState(id);
+    leaveRoom(0);
+    page.cacheSet(id, emptyAcpState());
+    // Its last edit doesn't fit, so the text saved before stays.
+    page.dropPendingRow(id, "p1", "x".repeat(400));
+    // Now the mark of its removal would fit.
+    page.cacheSet(id, withOptimistic([]));
+    return { page, queued };
+  }
+
+  const textsAfterReload = async (id: string) =>
+    (await reload()).loadPersistedState(id)?.optimisticRows.map((r) => r.text) ?? [];
+
+  it("doesn't bring back a Not sent row that another tab dismisses while its entry makes room", async () => {
+    const { page } = await refusedInFullStorage("ns-gone");
+    vi.restoreAllMocks();
+    persistState("ns-other", emptyAcpState());
+    leaveRoom(0);
+    const { removeItem } = Storage.prototype;
+    vi.spyOn(Storage.prototype, "removeItem").mockImplementation(function (this: Storage, k) {
+      removeItem.call(this, k);
+      if (k === key("ns-other")) releaseUnsentText("ns-gone", "p1");
+    });
+    const refused = withOptimistic([labelled("p1", "notSent", { text: "deploy" })]);
+    page.cacheSet("ns-gone", refused);
+    expect(localStorage.getItem(key("ns-other"))).toBeNull();
+    page.cacheSet("ns-gone", { ...refused, lastSeq: 2 });
+    expect(await textsAfterReload("ns-gone")).toEqual([]);
+  });
+
+  it.each([
+    ["dismissed here", []],
+    ["dismissed later", []],
+    ["landed", []],
+    ["stored", ["deploy"]],
+    ["removed", ["deploy"]],
+  ])("keeps a refused waiting prompt's text in full storage unless it is gone: %s", async (how, left) => {
+    const id = how.replace(" ", "-");
+    const { page, queued } = await refusedInFullStorage(id);
+    const refused = withOptimistic([labelled("p1", "notSent", { text: "deploy" })]);
+    if (how !== "landed") page.cacheSet(id, refused);
+    const other = await reload();
+    const loaded = other.loadPersistedState(id)!;
+    expect(loaded).toMatchObject({ queuedPrompts: [], optimisticRows: [{ id: "p1", text: "deploy", notSent: true }] });
+    if (how === "dismissed here") page.cacheSet(id, withOptimistic([]));
+    if (how === "dismissed later") other.cacheSet(id, { ...loaded, optimisticRows: [] });
+    if (how === "landed") page.cacheSet(id, withOptimistic([], [server("p1", "user_prompt")]));
+    // Another tab still shows it as waiting.
+    if (how === "removed") queued.dropPendingRow(id, "p1");
+    if (how === "dismissed later" || how === "stored") {
+      vi.restoreAllMocks();
+      // With room again, this tab stores its row, but brings back none that another tab dismissed.
+      page.cacheSet(id, { ...refused, lastSeq: 2 });
+    }
+    if (how !== "removed") expect(localStorage.getItem(`${PENDING_KEY_PREFIX}${id}:p1`) ?? "").not.toContain("deploy");
+    expect(await textsAfterReload(id)).toEqual(left);
+  });
 
   it("drops a dismissed row's copy, so a reload doesn't bring it back", async () => {
     cacheSet("labelled-dismissed", withOptimistic([labelled("p1", "notSent"), labelled("p2", "unconfirmed")]));
@@ -813,18 +1042,19 @@ describe("Not sent and Not confirmed rows", () => {
     expect((await reload()).loadPersistedState("dismissed-full")?.dismissedLabels).toEqual(["p1@4"]);
   });
 
-  it("keeps a dismissal past its marker's expiry while the Session stays in use", async () => {
+  it("keeps a dismissal as long as the last saved transcript, also when that is evicted", async () => {
     const before = withOptimistic([], [server("a1"), { ...server("p1", "user_prompt"), promptSeq: 4, notSent: true }]);
     const dismissed = reducer(before, { kind: "dismiss_labelled_prompt", id: "p1", attempt: 4 });
     vi.useFakeTimers();
     try {
       cacheSet("dismissed-used", dismissed);
-      vi.advanceTimersByTime(8 * DAY_MS);
+      vi.advanceTimersByTime(6 * DAY_MS);
       cacheSet("dismissed-used", { ...dismissed, lastSeq: 5 });
       flushPersist();
+      expect(evictOldestPersistedAcpState("")).toBe(true);
+      vi.advanceTimersByTime(2 * DAY_MS);
       const reloaded = await reload();
       reloaded.sweepExpiredStorage();
-      expect(localStorage.getItem("aoe:acp-unsent:v1:dismissed-used:p1%404")).toBeNull();
       expect(reloaded.loadPersistedState("dismissed-used")?.dismissedLabels).toEqual(["p1@4"]);
     } finally {
       vi.useRealTimers();

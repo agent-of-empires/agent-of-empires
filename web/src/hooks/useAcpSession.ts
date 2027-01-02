@@ -50,10 +50,12 @@ import type { SessionStopAttempt } from "./useSessions";
 import {
   cacheGet,
   cacheSet,
+  dropPendingRow,
   flushPersist,
   isQueuedReplayBlocked,
   onQueueClearRelease,
   persistQueueClearPause,
+  releaseUnsentText,
   sweepExpiredStorage,
   withQueueClearPauses,
   registerLiveAcpActions,
@@ -102,9 +104,9 @@ export type PromptSendOutcome =
   | { kind: "accepted"; promptId: string; queued: boolean; edited?: string }
   /** Nothing ran and the caller has nothing to restore: a queue retry row holds the text, or it was removed. */
   | { kind: "refused"; message: string | null }
-  /** Refused, and nowhere but `rowId`'s transcript row, which looks sent until the caller restores the text, which
-   *  removes the row, or marks it Not sent. The caller shows `message` as an error when no label says why, or `reason`
-   *  on the row it marks. */
+  /** Refused, and nowhere but `rowId`'s transcript row (none yet after a failed wake), which looks sent until the caller
+   *  restores the text, which removes the row, or marks it Not sent. The caller shows `message` as an error when no
+   *  label says why, or `reason` on the row it marks. */
   | {
       kind: "unsent";
       text: string;
@@ -411,7 +413,9 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[], refre
   if (order.clear) return;
   const ids = new Set(visibleIds);
   for (const id of ids) {
-    if (order.waiting.delete(id)) dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
+    if (!order.waiting.delete(id)) continue;
+    dropPendingRow(sessionId, id);
+    dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
   }
   const deferred = new Set<string>();
   let release!: (allow: boolean) => void;
@@ -1264,11 +1268,12 @@ export function useAcpSession(
         const edited = sent === text ? undefined : sent;
         const authorizedSnoozeWake = !!snoozedUntilRef.current && inputStateRef.current.promptWakeEligible;
         if (snoozedUntilRef.current && !requireNativeInput(undefined, "prompt_intent")) {
+          dropPendingRow(sessionId, promptId, sent);
           outcome = {
             kind: "unsent",
             text: sent,
             attachments,
-            rowId: null,
+            rowId: promptId,
             message: NATIVE_INPUT_UNCONFIRMED,
             reason: NATIVE_INPUT_UNCONFIRMED,
           };
@@ -1276,12 +1281,13 @@ export function useAcpSession(
         }
         // The reconciler skips snoozed sessions, so wake them before sending.
         if (snoozedUntilRef.current && !(await setSessionSnooze(sessionId, null))) {
+          dropPendingRow(sessionId, promptId, sent);
           const message = "Could not wake this session. Please retry, or unsnooze from the sidebar.";
           outcome = {
             kind: "unsent",
             text: sent,
             attachments,
-            rowId: null,
+            rowId: promptId,
             message,
             reason: "Could not wake this session",
           };
@@ -1295,6 +1301,9 @@ export function useAcpSession(
           afterEarlier,
           authorizedSnoozeWake,
         );
+        // Without a final answer the entry stays: a reload sends it again, under the same id.
+        if (!["worker_not_ready", "retryable_failure", "unconfirmed"].includes(result.kind))
+          dropPendingRow(sessionId, promptId, result.kind === "non_retryable_failure" ? sent : undefined);
         if (result.kind === "non_retryable_failure") {
           outcome = {
             kind: "unsent",
@@ -1446,8 +1455,10 @@ export function useAcpSession(
       // The Rejected entry stays to retry or copy from, so the row goes and the strip says why.
       if (outcome.kind !== "unsent" || !sessionId) return;
       const message = outcome.message ?? outcome.reason;
-      if (outcome.rowId) dispatchQueueAction(sessionId, { kind: "unsent_prompt_restored", id: outcome.rowId, message });
-      else dispatchQueueAction(sessionId, { kind: "error", message });
+      if (outcome.rowId) {
+        releaseUnsentText(sessionId, outcome.rowId);
+        dispatchQueueAction(sessionId, { kind: "unsent_prompt_restored", id: outcome.rowId, message });
+      } else dispatchQueueAction(sessionId, { kind: "error", message });
     },
     [sendPrompt, sessionId],
   );
@@ -1570,6 +1581,7 @@ export function useAcpSession(
     (id: string) => {
       const row = queuedPromptsRef.current.find((q) => q.id === id);
       const held = row?.held;
+      if (sessionId && !held) dropPendingRow(sessionId, id);
       if (!held) dispatch({ kind: "dequeue_prompt", id });
       if (!sessionId) return;
       if (queueAdmissionOrder.get(sessionId)?.waiting.delete(id)) return;
@@ -1847,7 +1859,10 @@ export function useAcpSession(
         });
       },
       restoreUnsentPrompt: (id: string, message?: string) => {
-        if (sessionId) dispatchQueueAction(sessionId, { kind: "unsent_prompt_restored", id, message });
+        if (!sessionId) return;
+        // The composer has stored it as its draft.
+        releaseUnsentText(sessionId, id);
+        dispatchQueueAction(sessionId, { kind: "unsent_prompt_restored", id, message });
       },
       markPromptNotSent: (id: string, text: string, attachments?: PromptAttachmentInput[], reason?: string) => {
         if (sessionId)

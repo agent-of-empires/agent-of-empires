@@ -360,7 +360,7 @@ export function AcpRuntime({
   // runtime's) if that holds nothing; a Daemon-stored row stays, with the Daemon's label. Otherwise it stays in the
   // transcript, labelled Not sent: over newer text (here, or saved by another tab), a recalled message or staged files
   // (or files not loaded yet), and with no composer mounted, where only a stored draft could take it and nothing
-  // confirms that write.
+  // confirms that write. When storage refuses the draft, it does both.
   const {
     sendPrompt: send,
     restoreUnsentPrompt,
@@ -392,11 +392,18 @@ export function AcpRuntime({
       if (outcome.kind !== "unsent") return outcome;
       const owner = operationRetry.current ? null : composerAcceptingRestore(sessionId, outcome.text);
       if (owner) {
-        if (outcome.rowId) restoreUnsentPrompt(outcome.rowId, outcome.message ?? undefined);
-        else if (outcome.message) showSendFailure(outcome.message);
         owner.field.current!.load(outcome.text);
         if (outcome.attachments?.length) void owner.setAttachments(outcome.attachments, sentAt);
-        return outcome;
+        // As with Put back, the row and the text stored with it stay until the draft is stored.
+        const textStored = setDraft(sessionId, outcome.text);
+        if (!outcome.rowId) {
+          if (outcome.message) showSendFailure(outcome.message);
+          return outcome;
+        }
+        if (textStored) {
+          restoreUnsentPrompt(outcome.rowId, outcome.message ?? undefined);
+          return outcome;
+        }
       }
       if (outcome.rowId) markPromptNotSent(outcome.rowId, outcome.text, outcome.attachments, outcome.reason);
       else keepNotSent(outcome.text, outcome.attachments, outcome.reason);

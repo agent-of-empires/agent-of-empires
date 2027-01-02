@@ -2,6 +2,7 @@
 
 import { useMemo, useSyncExternalStore } from "react";
 
+import { evictOldestPersistedAcpState, storeWithEviction } from "../hooks/acpSession/stateCache";
 import type { PromptAttachmentInput } from "./acpTypes";
 import {
   clearAttachments,
@@ -52,9 +53,14 @@ function writeMarker(sessionId: string, saved: boolean, rev: Revision): boolean 
   const current = readMarker(sessionId);
   if (current && compareRevisions(current.rev, rev) > 0) return true;
   const value = `${saved ? "S" : "C"}:${rev[0]}:${rev[1]}`;
-  if (safeSetItem(attachmentKey(sessionId), value)) return true;
-  // Storage refused the write; a leftover saved marker would keep the draft dot up, so drop it.
-  if (!saved) safeRemoveItem(attachmentKey(sessionId));
+  const key = attachmentKey(sessionId);
+  if (safeSetItem(key, value)) return true;
+  // Another tab can write while this one makes room, so each try checks again.
+  if (evictOldestPersistedAcpState(key)) return writeMarker(sessionId, saved, rev);
+  // Storage refused the write; a leftover saved marker would keep the draft dot up, so drop it unless it is newer.
+  const left = readMarker(sessionId);
+  if (left && compareRevisions(left.rev, rev) > 0) return true;
+  if (!saved) safeRemoveItem(key);
   return false;
 }
 
@@ -129,8 +135,12 @@ const yielded = new Map<string, string>();
 
 /** Whether storage took the write. */
 export function setDraft(sessionId: string, text: string): boolean {
+  return draftWritten(sessionId, text, text.length === 0 || storeWithEviction(draftKey(sessionId), text));
+}
+
+/** What follows a draft write; `ok` is whether it fit. */
+function draftWritten(sessionId: string, text: string, ok: boolean): boolean {
   // A refused removal isn't "storage full", so only a refused write toasts.
-  const ok = text.length === 0 || safeSetItem(draftKey(sessionId), text);
   const stored = text.length === 0 ? safeRemoveItem(draftKey(sessionId)) : ok;
   if (!ok) {
     // Surface one toast per session so the user knows unsent text is at risk.
@@ -167,7 +177,12 @@ export function saveOwnDraft(sessionId: string, text: string, late = false): boo
     notify(sessionId);
     return true;
   }
-  return setDraft(sessionId, text) || text.length === 0;
+  if (!late || !text) return setDraft(sessionId, text) || text.length === 0;
+  // Another tab can save while this one makes room, so late text checks again before each try.
+  const key = draftKey(sessionId);
+  const ok = safeSetItem(key, text);
+  if (!ok && evictOldestPersistedAcpState(key)) return saveOwnDraft(sessionId, text, late);
+  return draftWritten(sessionId, text, ok);
 }
 
 /** Clears the draft just sent: in storage only while storage still holds what this tab last loaded or stored, so a
@@ -237,12 +252,17 @@ export function useScheduleAttempt(sessionId: string): ScheduleAttempt | undefin
 export function saveScheduleAttempt(attempt: ScheduleAttempt): boolean {
   const { sessionId, text } = attempt;
   if (getDraft(sessionId) !== text && !setDraft(sessionId, text)) return false;
-  if (!safeSetItem(`${SCHEDULE_ATTEMPT_KEY_PREFIX}${sessionId}`, JSON.stringify(attempt))) {
-    notifyDraftPersistFailure(sessionId);
-    return false;
-  }
-  notify(sessionId);
-  return true;
+  const key = `${SCHEDULE_ATTEMPT_KEY_PREFIX}${sessionId}`;
+  do {
+    // Another tab can save its attempt while this one makes room. Two ids would schedule the text twice.
+    if ((getScheduleAttempt(sessionId)?.id ?? attempt.id) !== attempt.id) return false;
+    if (safeSetItem(key, JSON.stringify(attempt))) {
+      notify(sessionId);
+      return true;
+    }
+  } while (evictOldestPersistedAcpState(key));
+  notifyDraftPersistFailure(sessionId);
+  return false;
 }
 
 export function clearScheduleAttempt(attempt: ScheduleAttempt): boolean {

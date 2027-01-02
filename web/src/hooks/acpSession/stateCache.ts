@@ -29,7 +29,7 @@ import {
 } from "../../lib/acpStateStorage";
 import { newRandomId } from "../../lib/randomId";
 import { SCROLL_KEY_PREFIX } from "../../lib/acpScrollState";
-import { safeSetItem } from "../../lib/safeStorage";
+import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 
 const STATE_CACHE_CAP = 32;
 const stateCache = new Map<string, AcpState>();
@@ -87,36 +87,71 @@ function keysWithPrefix(prefix: string): string[] {
 
 const persistedKeys = () => keysWithPrefix(STORAGE_KEY_PREFIX);
 
+/** Whether a transcript has something that neither a replay nor an entry of its own can bring back. */
+function holdsOnlyCopy(sessionId: string, { savedAt, state }: PersistedEntry): boolean {
+  // Too old to load again; the next sweep removes it.
+  if (Date.now() - savedAt > STATE_TTL_MS) return false;
+  try {
+    const { queuedPrompts, rejectedPrompts = [], dismissedLabels = [] } = state;
+    const { sessionNotices = [], dismissedNoticeIds = [] } = state;
+    return (
+      // A replay reads only the latest events, which may no longer hold the rejection.
+      rejectedPrompts.length > 0 ||
+      // The Daemon still reports these, so without the state they show again.
+      sessionNotices.some((n) => dismissedNoticeIds.includes(n.id)) ||
+      queuedPrompts.some((q) => q.pending && !isDurable(sessionId, q)) ||
+      // An older dashboard didn't renew these, so they can expire before the transcript.
+      dismissedLabels.some((l) => (storedAt(labelledKey(sessionId, l)) ?? 0) < savedAt)
+    );
+  } catch {
+    // Malformed, so it doesn't load either.
+    return false;
+  }
+}
+
 // Only ever touches `aoe:acp-state:v1:*`: drafts and other keys are authoritative and must survive.
 export function evictOldestPersistedAcpState(currentKey: string): boolean {
   if (typeof window === "undefined") return false;
   try {
-    let oldestKey: string | null = null;
+    let oldest: [key: string, raw: string] | null = null;
     let oldestTime = Infinity;
-    let firstCorruptKey: string | null = null;
+    let firstCorrupt: [key: string, raw: string] | null = null;
     for (const k of persistedKeys()) {
       if (k === currentKey) continue;
       const raw = window.localStorage.getItem(k);
       if (raw === null) continue;
       const parsed = parseEntry(raw);
-      if (!parsed) firstCorruptKey ??= k;
-      else if (parsed.savedAt < oldestTime) {
+      if (!parsed) firstCorrupt ??= [k, raw];
+      else if (parsed.savedAt < oldestTime && !holdsOnlyCopy(k.slice(STORAGE_KEY_PREFIX.length), parsed)) {
         oldestTime = parsed.savedAt;
-        oldestKey = k;
+        oldest = [k, raw];
       }
     }
-    const victim = firstCorruptKey ?? oldestKey;
+    const victim = firstCorrupt ?? oldest;
     if (!victim) return false;
-    window.localStorage.removeItem(victim);
+    // Another tab can save it while the others are read, and then it may hold an only copy.
+    const now = window.localStorage.getItem(victim[0]);
+    if (now === null) return true;
+    if (now !== victim[1]) return evictOldestPersistedAcpState(currentKey);
+    window.localStorage.removeItem(victim[0]);
     return true;
   } catch {
     return false;
   }
 }
 
+/** Evicts saved transcripts, oldest first, until the write fits: the Daemon has those conversations. Gives up once
+ *  `outdated`, since another tab can store something newer before each try. */
+export function storeWithEviction(key: string, value: string, outdated = () => false): boolean {
+  while (!safeSetItem(key, value)) {
+    if (!evictOldestPersistedAcpState(key) || outdated()) return false;
+  }
+  return true;
+}
+
 // Optimistic rows and in-flight ids are ephemeral, and attachment bytes would blow the quota
 // (text alone would drain a degraded prompt on reload), so none of them are persisted.
-function toPersistedState(state: AcpState, durable: (id: string) => boolean): AcpState {
+function toPersistedState(state: AcpState, durable: (row: QueuedPrompt) => boolean): AcpState {
   state = revokeNativeAuthority(state);
   const base: AcpState =
     state.optimisticRows.length > 0 ||
@@ -140,7 +175,7 @@ function toPersistedState(state: AcpState, durable: (id: string) => boolean): Ac
         }
       : state;
   // A pending row leaves the transcript only once its own entry (or its terminal mark) is durable.
-  const dropped = (q: QueuedPrompt) => !!q.attachments?.length || (q.pending === true && durable(q.id));
+  const dropped = (q: QueuedPrompt) => !!q.attachments?.length || (q.pending === true && durable(q));
   if (!base.queuedPrompts.some(dropped)) return base;
   return { ...base, queuedPrompts: base.queuedPrompts.filter((q) => !dropped(q)) };
 }
@@ -150,6 +185,13 @@ function toPersistedState(state: AcpState, durable: (id: string) => boolean): Ac
 interface PendingEntry {
   savedAt: number;
   row: QueuedPrompt;
+}
+
+/** What `dropPendingRow` leaves: no row to send, but maybe the text of a refused one until its Not sent row is stored. */
+interface DroppedEntry {
+  savedAt: number;
+  row?: undefined;
+  unsent?: string;
 }
 
 const pendingPrefix = (sessionId: string) => `${PENDING_KEY_PREFIX}${sessionId}:`;
@@ -217,12 +259,29 @@ export function onQueueClearRelease(sessionId: string, release: (ids: readonly s
   return () => window.removeEventListener("storage", onStorage);
 }
 
+const storedAt = (key: string) => parseEntry<{ savedAt: number }>(safeGetItem(key))?.savedAt;
+
 function hasStored(key: string): boolean {
   try {
     return window.localStorage.getItem(key) !== null;
   } catch {
     return false;
   }
+}
+
+/** Removed or answered: its mark is stored, or its entry is empty because the mark had no room. */
+function isFinished(sessionId: string, id: string): boolean {
+  if (hasStored(donePrefix(sessionId) + id)) return true;
+  const entry = parseEntry<PendingEntry | DroppedEntry>(safeGetItem(pendingPrefix(sessionId) + id));
+  return entry !== null && !entry.row;
+}
+
+/** Whether a row's own entry or mark decides what a load shows. A load ignores an entry past its age, so that one counts
+ *  only when it says something else than the row: an edit or a removal by another tab. */
+function isDurable(sessionId: string, { id, text }: QueuedPrompt): boolean {
+  if (isFinished(sessionId, id)) return true;
+  const entry = parseEntry<PendingEntry>(safeGetItem(pendingPrefix(sessionId) + id));
+  return entry !== null && (Date.now() - entry.savedAt <= STATE_TTL_MS || entry.row.text !== text);
 }
 
 function readPendingRows(sessionId: string): QueuedPrompt[] {
@@ -239,7 +298,7 @@ function readPendingRows(sessionId: string): QueuedPrompt[] {
 }
 
 export function isQueuedReplayBlocked(sessionId: string, id: string): boolean {
-  if (hasStored(donePrefix(sessionId) + id)) return true;
+  if (isFinished(sessionId, id)) return true;
   for (const pause of queueClearPauses(sessionId)?.values() ?? []) {
     if (pause.ids.includes(id)) return true;
   }
@@ -273,10 +332,11 @@ function pendingRowsOf(state: AcpState): QueuedPrompt[] {
 const knownPendingIds = new Map<string, ReadonlySet<string>>();
 const writtenPendingText = new Map<string, Map<string, string>>();
 
-function writePendingRow(sessionId: string, row: QueuedPrompt): boolean {
+function writePendingRow(sessionId: string, row: QueuedPrompt, outdated?: () => boolean): boolean {
   const key = pendingPrefix(sessionId) + row.id;
   const body = JSON.stringify({ savedAt: Date.now(), row } satisfies PendingEntry);
-  const ok = safeSetItem(key, body) || (evictOldestPersistedAcpState(storageKey(sessionId)) && safeSetItem(key, body));
+  // Also in place of this Session's own transcript: with an entry, no tab that evicts one can take the row along.
+  const ok = storeWithEviction(key, body, outdated);
   if (ok) {
     const written = writtenPendingText.get(sessionId) ?? new Map<string, string>();
     written.set(row.id, row.text);
@@ -291,18 +351,44 @@ function writeDoneMark(sessionId: string, id: string): boolean {
   return safeSetItem(key, body) || (evictOldestPersistedAcpState(storageKey(sessionId)) && safeSetItem(key, body));
 }
 
+/** Empties the entry of a row that must not be sent again: dropped, or answered. That always fits and makes room for its
+ *  terminal mark, so a reload can't send it either. A refused row's text, `unsent`, stays in it. */
+export function dropPendingRow(sessionId: string, id: string, unsent?: string): void {
+  const key = pendingPrefix(sessionId) + id;
+  const entry = parseEntry<PendingEntry | DroppedEntry>(safeGetItem(key));
+  // Already dropped: the text may be a refused row's of another tab.
+  if (!hasStored(key) || (entry && !entry.row)) return;
+  // An edit that was too long to store may not fit here either.
+  if (!storeDropped(key, unsent) && unsent !== undefined) storeDropped(key, entry?.row?.text);
+}
+
+const storeDropped = (key: string, unsent?: string) =>
+  safeSetItem(key, JSON.stringify({ savedAt: Date.now(), unsent } satisfies DroppedEntry));
+
+const unsentText = (sessionId: string, id: string) =>
+  parseEntry<DroppedEntry>(safeGetItem(pendingPrefix(sessionId) + id))?.unsent;
+
+/** Once a refused row's Not sent row is stored, dismissed or put back, its first entry gives the text up. */
+export function releaseUnsentText(sessionId: string, id: string): void {
+  if (unsentText(sessionId, id) !== undefined) storeDropped(pendingPrefix(sessionId) + id);
+}
+
 function syncPendingRows(sessionId: string, state: AcpState): void {
   if (typeof window === "undefined") return;
   const rows = pendingRowsOf(state);
   const ids = new Set(rows.map((q) => q.id));
   const written = writtenPendingText.get(sessionId);
+  const before = knownPendingIds.get(sessionId);
   const known = new Set(ids);
   let retired = false;
   try {
-    for (const id of knownPendingIds.get(sessionId) ?? []) {
+    for (const id of before ?? []) {
       if (ids.has(id)) continue;
+      // The Daemon's own row shows the refusal, so this browser keeps none.
+      const landed = state.activity.some((r) => r.id === id) && !state.optimisticRows.some((r) => r.id === id);
+      if (landed) releaseUnsentText(sessionId, id);
       // The terminal mark goes first; until it is stored the row stays tracked and its entry stays, so this retries.
-      if (!writeDoneMark(sessionId, id)) {
+      if (unsentText(sessionId, id) !== undefined || !writeDoneMark(sessionId, id)) {
         known.add(id);
         continue;
       }
@@ -313,11 +399,16 @@ function syncPendingRows(sessionId: string, state: AcpState): void {
     for (const row of rows) {
       const stored = written?.get(row.id);
       if (stored === row.text) continue;
-      // An edit must not recreate a row another tab already confirmed or removed.
-      if (stored !== undefined && window.localStorage.getItem(pendingPrefix(sessionId) + row.id) === null) continue;
-      // A row sent and then queued again under its id is unfinished again.
-      if (stored === undefined) window.localStorage.removeItem(donePrefix(sessionId) + row.id);
-      writePendingRow(sessionId, row);
+      if (stored === undefined && !before?.has(row.id)) {
+        // A row sent and then queued again under its id is unfinished again.
+        window.localStorage.removeItem(donePrefix(sessionId) + row.id);
+        writePendingRow(sessionId, row);
+        continue;
+      }
+      // An edit, or a write that had no room, must not recreate a row another tab already confirmed or removed.
+      const settled = () =>
+        isFinished(sessionId, row.id) || (stored !== undefined && !hasStored(pendingPrefix(sessionId) + row.id));
+      if (!settled()) writePendingRow(sessionId, row, settled);
     }
   } catch {
     // Storage unavailable.
@@ -337,7 +428,7 @@ function withStoredPendingRows(sessionId: string, state: AcpState): AcpState {
 
 // Rows an older bundle left only in the transcript get their own entry; one another tab already finished is dropped.
 function adoptPendingRows(sessionId: string, state: AcpState): AcpState {
-  const finished = (q: QueuedPrompt) => q.pending === true && hasStored(donePrefix(sessionId) + q.id);
+  const finished = (q: QueuedPrompt) => q.pending === true && isFinished(sessionId, q.id);
   const live = state.queuedPrompts.some(finished)
     ? { ...state, queuedPrompts: state.queuedPrompts.filter((q) => !finished(q)) }
     : state;
@@ -349,7 +440,7 @@ function adoptPendingRows(sessionId: string, state: AcpState): AcpState {
   writtenPendingText.set(sessionId, written);
   for (const row of rows) {
     if (stored.has(row.id)) written.set(row.id, row.text);
-    else writePendingRow(sessionId, row);
+    else writePendingRow(sessionId, row, () => isFinished(sessionId, row.id));
   }
   return live;
 }
@@ -395,8 +486,29 @@ function readLabelledRows(sessionId: string): ActivityRow[] {
   return rows.sort((a, b) => a.at.localeCompare(b.at));
 }
 
+/** Refused rows whose text is only in their first entry: the page closed, or storage had no room for more. */
+function readUnsentRows(sessionId: string): ActivityRow[] {
+  const rows: ActivityRow[] = [];
+  for (const k of keysWithPrefix(pendingPrefix(sessionId))) {
+    const id = k.slice(pendingPrefix(sessionId).length);
+    const entry = parseEntry<DroppedEntry>(window.localStorage.getItem(k));
+    // With a colon, it is a row of a Session whose id continues this one.
+    if (id.includes(":") || entry?.unsent === undefined || Date.now() - entry.savedAt > STATE_TTL_MS) continue;
+    rows.push({
+      id,
+      kind: "user_prompt",
+      text: entry.unsent,
+      at: new Date(entry.savedAt).toISOString(),
+      notSent: true,
+    });
+  }
+  return rows;
+}
+
 // A row whose entry went past the cap: it stays on screen, unstored, and isn't written again.
 const CAPPED = "capped";
+// A row whose entry had no room yet, while `readUnsentRows` finds its text.
+const UNSTORED = "unstored";
 
 /** Keeps the newest rows' entries; the oldest go past the cap. */
 function capLabelledRows(sessionId: string, labels: Map<string, string>): void {
@@ -420,6 +532,7 @@ function syncLabelledRows(sessionId: string, state: AcpState): void {
       if (live.has(id)) continue;
       try {
         window.localStorage.removeItem(labelledKey(sessionId, id));
+        releaseUnsentText(sessionId, id);
       } catch {
         labels.set(id, label);
       }
@@ -437,20 +550,23 @@ function syncLabelledRows(sessionId: string, state: AcpState): void {
         // Learning a label's attempt neither restarts its retention nor brings back an entry removed elsewhere.
         const learned = before?.startsWith(`${labelOf(row)}@`);
         const old = learned ? parseEntry<LabelledEntry>(window.localStorage.getItem(key)) : null;
-        if (learned && !old) {
+        // Another tab removed the entry, or stored, dismissed or put back the row whose text was kept.
+        const kept = before === UNSTORED || unsentText(sessionId, row.id) !== undefined;
+        const settled = () => (learned && !hasStored(key)) || (kept && unsentText(sessionId, row.id) === undefined);
+        if ((learned && !old) || settled()) {
           labels.set(row.id, label);
           continue;
         }
         const savedAt = old?.savedAt ?? Date.now();
         const body = JSON.stringify({ savedAt, row: storedLabelledRow(row) } satisfies LabelledEntry);
         // Not tracked as stored when the write fails, so the next sync retries it.
-        if (!(
-          safeSetItem(key, body) ||
-          (evictOldestPersistedAcpState(storageKey(sessionId)) && safeSetItem(key, body))
-        )) {
-          if (before) labels.set(row.id, before);
+        if (!storeWithEviction(key, body, settled)) {
+          if (settled()) labels.set(row.id, label);
+          else if (before) labels.set(row.id, before);
+          else if (kept) labels.set(row.id, UNSTORED);
           continue;
         }
+        releaseUnsentText(sessionId, row.id);
         wrote = true;
       }
       labels.set(row.id, label);
@@ -509,7 +625,9 @@ export function sweepOrphanAcpState(sessionIds: ReadonlySet<string>): void {
 
 /** The state with its stored labelled rows back in the transcript, dropping any whose server row replaces it. */
 function withStoredLabelledRows(sessionId: string, state: AcpState): AcpState {
-  const rows = readLabelledRows(sessionId);
+  const stored = readLabelledRows(sessionId);
+  const unstored = readUnsentRows(sessionId).filter((u) => !stored.some((r) => r.id === u.id));
+  const rows = stored.concat(unstored).sort((a, b) => a.at.localeCompare(b.at));
   const labels = new Map<string, string>();
   storedLabels.set(sessionId, labels);
   if (rows.length === 0) return state;
@@ -523,9 +641,10 @@ function withStoredLabelledRows(sessionId: string, state: AcpState): AcpState {
     const held = server ? landedNotSent(row, server, state.lastSeq) : landed.has(row.id) ? null : row;
     if (!held) {
       window.localStorage.removeItem(labelledKey(sessionId, row.id));
+      releaseUnsentText(sessionId, row.id);
       continue;
     }
-    labels.set(row.id, storedLabelOf(row));
+    labels.set(row.id, unstored.includes(row) ? UNSTORED : storedLabelOf(row));
     if (!shown.has(row.id)) back.push(held);
   }
   return back.length > 0 ? { ...state, optimisticRows: state.optimisticRows.concat(back) } : state;
@@ -533,8 +652,10 @@ function withStoredLabelledRows(sessionId: string, state: AcpState): AcpState {
 
 export function persistState(sessionId: string, state: AcpState, savedAt = Date.now()): void {
   const key = storageKey(sessionId);
-  const durable = (id: string) => hasStored(pendingPrefix(sessionId) + id) || hasStored(donePrefix(sessionId) + id);
-  const body = JSON.stringify({ savedAt, state: toPersistedState(state, durable) } satisfies PersistedEntry);
+  const persisted = toPersistedState(state, (row) => isDurable(sessionId, row));
+  const body = JSON.stringify({ savedAt, state: persisted } satisfies PersistedEntry);
+  // As reading does, so that a dismissal outlasts this transcript even when that is evicted.
+  for (const label of state.dismissedLabels) storeDismissal(labelledKey(sessionId, label));
   // On a quota failure evict one entry and retry once; the cache is best effort.
   if (!safeSetItem(key, body) && evictOldestPersistedAcpState(key)) safeSetItem(key, body);
 }
