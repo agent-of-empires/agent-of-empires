@@ -79,11 +79,13 @@ New tool panes record the full session ID and raw configured tool key. Older unm
 
 The Daemon revalidates the captured server, session and pane identity and stamps only the same still-unmarked pane. Changed ownership, a replaced server or tmux target, or a respawned pane makes consent fail without affecting a replacement or agent. Ambiguous rows across profiles or raw tool keys are refused. The row title is context, not ownership authority; retitling alone never transfers a tool. A dead pane may lack its leader PID, but still requires the captured configured socket and live original server PID/birth proof.
 
-Targeted tool Stop retains the title and lifecycle flocks and atomically advances
-the row's durable generation, invalidating older continuations without installing
-a whole-session Stop reservation. Fresh peer lifecycle reservations still refuse
-the request; they are never cleared to admit recovery. Other stop operations keep
-their existing lifecycle reservations.
+Closing a foreground tool tab or paired terminal retains the title and lifecycle
+flocks without installing a whole-session Stop reservation or advancing the
+row's lifecycle generation, so it does not cancel a starting worker. Fresh peer
+lifecycle reservations still refuse the request; they are never cleared to admit
+recovery. Stale ensure continuations are fenced by the pane's immutable tmux
+session and pane IDs instead. Whole-session stop operations keep their existing
+lifecycle reservations.
 
 Verified stops first capture the original process births, then atomically
 recheck the live pane's full owner, name, immutable tmux IDs, and PID. Before
