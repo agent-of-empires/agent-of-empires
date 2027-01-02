@@ -63,7 +63,7 @@ public enum BinaryLocator {
         return nil
     }
 
-    private static func defaultIsRegularFile(_ path: String) -> Bool {
+    static func defaultIsRegularFile(_ path: String) -> Bool {
         var isDirectory: ObjCBool = false
         return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
             && !isDirectory.boolValue
