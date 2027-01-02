@@ -45,10 +45,24 @@ final class FakeRunner: CommandRunning, @unchecked Sendable {
         let environment: [String: String]?
     }
 
-    private(set) var invocations: [Invocation] = []
-    private(set) var deadlines: [TimeInterval] = []
-    var handler: (Invocation) throws -> CommandResult = { _ in
+    private let lock = NSLock()
+    private var storedInvocations: [Invocation] = []
+    private var storedDeadlines: [TimeInterval] = []
+    private var storedHandler: (Invocation) throws -> CommandResult = { _ in
         CommandResult(stdout: "", stderr: "", exitCode: 0)
+    }
+
+    var invocations: [Invocation] {
+        lock.withLock { storedInvocations }
+    }
+
+    var deadlines: [TimeInterval] {
+        lock.withLock { storedDeadlines }
+    }
+
+    var handler: (Invocation) throws -> CommandResult {
+        get { lock.withLock { storedHandler } }
+        set { lock.withLock { storedHandler = newValue } }
     }
 
     func run(
@@ -63,7 +77,10 @@ final class FakeRunner: CommandRunning, @unchecked Sendable {
             stdin: stdin,
             environment: environment
         )
-        invocations.append(invocation)
+        let handler = lock.withLock {
+            storedInvocations.append(invocation)
+            return storedHandler
+        }
         return try handler(invocation)
     }
 
@@ -74,7 +91,7 @@ final class FakeRunner: CommandRunning, @unchecked Sendable {
         environment: [String: String]?,
         deadline: TimeInterval
     ) throws -> CommandResult {
-        deadlines.append(deadline)
+        lock.withLock { storedDeadlines.append(deadline) }
         return try run(
             executable: executable,
             arguments: arguments,

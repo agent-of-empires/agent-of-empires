@@ -96,6 +96,12 @@ pub(super) struct DeviceCodes {
     codes: Mutex<Vec<DeviceCode>>,
 }
 
+pub(super) enum CloseOutcome {
+    Closed,
+    Missing,
+    AlreadyApproved(DeviceCodeStatus),
+}
+
 impl DeviceCodes {
     fn live(&self, now: Instant) -> MutexGuard<'_, Vec<DeviceCode>> {
         let mut codes = self
@@ -212,9 +218,21 @@ impl DeviceCodes {
 
     /// Ends the code: closed on the device that made it, or its claim refused there. An allowed one
     /// goes on, as that device may not know yet that its Allow arrived.
-    pub fn close(&self, id: &str, owner: Option<&str>, now: Instant) {
-        self.live(now)
-            .retain(|code| !code.is(id, owner) || code.is_allowed());
+    pub fn close(&self, id: &str, owner: Option<&str>, now: Instant) -> CloseOutcome {
+        let mut codes = self.live(now);
+        let Some(index) = codes.iter().position(|code| code.is(id, owner)) else {
+            return CloseOutcome::Missing;
+        };
+        let approved = match &codes[index].stage {
+            Stage::Allowed(_) => Some(DeviceCodeStatus::Allowed),
+            Stage::SignedIn { .. } => Some(DeviceCodeStatus::SignedIn),
+            _ => None,
+        };
+        if let Some(status) = approved {
+            return CloseOutcome::AlreadyApproved(status);
+        }
+        codes.remove(index);
+        CloseOutcome::Closed
     }
 
     /// Ends the open code of `session`, and the code that signed it in, now that it has signed out.
@@ -365,6 +383,12 @@ pub async fn create_handler(
     owner: Owner,
     headers: HeaderMap,
 ) -> Response {
+    if !state.browser_pairing_enabled() {
+        return api_error_with_code_header(
+            ApiErrorCode::DeviceCodeNeedsDashboard,
+            "This Daemon does not serve the Web dashboard, so a browser pairing link would not open. Start a Daemon with the dashboard and try again.",
+        );
+    }
     if !state.login_manager.is_enabled() {
         return api_error_with_code_header(
             ApiErrorCode::DeviceCodeNeedsPassphrase,
@@ -446,11 +470,26 @@ pub async fn close_handler(
     owner: Owner,
     Path(id): Path<String>,
 ) -> Response {
-    state
+    let outcome = state
         .login_manager
         .device_codes
         .close(&id, owner_id(&owner), Instant::now());
-    Json(serde_json::json!({ "ok": true })).into_response()
+    match outcome {
+        CloseOutcome::Closed => {
+            Json(serde_json::json!({ "ok": true, "state": "closed" })).into_response()
+        }
+        CloseOutcome::Missing => {
+            Json(serde_json::json!({ "ok": true, "state": "ended" })).into_response()
+        }
+        CloseOutcome::AlreadyApproved(status) => {
+            let state = match status {
+                DeviceCodeStatus::Allowed => "allowed",
+                DeviceCodeStatus::SignedIn => "signed_in",
+                _ => unreachable!("close only reports approved statuses"),
+            };
+            Json(serde_json::json!({ "ok": false, "state": state })).into_response()
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -588,7 +627,9 @@ fn local_owner() -> Response {
 mod tests {
     use super::*;
     use crate::server::login::LoginManager;
-    use crate::server::push::{login_binding, subscription_is_current, PushState};
+    use crate::server::push::PushState;
+    #[cfg(feature = "web")]
+    use crate::server::push::{login_binding, subscription_is_current};
     use crate::server::test_support;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
@@ -745,6 +786,21 @@ mod tests {
     }
 
     #[test]
+    fn close_distinguishes_a_live_code_from_a_missing_one() {
+        let now = Instant::now();
+        let (codes, new) = started(now);
+        codes.claim(&new.code, &PHONE, "phone", ip(), now).unwrap();
+        assert!(matches!(
+            codes.close(&new.id, OWNER, now),
+            CloseOutcome::Closed
+        ));
+        assert!(matches!(
+            codes.close(&new.id, OWNER, now),
+            CloseOutcome::Missing
+        ));
+    }
+
+    #[test]
     fn a_code_of_one_terminal_view_leaves_the_code_of_another_alone() {
         let now = Instant::now();
         let codes = DeviceCodes::default();
@@ -772,6 +828,15 @@ mod tests {
 
     impl Dashboard {
         fn new(passphrase: Option<&str>, origin: &str, read_only: bool) -> Self {
+            Self::with_core_only(passphrase, origin, read_only, false)
+        }
+
+        fn with_core_only(
+            passphrase: Option<&str>,
+            origin: &str,
+            read_only: bool,
+            core_only: bool,
+        ) -> Self {
             let host = norm_host(&authority_from_url(origin).unwrap());
             let push = PushState::init(&crate::session::get_app_dir().unwrap()).unwrap();
             let state = test_support::build_test_app_state_with_policy_configured(
@@ -782,6 +847,7 @@ mod tests {
                 |state| {
                     state.login_manager = Arc::new(restarted(passphrase));
                     state.read_only = read_only;
+                    state.core_only = core_only;
                     state.push = Some(Arc::new(push));
                     state.push_enabled = true;
                 },
@@ -837,8 +903,10 @@ mod tests {
 
     const CODES: &str = "/api/login/device-codes";
     const CLAIM: &str = "/api/login/device/claim";
+    #[cfg(feature = "web")]
     const COLLECT: &str = "/api/login/device/collect";
 
+    #[cfg(feature = "web")]
     #[tokio::test]
     #[serial_test::serial]
     async fn a_new_device_gets_its_own_sign_in_and_no_code_reaches_the_log() {
@@ -971,6 +1039,7 @@ mod tests {
         assert_eq!(elsewhere, None, "signed-in browsers at that address go on");
     }
 
+    #[cfg(feature = "web")]
     #[tokio::test]
     #[serial_test::serial]
     async fn a_code_needs_a_passphrase_an_address_and_a_writable_daemon() {
@@ -994,6 +1063,55 @@ mod tests {
                 .await;
             assert!(status.is_client_error());
             assert_eq!(body["error"], refusal);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_core_only_daemon_refuses_to_make_a_browser_pairing_link() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let dash = Dashboard::with_core_only(Some("pw"), ORIGIN, false, true);
+        let (session, binding) = dash.signed_in().await;
+        let session = Some((session.as_str(), &binding));
+        let (status, _, body) = dash
+            .send("POST", CODES, ORIGIN, session, serde_json::json!({}))
+            .await;
+        assert!(status.is_client_error());
+        assert_eq!(body["error"], "device_code_needs_dashboard");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_direct_endpoint_uses_the_same_browser_capability_as_runtime() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let dash = Dashboard::with_core_only(Some("pw"), ORIGIN, false, false);
+        let (session, binding) = dash.signed_in().await;
+        let session = Some((session.as_str(), &binding));
+        let (_, _, info) = dash
+            .send(
+                "GET",
+                "/api/runtime",
+                ORIGIN,
+                session,
+                serde_json::json!({}),
+            )
+            .await;
+        assert_eq!(
+            info["browser_pairing"].as_bool(),
+            Some(cfg!(feature = "web")),
+            "{info}"
+        );
+        let (status, _, body) = dash
+            .send("POST", CODES, ORIGIN, session, serde_json::json!({}))
+            .await;
+        if cfg!(feature = "web") {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body["link"].as_str().unwrap().contains("/login#code="));
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["error"], "device_code_needs_dashboard");
         }
     }
 }

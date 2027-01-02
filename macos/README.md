@@ -15,7 +15,8 @@ You need Xcode 26 or newer and Rust for the bundled `aoe` binary.
 swift test --package-path macos
 swift build --package-path macos
 
-# Build the app and bundle a release aoe binary.
+# Build a bundle with the Web dashboard, which pairing requires.
+cargo build --release --features web
 AOE_BINARY=target/release/aoe macos/scripts/build-app.sh
 open "macos/build/Agent of Empires.app"
 ```
@@ -26,6 +27,7 @@ paths (`~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`).
 ## Sign and notarize
 
 ```sh
+cargo build --release --features web
 AOE_BINARY=target/release/aoe \
 MACOS_SIGN_IDENTITY="Developer ID Application: ..." \
 MACOS_NOTARY_PROFILE=my-profile \
@@ -51,5 +53,14 @@ rebuilds the ZIP after stapling.
   Gemini) and Tailscale (detect, check `tailscale status --json`, open the app
   or download page). Sign-in steps open a Terminal window with the agent's
   sign-in command.
+- Shows a one-time pairing code as a QR code for the iPhone app, polls its
+  state with `aoe pair status`, asks Allow or Deny when a phone claims it with
+  the same number, and opens the same flow the dashboard's Add a device uses.
+  Pairing needs a running Daemon that serves the Web dashboard, whether it was
+  started by the app or by the CLI or TUI: start it without `--core-only` and
+  build the `aoe` binary it runs with `--features web` (both the bundled copy
+  and an unbundled install). Creating a code needs a published tunnel address
+  (Tailscale Funnel or a named tunnel); behind other reverse proxies, use the
+  dashboard's Add a device instead.
 - Gives child processes a `PATH` that includes `/opt/homebrew/bin` and
   `/usr/local/bin`, because Finder-launched apps get a minimal `PATH`.

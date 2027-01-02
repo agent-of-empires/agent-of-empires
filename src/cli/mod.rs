@@ -19,6 +19,7 @@ pub mod logs;
 pub mod mcp;
 pub mod migrate;
 pub mod output;
+pub mod pair;
 pub mod plugin;
 pub mod profile;
 pub mod project;

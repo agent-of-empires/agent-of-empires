@@ -490,6 +490,12 @@ pub(crate) fn hidden_in(inst: &Instance, profiles: &[crate::daemon::ProfileSnaps
 }
 
 impl AppState {
+    /// Serves the embedded dashboard, including the browser login route pairing
+    /// links open.
+    pub(crate) fn browser_pairing_enabled(&self) -> bool {
+        cfg!(feature = "web") && !self.core_only
+    }
+
     pub(crate) async fn bind_profile_for_retirement(
         self: &Arc<Self>,
         profile: String,

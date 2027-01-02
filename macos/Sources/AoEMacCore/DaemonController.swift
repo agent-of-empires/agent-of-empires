@@ -321,6 +321,10 @@ public final class DaemonController: @unchecked Sendable {
         self.environment = ChildEnvironment.localValue(current: environment)
     }
 
+    public func makePairingClient() -> PairingClient {
+        PairingClient(binary: binary, runner: runner, environment: environment)
+    }
+
     /// Reads the Daemon's state without starting it. An existing Daemon that
     /// the CLI or TUI started is reported as running, so the app attaches to it.
     public func status() throws -> DaemonStatus {
