@@ -298,7 +298,7 @@ pub struct AppState {
     /// `session::conversation_summary` and #2808.
     pub summary_inflight: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Structured sessions a Retry holds at `Starting`, each with the attempt that owns it.
-    pub(crate) retry_starting: super::acp_events::RetryStarting,
+    pub(crate) retry_starting: std::sync::Arc<super::acp_events::RetryStarting>,
     /// Structured sessions whose boot status seed is still deferred.
     pub(crate) boot_seeds: super::acp_events::BootSeeds,
     /// Global cap on concurrent conversation-summary one-shots. Separate from
@@ -757,9 +757,9 @@ pub(crate) enum PauseStop {
 #[cfg(test)]
 impl ServedProfilePause {
     fn stop(&self, at: PauseStop) {
-        let _ = self.stops.send(at);
+        _ = self.stops.send(at);
         // A disconnected resume is a failing test's cleanup releasing the work.
-        let _ = self.resume.recv_timeout(std::time::Duration::from_secs(10));
+        _ = self.resume.recv_timeout(std::time::Duration::from_secs(10));
     }
 }
 

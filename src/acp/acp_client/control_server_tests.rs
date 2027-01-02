@@ -2103,7 +2103,8 @@ async fn adopted_original_failure_keeps_one_terminal_across_commit_and_eof() {
                         assert!(!control.peer_process.exited().unwrap());
                         assert_eq!(actual.connected_runner(), Some(control.peer_identity()), "SDK EOF preserves the captured Native owner");
                         phase.store(13, AtomicOrdering::Relaxed);
-                        let _ = control.cancel(operation_scope.clone()).await;
+                        // The wire request count below verifies that cancel did not reach Native.
+                        _ = control.cancel(operation_scope.clone()).await;
                         let request: agent_client_protocol::v1::schema::PromptRequest =
                             serde_json::from_value(serde_json::json!({
                                 "sessionId":"sid-adopted",

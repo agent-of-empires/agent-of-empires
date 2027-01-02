@@ -58,6 +58,7 @@ variant_names!(
     BackgroundTaskFinished,
     PromptRuntimeError,
     AgentMessageChunk,
+    AgentMessageImage,
     AgentThoughtChunk,
     CancelRequested,
     Stopped,

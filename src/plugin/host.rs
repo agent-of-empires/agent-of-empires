@@ -890,7 +890,10 @@ impl PluginHost {
         for id in uninstalled {
             self.settle_owed_cleanup(&id, true).await;
         }
-        let _ = tokio::task::spawn_blocking(super::page_terminal::stop_undeclared).await;
+        if let Err(error) = tokio::task::spawn_blocking(super::page_terminal::stop_undeclared).await
+        {
+            tracing::warn!(target: "plugin.host", %error, "undeclared page terminal cleanup failed");
+        }
     }
 
     /// Clear what a plugin gone from the registry published. Runs after its
@@ -1049,7 +1052,11 @@ impl PluginHost {
     async fn teardown_workers(&self, workers: Vec<(String, RunningWorker)>) {
         futures_util::future::join_all(workers.into_iter().map(|(plugin_id, w)| async move {
             w.task.abort();
-            let _ = w.task.await;
+            if let Err(error) = w.task.await {
+                if !error.is_cancelled() {
+                    tracing::warn!(target: "plugin.host", plugin = %plugin_id, %error, "worker supervisor failed during teardown");
+                }
+            }
             self.pending.fail_worker(&plugin_id, w.supervisor_id);
             if let Some(generation) = w.ui_generation {
                 self.api.clear_ui(&plugin_id, generation);
@@ -1243,7 +1250,7 @@ impl PluginHost {
 
         if !plugin.builtin() {
             if let Err(error) = super::install::check_recovery_evidence() {
-                let _ = std::fs::remove_file(&log_path);
+                _ = std::fs::remove_file(&log_path);
                 return Err(error)
                     .context("external plugin worker launch fenced pending manual recovery");
             }
@@ -1252,7 +1259,7 @@ impl PluginHost {
             Ok(child) => child,
             Err(e) => {
                 // Keep the previous log as the newest one rather than an empty file.
-                let _ = std::fs::remove_file(&log_path);
+                _ = std::fs::remove_file(&log_path);
                 return Err(e).with_context(|| format!("spawn worker for {plugin_id}"));
             }
         };
@@ -1324,7 +1331,9 @@ impl PluginHost {
             if pid != 0 {
                 worker::reap_group_escalating(pid, reap_grace()).await;
             }
-            let _ = child.wait().await;
+            if let Err(error) = child.wait().await {
+                tracing::warn!(target: "plugin.host", plugin = %plugin_id, %error, "failed to reap unregistered worker");
+            }
             anyhow::bail!("plugin {plugin_id} worker slot was torn down before registration");
         }
 
@@ -2047,7 +2056,9 @@ mod tests {
         let thread = std::thread::spawn(move || {
             holder.with_suggestions_db(|_, _| {
                 locked_tx.send(()).unwrap();
-                let _ = release_rx.recv_timeout(STALL_DEADLINE);
+                release_rx
+                    .recv_timeout(STALL_DEADLINE)
+                    .expect("test must release the suggestions database lock");
             });
         });
         locked_rx.recv().unwrap();
@@ -2464,7 +2475,7 @@ process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:1,method:"session.meta.set
             },
         )
         .await;
-        let _ = child.wait().await;
+        assert!(child.wait().await.unwrap().success());
 
         // Read the event the worker published: it carries the FORBIDDEN code the
         // host returned for the ungranted session.meta.set.
@@ -2548,7 +2559,7 @@ rl.on('line', (line) => {
             },
         )
         .await;
-        let _ = child.wait().await;
+        assert!(child.wait().await.unwrap().success());
 
         let published = dispatch(
             &api,
@@ -2628,7 +2639,7 @@ rl.on('line', (line) => {
             },
         )
         .await;
-        let _ = child.wait().await;
+        assert!(child.wait().await.unwrap().success());
 
         let result = tokio::time::timeout(Duration::from_secs(5), rx)
             .await
@@ -2677,7 +2688,7 @@ process.stdout.write(JSON.stringify({jsonrpc:"2.0",method:"events.publish",param
             let stdin = child.stdin.take().unwrap();
             let stdout = child.stdout.take().unwrap();
             // The line and EOF are both in the pipe before the host reads, so the loop sees them together.
-            let _ = child.wait().await;
+            assert!(child.wait().await.unwrap().success());
             let work = crate::runtime_work::RuntimeWork::default();
             serve_connection(
                 &api,
@@ -2735,7 +2746,7 @@ process.stdout.write(JSON.stringify({jsonrpc:"2.0",method:"events.publish",param
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         if wait_for_exit_first {
-            let _ = child.wait().await;
+            assert!(child.wait().await.unwrap().success());
         }
         let work = crate::runtime_work::RuntimeWork::default();
         serve_connection(
@@ -2751,7 +2762,7 @@ process.stdout.write(JSON.stringify({jsonrpc:"2.0",method:"events.publish",param
             },
         )
         .await;
-        let _ = child.wait().await;
+        assert!(child.wait().await.unwrap().success());
         (api, ctx)
     }
 
@@ -2850,7 +2861,7 @@ process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:1,method:"test.hold",param
             (outcome, late)
         };
         let ((), (outcome, late)) = tokio::join!(serve, checked);
-        let _ = child.wait().await;
+        assert!(child.wait().await.unwrap().success());
         assert!(
             outcome
                 .expect("the waiter is woken at EOF, not at its timeout")
@@ -2975,7 +2986,7 @@ rl.on('line', (line) => {
             reply
         };
         let ((), reply) = tokio::join!(serve, checked);
-        let _ = child.wait().await;
+        assert!(child.wait().await.unwrap().success());
         let result = reply
             .expect("the reply is read while a worker request is still pending")
             .unwrap()

@@ -68,11 +68,39 @@ fn tui_acp_answers_an_option_list_approval_with_live_daemon() {
     }
   ]
 }"#;
-    let (mut h, session_id) = live_session(
-        "acp_option_list_approval",
-        QUESTION_SCRIPT,
-        "ask me something",
-    );
+    let name = "acp_option_list_approval";
+    let mut h = TuiTestHarness::new_acp(name, QUESTION_SCRIPT);
+    let (port, session_id) = h.start_structured_session(name);
+    let protocol = agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION;
+    // CLI success includes queuing before the worker is ready.
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+                "ws://127.0.0.1:{port}/sessions/{session_id}/acp/ws?frames=0&protocol={protocol}"
+            ))
+            .await
+            .expect("connect to the live ACP projection");
+            loop {
+                let message = ws
+                    .next()
+                    .await
+                    .expect("ACP stream closed before readiness")
+                    .unwrap();
+                if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                    let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if frame["kind"] == "reduced_state"
+                        && frame["state"]["connection_ready"] == true
+                        && frame["state"]["connection_unavailable"].is_null()
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the worker must be ready before submitting the approval prompt");
+    });
+    h.run_cli_ok(&["acp", "prompt", &session_id, "ask me something"]);
     h.spawn(&["acp", "attach", &session_id]);
 
     h.wait_for("Approval 1/1 · Pick an option");
@@ -350,20 +378,15 @@ fn acp_refuses_input_after_unresolved_first_handshake() {
     let prompt = "please proceed";
 
     let log = app_dir_in(h.home_path()).join("fake-acp.log");
-    wait_until(Duration::from_secs(15), Duration::from_millis(50), || {
-        let rows = h.read_sessions();
-        let row = rows
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["id"] == session_id)
-            .unwrap();
+    let attempt = wait_until(Duration::from_secs(15), Duration::from_millis(50), || {
+        let row = acp_session_row(&h, &session_id);
         let evidence = &row["acp_establishment"];
         (evidence["reason"] == "outcome_unknown"
-            || (evidence["dispatch"] == "may_have_issued" && row["status"] == "Error"))
-            .then_some(())
+            || (evidence["dispatch"] == "may_have_issued" && row["status"] == "error"))
+            .then(|| evidence["attempt"]["id"].clone())
             .ok_or_else(|| format!("waiting for the issued handshake to settle: {row}"))
     });
+    assert!(!attempt.is_null());
     let (status, body) = runtime.block_on(async {
         let response = client
             .post(&url)
@@ -374,12 +397,24 @@ fn acp_refuses_input_after_unresolved_first_handshake() {
         (response.status(), response.text().await.unwrap())
     });
     assert_eq!(status, reqwest::StatusCode::CONFLICT, "{body}");
-    let refusal: serde_json::Value = serde_json::from_str(&body).unwrap();
-    // A live control failure may be the first refusal surfaced for the same unresolved attempt.
-    if refusal["error"] == "acp_connection_unavailable" {
-        assert_eq!(
-            refusal["unavailability"],
-            serde_json::json!({"source":"native","cause":"stdout_eof","phase":"establishing"})
+    let refusal = serde_json::from_str::<serde_json::Value>(&body).ok();
+    // The live actor can report EOF. Once it is gone, runner teardown can
+    // leave ownership temporarily unconfirmed before the establishment refusal.
+    if let Some(refusal) = refusal {
+        assert_eq!(refusal["error"], "acp_connection_unavailable", "{body}");
+        assert_eq!(refusal["disposition"], "unavailable", "{body}");
+        let expected = [
+            ("native", "stdout_eof"),
+            ("runner_record", "ownership_unconfirmed"),
+        ];
+        assert!(
+            expected.into_iter().any(|(source, cause)| {
+                refusal["unavailability"]
+                    == serde_json::json!({
+                        "source": source, "cause": cause, "phase": "establishing"
+                    })
+            }),
+            "{body}"
         );
     } else {
         assert!(
@@ -393,9 +428,12 @@ fn acp_refuses_input_after_unresolved_first_handshake() {
     let row = rows.iter().find(|row| row.id == session_id).unwrap();
     assert!(row.queued_prompts.is_empty());
     assert!(row.acp_session_id.is_none());
+    let establishment = serde_json::to_value(&row.acp_establishment).unwrap();
+    assert_eq!(establishment["attempt"]["id"], attempt);
     let contents = std::fs::read_to_string(&log).unwrap();
-    assert!(
-        contents.contains("handleRequest method=session/new"),
+    assert_eq!(
+        contents.matches("handleRequest method=session/new").count(),
+        1,
         "{contents}"
     );
     assert!(!contents.contains("session/prompt prompt="), "{contents}");

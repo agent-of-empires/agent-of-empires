@@ -1336,7 +1336,6 @@ pub enum TerminalStartOutcome {
     Started,
     AssociationReplaced {
         prior_session_id: String,
-        after_failed_resume: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume_command: Option<String>,
     },
@@ -1346,6 +1345,8 @@ pub enum TerminalStartOutcome {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RestartSessionBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<crate::SessionRecoveryRequest>,
     pub size: Option<TerminalSize>,
     /// Require a Terminal session in this source profile without moving it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1376,12 +1377,6 @@ pub struct RestartOutcome {
     pub lifecycle_generation: u64,
     pub profile: String,
     pub target: Option<TerminalTarget>,
-    /// A guarded Terminal restart started fresh after a prior failed resume.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prior_session_id: Option<String>,
-    /// The declared command that reopens `prior_session_id` in the agent, when one is declared.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume_command: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1419,9 +1414,6 @@ pub struct RestartAllTarget {
 pub enum RestartAllTargetOutcome {
     Restarted {
         generation: u64,
-        prior_session_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        resume_command: Option<String>,
     },
     Skipped,
     Failed {
@@ -2597,7 +2589,7 @@ pub struct SessionResponse {
     pub initial_prompt_error: Option<String>,
     /// Machine-readable `initial_prompt_error` cause when one applies:
     /// `agent_folder_not_trusted`, `agent_folder_trust_refused`,
-    /// `agent_bypass_not_accepted`, `input_line_busy` or `agent_blocked`.
+    /// `agent_bypass_not_accepted`, `input_line_busy`, `input_line_unreadable` or `agent_blocked`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt_error_code: Option<String>,
     pub branch: Option<String>,
@@ -2784,6 +2776,9 @@ pub struct SessionResponse {
     /// lifecycle transition. This does not report current start eligibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_resume: Option<ContextResumeAvailability>,
+    /// Ephemeral shared diagnostic and current, source-qualified recovery admission.
+    #[serde(default)]
+    pub recovery: Option<crate::SessionRecovery>,
     /// Live structured view worker lifecycle. `absent` for tmux sessions or
     /// structured view sessions whose worker has not been spawned/attached
     /// yet; `resuming` while the reconciler is mid-spawn or mid-attach;
@@ -3127,6 +3122,8 @@ pub struct AgentExtensionDecision {
 pub struct ListSessionsQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<SessionScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
 }
 
 #[cfg(test)]

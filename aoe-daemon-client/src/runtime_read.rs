@@ -221,6 +221,10 @@ pub struct SessionRead {
     pub idle_entered_at: Option<String>,
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_evidence: Option<crate::OperationErrorEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<crate::SessionRecovery>,
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub archived_at: Option<String>,
     #[serde(deserialize_with = "deserialize_required_nullable")]
@@ -786,6 +790,8 @@ mod tests {
             last_accessed_at: None,
             idle_entered_at: None,
             last_error: None,
+            last_error_evidence: None,
+            recovery: None,
             archived_at: None,
             ignored_at: None,
             trashed_at: None,

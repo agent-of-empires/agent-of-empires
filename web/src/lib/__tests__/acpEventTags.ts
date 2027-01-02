@@ -47,6 +47,7 @@ export const ACP_EVENT_TAGS: Record<AcpEventTag, true> = {
   BackgroundTaskFinished: true,
   PromptRuntimeError: true,
   AgentMessageChunk: true,
+  AgentMessageImage: true,
   AgentThoughtChunk: true,
   CancelRequested: true,
   Stopped: true,

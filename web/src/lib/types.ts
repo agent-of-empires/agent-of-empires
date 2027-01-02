@@ -1,4 +1,4 @@
-import type { OperationErrorEvidence, RateLimitInfo } from "./acpTypes";
+import type { OperationErrorEvidence, RateLimitInfo, SessionRecovery } from "./acpTypes";
 import type { AgentProfile } from "./agentProfile";
 import type { SchemaSettings } from "./generated/settingsKeys";
 
@@ -82,6 +82,7 @@ export interface SessionResponse {
   last_idle_at?: string | null;
   last_error: string | null;
   last_error_evidence?: OperationErrorEvidence | null;
+  recovery?: SessionRecovery | null;
   /** Why the initial prompt was not typed into this terminal session. */
   initial_prompt_error?: string | null;
   /** `agent_folder_not_trusted`, `agent_folder_trust_refused`, `agent_bypass_not_accepted`, or absent for other

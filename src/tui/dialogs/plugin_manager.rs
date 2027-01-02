@@ -832,7 +832,7 @@ impl PluginManagerDialog {
                 )),
                 Err(e) => Err(format!("{e:#}")),
             };
-            let _ = tx.send(message);
+            _ = tx.send(message);
         });
         self.pending = Some(Pending::Mutation(rx));
         self.loading = Some("Applying…");
@@ -872,7 +872,7 @@ impl PluginManagerDialog {
                     ),
                 }),
             };
-            let _ = tx.send(result);
+            _ = tx.send(result);
         });
         self.pending = Some(Pending::Mutation(rx));
         self.loading = Some("Applying…");
@@ -988,7 +988,7 @@ impl PluginManagerDialog {
         }
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
-            let _ = tx.send(crate::plugin::update_check::outdated().await);
+            _ = tx.send(crate::plugin::update_check::outdated().await);
         });
         self.pending = Some(Pending::Updates(rx));
         self.loading = Some("Checking for updates…");
@@ -1015,7 +1015,7 @@ impl PluginManagerDialog {
                 Ok((client, preview))
             }
             .await;
-            let _ = tx.send(result);
+            _ = tx.send(result);
         });
         self.pending_plugin = Some(id);
         self.pending = Some(Pending::Preview(rx));
@@ -1050,7 +1050,9 @@ impl PluginManagerDialog {
                 }
             });
             #[cfg(test)]
-            let _ = stopped.send(());
+            {
+                _ = stopped.send(());
+            }
         });
         self.pending_plugin = Some(id.clone());
         self.pending = Some(Pending::Apply(rx));
@@ -1078,7 +1080,7 @@ impl PluginManagerDialog {
             let result = crate::plugin::discover::discover(query.as_deref())
                 .await
                 .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(result);
+            _ = tx.send(result);
         });
         self.pending = Some(Pending::Discover(rx));
         self.loading = Some("Searching GitHub…");
@@ -1100,7 +1102,7 @@ impl PluginManagerDialog {
         let source = result.slug.clone();
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
-            let _ = tx.send(
+            _ = tx.send(
                 crate::plugin::install::preview_install(&source, false)
                     .await
                     .map_err(|e| format!("{e:#}")),
@@ -1123,7 +1125,21 @@ impl PluginManagerDialog {
                 return;
             }
         };
-        let _ = std::fs::remove_file(&log_path);
+        if let Err(error) = std::fs::remove_file(&log_path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    target: "plugin.install",
+                    path = %log_path.display(),
+                    %error,
+                    "could not clear previous install log"
+                );
+                self.error = Some(
+                    "Install did not start. See `aoe logs` for the path. Move the old log aside and retry."
+                        .into(),
+                );
+                return;
+            }
+        }
         let (tx, rx) = oneshot::channel();
         let source = consent.source.clone();
         let fingerprint = consent.fingerprint.clone();
@@ -1138,7 +1154,7 @@ impl PluginManagerDialog {
                     .map_err(|e| format!("{e:#}"))
             }
             .await;
-            let _ = tx.send(result);
+            _ = tx.send(result);
         });
         self.pending_plugin = Some(consent.id.clone());
         self.pending = Some(Pending::InstallApply(rx));
@@ -1167,7 +1183,7 @@ impl PluginManagerDialog {
             .await
             .unwrap_or_else(|e| Err(e.to_string()))
             .map(|()| format!("Uninstalled {task_id}."));
-            let _ = tx.send(result);
+            _ = tx.send(result);
         });
         self.pending_plugin = Some(id);
         self.pending = Some(Pending::Uninstall(rx));
@@ -2507,6 +2523,45 @@ mod mouse_tests {
 
     #[test]
     #[serial_test::serial]
+    fn install_refuses_when_previous_log_cannot_be_removed() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let log = tui_job_log("install", "acme.widget").unwrap();
+        std::fs::create_dir_all(&log).unwrap();
+
+        let mut dialog = PluginManagerDialog::new();
+        dialog.open_popup(Popup::Install(Box::new(InstallConsent {
+            id: "acme.widget".into(),
+            version: "1.0.0".into(),
+            source: "gh:acme/widget".into(),
+            notice: String::new(),
+            unverified: false,
+            validation: "verified".into(),
+            capabilities: Vec::new(),
+            ui: Vec::new(),
+            build_steps: Vec::new(),
+            agent_integrations: Vec::new(),
+            sandbox_report_dir: String::new(),
+            fingerprint: "reviewed".into(),
+        })));
+        dialog.handle_key(KeyEvent::new(
+            KeyCode::Char('y'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+
+        let buffer = draw(120, 25, |frame, theme| {
+            dialog.render(frame, frame.area(), theme)
+        });
+        find(&buffer, "Install did not start.");
+        find(&buffer, "Move the old log aside and retry.");
+        let rendered = crate::tui::dialogs::test_render::text(&buffer);
+        assert!(!rendered.contains("os error"));
+        assert!(!rendered.contains("tui-install-acme.widget.log"));
+        assert!(dialog.pending.is_none(), "installation must not start");
+        assert!(log.is_dir());
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn install_consent_discloses_plugin_agent_launch_command() {
         let mut dialog = PluginManagerDialog::new();
         dialog.open_popup(Popup::Install(Box::new(
@@ -2726,7 +2781,7 @@ mod daemon_update_tests {
                                 .await
                                 .map(|preview| (pinned, preview))
                                 .map_err(|error| error.to_string());
-                            let _ = preview_tx.send(result);
+                            assert!(preview_tx.send(result).is_ok(), "preview receiver is live");
                         });
                         dialog.pending_plugin = Some("acme.tui-job".into());
                         dialog.pending = Some(Pending::Preview(preview_rx));
@@ -2750,7 +2805,9 @@ mod daemon_update_tests {
                             dialog.tick();
                             if let Some(Popup::Progress(progress)) = &dialog.popup {
                                 if let Some(job) = &progress.daemon_job {
-                                    let _ = accepted_tx.send(job.clone());
+                                    accepted_tx
+                                        .send(job.clone())
+                                        .expect("test awaits accepted job");
                                     break;
                                 }
                                 if let Some(Err(error)) = &progress.done {
@@ -2761,7 +2818,7 @@ mod daemon_update_tests {
                         }
                         // Hiding the popup must not cancel its accepted mutation.
                         dialog.popup = None;
-                        let _ = shutdown_rx.await;
+                        shutdown_rx.await.expect("test requests observer shutdown");
                         let finished = dialog.observation_finished.take().unwrap();
                         drop(dialog);
                         tokio::time::timeout(Duration::from_secs(5), finished)
@@ -2770,7 +2827,7 @@ mod daemon_update_tests {
                             .unwrap();
                     });
                     drop(runtime);
-                    let _ = stopped_tx.send(());
+                    stopped_tx.send(()).expect("test awaits runtime shutdown");
                 });
                 let job = tokio::time::timeout(Duration::from_secs(10), accepted_rx)
                     .await
