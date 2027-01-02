@@ -173,6 +173,7 @@ pub struct AcpClient {
     sandbox_save: Arc<std::sync::Mutex<Option<SandboxSave>>>,
     turns: Arc<TurnTracker>,
     claims: Arc<aoe_ingress::Claims>,
+    live_connection: LiveConnection,
     /// Prompts accepted before the session exists.
     pre_assignment: Arc<PreAssignment>,
     /// Shared with the connection; `send_prompt` queues behind it during an adopted turn.
@@ -248,6 +249,9 @@ impl WindowTimes {
 }
 
 /// Resources and turn ownership survive replacement of the control connection.
+/// The connection currently serving the Session, for terminal repair.
+type LiveConnection = Arc<std::sync::Mutex<std::sync::Weak<connection::Shared>>>;
+
 pub struct SessionState {
     /// Roots pinned once per session. `AcpClient::spawn` and `resume` pin them
     /// before the agent runs; `verify_fs_root` rechecks the recorded root identity
@@ -262,6 +266,7 @@ pub struct SessionState {
     claims: Arc<aoe_ingress::Claims>,
     original_quota: Arc<std::sync::Mutex<session_identity::OriginalQuotaCaptures>>,
     publication: Arc<tokio::sync::Mutex<()>>,
+    live_connection: LiveConnection,
     turns: Arc<TurnTracker>,
     /// The pinned execution's card headers; unset falls back to the profile's.
     tool_presentations: std::sync::OnceLock<Arc<agent_profiles::ToolPresentations>>,
@@ -334,6 +339,7 @@ impl Default for SessionState {
             claims: Arc::default(),
             original_quota: Arc::default(),
             publication: Arc::default(),
+            live_connection: Arc::default(),
             turns: Arc::default(),
             tool_presentations: std::sync::OnceLock::new(),
             #[cfg(any(test, debug_assertions))]
@@ -629,6 +635,7 @@ impl Launch {
             sandbox_save: Arc::default(),
             turns: self.state.turns.clone(),
             claims: self.state.claims.clone(),
+            live_connection: self.state.live_connection.clone(),
             pre_assignment,
             carried_prompts: self.carried_prompts,
         };
@@ -874,6 +881,7 @@ impl AcpClient {
             sandbox_save: Arc::default(),
             turns: Arc::default(),
             claims: Arc::default(),
+            live_connection: Arc::default(),
             pre_assignment: Arc::new(PreAssignment::new(true)),
             carried_prompts: CarriedPrompts::default(),
         };
@@ -950,6 +958,36 @@ impl AcpClient {
     pub(crate) fn handles_rate_limit(&self) -> bool {
         self.claims
             .handles(crate::acp::aoe_meta::Primitive::RateLimit)
+    }
+
+    /// Publishes a terminal repair through the live connection, which
+    /// declines while its idle tick can still park the turn; see
+    /// `Shared::try_repair_turn`. With no connection there is no
+    /// tick to wait for.
+    pub(crate) fn try_repair_turn(
+        &self,
+        owner: Option<TurnIdentity>,
+        publish: impl FnOnce() -> bool,
+    ) -> bool {
+        // The event writer never waits, even for this slot.
+        let Ok(live) = self.live_connection.try_lock() else {
+            return false;
+        };
+        let connection = live.upgrade();
+        drop(live);
+        if let Some(connection) = connection {
+            return connection.try_repair_turn(owner, publish);
+        }
+        let Some(live_turn) = self.turns.try_hold() else {
+            return false;
+        };
+        if !publish() {
+            return false;
+        }
+        if let Some(owner) = owner {
+            live_turn.end(owner);
+        }
+        true
     }
 
     #[cfg(any(test, debug_assertions))]

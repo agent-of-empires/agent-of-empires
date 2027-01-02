@@ -1105,6 +1105,11 @@ impl SessionIngress {
             .native_autonomous
     }
 
+    /// [`Self::autonomous_negotiated`] for a caller that must not wait.
+    pub(super) fn try_autonomous_negotiated(&self) -> Option<bool> {
+        Some(self.state.try_lock().ok()?.native_autonomous)
+    }
+
     pub(super) fn capture_autonomous(
         &self,
         phase: crate::acp::control_protocol::NativeAutonomousPhase,

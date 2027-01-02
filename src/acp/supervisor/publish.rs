@@ -15,7 +15,7 @@ use crate::acp::event_sender::{AcpEventData, EventScope};
 use crate::acp::event_store::{AttachmentBlob, UnresolvedBackgroundAgentLaunch};
 use crate::acp::runner_lifecycle::Lease;
 use crate::acp::state::{
-    BackgroundAgentStatus, Event, PromptHandoffFailure, StartupCause, SubagentState,
+    BackgroundAgentStatus, Event, PromptHandoffFailure, StartupCause, SubagentState, TurnIdentity,
 };
 
 /// A prompt to record and route through [`Supervisor::publish_user_prompt_with_attachments`].
@@ -52,6 +52,12 @@ fn neutral_history_order<'a>(
         ));
     }
     super::lock_recover(&counter.retry_history)
+}
+
+/// The turn a repaired `Stopped` closes, checked against its live worker.
+struct TurnRepair {
+    client: Option<Arc<crate::acp::acp_client::AcpClient>>,
+    owner: Option<TurnIdentity>,
 }
 
 impl<S: BroadcastSink> Supervisor<S> {
@@ -497,18 +503,32 @@ impl<S: BroadcastSink> Supervisor<S> {
             .is_some_and(|(_, stored)| stored)
     }
 
+    /// Terminal repair's `Stopped` for the turn `owner`, fenced like every
+    /// repair and declined while the live connection's idle tick can still
+    /// park the turn. Once stored, `owner` and its between-prompt tracking end.
     pub async fn publish_repaired_stop_if_seq(
         &self,
         session_id: &str,
         reason: &str,
         expected_seq: u64,
         observed: Option<(&Lease, u64)>,
+        owner: Option<TurnIdentity>,
     ) -> bool {
         let data = AcpEventData::from_host(Event::Stopped {
             reason: reason.into(),
             initiator: None,
         });
-        self.publish_repair_if_seq(session_id, data, expected_seq, observed, false)
+        // The reconciler holds this Session's submission guard here, so a
+        // contended map declines until the next pass instead of waiting.
+        let Ok(workers) = self.workers.try_lock() else {
+            return false;
+        };
+        let client = workers
+            .get(session_id)
+            .map(|worker| Arc::clone(&worker.client));
+        drop(workers);
+        let turn = TurnRepair { client, owner };
+        self.publish_repair_if_seq(session_id, data, expected_seq, observed, false, Some(turn))
             .await
     }
 
@@ -527,8 +547,15 @@ impl<S: BroadcastSink> Supervisor<S> {
             data.metadata.legacy_idle_quota =
                 Some(crate::acp::event_sender::LegacyIdleQuota::HostPark);
         }
-        self.publish_repair_if_seq(session_id, data, expected_seq, observed, observed.is_none())
-            .await
+        self.publish_repair_if_seq(
+            session_id,
+            data,
+            expected_seq,
+            observed,
+            observed.is_none(),
+            None,
+        )
+        .await
     }
 
     async fn publish_repair_if_seq(
@@ -538,13 +565,14 @@ impl<S: BroadcastSink> Supervisor<S> {
         expected_seq: u64,
         observed: Option<(&Lease, u64)>,
         close_workerless_turn: bool,
+        turn: Option<TurnRepair>,
     ) -> bool {
         let lifecycle = Arc::clone(&self.lifecycle);
         let seqs = Arc::clone(&self.next_seqs);
         let sink = Arc::clone(&self.sink);
         let session_id = session_id.to_owned();
         let observed = observed.map(|(lease, admissions)| (lease.clone(), admissions));
-        let attempt = move || {
+        let publish = move || {
             let Some(lifecycle) = super::try_lock_recover(&lifecycle) else {
                 return false;
             };
@@ -587,6 +615,13 @@ impl<S: BroadcastSink> Supervisor<S> {
                         }),
                     )
                 })
+        };
+        let attempt = move || match turn {
+            Some(TurnRepair {
+                client: Some(client),
+                owner,
+            }) => client.try_repair_turn(owner, publish),
+            _ => publish(),
         };
         if close_workerless_turn {
             write_ordered_worker(self.sink.as_ref(), attempt)
@@ -1575,6 +1610,42 @@ mod tests {
             matches!(&frames[0].2, Event::Stopped { reason, .. } if reason == "inferred_prompt_complete")
         );
         assert!(!sup.publish_stopped_if_seq("s-1", "inferred_prompt_complete", 7));
+    }
+
+    /// With no live connection, a repaired `Stopped` still ends the turn it
+    /// closes, and only that turn.
+    #[tokio::test]
+    async fn a_repaired_stop_ends_only_the_turn_it_closes() {
+        let sink = VecSink::new();
+        let sup = Supervisor::new(sink.clone());
+        sup.test_insert_worker("s-1").await;
+        sup.hydrate_seqs([("s-1".to_string(), 7)]);
+        let lease = sup.running_lease("s-1").unwrap();
+        let turns = sup.test_turns("s-1").await;
+        let stale = turns.begin_for_test();
+        let live = turns.begin_for_test();
+        let observed = Some((&lease, lease.admissions()));
+
+        let repair = |seq, owner| {
+            sup.publish_repaired_stop_if_seq(
+                "s-1",
+                "inferred_prompt_complete",
+                seq,
+                observed,
+                Some(owner),
+            )
+        };
+        assert!(repair(7, stale).await);
+        assert_eq!(turns.current(), Some(live));
+        assert!(repair(8, live).await);
+        assert_eq!(turns.current(), None);
+        assert_eq!(sink.frames.lock().unwrap().len(), 2);
+
+        // A held worker map declines at once rather than waiting.
+        let workers = sup.workers.lock().await;
+        assert!(!repair(9, live).await);
+        drop(workers);
+        assert_eq!(sink.frames.lock().unwrap().len(), 2);
     }
 
     /// A plugin change after spawn does not reach a live worker's prompts.

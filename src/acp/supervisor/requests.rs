@@ -649,12 +649,6 @@ impl<S: BroadcastSink> Supervisor<S> {
         (identity.generation == worker.lease.epoch()).then_some(identity)
     }
 
-    pub async fn end_tracked_turn(&self, session_id: &str, owner: TurnIdentity) {
-        if let Ok(client) = self.client_for_session(session_id).await {
-            client.turns().end(Some(owner));
-        }
-    }
-
     /// Claim the live turn `expected` for a stop. A session with no worker has
     /// no turn left, so the claim is `Stale`. The returned guard releases a
     /// `Proceed` claim unless the stop calls `keep` on it.
