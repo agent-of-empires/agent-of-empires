@@ -571,6 +571,8 @@ fn status_command(
     args: &StatusArgs,
 ) -> Result<()> {
     let status = status_with(backend, paths, profile, default_profile)?;
+    let supervised = read_record(&paths.record_path(), backend, paths.namespace)?
+        .is_some_and(|record| record.supervised);
     if args.json {
         println!(
             "{}",
@@ -580,6 +582,7 @@ fn status_command(
                 "unit_path": status.unit_path.display().to_string(),
                 "installed": status.installed,
                 "active": status.active,
+                "supervised": supervised,
             })
         );
     } else if status.installed || status.active {
