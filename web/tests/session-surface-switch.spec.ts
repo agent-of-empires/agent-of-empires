@@ -79,10 +79,16 @@ test.describe("phone header menu", () => {
     await expect(page.getByTestId("sidebar-context-menu-restart")).toBeVisible();
     await page.keyboard.press("Escape");
 
-    await page.locator("header").getByRole("button", { name: "More options" }).click();
-    await page.getByRole("menu").getByRole("menuitem", { name: "Restart" }).click();
-
+    const more = page.locator("header").getByRole("button", { name: "More options" });
+    const restart = page.getByRole("menu").getByRole("menuitem", { name: "Restart" });
     const dialog = page.getByTestId("restart-session-dialog");
+    await more.click();
+    await restart.press("Enter");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(more).toBeFocused();
+
+    await more.click();
+    await restart.click();
     await expect(dialog).toBeVisible();
     expect(restarts).toEqual([]);
     await dialog.getByRole("button", { name: "Restart" }).click();

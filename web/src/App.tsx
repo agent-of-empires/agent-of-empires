@@ -2688,7 +2688,7 @@ function AppContent({
         : { label: "Archive", icon: Archive, onClick: () => void handleSessionStateAction(s.id, "archive") },
     );
     if (handleRestartSession && sessionActionEligible("restart", s)) {
-      items.push({ label: "Restart", icon: RotateCw, onClick: () => handleRestartSession(s.id) });
+      items.push({ label: "Restart", icon: RotateCw, onClick: () => handleRestartSession(s.id), opensDialog: true });
     }
     if (sessionActionEligible("start", s)) {
       items.push({ label: "Start", icon: Play, onClick: () => void handleStartSession(s.id) });
