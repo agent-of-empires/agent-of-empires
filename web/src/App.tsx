@@ -3546,7 +3546,7 @@ function AppContent({
       sessionItems={headerMenuItems}
       onOpenSessionMenu={
         singlePane && activeSession
-          ? (x, y) =>
+          ? (x, y, trigger) =>
               setTitleMenu({
                 key: Date.now(),
                 sessionId: activeSession.id,
@@ -3554,6 +3554,7 @@ function AppContent({
                 y,
                 items: [],
                 source: "",
+                returnFocusTo: { current: trigger },
                 onClose: () => {},
               })
           : undefined

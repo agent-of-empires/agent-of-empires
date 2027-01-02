@@ -75,17 +75,23 @@ test.describe("phone header menu", () => {
     await openStructuredSession(page, mock);
     await expect(page.getByTestId("session-title-status")).toContainText("Working");
 
-    await page.getByTestId("session-title-pill").click();
-    await expect(page.getByTestId("sidebar-context-menu-restart")).toBeVisible();
-    await page.keyboard.press("Escape");
-
+    const title = page.getByTestId("session-title-pill");
     const more = page.locator("header").getByRole("button", { name: "More options" });
     const restart = page.getByRole("menu").getByRole("menuitem", { name: "Restart" });
     const dialog = page.getByTestId("restart-session-dialog");
-    await more.click();
-    await restart.press("Enter");
-    await dialog.getByRole("button", { name: "Cancel" }).click();
-    await expect(more).toBeFocused();
+    for (const [launcher, item] of [
+      [title, page.getByTestId("sidebar-context-menu-restart")],
+      [more, restart],
+    ] as const) {
+      await launcher.click();
+      await item.focus();
+      await page.keyboard.down("Enter");
+      await expect(dialog.getByRole("button", { name: "Restart" })).toBeFocused();
+      await page.keyboard.down("Enter");
+      await page.keyboard.up("Enter");
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await expect(launcher).toBeFocused();
+    }
 
     await more.click();
     await restart.click();

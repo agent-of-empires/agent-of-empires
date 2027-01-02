@@ -40,7 +40,7 @@ interface Props {
   /** The open Session's actions for the overflow menu (a phone's only way to them); omitted on desktop. */
   sessionItems?: OverflowItem[];
   /** Opens the Session's actions, as a long press on its row does; a phone's title calls it when tapped. */
-  onOpenSessionMenu?: (x: number, y: number) => void;
+  onOpenSessionMenu?: (x: number, y: number, trigger: HTMLElement) => void;
   /** A phone page with the session drawer: the header heads the page in its flow, with ☰ for the drawer. */
   phoneFloating?: boolean;
   /** A wide screen's full page such as Settings: Back and its title replace the sidebar toggle, and the page fills
@@ -336,7 +336,7 @@ export function TopBar({
               disabled={!onOpenSessionMenu}
               onClick={(e) => {
                 const r = e.currentTarget.getBoundingClientRect();
-                onOpenSessionMenu?.(r.left + r.width / 2, r.bottom);
+                onOpenSessionMenu?.(r.left + r.width / 2, r.bottom, e.currentTarget);
               }}
               className="md:hidden min-w-0 max-w-full h-11 px-2 flex flex-col items-center justify-center rounded-lg leading-tight cursor-pointer active:scale-[0.97] transition-transform disabled:cursor-default group-has-[[data-live-slow-notice]]/center:hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
             >

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { BUTTON_GHOST, BUTTON_PRIMARY, INPUT } from "../../lib/surfaces";
 import { createPortal } from "react-dom";
 import { useSidebarTriage } from "../../hooks/useSidebarTriage";
@@ -26,6 +26,7 @@ export interface SessionMenuRequest {
   items: PageMenuItem[];
   /** The page's title, heading its items so they never pass for the dashboard's own. */
   source: string;
+  returnFocusTo?: RefObject<HTMLElement | null>;
   /** Called when the menu closes, with the picked page item's id or null. */
   onClose: (picked: string | null) => void;
 }
@@ -166,6 +167,7 @@ function HostMenu({
         menu={menu}
         menuRef={menuRef}
         closeMenu={closeMenu}
+        returnFocusTo={request.returnFocusTo}
         workspace={workspace}
         model={model}
         setNotify={setNotify}

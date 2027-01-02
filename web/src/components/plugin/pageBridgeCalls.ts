@@ -14,7 +14,7 @@ import { readOnceMore, sendOnce } from "../../lib/readRetry";
 import type { SessionMenuRequest } from "./PluginSessionMenu";
 import type { PageSpeechCalls } from "./usePageSpeech";
 
-export type MenuArgs = Omit<SessionMenuRequest, "key" | "onClose">;
+export type MenuArgs = Omit<SessionMenuRequest, "key" | "onClose" | "returnFocusTo">;
 
 /** How many `request` calls one page may have running. The worker answers them over a single pipe. */
 const MAX_WORKER_REQUESTS = 4;
