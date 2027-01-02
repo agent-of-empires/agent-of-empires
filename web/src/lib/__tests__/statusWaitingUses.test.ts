@@ -33,7 +33,7 @@ it("keeps the waiting colour to the uses that show what needs you", () => {
     "components/sidebar/SessionRow.tsx": 1,
     "components/sidebar/SidebarGroupHeader.tsx": 2,
     "index.css": 11,
-    "lib/pluginUi.ts": 2,
+    "lib/pluginUi.ts": 4,
     "lib/session.ts": 2,
     "lib/sessionRowChrome.ts": 3,
     "lib/statusLegend.ts": 1,

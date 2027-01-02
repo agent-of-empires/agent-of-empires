@@ -319,6 +319,7 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
         ("warning", theme.waiting, 0, None),
         ("unread", theme.unread, 1, Some(10)),
         ("waiting", waiting, 2, Some(15)),
+        ("running", theme.running, 0, None),
     ] {
         let mut surfaces = status_text_surfaces(hue, bg, elevated_1, deeper).to_vec();
         surfaces.extend(
@@ -881,7 +882,7 @@ mod tests {
             // and the sidebar (notices and other tinted labels); unread and waiting titles also on a row's
             // hovered waiting tint, and waiting titles on the open row's fill. Group header counts have their own pair.
             let (page, sidebar) = (var("--color-surface-900"), var("--color-surface-950"));
-            for role in ["error", "warning", "unread", "waiting"] {
+            for role in ["error", "warning", "unread", "waiting", "running"] {
                 let (hue, text) = (
                     var(&format!("--color-status-{role}")),
                     var(&format!("--color-status-{role}-text")),

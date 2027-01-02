@@ -102,7 +102,7 @@ content. It is denser and quieter than the marketing site.
   Radii follow it: 8px controls, 12px cards and menus, 16px dialogs and a
   phone's cards, 28px a phone's sheets.
 - Use semantic theme tokens such as `bg-surface-900`,
-  `text-status-running`, and `border-surface-700`.
+  `text-status-running-text`, and `border-surface-700`.
 - Each status colour means one thing. `waiting` is a Session or a plugin page
   that needs you: its glyph, "Needs you", the needs-you bar and a group's
   count while one waits, which also shows the Waiting glyph, moving as in
@@ -121,20 +121,20 @@ content. It is denser and quieter than the marketing site.
   against every surface its indicator can sit on. A surface-ramp step alone
   does not reach it, so the row uses the `session-active` token, which the
   projection lifts from the theme accent until it clears that floor.
-- Error, warning, unread and waiting text uses that hue's `-text` token, which
-  the projection lifts to 4.5:1 on the page, cards and sidebar and on its
-  hue's 10% and 15% tints over the page and sidebar, and unread and waiting
-  titles also on the session row fills they sit on, and waiting ones on a
-  hovered page row's surface-800. It steps toward black or
-  white, whichever reads better on the page; in a custom theme where no step
-  reaches 4.5:1 on all of them, it takes the step with the best worst case. A
-  group header's counts have their own text token, stepped toward black or
-  white, whichever first reads at 4.5:1 on the count over the header at rest
-  and hovered; where neither does, the count is its hue, opaque. The counts on
-  the sidebar toggle and on a phone's ☰, on the page colour, step the same way
-  against that fill alone, and so does a waiting ☰ itself against its
-  `float-control`. Running has no `-text` token; the raw hues are for fills,
-  glyphs and borders.
+- Error, warning, unread, waiting and running text uses that hue's `-text`
+  token, which the projection lifts to 4.5:1 on the page, cards and sidebar and
+  on its hue's 10% and 15% tints over the page and sidebar, and unread and
+  waiting titles also on the session row fills they sit on, and waiting ones on
+  a hovered page row's surface-800. It steps toward black or white, whichever
+  reads better on the page; in a custom theme where no step reaches 4.5:1 on all
+  of them, it takes the step with the best worst case. A group header's counts
+  have their own text token, stepped toward black or white, whichever first
+  reads at 4.5:1 on the count over the header at rest and hovered; where neither
+  does, the count is its hue, opaque. The counts on the sidebar toggle and on a
+  phone's ☰, on the page colour, step the same way against that fill alone, and
+  so does a waiting ☰ itself against its `float-control`. The raw hues are for
+  fills, glyphs and borders. A plugin chip lays its tone's tint over an opaque
+  page base, so its text reads as it does on the page whatever the chip sits on.
 - Prefer instant state changes or `transition-colors`. Named motion is limited
   to existing fade, slide, and terminal-cursor behavior, and to the dictation
   waveform, which shows the microphone's level.
