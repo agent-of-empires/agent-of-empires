@@ -11,6 +11,8 @@ mod close;
 pub mod commands;
 mod config_options;
 pub mod connection;
+#[cfg(all(test, unix))]
+mod contract_tests;
 pub mod control;
 mod delete;
 mod errors;

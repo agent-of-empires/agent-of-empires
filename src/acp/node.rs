@@ -517,4 +517,53 @@ mod tests {
             Err(NodeError::NoNode(_))
         ));
     }
+
+    #[tokio::test]
+    #[ignore = "requires npm and network; run cargo test agent_contract_pinned_node_hashes_match_upstream -- --ignored"]
+    async fn agent_contract_pinned_node_hashes_match_upstream() {
+        let expected = [
+            (NodePlatform::LinuxX64, "linux-x64"),
+            (NodePlatform::LinuxArm64, "linux-arm64"),
+            (NodePlatform::DarwinX64, "darwin-x64"),
+            (NodePlatform::DarwinArm64, "darwin-arm64"),
+        ];
+        assert_eq!(
+            PINNED_TARBALLS.len(),
+            expected.len(),
+            "expected one Node download row per supported platform"
+        );
+        for (platform, slug) in expected {
+            assert!(
+                PINNED_TARBALLS
+                    .iter()
+                    .any(|(key, tarball)| *key == platform && tarball.slug == slug),
+                "missing Node download row for {platform:?} ({slug})"
+            );
+        }
+
+        let checksums = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap()
+            .get(format!(
+                "https://nodejs.org/dist/v{PINNED_NODE_VERSION}/SHASUMS256.txt"
+            ))
+            .send()
+            .await
+            .expect("fetch Node release checksums")
+            .error_for_status()
+            .expect("Node checksums HTTP status")
+            .text()
+            .await
+            .expect("read Node release checksums");
+        for (_, tarball) in PINNED_TARBALLS {
+            let filename = format!("node-v{PINNED_NODE_VERSION}-{}.tar.xz", tarball.slug);
+            let upstream = checksums.lines().find_map(|line| {
+                let mut fields = line.split_whitespace();
+                let hash = fields.next()?;
+                (fields.next()? == filename).then_some(hash)
+            });
+            assert_eq!(upstream, Some(tarball.sha256), "{filename}");
+        }
+    }
 }
