@@ -299,16 +299,22 @@ async fn close(client: &HttpClient, args: IdArgs) -> Result<()> {
     }
     if args.json {
         println!("{}", serde_json::to_string(&value)?);
-    } else if already_ended {
-        println!("The code had already ended.");
-    } else if closed {
-        println!("Closed the code.");
     } else {
-        println!(
-            "The code was already approved and remains active; Close does not undo an approval."
-        );
+        println!("{}", close_text(closed, already_ended, state.as_deref()));
     }
     Ok(())
+}
+
+fn close_text(closed: bool, already_ended: bool, state: Option<&str>) -> &'static str {
+    if already_ended {
+        "The code had already ended."
+    } else if closed {
+        "Closed the code."
+    } else if state == Some("signed_in") {
+        "The new device already signed in; Close does not sign it out."
+    } else {
+        "The code was already approved and remains active; Close does not undo an approval."
+    }
 }
 
 /// The `message` field of a Daemon API error body.
@@ -393,5 +399,15 @@ mod tests {
         assert!(text.contains("aoe · iOS (100.64.0.2)"));
         assert!(text.contains("number 42"));
         assert!(text.contains("aoe pair allow abc"));
+    }
+
+    #[test]
+    fn close_text_reports_signed_in_separately_from_pending_approval() {
+        let signed_in = close_text(false, false, Some("signed_in"));
+        assert!(signed_in.contains("already signed in"));
+        assert!(signed_in.contains("does not sign it out"));
+        assert!(!signed_in.contains("remains active"));
+        let allowed = close_text(false, false, Some("allowed"));
+        assert!(allowed.contains("remains active"));
     }
 }

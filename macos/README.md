@@ -15,7 +15,8 @@ You need Xcode 26 or newer and Rust for the bundled `aoe` binary.
 swift test --package-path macos
 swift build --package-path macos
 
-# Build the app and bundle a release aoe binary.
+# Build a bundle with the Web dashboard, which pairing requires.
+cargo build --release --features web
 AOE_BINARY=target/release/aoe macos/scripts/build-app.sh
 open "macos/build/Agent of Empires.app"
 ```
@@ -26,6 +27,7 @@ paths (`~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`).
 ## Sign and notarize
 
 ```sh
+cargo build --release --features web
 AOE_BINARY=target/release/aoe \
 MACOS_SIGN_IDENTITY="Developer ID Application: ..." \
 MACOS_NOTARY_PROFILE=my-profile \

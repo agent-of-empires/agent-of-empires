@@ -56,7 +56,7 @@ final class PairingTests: XCTestCase {
             "pair close abc --json",
         ])
         XCTAssertEqual(runner.invocations.first?.executable, binary)
-        XCTAssertEqual(runner.deadlines, [25, 15, 15, 15])
+        XCTAssertEqual(runner.deadlines, [25, 15, 15, 25])
     }
 
     func testPairingClientReportsDaemonRefusalAndEndedCode() {
@@ -99,7 +99,7 @@ final class PairingTests: XCTestCase {
         XCTAssertThrowsError(try client.close(id: "abc")) { error in
             XCTAssertEqual(error as? PairingError, .timedOut)
         }
-        XCTAssertEqual(runner.deadlines, [15, 15])
+        XCTAssertEqual(runner.deadlines, [15, 25])
     }
 
     func testPairingClientReportsCloseOutcome() throws {

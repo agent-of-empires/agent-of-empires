@@ -151,7 +151,7 @@ public struct PairingClient: Sendable {
     }
 
     public func close(id: String) throws -> PairCloseOutcome {
-        let result = try call(["pair", "close", id, "--json"], deadline: Self.requestDeadline)
+        let result = try call(["pair", "close", id, "--json"], deadline: Self.twoRequestDeadline)
         guard result.exitCode == 0 else {
             throw PairingError.commandFailed(detail: Self.detail(result))
         }

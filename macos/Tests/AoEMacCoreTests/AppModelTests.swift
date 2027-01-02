@@ -133,15 +133,21 @@ final class AppModelTests: XCTestCase {
     func testTransientStatusFailureKeepsShowingAndRecovers() async {
         let runner = FakeRunner()
         let statusCalls = LockedCounter()
+        let secondStatusGate = DispatchSemaphore(value: 0)
         runner.handler = { invocation in
             switch invocation.arguments {
             case ["pair", "create", "--json"]:
                 return CommandResult(stdout: Self.createdCode, stderr: "", exitCode: 0)
             case ["pair", "status", "first", "--json"]:
-                if statusCalls.next() == 1 {
+                switch statusCalls.next() {
+                case 1:
                     return CommandResult(stdout: "", stderr: "Daemon unavailable", exitCode: 1)
+                case 2:
+                    secondStatusGate.wait()
+                    return CommandResult(stdout: Self.claimedState, stderr: "", exitCode: 0)
+                default:
+                    return CommandResult(stdout: Self.claimedState, stderr: "", exitCode: 0)
                 }
-                return CommandResult(stdout: Self.claimedState, stderr: "", exitCode: 0)
             default:
                 return CommandResult(stdout: "", stderr: "", exitCode: 1)
             }
@@ -155,11 +161,13 @@ final class AppModelTests: XCTestCase {
             if case .showing = model.pairing { return true }
             return false
         }
-        await waitUntil { statusCalls.calls >= 1 }
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        // Reaching the second status call proves the failure was processed
+        // without the next answer arriving yet.
+        await waitUntil { statusCalls.calls >= 2 }
         if case .showing = model.pairing {} else {
             XCTFail("A single status failure must keep the showing phase")
         }
+        secondStatusGate.signal()
         await waitUntil {
             if case .claimed = model.pairing { return true }
             return false
@@ -169,19 +177,24 @@ final class AppModelTests: XCTestCase {
     func testFailedAllowOnAClaimedDeviceRestoresTheClaimAndResumesPolling() async {
         let runner = FakeRunner()
         let statusCalls = LockedCounter()
-        let allowStarted = DispatchSemaphore(value: 0)
         let allowGate = DispatchSemaphore(value: 0)
+        let oldPollerGate = DispatchSemaphore(value: 0)
         runner.handler = { invocation in
             switch invocation.arguments {
             case ["pair", "create", "--json"]:
                 return CommandResult(stdout: Self.createdCode, stderr: "", exitCode: 0)
             case ["pair", "allow", "first", "--json"]:
-                allowStarted.signal()
                 allowGate.wait()
                 return CommandResult(stdout: "", stderr: "Allow timed out", exitCode: 1)
             case ["pair", "status", "first", "--json"]:
                 switch statusCalls.next() {
-                case 1, 2:
+                case 1:
+                    return CommandResult(stdout: Self.claimedState, stderr: "", exitCode: 0)
+                case 2:
+                    // The old poller holds here until reconciliation is done.
+                    oldPollerGate.wait()
+                    return CommandResult(stdout: Self.claimedState, stderr: "", exitCode: 0)
+                case 3:
                     return CommandResult(stdout: Self.claimedState, stderr: "", exitCode: 0)
                 default:
                     return CommandResult(
@@ -204,14 +217,11 @@ final class AppModelTests: XCTestCase {
             return false
         }
         model.allowPairing()
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global().async {
-                allowStarted.wait()
-                continuation.resume()
-            }
+        await waitUntil {
+            runner.invocations.contains { $0.arguments.contains("allow") }
         }
+        await waitUntil { statusCalls.calls >= 2 }
         model.denyPairing()
-        XCTAssertFalse(runner.invocations.contains { $0.arguments.contains("close") })
         allowGate.signal()
         await waitUntil { model.pairingNotice != nil }
         XCTAssertEqual(
@@ -229,7 +239,9 @@ final class AppModelTests: XCTestCase {
                 ip: "192.168.1.9"
             )
         )
+        oldPollerGate.signal()
         await waitUntil { model.pairing == .signedIn }
+        XCTAssertFalse(runner.invocations.contains { $0.arguments.contains("close") })
         XCTAssertEqual(
             runner.invocations.filter { $0.arguments.contains("allow") }.count,
             1
