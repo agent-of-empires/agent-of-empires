@@ -26,7 +26,7 @@ private final class FailingLoginItem: LoginItemControlling {
 @MainActor
 final class AppModelTests: XCTestCase {
     func testDelayedLaunchdStartClearsServiceNoticeButKeepsLoginError() async throws {
-        let binary = URL(fileURLWithPath: "/Applications/AoE.app/Contents/Resources/bin/aoe")
+        let binary = URL(fileURLWithPath: "/Applications/AoE.app/Contents/MacOS/aoe")
         let runner = FakeRunner()
         let statusCalls = LockedCounter()
         runner.handler = { invocation in
