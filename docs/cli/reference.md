@@ -284,11 +284,13 @@ Add a new session
 
 List supported agents and their install status
 
-Answers for the profile that `-p` or `AGENT_OF_EMPIRES_PROFILE` names, and from the global config alone without one.
-
-**Usage:** `aoe agents`
+**Usage:** `aoe agents [OPTIONS]`
 
 
+
+###### **Options:**
+
+* `--json` — Print supported agents and onboarding metadata as JSON
 
 
 

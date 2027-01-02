@@ -49,6 +49,19 @@ public struct DaemonStatus: Equatable, Sendable {
         urls.first(where: { $0.label == "tailscale" || $0.label == "tailnet" })?.url
             ?? urls.first?.url
     }
+
+    /// The address a phone can reach: the published tailnet or tunnel address
+    /// first, else the first non-loopback address.
+    public var phoneURL: String? {
+        let reachable = urls.filter { !Self.isLoopback($0.url) }
+        return reachable.first(where: { $0.label == "tailscale" || $0.label == "tailnet" })?.url
+            ?? reachable.first?.url
+    }
+
+    private static func isLoopback(_ url: String) -> Bool {
+        guard let host = URL(string: url)?.host?.lowercased() else { return false }
+        return host == "localhost" || host == "127.0.0.1" || host == "::1"
+    }
 }
 
 /// Reads the text `aoe serve --status` prints, as `print_local_status` writes it.

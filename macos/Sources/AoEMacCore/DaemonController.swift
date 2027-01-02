@@ -115,18 +115,19 @@ public struct SystemCommandRunner: CommandRunning {
         let errPipe = Pipe()
         process.standardOutput = outPipe
         process.standardError = errPipe
-        if let stdin {
-            let inPipe = Pipe()
+        let inPipe: Pipe?
+        if stdin != nil {
+            inPipe = Pipe()
             process.standardInput = inPipe
-            try process.run()
-            if let data = stdin.data(using: .utf8) {
-                inPipe.fileHandleForWriting.write(data)
-            }
-            try? inPipe.fileHandleForWriting.close()
         } else {
+            inPipe = nil
             process.standardInput = FileHandle.nullDevice
-            try process.run()
         }
+        try process.run()
+        if let stdin, let inPipe, let data = stdin.data(using: .utf8) {
+            inPipe.fileHandleForWriting.write(data)
+        }
+        try? inPipe?.fileHandleForWriting.close()
         let outRead = outPipe.fileHandleForReading
         let errRead = errPipe.fileHandleForReading
         let outFD = outRead.fileDescriptor
