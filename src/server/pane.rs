@@ -1124,6 +1124,7 @@ async fn probe_tmux_readiness(tmux_name: &str) -> PaneReadiness {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tmux::test_helpers::SLEEPING_PANE;
 
     #[tokio::test]
     #[serial_test::serial]
@@ -1309,13 +1310,15 @@ mod tests {
     )> {
         let name = crate::tmux::ToolSession::generate_name(&row.id, &row.title, "probe");
         let guard = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
+        let _diag = crate::test_diag::on_panic(
+            "a prepared tool retirement",
+            crate::tmux::test_helpers::server_state,
+        );
         let tool = crate::tmux::ToolSession::new(&row.id, &row.title, "probe");
-        tool.create_with_size("/tmp", "sleep 600", None, "default", &row.id, "probe")?;
+        tool.create_with_size("/tmp", SLEEPING_PANE, None, "default", &row.id, "probe")?;
         let panes = crate::tmux::batch_pane_metadata()?;
         let identity = crate::tmux::ToolSession::legacy_identity(panes.get(&name).unwrap())?;
-        let proof = crate::process::CapturedProcessTree::capture(
-            identity.pane_pid.expect("live tool fixture"),
-        )?;
+        let proof = crate::tmux::test_helpers::capture_sleeping_pane(&identity.pane_id);
         let _interruption =
             crate::tmux::ToolSession::interrupt_retirement_after_prepare_for_test(&row.id);
         assert!(tool
@@ -1539,6 +1542,10 @@ mod tests {
                 birth: crate::process::process_birth_identity(root_pid)?
                     .ok_or_else(|| anyhow::anyhow!("original root vanished before its barrier"))?,
             };
+            let _diag = crate::test_diag::on_panic(
+                "a tool stop that recovers its debt",
+                crate::tmux::test_helpers::server_state,
+            );
             // Freeze a root-only proof before allowing the resistant child to
             // exist. Removing the original root later must not settle that child.
             std::fs::write(&start, "start\n")?;
@@ -1549,7 +1556,7 @@ mod tests {
                 {
                     break pid;
                 }
-                anyhow::ensure!(
+                assert!(
                     std::time::Instant::now() < deadline,
                     "child never reached its barrier"
                 );
@@ -1608,13 +1615,17 @@ mod tests {
             }
             assert!(!live_session_ids(&sentinel_id)?.contains(&original_id));
             assert!(crate::tmux::tmux_command()
-                .args(["new-session", "-d", "-s", tool.session_name(), "sleep 600"])
+                .args([
+                    "new-session",
+                    "-d",
+                    "-s",
+                    tool.session_name(),
+                    SLEEPING_PANE
+                ])
                 .status()?
                 .success());
             let replacement_id = pane_field(tool.session_name(), "#{session_id}");
-            let replacement = crate::process::CapturedProcessTree::capture(
-                pane_field(tool.session_name(), "#{pane_pid}").parse()?,
-            )?;
+            let replacement = crate::tmux::test_helpers::capture_sleeping_pane(tool.session_name());
             drop(state);
             // Reconstruct the real native admission state from persisted rows,
             // with no remembered target or usable tool configuration.
@@ -1670,6 +1681,10 @@ mod tests {
                 vec![row.clone()],
             );
             let (tool, _guard, original) = prepare_tool_retirement(&row)?;
+            let _diag = crate::test_diag::on_panic(
+                "a stop beside a replacement",
+                crate::tmux::test_helpers::server_state,
+            );
             assert!(crate::tmux::tmux_command()
                 .args(["kill-session", "-t", tool.session_name()])
                 .status()?
@@ -1678,16 +1693,28 @@ mod tests {
             let replacement_proof = if replacement {
                 if legacy_replacement {
                     assert!(crate::tmux::tmux_command()
-                        .args(["new-session", "-d", "-s", tool.session_name(), "sleep 600",])
+                        .args([
+                            "new-session",
+                            "-d",
+                            "-s",
+                            tool.session_name(),
+                            SLEEPING_PANE
+                        ])
                         .status()?
                         .success());
                 } else {
-                    tool.create_with_size("/tmp", "sleep 600", None, "default", &row.id, "probe")?;
+                    tool.create_with_size(
+                        "/tmp",
+                        SLEEPING_PANE,
+                        None,
+                        "default",
+                        &row.id,
+                        "probe",
+                    )?;
                 }
-                let panes = crate::tmux::batch_pane_metadata()?;
-                Some(crate::process::CapturedProcessTree::capture(
-                    panes.get(tool.session_name()).unwrap().pane_pid.unwrap(),
-                )?)
+                Some(crate::tmux::test_helpers::capture_sleeping_pane(
+                    tool.session_name(),
+                ))
             } else {
                 None
             };
@@ -1748,11 +1775,15 @@ mod tests {
         crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
         let row = crate::session::Instance::new("parent cleanup debt", "/tmp");
         let (tool, _guard, original) = prepare_tool_retirement(&row)?;
+        let _diag = crate::test_diag::on_panic(
+            "a whole row cleanup",
+            crate::tmux::test_helpers::server_state,
+        );
         assert!(crate::tmux::tmux_command()
             .args(["kill-session", "-t", tool.session_name()])
             .status()?
             .success());
-        crate::tmux::utils::kill_ancillary_sessions_for_id(&row.id)?;
+        crate::tmux::utils::kill_ancillary_sessions_for_id(&row.id).unwrap();
         assert!(original.all_exited()?);
         assert!(!crate::tmux::ToolSession::has_pending_retirement(
             &row.id, "probe"
@@ -1783,6 +1814,10 @@ mod tests {
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let store = crate::session::Storage::open_unwatched("default")?;
         let (tool, _guard, original) = prepare_tool_retirement(&row)?;
+        let _diag = crate::test_diag::on_panic(
+            "a launch over a debt",
+            crate::tmux::test_helpers::server_state,
+        );
         let click = row.start_tool_with_size_in("probe", None, &store, None, None, true);
         assert!(click.err().unwrap().is::<crate::session::PaneNotRunning>());
         assert!(!original.all_exited()?, "a click does not finish the stop");
@@ -1809,7 +1844,9 @@ mod tests {
             .status()?
             .success());
         crate::tmux::test_helpers::settle_server();
-        let (_, created) = row.start_tool_with_size_in("probe", None, &store, None, None, false)?;
+        let (_, created) = row
+            .start_tool_with_size_in("probe", None, &store, None, None, false)
+            .unwrap();
         assert!(created);
         assert!(original.all_exited()?);
         assert!(!crate::tmux::ToolSession::has_pending_retirement(

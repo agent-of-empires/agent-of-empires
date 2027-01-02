@@ -48,27 +48,35 @@ fn wait_for_settled_server() -> Result<(), String> {
     crate::tmux::wait_for_settled_server(std::time::Duration::from_secs(5))
 }
 
-/// The server's answer to `list-sessions`, for a failure's diagnostics. Bounded like any tmux
+/// The server's panes and their processes, for a failure's diagnostics. Bounded like any tmux
 /// command, since a panic that unwinds into it would otherwise wait on a stuck server.
 pub fn server_state() -> String {
-    match crate::tmux::run_tmux_command_with_timeout(
-        crate::tmux::tmux_command().arg("list-sessions"),
-    ) {
+    const PANE_STATE: &str = "#{session_name} #{pane_id} pid=#{pane_pid} command=#{pane_current_command} dead=#{pane_dead}";
+    match crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_command().args([
+        "list-panes",
+        "-a",
+        "-F",
+        PANE_STATE,
+    ])) {
         Ok(out) => format!(
-            "tmux list-sessions: {}, stdout {:?}, stderr {:?}",
+            "tmux list-panes: {}, stdout {:?}, stderr {:?}",
             out.status,
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         ),
-        Err(error) => format!("tmux list-sessions: {error}"),
+        Err(error) => format!("tmux list-panes: {error}"),
     }
 }
 
 pub fn pane_field(target: &str, format: &str) -> String {
-    let output = crate::tmux::tmux_command()
-        .args(["display-message", "-t", target, "-p", format])
-        .output()
-        .expect("tmux display-message");
+    let output = crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_command().args([
+        "display-message",
+        "-t",
+        target,
+        "-p",
+        format,
+    ]))
+    .expect("tmux display-message");
     assert!(
         output.status.success(),
         "tmux probe for {target} failed: {}",
@@ -242,6 +250,44 @@ pub fn wait_for_pane_command(pane_id: &str, expected: &str) {
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+}
+
+/// The command of a pane for [`capture_sleeping_pane`]. Without `exec`, dash and fish stay the
+/// pane's process and run `sleep` as a child.
+pub const SLEEPING_PANE: &str = "exec sleep 600";
+
+/// The processes of a pane started with [`SLEEPING_PANE`]. On macOS an exec changes the audit token
+/// a proof holds, so one taken before it reads as exited afterwards. The process's own argv shows
+/// the exec; `pane_current_command` falls back to the launch command while tmux can't look the
+/// process up.
+pub fn capture_sleeping_pane(pane_id: &str) -> crate::process::CapturedProcessTree {
+    let pid: u32 = pane_field(pane_id, "#{pane_pid}")
+        .parse()
+        .expect("pane pid");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let argv0 = match crate::process::process_argv(pid) {
+            Some(argv) => argv.into_iter().next(),
+            None => std::fs::read(format!("/proc/{pid}/cmdline"))
+                .ok()
+                .and_then(|line| line.split(|byte| *byte == 0).next().map(<[u8]>::to_vec)),
+        };
+        // Nushell passes the full path.
+        if argv0
+            .as_deref()
+            .and_then(|argv0| argv0.rsplit(|byte| *byte == b'/').next())
+            == Some(b"sleep".as_slice())
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pane {pane_id} (pid {pid}) never became sleep, last argv[0] {:?}; was it started with SLEEPING_PANE?",
+            argv0.as_deref().map(String::from_utf8_lossy)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    crate::process::CapturedProcessTree::capture(pid).expect("capture sleeping pane")
 }
 
 pub fn wait_for_pane_text(pane_id: &str, expected: &str) {

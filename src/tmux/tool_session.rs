@@ -989,7 +989,7 @@ impl ToolSession {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_helpers::TmuxTestSession;
+    use super::super::test_helpers::{TmuxTestSession, SLEEPING_PANE};
     use super::*;
 
     /// A session id long enough that `truncate_id(.., 8)` truncates.
@@ -1149,15 +1149,16 @@ mod tests {
         let name = ToolSession::generate_name(ID, unique.name(), "probe");
         let _guard = TmuxTestSession::from_name(&name);
         let tool = ToolSession { name };
-        tool.create_with_size("/tmp", "sleep 600", None, "default", ID, "probe")
+        let _diag = crate::test_diag::on_panic(
+            "a refused owner change",
+            crate::tmux::test_helpers::server_state,
+        );
+        tool.create_with_size("/tmp", SLEEPING_PANE, None, "default", ID, "probe")
             .unwrap();
         let panes = crate::tmux::batch_pane_metadata().unwrap();
         let identity =
             ToolSession::legacy_identity(panes.get(tool.session_name()).unwrap()).unwrap();
-        let proof = crate::process::CapturedProcessTree::capture(
-            identity.pane_pid.expect("live tool fixture"),
-        )
-        .unwrap();
+        let proof = crate::tmux::test_helpers::capture_sleeping_pane(&identity.pane_id);
         let _interruption = ToolSession::interrupt_retirement_after_prepare_for_test(ID);
         assert!(tool
             .kill_verified(ID, "probe", &identity, None)
@@ -1227,15 +1228,16 @@ mod tests {
         let name = ToolSession::generate_name(ID, unique.name(), "probe");
         let _guard = TmuxTestSession::from_name(&name);
         let tool = ToolSession { name };
-        tool.create_with_size("/tmp", "sleep 600", None, "default", ID, "probe")
+        let _diag = crate::test_diag::on_panic(
+            "a refused server or token",
+            crate::tmux::test_helpers::server_state,
+        );
+        tool.create_with_size("/tmp", SLEEPING_PANE, None, "default", ID, "probe")
             .unwrap();
         let panes = crate::tmux::batch_pane_metadata().unwrap();
         let identity =
             ToolSession::legacy_identity(panes.get(tool.session_name()).unwrap()).unwrap();
-        let proof = crate::process::CapturedProcessTree::capture(
-            identity.pane_pid.expect("live tool fixture"),
-        )
-        .unwrap();
+        let proof = crate::tmux::test_helpers::capture_sleeping_pane(&identity.pane_id);
         let _interruption = ToolSession::interrupt_retirement_after_prepare_for_test(ID);
         assert!(tool.kill_verified(ID, "probe", &identity, None).is_err());
         let journal = super::super::tool_retirement::LockedJournal::open().unwrap();
@@ -1297,15 +1299,16 @@ mod tests {
         let name = ToolSession::generate_name(ID, unique.name(), "probe");
         let _guard = TmuxTestSession::from_name(&name);
         let tool = ToolSession { name };
-        tool.create_with_size("/tmp", "sleep 600", None, "default", ID, "probe")
+        let _diag = crate::test_diag::on_panic(
+            "a refused old receipt",
+            crate::tmux::test_helpers::server_state,
+        );
+        tool.create_with_size("/tmp", SLEEPING_PANE, None, "default", ID, "probe")
             .unwrap();
         let panes = crate::tmux::batch_pane_metadata().unwrap();
         let identity =
             ToolSession::legacy_identity(panes.get(tool.session_name()).unwrap()).unwrap();
-        let proof = crate::process::CapturedProcessTree::capture(
-            identity.pane_pid.expect("live tool fixture"),
-        )
-        .unwrap();
+        let proof = crate::tmux::test_helpers::capture_sleeping_pane(&identity.pane_id);
         let receipt = serde_json::to_string(&ToolStopReceipt {
             name: tool.name.clone(),
             identity: identity.clone(),
