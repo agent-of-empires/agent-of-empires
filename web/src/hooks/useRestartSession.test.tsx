@@ -1,13 +1,20 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, renderHook } from "@testing-library/react";
+import { useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { makeSession } from "../components/__tests__/fixtures";
 import { toastBus } from "../lib/toastBus";
-import { emptyAcpState } from "../lib/acpTypes";
 import type { SessionResponse } from "../lib/types";
-import { cacheSet, clearAcpCache, registerLiveAcpActions } from "./acpSession/stateCache";
+import {
+  currentControlSnapshot,
+  flushAsync,
+  installAcpFakes,
+  lastSocket,
+  profileWrapper,
+} from "./__tests__/acpHarness";
+import { clearAcpCache, useAcpSession } from "./useAcpSession";
 import { useRestartSession } from "./useRestartSession";
 
 const info = vi.fn();
@@ -68,15 +75,33 @@ describe("useRestartSession", () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
-  it("asks when only the open view shows the turn", async () => {
-    cacheSet("s1", { ...emptyAcpState(), turnActive: true });
-    const unregister = registerLiveAcpActions("s1", Symbol(), { cancelPrompt: vi.fn(), cancelSubagent: vi.fn() });
-    const { session, result, run } = setup({ status: "Idle" });
-    await run((hook) => hook.request("s1"));
-    expect(result.current.pending).toEqual(session);
-    await run((hook) => hook.cancel());
-    expect(fetch).not.toHaveBeenCalled();
-    unregister();
+  it("asks once the open view shows a turn the session list does not", async () => {
+    const calls = installAcpFakes();
+    const session = makeSession({ id: "s1", view: "structured", status: "Idle" });
+    const { result } = renderHook(
+      () => {
+        const { state } = useAcpSession("s1");
+        const restart = useRestartSession([session]);
+        // Runs as the turn is drawn, before the view's own effects save its state.
+        useLayoutEffect(() => {
+          if (state.turnActive) restart.request("s1");
+          // eslint-disable-next-line react-hooks/exhaustive-deps
+        }, [state.turnActive]);
+        return { state, restart };
+      },
+      { wrapper: profileWrapper },
+    );
+    await flushAsync();
+    lastSocket().open();
+    await flushAsync();
+    lastSocket().message(currentControlSnapshot(result.current.state, { ready: true }));
+    lastSocket().message({ session_id: "s1", seq: 1, event: { AgentThoughtChunk: { text: "hmm" } } });
+    await flushAsync();
+
+    expect(result.current.state.turnActive).toBe(true);
+    expect(result.current.restart.pending).toEqual(session);
+    await act(async () => result.current.restart.cancel());
+    expect(calls.filter(({ url }) => url.endsWith("/acp/restart"))).toEqual([]);
     clearAcpCache("s1");
   });
 

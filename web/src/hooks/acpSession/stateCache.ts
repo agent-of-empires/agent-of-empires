@@ -40,6 +40,7 @@ export const NATIVE_INPUT_UNCONFIRMED = "The agent is not ready. Try again when 
 export interface LiveAcpActions {
   cancelPrompt: () => Promise<string | null>;
   cancelSubagent: (childId: string) => Promise<string | null>;
+  isTurnActive: () => boolean;
 }
 
 const liveActions = new Map<string, { owner: symbol; actions: LiveAcpActions }>();
@@ -55,11 +56,6 @@ export function registerLiveAcpActions(sessionId: string, owner: symbol, actions
 
 export function getLiveAcpActions(sessionId: string): LiveAcpActions | undefined {
   return liveActions.get(sessionId)?.actions;
-}
-
-/** Whether a mounted view of the session shows a turn running. The cache alone can be stale. */
-export function liveTurnActive(sessionId: string): boolean {
-  return liveActions.has(sessionId) && stateCache.get(sessionId)?.turnActive === true;
 }
 
 export function ownsLiveAcpActions(sessionId: string, owner: symbol): boolean {

@@ -1739,6 +1739,7 @@ export function useAcpSession(
     return registerLiveAcpActions(sessionId, actionOwner, {
       cancelPrompt: performCancelPrompt,
       cancelSubagent: performCancelSubagent,
+      isTurnActive: () => inputStateRef.current.turnActive,
     });
   }, [sessionId, actionOwner, performCancelPrompt, performCancelSubagent]);
 
