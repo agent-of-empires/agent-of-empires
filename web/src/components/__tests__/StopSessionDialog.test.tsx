@@ -26,4 +26,13 @@ describe("StopSessionDialog", () => {
     expect(onCancel).toHaveBeenCalledTimes(1);
     resolve();
   });
+
+  it("keeps Tab and Shift+Tab inside the dialog", () => {
+    const { stop } = setup();
+    fireEvent.keyDown(stop, { key: "Tab" });
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    expect(document.activeElement).toBe(cancel);
+    fireEvent.keyDown(cancel, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(stop);
+  });
 });

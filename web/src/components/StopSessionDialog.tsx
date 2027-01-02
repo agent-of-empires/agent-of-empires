@@ -1,6 +1,7 @@
 import { useRef, type ReactNode } from "react";
 import { CancelButton, ConfirmButton, Dialog } from "./Dialog";
 import { useBusyAction, useConfirmKeys, useDialogFocus } from "./dialogHooks";
+import { useFocusTrap } from "../hooks/useFocusTrap";
 
 interface Props {
   sessionTitle: string;
@@ -62,12 +63,15 @@ function SessionConfirmDialog({
 }) {
   const [busy, handleConfirm] = useBusyAction(onConfirm);
   const confirmButtonRef = useRef<HTMLButtonElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   useDialogFocus(confirmButtonRef);
+  useFocusTrap(() => dialogRef.current);
   useConfirmKeys(onCancel, handleConfirm, busy);
 
   return (
     <Dialog
       id={id}
+      rootRef={dialogRef}
       title={title}
       onDismiss={onCancel}
       answersEscape={answersEscape}
