@@ -211,7 +211,7 @@ fn gc_stale_boot_ledgers(dir: &Path, keep: Option<&std::ffi::OsStr>) {
     };
     for entry in entries.flatten() {
         if Some(entry.file_name().as_os_str()) != keep {
-            let _ = std::fs::remove_file(entry.path());
+            _ = std::fs::remove_file(entry.path());
         }
     }
 }
@@ -238,7 +238,7 @@ pub fn warm_tmux_server(limit: Duration) {
     };
     let (exited, exit) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = exited.send(client.wait());
+        _ = exited.send(client.wait());
     });
     if exit.recv_timeout(limit).is_err() {
         tracing::warn!(
@@ -349,7 +349,7 @@ pub fn drain_recovery_pending(
     let lock = crate::session::test_support::write_reporting_contention(pending, || {
         DRAIN_CONTENTION_OBSERVER.with(|slot| {
             if let Some(sender) = slot.borrow_mut().take() {
-                let _ = sender.send(());
+                _ = sender.send(());
             }
         })
     });
@@ -591,8 +591,8 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
 
-            let _ = child.kill();
-            let _ = child.wait();
+            _ = child.kill();
+            _ = child.wait();
             assert!(
                 detected,
                 "{tool} as {program:?}: a live agent must be detected as an orphan"
@@ -639,8 +639,8 @@ mod tests {
             "an env-only descendant must not suppress recovery"
         );
 
-        let _ = child.kill();
-        let _ = child.wait();
+        _ = child.kill();
+        _ = child.wait();
     }
 
     #[test]

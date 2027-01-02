@@ -7,6 +7,9 @@ publish = false
 license = "MIT"
 description = "Session, agent and process code of Agent of Empires"
 
+[lints]
+workspace = true
+
 # Splits the largest compile in two; belongs to the Daemon side (docs/adr/0007).
 # Its files stay in the root's `src/`; `src/core.rs` lists its modules.
 [lib]

@@ -485,7 +485,7 @@ pub(super) async fn status_poll_loop_observed(
     impl Drop for TickCompleted {
         fn drop(&mut self) {
             if let Some(sender) = &self.0 {
-                let _ = sender.send(());
+                _ = sender.send(());
             }
         }
     }
@@ -684,8 +684,8 @@ pub(super) async fn status_poll_loop_observed(
             drop(namespace);
             // A status move must be published before the next tick so status hooks see every
             // transition; idle ticks only request a publish.
-            if !changes.is_empty() {
-                if let Err(error) = state.runtime.publish(&state).await {
+            if let Some(since) = changes.iter().map(|change| change.publication_fence).max() {
+                if let Err(error) = state.runtime.publish_after(&state, since).await {
                     tracing::error!(target: "server.status", %error, "terminal snapshot publication failed");
                 }
             }
@@ -718,10 +718,13 @@ pub(super) async fn status_poll_loop_observed(
                 let instances = state.instances.read().await;
                 instances.iter().map(|row| row.id.clone()).collect()
             };
-            let _ = tokio::task::spawn_blocking(move || {
+            if let Err(error) = tokio::task::spawn_blocking(move || {
                 crate::tmux::theme_background::sync(&ids);
             })
-            .await;
+            .await
+            {
+                tracing::error!(target: "task.panic", %error, "tmux theme sync task failed");
+            }
         }
     }
 }

@@ -3475,6 +3475,57 @@ enter to select · esc to cancel";
 
     #[test]
     fn test_claude_background_work_survives_focus_mode_suffix() {
+        let agents = "⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents · ↓ to manage\n● main\n◯ general-purpose  Summarize tmux module pub fns    19s · ↓ 36.4k tokens";
+        let wait =
+            "✻ Waiting for 1 background agent to finish\n · 1 message hidden (/focus to show)";
+        let prompt = "──────\n❯ \n──────";
+        for footer in [
+            "  ? for shortcuts".to_owned(),
+            "  ? for shortcuts · ← for agents".to_owned(),
+            agents.replace("← for agents · ↓ to manage", "← for a…"),
+            agents.replace("← for agents · ↓ to manage", "esc to …"),
+            agents.to_owned(),
+            format!("  {}", agents.replace('\n', "\n  ")),
+            format!("{agents}\n◯ researcher  Lookup    3s · ↓ 728 tokens"),
+        ] {
+            let pane = format!("{wait}\n{prompt}\n{footer}");
+            assert!(
+                claude_rule_matches("background_agent_wait", &pane),
+                "{pane}"
+            );
+            assert_eq!(
+                detect_via_manifest("claude", &pane, "", hook(Status::Idle, None)),
+                Status::Running,
+                "{pane}"
+            );
+        }
+        let narrow = agents.replace("← for agents · ↓ to manage", "← for a…");
+        for stale in [
+            format!("{prompt}\n{narrow}\n✻ Worked for 12s"),
+            format!("{prompt}\n{}", narrow.replace("● main", "● main\n")),
+            format!("{prompt}\n⏵ transcript…\n● main\n◯ general-purpose  Summarize    19s · ↓ 36.4k tokens"),
+            format!("{prompt}\n  ? for shortcuts\n✻ Worked for 12s"),
+            format!("{prompt}\n✻ Worked for 12s\n  ? for shortcuts"),
+            format!("{prompt}\n  ? for shortcuts in the transcript"),
+            format!("{prompt}\n  See ? for shortcuts"),
+            "❯ next task\n  ? for shortcuts".to_owned(),
+            format!("{prompt}\n{agents}\n✻ Worked for 12s"),
+            format!("❯ next task\n{agents}"),
+            format!("{prompt}\n✻ Worked for 12s\n{agents}"),
+            format!("{prompt}\n● main\n◯ general-purpose  Summarize    19s · ↓ 36.4k tokens"),
+            format!("{prompt}\n{}", agents.replace("● main", "● main\n")),
+        ] {
+            let pane = format!("{wait}\n{stale}");
+            assert!(
+                !claude_rule_matches("background_agent_wait", &pane),
+                "{pane}"
+            );
+            assert_eq!(
+                detect_via_manifest("claude", &pane, "", hook(Status::Idle, None)),
+                Status::Idle,
+                "{pane}"
+            );
+        }
         for (rule, status) in [
             (
                 "background_agent_wait",
@@ -3489,9 +3540,21 @@ enter to select · esc to cancel";
                 "✻ Ran 3 tools · 2 MCP tasks still running",
             ),
         ] {
+            // A cropped live prompt, or an input box holding a multiline draft, still counts.
+            for prompt in [
+                "❯ ",
+                "──────\n❯ current draft\n  more text\n──────",
+                "──────\n❯ current draft\n  ❯ pasted\n──────",
+            ] {
+                let pane = format!("{status}\n · 1 message hidden (/focus to show)\n{prompt}");
+                assert!(claude_rule_matches(rule, &pane), "{rule}: {pane}");
+            }
             for suffix in [
                 " · 1 message hidden (/focus to show)",
                 " · 3 messages hidden (/focus to show)",
+                "\n  · 1 message hidden (/focus to show)",
+                " · 3 messages hidden\n  (/focus to show)",
+                " · 3 mes\n  sages hidden (/focus to\n  show)",
             ] {
                 let pane = format!(
                     "{status}{suffix}\n\
@@ -3506,6 +3569,52 @@ enter to select · esc to cancel";
                     Status::Running,
                     "{rule}: {pane}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn test_claude_wrapped_focus_suffix_does_not_read_old_status() {
+        let assert_idle = |pane: &str| {
+            assert!(
+                !claude_rule_matches("background_agent_wait", pane),
+                "{pane}"
+            );
+            assert!(!claude_rule_matches("background_monitor", pane), "{pane}");
+            assert_eq!(
+                detect_via_manifest("claude", pane, "", hook(Status::Idle, None)),
+                Status::Idle,
+                "{pane}"
+            );
+        };
+        for old in [
+            "✻ Waiting for 1 background agent to finish",
+            "✻ Sautéed for 39s · 1 monitor still running",
+        ] {
+            assert_idle(&format!("{old}\n · 1 message hidden (/focus to show)"));
+            for stale in [
+                "❯ next task\n✻ Worked for 12s\n──────\n  ⏸ manual mode on",
+                "──────\n❯ next task\n✻ Worked for 12s\n──────",
+                "──────\n❯ next task\n──────\n✻ Worked for 12s",
+                "──────\n❯ next task\n ✻ Worked for 12s\n──────",
+                "❯ next task\n  ✻ Worked for 12s\n──────",
+                "  ❯ pasted",
+            ] {
+                assert_idle(&format!(
+                    "{old}\n · 1 message hidden (/focus to show)\n{stale}"
+                ));
+            }
+            for current in [
+                "✻ Worked for 12s\n · 1 message hidden (/focus to show)",
+                " · 1 message hidden\n\n (/focus to show)",
+                "Unrelated output\n · 1 message hidden (/focus to show)",
+                "\n · 1 message hidden (/focus to show)",
+                "Unrelated output",
+            ] {
+                let pane = format!(
+                    "{old}\n{current}\n──────────────────────────────\n❯ \n──────────────────────────────"
+                );
+                assert_idle(&pane);
             }
         }
     }

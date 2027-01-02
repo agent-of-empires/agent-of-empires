@@ -110,6 +110,9 @@ it("the committed Composer Stop cancels its current turn before SDK passive publ
               pendingAttachments={ctx.pendingAttachments}
               setPendingAttachments={ctx.setPendingAttachments}
               clearSentAttachments={ctx.clearSentAttachments}
+              operationRetryActive={ctx.operationRetryActive}
+              compositionControlRef={ctx.compositionControlRef}
+              attachmentReadGenerationRef={ctx.attachmentReadGenerationRef}
               queuedPrompts={ctx.state.queuedPrompts}
               editQueuedPrompt={ctx.editQueuedPrompt}
             />
@@ -193,6 +196,9 @@ it("the committed Composer stops only its exact pending host message without Nat
             pendingAttachments={ctx.pendingAttachments}
             setPendingAttachments={ctx.setPendingAttachments}
             clearSentAttachments={ctx.clearSentAttachments}
+            operationRetryActive={ctx.operationRetryActive}
+            compositionControlRef={ctx.compositionControlRef}
+            attachmentReadGenerationRef={ctx.attachmentReadGenerationRef}
             queuedPrompts={ctx.state.queuedPrompts}
             editQueuedPrompt={ctx.editQueuedPrompt}
           />

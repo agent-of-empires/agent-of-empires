@@ -1490,10 +1490,23 @@ mod tests {
                         "automatic" => {
                             enable_auto_resume(true);
                             let mut attempted = HashSet::new();
-                            let releases =
-                                reap_rate_limit_resumes(state, &mut attempted, &HashSet::new())
-                                    .await;
-                            assert!(matches!(releases.get(&id), Some(ParkRelease::QuotaTask)));
+                            let parked = HashSet::new();
+                            let mut ticks = tokio::time::interval(Duration::from_millis(10));
+                            let release = tokio::time::timeout(Duration::from_secs(5), async {
+                                loop {
+                                    ticks.tick().await;
+                                    // A single reaper pass may defer while Native observation is busy.
+                                    if let Some(release) =
+                                        reap_rate_limit_resumes(state, &mut attempted, &parked)
+                                            .await
+                                            .remove(&id)
+                                    {
+                                        break release;
+                                    }
+                                }
+                            })
+                            .await;
+                            assert!(matches!(release, Ok(ParkRelease::QuotaTask)));
                             settle_delivery(state, &id).await;
                             enable_auto_resume(false);
                         }
@@ -1535,7 +1548,7 @@ mod tests {
                                         }
                                     }
                                 });
-                            let _ = scope.bind_external_launch(&id, config);
+                            drop(scope.bind_external_launch(&id, config));
                             let response = crate::server::api::restart_acp(
                                 State(state.clone()),
                                 Path(id.clone()),

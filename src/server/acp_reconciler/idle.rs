@@ -294,8 +294,8 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
         let probe_gate = { IDLE_PROBE_GATE.lock().unwrap().take() };
         #[cfg(test)]
         if let Some((entered, release)) = probe_gate {
-            let _ = entered.send(());
-            let _ = release.await;
+            _ = entered.send(());
+            _ = release.await;
         }
         if !matches!(
             try_query_flushed(state, &id, "idle-reap quota hold", |store, id| store
@@ -322,10 +322,11 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
                 store.awaits_background_wake(id, process_start_ms(id)) != Some(false)
                     || !store.unresolved_approval_nonces(id).is_empty()
                     || !store.unresolved_elicitation_nonces(id).is_empty(),
+                store.latest_reply_id(id),
             )
         })
         .await;
-        let Some((latest, holds_live_work, open_tool, awaiting_user)) = probe else {
+        let Some((latest, holds_live_work, open_tool, awaiting_user, reply_id)) = probe else {
             continue;
         };
         let last_ms = latest.map(|last| last.max(lease.idle_baseline_ms()));
@@ -340,7 +341,11 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
         {
             continue;
         }
-        if !state.acp_supervisor.has_native_save_evidence(&lease).await {
+        if !state
+            .acp_supervisor
+            .begin_idle_stop(&lease, activity_seq, reply_id.as_deref())
+            .await
+        {
             continue;
         }
         let receipt = match state.session_service.mark_idle_dormant(&id, scope).await {
@@ -356,8 +361,8 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
         let gate = { IDLE_DECISION_GATE.lock().unwrap().take() };
         #[cfg(test)]
         if let Some((entered, release)) = gate {
-            let _ = entered.send(());
-            let _ = release.await;
+            _ = entered.send(());
+            _ = release.await;
         }
         match state
             .acp_supervisor
@@ -542,6 +547,153 @@ mod tests {
                     assert_eq!(requests, ["session/new", "session/prompt"]);
                 }
             })
+        })
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_sandboxed_worker_stops_once_its_container_shows_the_conversation_saved() {
+        use crate::acp::acp_client::{SessionSandbox, TEST_LAUNCH_SANDBOX};
+        use crate::acp::supervisor::{Observed, SupervisorError};
+        use crate::process::worker_registry;
+        use crate::server::managed::with_managed;
+        use crate::session::capture::store;
+        use crate::session::test_support::local_exec_container_runtime;
+
+        with_managed(|scope| {
+            Box::pin(async move {
+                let root = scope.tempdir();
+                let (_runtime, execs, _) = local_exec_container_runtime(root.path());
+                let info = serde_json::from_value(serde_json::json!({"enabled": true,
+                    "image": "alpine", "container_name": "aoe-sandbox-idle",
+                    "container_workdir": "/workspace/p"}))
+                .unwrap();
+                let sandbox =
+                    SessionSandbox::from_info(&info, root.path(), root.path(), None).unwrap();
+                *TEST_LAUNCH_SANDBOX.lock().unwrap() = Some(sandbox);
+                let (mut live, prompt) = start_managed_idle_turn(scope, "sandbox", true).await;
+                reply(&live, "msg_1").await;
+                finish_managed_idle_turn(&mut live, &prompt).await;
+                let (id, lease) = (live.id().to_owned(), live.client.lease.clone());
+                let state = live.state.clone();
+                let supervisor = &state.acp_supervisor;
+                idle_pass(&live).await;
+                idle_pass(&live).await;
+                assert!(execs.exists(), "the container was asked");
+                assert_eq!(
+                    supervisor.running_lease(&id),
+                    Some(lease.clone()),
+                    "unsaved"
+                );
+
+                let transcript = store::transcript_path(
+                    store::transcript_layout("claude").unwrap(),
+                    std::env::var("CLAUDE_CONFIG_DIR").unwrap().as_ref(),
+                    "/workspace/p",
+                    &live.sid,
+                );
+                std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+                let line = |id| {
+                    format!(
+                        "{}\n",
+                        serde_json::json!({"message": {"id": id, "content": [{"type": "text", "text": id}]}})
+                    )
+                };
+                std::fs::write(&transcript, line("msg_1")).unwrap();
+                let (_, seq) = supervisor.idle_observation(&id).unwrap();
+                live.client.test_note_sandbox_save("another", seq);
+                idle_pass(&live).await;
+                assert_eq!(
+                    supervisor.running_lease(&id),
+                    Some(lease.clone()),
+                    "other id"
+                );
+
+                assert_mcp_retirement(&live, false).await;
+                let mut record = worker_registry::load(&id).unwrap().unwrap();
+                record.build_version.push_str("-stale");
+                worker_registry::save(&record).unwrap();
+                let observed = Observed {
+                    lease: &lease,
+                    admissions: lease.admissions(),
+                    latest_seq: supervisor.settled_seq(&id),
+                };
+                let update = supervisor
+                    .shutdown_stale_build(&id, observed, lease.spawned_runner().unwrap())
+                    .await;
+                assert!(
+                    matches!(update, Err(SupervisorError::Superseded(_))),
+                    "{update:?}"
+                );
+
+                let prompt = live.start_prompt("newer activity").await;
+                reply(&live, "msg_2").await;
+                finish_managed_idle_turn(&mut live, &prompt).await;
+                idle_pass(&live).await;
+                assert_eq!(
+                    supervisor.running_lease(&id),
+                    Some(lease.clone()),
+                    "older answer"
+                );
+                idle_pass(&live).await;
+                assert_eq!(
+                    supervisor.running_lease(&id),
+                    Some(lease.clone()),
+                    "second turn unsaved"
+                );
+
+                let saved = line("msg_1") + &line("msg_2");
+                std::fs::write(&transcript, &saved).unwrap();
+                idle_pass(&live).await;
+                let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+                let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+                *IDLE_DECISION_GATE.lock().unwrap() = Some((entered_tx, release_rx));
+                let refuse = async {
+                    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let busy = worker_registry::try_registry_lock(&id).unwrap().unwrap();
+                    release_tx.send(()).unwrap();
+                    busy
+                };
+                let (_, busy) = tokio::join!(idle_pass(&live), refuse);
+                drop(busy);
+                std::fs::write(&transcript, "").unwrap();
+                idle_pass(&live).await;
+                idle_pass(&live).await;
+                assert_eq!(
+                    supervisor.running_lease(&id),
+                    Some(lease),
+                    "emptied after a refused stop"
+                );
+
+                std::fs::write(&transcript, &saved).unwrap();
+                idle_pass(&live).await;
+                idle_pass(&live).await;
+                assert_eq!(supervisor.running_lease(&id), None);
+            })
+        })
+        .await;
+    }
+
+    async fn reply(live: &crate::server::test_support::ManagedControlSession, message_id: &str) {
+        live.native
+            .send(
+                serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
+                    "sessionId":live.sid,"update":{"sessionUpdate":"agent_message_chunk",
+                        "messageId":message_id,"content":{"type":"text","text":message_id}}
+                }}),
+            )
+            .await;
+    }
+
+    async fn idle_pass(live: &crate::server::test_support::ManagedControlSession) {
+        reap_idle_workers(&live.state).await;
+        crate::server::api::sessions::tests::wait_for("the sandbox check", || {
+            !live.client.sandbox_check_running()
         })
         .await;
     }
@@ -1359,7 +1511,7 @@ mod tests {
                         },
                     );
                     let mut events = state.acp_events_tx.subscribe();
-                    let _ = scope.bind_external_launch(&id, config);
+                    drop(scope.bind_external_launch(&id, config));
                     super::super::test_fixtures::enable_auto_resume(true);
                     live.make_quota_due();
                     // Physical retirement can clear the registry while the exact
