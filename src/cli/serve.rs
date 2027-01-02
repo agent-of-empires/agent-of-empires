@@ -1875,7 +1875,7 @@ pub(crate) async fn ensure_local_daemon(
         None
     };
     let service_installed = if existing.is_none() {
-        crate::cli::service::service_defined()?
+        crate::cli::service::service_installed()?
     } else {
         false
     };
