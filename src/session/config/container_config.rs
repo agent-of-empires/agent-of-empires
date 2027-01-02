@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
+use aoe_plugin_api::agent_integration::AgentTrustDeclaration;
 
 use crate::containers::{ContainerConfig, EnvEntry, NamedVolumeMount, RunPolicy, VolumeMount};
 use crate::git::GitWorktree;
@@ -2617,82 +2618,107 @@ pub(crate) fn ensure_folder_trust_config_for_active_agent(
     instance_id: &str,
     container_workspace_path: &str,
     is_yolo_mode: bool,
+    mounted: Option<&crate::containers::InspectedContainer>,
 ) -> Result<()> {
-    let Some(home) = dirs::home_dir() else {
-        return Ok(());
-    };
-
     let declared = declared_sandbox_agent(tool, command, session_config);
+    let desired = declared
+        .as_ref()
+        .map(|agent| declared_trust_mount(agent.contribution(), instance_id, is_yolo_mode))
+        .transpose()?
+        .flatten();
+    if let Some(mounted) = mounted {
+        let stage = staged_source(&crate::hooks::declared_sandbox_dir(instance_id)?.join("home"));
+        let wanted = desired
+            .as_ref()
+            .map(|mount| staged_source(Path::new(&mount.host_path)));
+        let target = desired
+            .as_ref()
+            .map(|mount| Path::new(&mount.container_path));
+        let effective = target.and_then(|target| inspected_bind_source(mounted, target, false));
+        let keep = wanted
+            .as_ref()
+            .filter(|source| effective.as_ref() == Some(*source));
+        let mut retired_wanted = false;
+        for volume in &mounted.bind_mounts {
+            let file = staged_source(Path::new(&volume.host_path));
+            if file.starts_with(&stage)
+                && keep != Some(&file)
+                && inspected_bind_source(mounted, Path::new(&volume.container_path), false).as_ref()
+                    == Some(&file)
+            {
+                blank_staged_file(&file).context(
+                    "The sandbox's old folder trust could not be cleared. Remove its container, then start the Session again.",
+                )?;
+                retired_wanted |= wanted.as_ref() == Some(&file);
+            }
+        }
+        // Don't re-grant trust at an old destination or write to an unused
+        // source when a different mount (including staged hooks) covers the target.
+        let replaced = target.is_some_and(|target| match &effective {
+            Some(source) => wanted.as_ref() != Some(source),
+            None => inspected_shadow_mount(mounted, target).is_some(),
+        });
+        if retired_wanted || replaced {
+            return Ok(());
+        }
+    }
     if let Some(trust) = declared
         .as_ref()
-        .and_then(|declared| declared.contribution().trust.clone())
+        .and_then(|agent| agent.contribution().trust.as_ref())
     {
-        let applies = crate::hooks::declared_trust_applies_in_sandbox(&trust, is_yolo_mode);
-        // A file name declared by an earlier launch stays staged, and a running
-        // container may still mount it.
-        if let Ok(stage) = crate::hooks::declared_sandbox_dir(instance_id) {
-            let home = stage.join("home");
-            blank_staged_tree(&home, Some(&home.join(&trust.file))).map_err(|e| {
-                e.context(format!(
-                    "cannot revoke the staged sandbox trust left under a previous file name for {tool}; refusing to reuse the container; make the files writable or remove the session's container and relaunch"
-                ))
-            })?;
-        }
-        let result = crate::hooks::declared_sandbox_dir(instance_id).and_then(|stage| {
-            let file = stage.join("home").join(&trust.file);
-            if !applies {
-                // A record staged by an earlier launch must not outlive it. A running
-                // container keeps its file mount on the old inode, so the file is
-                // blanked in place rather than unlinked.
-                return blank_staged_file(&file);
-            }
-            std::fs::create_dir_all(file.parent().expect("staged under home"))?;
+        let Some(volume) = desired else {
+            return Ok(());
+        };
+        let prepare = || -> Result<()> {
             // Bind-mounted into the container, which can plant a link here, and kept on
             // one inode, which a reused container may still mount.
-            // The sidecar is never mounted. A changed declaration blanks the file first,
-            // so the entry an earlier one wrote does not outlive it; the sidecar is
-            // written last, so a crash blanks again on the next launch.
+            let file = Path::new(&volume.host_path);
+            std::fs::create_dir_all(file.parent().expect("staged under home"))?;
+            let stage = crate::hooks::declared_sandbox_dir(instance_id)?;
             let marker = stage.join("trust-applied.json");
-            let applied = serde_json::json!([
-                &trust.file,
-                &trust.pointer,
-                &trust.value,
-                container_workspace_path
-            ])
-            .to_string();
+            let applied = declared_trust_record(trust, container_workspace_path);
+            // The marker is written last, so an interrupted update resets on retry.
             if std::fs::read_to_string(&marker).ok().as_deref() != Some(applied.as_str()) {
-                blank_staged_file(&file)?;
+                blank_staged_file(file)?;
             }
-            crate::hooks::write_declared_trust_in_place(&file, &trust, container_workspace_path)?;
-            Ok(std::fs::write(&marker, applied)?)
-        });
-        // A running container may still mount the old record, so a launch that
-        // could not update it must not go on to reuse that container.
-        return result.map_err(|e| {
-            let action = if applies { "update" } else { "revoke" };
-            e.context(format!(
-                "cannot {action} the staged sandbox trust file for {tool}; refusing to reuse the container; make the file writable or remove the session's container and relaunch"
-            ))
+            crate::hooks::write_declared_trust_in_place(file, trust, container_workspace_path)?;
+            std::fs::write(&marker, applied).context("saving the sandbox folder-trust record")
+        };
+        // A create starts from a discarded stage; a reused one can be left unwritable
+        // by a renamed file, or by what the agent wrote into it.
+        return prepare().context(if mounted.is_some() {
+            "The sandbox's folder trust could not be saved, so the Session was not started. Remove its container, then start the Session again."
+        } else {
+            "The sandbox's folder trust could not be saved, so the Session was not started. Check the permissions of AoE's app folder, then try again."
         });
     }
-
-    // A declaration dropped since an earlier launch leaves its record staged, and a
-    // running container may still mount it.
-    if let Ok(stage) = crate::hooks::declared_sandbox_dir(instance_id) {
-        blank_staged_tree(&stage.join("home"), None).map_err(|e| {
-            e.context(format!(
-                "cannot revoke the staged sandbox trust left by a removed declaration for {tool}; refusing to reuse the container; make the files writable or remove the session's container and relaunch"
-            ))
-        })?;
-    }
-    // A declaration that took over a bundled fallback owns its trust, even with none,
-    // so the native mount's name-based record is not written for it.
+    // A takeover owns its trust policy, including the absence of a declaration.
     if declared.is_some() && crate::plugin::bundled_agents::contains(tool) {
         return Ok(());
     }
 
     let active_agent = resolve_active_agent(tool, command, session_config);
     let config_tool = active_agent.map_or(tool, |agent| agent.name);
+    prepare_native_folder_trust(
+        tool,
+        config_tool,
+        session_config,
+        instance_id,
+        container_workspace_path,
+        is_yolo_mode,
+    );
+    Ok(())
+}
+
+fn prepare_native_folder_trust(
+    tool: &str,
+    config_tool: &str,
+    session_config: &super::SessionConfig,
+    instance_id: &str,
+    container_workspace_path: &str,
+    is_yolo_mode: bool,
+) {
+    let Some(home) = dirs::home_dir() else { return };
     // A session whose agent reads its own config dir (a wrapper exporting
     // CLAUDE_CONFIG_DIR, say) is seeded there instead: the staged directory
     // below is mounted at the built-in default, which that agent never opens.
@@ -2735,7 +2761,6 @@ pub(crate) fn ensure_folder_trust_config_for_active_agent(
             );
         }
     }
-    Ok(())
 }
 
 pub(crate) fn resolve_active_agent(
@@ -2876,6 +2901,8 @@ pub(crate) struct ContainerAgentSelection<'a> {
     selected_agent: Option<&'a str>,
     /// How the launch treats the credential file the agent's sandboxes share.
     credential_fold: CredentialFold,
+    // Outer Some identifies reuse even when inspection was not needed.
+    reuse: Option<Option<&'a crate::containers::InspectedContainer>>,
 }
 
 impl<'a> ContainerAgentSelection<'a> {
@@ -2885,7 +2912,18 @@ impl<'a> ContainerAgentSelection<'a> {
             command,
             selected_agent: None,
             credential_fold: CredentialFold::Freshest,
+            reuse: None,
         }
+    }
+
+    /// Compare the proposed mounts and reconcile staged hooks against observed mounts.
+    /// Enforce creation overlap rules separately if a replacement is needed.
+    pub(crate) fn for_existing_container(
+        mut self,
+        mounted: Option<&'a crate::containers::InspectedContainer>,
+    ) -> Self {
+        self.reuse = Some(mounted);
+        self
     }
 
     /// Set how the launch treats the shared credential file (see
@@ -3270,11 +3308,204 @@ fn declared_container_dir(
 }
 
 /// Whether binding at `target` would shadow, or be shadowed by, a bound mount.
-fn overlaps_bound_mount(target: &str, bound: &[VolumeMount]) -> bool {
-    bound.iter().any(|volume| {
+fn overlaps_bound_mount<'a>(
+    target: &str,
+    bound: impl IntoIterator<Item = &'a VolumeMount>,
+) -> bool {
+    bound.into_iter().any(|volume| {
         let (target, other) = (Path::new(target), Path::new(&volume.container_path));
         target.starts_with(other) || other.starts_with(target)
     })
+}
+
+fn declared_trust_mount(
+    entry: &aoe_plugin_api::agent_integration::AgentIntegrationContribution,
+    instance_id: &str,
+    yolo: bool,
+) -> Result<Option<VolumeMount>> {
+    let Some(trust) = entry
+        .trust
+        .as_ref()
+        .filter(|trust| crate::hooks::declared_trust_applies_in_sandbox(trust, yolo))
+    else {
+        return Ok(None);
+    };
+    let dir = declared_container_dir(entry, trust.config_dir_env_var.as_deref(), Path::new(""))
+        .context("The agent's sandbox folder-trust path is unsafe. Correct its plugin declaration before starting the Session.")?;
+    Ok(Some(VolumeMount {
+        host_path: crate::hooks::declared_sandbox_dir(instance_id)?
+            .join("home")
+            .join(&trust.file)
+            .to_string_lossy()
+            .into_owned(),
+        container_path: format!("{dir}/{}", trust.file),
+        read_only: false,
+    }))
+}
+
+/// A bind source with its parent links resolved, as some runtimes report it. The
+/// leaf stays, so [`blank_staged_file`] still refuses a link there.
+fn staged_source(path: &Path) -> PathBuf {
+    path.ancestors()
+        .skip(1)
+        .find_map(|dir| Some(dir.canonicalize().ok()?.join(path.strip_prefix(dir).ok()?)))
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Inspect for retained staged hooks, stale trust binds and currently applicable trust.
+pub(crate) fn needs_declared_mount_inspection(
+    instance_id: &str,
+    agent: ContainerAgentSelection<'_>,
+    session_config: &super::SessionConfig,
+    yolo: bool,
+) -> Result<bool> {
+    let stage = crate::hooks::declared_sandbox_dir(instance_id)?;
+    if stage.join("home").try_exists()? {
+        return Ok(true);
+    }
+    let Some(declared) = declared_sandbox_agent(agent.tool, agent.command, session_config) else {
+        return Ok(false);
+    };
+    let entry = declared.contribution();
+    Ok(entry
+        .trust
+        .as_ref()
+        .is_some_and(|trust| crate::hooks::declared_trust_applies_in_sandbox(trust, yolo))
+        || (entry.hooks.is_some() && stage.join("config").try_exists()?))
+}
+
+fn inspected_bind_source(
+    mounted: &crate::containers::InspectedContainer,
+    target: &Path,
+    writable: bool,
+) -> Option<PathBuf> {
+    crate::containers::container_interface::host_path_for_mounts(
+        &mounted.bind_mounts,
+        mounted
+            .ordinary_mounts
+            .iter()
+            .chain(&mounted.opaque_mounts)
+            .filter_map(|mount| mount.container_path.to_str()),
+        target,
+        writable,
+    )
+    .map(|source| staged_source(&source))
+}
+
+fn inspected_trust_mount_present(
+    wanted: &VolumeMount,
+    mounted: &crate::containers::InspectedContainer,
+    stage: &Path,
+    instance_id: &str,
+) -> Result<bool> {
+    let target = Path::new(&wanted.container_path);
+    if let Some(source) = inspected_bind_source(mounted, target, false) {
+        if source == staged_source(Path::new(&wanted.host_path)) {
+            return Ok(inspected_bind_source(mounted, target, true).is_some());
+        }
+        if source.starts_with(staged_source(stage)) {
+            return Ok(false);
+        }
+        // Use the effective bind root, not a suffix on the resolved file path.
+        let bind = mounted
+            .bind_mounts
+            .iter()
+            .filter(|bind| target.starts_with(&bind.container_path))
+            .max_by_key(|bind| Path::new(&bind.container_path).components().count())
+            .expect("effective source has a covering bind");
+        let root = Path::new(&bind.host_path);
+        let canonical = match root.canonicalize() {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error).context("checking the existing sandbox trust mount"),
+        };
+        let metadata = canonical.metadata()?;
+        let destination = Path::new(&bind.container_path);
+        let seed = if metadata.is_file() && !bind.read_only {
+            destination
+                .strip_prefix(CONTAINER_HOME)
+                .ok()
+                .filter(|name| {
+                    root.file_name() == name.file_name()
+                        && name.components().count() == 1
+                        && canonical.file_name() == name.file_name()
+                        && agent_config_mounts().iter().any(|mount| {
+                            mount
+                                .home_seed_files
+                                .iter()
+                                .any(|(file, _)| *name == Path::new(file))
+                        })
+                })
+        } else {
+            None
+        };
+        let store = if metadata.is_dir() {
+            &canonical
+        } else if seed.is_some() {
+            canonical
+                .parent()
+                .context("native home seed has no parent directory")?
+        } else {
+            return Ok(true);
+        };
+        let root = crate::session::anchored_fs::AnchoredDir::open_traversal(store)?;
+        let certified = crate::migrations::v033_isolate_sandbox_content::verified_content_root(
+            &crate::session::get_app_dir()?,
+            instance_id,
+            &root,
+        )?;
+        let managed = certified.is_some_and(|cert| {
+            seed.is_none_or(|name| {
+                agent_config_mounts().iter().any(|mount| {
+                    cert.roles.contains(&mount.container_suffix)
+                        && mount
+                            .home_seed_files
+                            .iter()
+                            .any(|(file, _)| name == Path::new(file))
+                })
+            })
+        });
+        return Ok(!managed);
+    }
+    Ok(inspected_shadow_mount(mounted, target).is_some_and(|mount| mount.kind == "volume"))
+}
+
+fn inspected_shadow_mount<'a>(
+    mounted: &'a crate::containers::InspectedContainer,
+    target: &Path,
+) -> Option<&'a crate::containers::container_interface::InspectedMount> {
+    mounted
+        .ordinary_mounts
+        .iter()
+        .chain(&mounted.opaque_mounts)
+        .filter(|mount| target.starts_with(&mount.container_path))
+        .max_by_key(|mount| mount.container_path.components().count())
+}
+
+/// Rebuild a stopped container only if it lacks trust that creation would mount.
+pub(crate) fn reused_container_needs_trust_mount(
+    instance_id: &str,
+    agent: ContainerAgentSelection<'_>,
+    session_config: &super::SessionConfig,
+    yolo: bool,
+    config: &ContainerConfig,
+    mounted: &crate::containers::InspectedContainer,
+) -> Result<bool> {
+    let Some(declared) = declared_sandbox_agent(agent.tool, agent.command, session_config) else {
+        return Ok(false);
+    };
+    let Some(wanted) = declared_trust_mount(declared.contribution(), instance_id, yolo)? else {
+        return Ok(false);
+    };
+    let stage = crate::hooks::declared_sandbox_dir(instance_id)?;
+    // Profile extras are in `volumes` whether their source is a host path or a
+    // volume name. Either can supply the destination on replacement.
+    Ok(
+        !inspected_trust_mount_present(&wanted, mounted, &stage, instance_id)?
+            && config
+                .host_path_for_container_path(Path::new(&wanted.container_path), false)
+                .is_some(),
+    )
 }
 
 /// What a plugin-declared sandbox mounts, staged per session outside the host
@@ -3282,6 +3513,7 @@ fn overlaps_bound_mount(target: &str, bound: &[VolumeMount]) -> bool {
 /// one directory and its trust file in another.
 struct DeclaredSandboxMounts {
     volumes: Vec<VolumeMount>,
+    trust_mount: Option<VolumeMount>,
     identity_publisher: Option<(PathBuf, String)>,
     identity_output: Option<(PathBuf, String)>,
 }
@@ -3291,18 +3523,76 @@ fn stage_declared_sandbox(
     instance_id: &str,
     profile_config: &super::Config,
     bound: &[VolumeMount],
+    extra_targets: &std::collections::HashSet<String>,
     yolo: bool,
+    reuse: Option<Option<&crate::containers::InspectedContainer>>,
 ) -> Result<DeclaredSandboxMounts> {
     let entry = declared.contribution();
     let stage = crate::hooks::declared_sandbox_dir(instance_id)?;
     let mut mounts = DeclaredSandboxMounts {
         volumes: Vec::new(),
+        trust_mount: None,
         identity_publisher: None,
         identity_output: None,
     };
-    // A failure here must not cost the trust mount below.
-    if let Some(hooks) = &entry.hooks {
-        let staged = (|| -> Result<()> {
+    let hook_dir = entry.hooks.as_ref().map(|hooks| {
+        let settings = Path::new(&hooks.settings_rel_path);
+        declared_container_dir(
+            entry,
+            hooks.config_dir_env_var.as_deref(),
+            settings.parent().unwrap_or_else(|| Path::new("")),
+        ).context("The agent's sandbox hooks path is unsafe. Correct its plugin declaration before starting the Session.")
+    }).transpose()?;
+    let validate_overlap = |overlap: bool| -> Result<()> {
+        anyhow::ensure!(
+            reuse.is_some() || !overlap,
+            "The agent's hooks or folder-trust path overlaps another sandbox mount. The Session was not started. Correct its plugin declaration, then try again."
+        );
+        Ok(())
+    };
+    let overlaps_automatic = |target: &str| {
+        // An extra replaces an automatic parent only at that parent's destination.
+        overlaps_bound_mount(
+            target,
+            bound.iter().filter(|volume| {
+                !Path::new(target).starts_with(&volume.container_path)
+                    || !extra_targets.contains(&volume.container_path)
+            }),
+        )
+    };
+    let trust = declared_trust_mount(entry, instance_id, yolo)?
+        .filter(|volume| !extra_targets.contains(&volume.container_path));
+    if let Some(trust) = &trust {
+        validate_overlap(overlaps_automatic(&trust.container_path))?;
+    }
+    let extra_supplies_trust = |target: &Path, nested: Option<&Path>| {
+        extra_targets.iter().any(|extra| {
+            let extra = Path::new(extra);
+            target.starts_with(extra)
+                && !nested
+                    .is_some_and(|nested| target.starts_with(nested) && nested.starts_with(extra))
+        })
+    };
+    // An installer failure must not cost an independent trust mount.
+    if let Some((hooks, container_dir)) = entry.hooks.as_ref().zip(hook_dir.as_ref()) {
+        let overridden = extra_targets.contains(container_dir);
+        let staged = (|| {
+            let leaf = Path::new(&hooks.settings_rel_path)
+                .file_name()
+                .context("declared settings path has no file name")?;
+            let config_dir = stage.join("config");
+            let settings_file = config_dir.join(leaf);
+            if overridden {
+                // The proposed extra has not replaced a retained container's bind.
+                let target = Path::new(container_dir).join(leaf);
+                let retained = reuse
+                    .flatten()
+                    .and_then(|mounted| inspected_bind_source(mounted, &target, false))
+                    .is_some_and(|source| source == staged_source(&settings_file));
+                if !retained {
+                    return Ok(None);
+                }
+            }
             let agent_hooks_enabled = profile_config.session.agent_hooks;
             let events = declared
                 .with_definition(|agent| {
@@ -3318,16 +3608,7 @@ fn stage_declared_sandbox(
                 })
                 .transpose()?
                 .unwrap_or_default();
-            let settings = Path::new(&hooks.settings_rel_path);
-            let (Some(rel_dir), Some(leaf)) = (settings.parent(), settings.file_name()) else {
-                anyhow::bail!(
-                    "declared settings path {} has no directory",
-                    settings.display()
-                );
-            };
-            let config_dir = stage.join("config");
             std::fs::create_dir_all(&config_dir)?;
-            let settings_file = config_dir.join(leaf);
             let target = crate::hooks::HookInstallTarget::Sandbox;
             match hooks.format {
                 aoe_plugin_api::agent_integration::AgentHookFormat::JsonSettings => {
@@ -3337,88 +3618,204 @@ fn stage_declared_sandbox(
                     crate::hooks::install_named_group_hooks(&settings_file, &events, target)
                 }
             }?;
-            if settings_file.is_file() {
-                let container_dir =
-                    declared_container_dir(entry, hooks.config_dir_env_var.as_deref(), rel_dir)
-                        .filter(|dir| !overlaps_bound_mount(dir, bound))
-                        .with_context(|| {
-                            "the declared container directory is unsafe or overlaps a mount"
-                        })?;
-                if !events.is_empty() {
-                    mounts.identity_output =
-                        mount_hook_status_dir(instance_id, &mut mounts.volumes)?;
-                    if events.iter().any(|event| event.identity_field.is_some()) {
-                        mounts.identity_publisher = Some((
-                            settings_file.clone(),
-                            format!("{container_dir}/{}", leaf.to_string_lossy()),
-                        ));
-                    }
+            if overridden || !settings_file.is_file() {
+                return Ok::<_, anyhow::Error>(None);
+            }
+            let overlaps = overlaps_automatic(container_dir);
+            if events.is_empty() {
+                // Keep compatible settings, but do not mount an empty hook directory
+                // over another automatic mount just because its file was retained.
+                let collides_with_trust = entry.hooks_and_trust_overlap()
+                    && trust.as_ref().is_some_and(|trust| {
+                        !extra_supplies_trust(
+                            Path::new(&trust.container_path),
+                            Some(Path::new(container_dir)),
+                        )
+                    });
+                if overlaps || collides_with_trust {
+                    return Ok(None);
+                }
+            } else {
+                mounts.identity_output = mount_hook_status_dir(instance_id, &mut mounts.volumes)?;
+            }
+            Ok(Some((config_dir, settings_file, events, overlaps)))
+        })();
+        match staged {
+            Ok(Some((config_dir, settings_file, events, overlaps))) => {
+                validate_overlap(overlaps)?;
+                if events.iter().any(|event| event.identity_field.is_some()) {
+                    let leaf = settings_file.file_name().expect("a staged settings file");
+                    let path = format!("{container_dir}/{}", leaf.to_string_lossy());
+                    mounts.identity_publisher = Some((settings_file, path));
                 }
                 mounts.volumes.push(VolumeMount {
-                    host_path: config_dir.to_string_lossy().to_string(),
-                    container_path: container_dir,
+                    host_path: config_dir.to_string_lossy().into_owned(),
+                    container_path: container_dir.clone(),
                     read_only: false,
                 });
             }
-            Ok(())
-        })();
-        if let Err(e) = staged {
-            tracing::warn!(target: "session.profile",
-                "Failed to stage sandbox hooks for {}: {e:#}", entry.tool);
+            Ok(None) => {}
+            Err(e) => tracing::warn!(target: "session.profile",
+                "Failed to stage sandbox hooks for {}: {e:#}", entry.tool),
         }
     }
-    if let Some(trust) = &entry.trust {
-        let file = stage.join("home").join(&trust.file);
-        if file.is_file() && crate::hooks::declared_trust_applies_in_sandbox(trust, yolo) {
-            // Validation refuses these overlaps too: one path cannot be both a file
-            // and a directory, and a mount over the staged hooks file would hide it.
-            let target =
-                declared_container_dir(entry, trust.config_dir_env_var.as_deref(), Path::new(""))
-                    .map(|dir| format!("{dir}/{}", trust.file))
-                    .filter(|target| {
-                        !overlaps_bound_mount(target, bound) && !entry.hooks_and_trust_overlap()
-                    });
-            match target {
-                Some(container_path) => mounts.volumes.push(VolumeMount {
-                    host_path: file.to_string_lossy().to_string(),
-                    container_path,
-                    read_only: false,
-                }),
-                None => tracing::warn!(target: "session.profile",
-                    "Not mounting the declared trust file for {}: its container directory is unsafe or overlaps a mount",
-                    entry.tool),
-            }
+    if let Some(trust) = trust {
+        let target = Path::new(&trust.container_path);
+        let selected_hooks = hook_dir.as_deref().filter(|dir| {
+            mounts
+                .volumes
+                .iter()
+                .any(|mount| mount.container_path == *dir)
+        });
+        // A selected nested bind takes precedence over a broader extra volume.
+        if !extra_supplies_trust(target, selected_hooks.map(Path::new)) {
+            validate_overlap(entry.hooks_and_trust_overlap() && selected_hooks.is_some())?;
+            mounts.trust_mount = Some(trust);
         }
     }
     Ok(mounts)
 }
 
-/// Drops the staged declared trust files before a container is created, so one that
-/// [`blank_staged_file`] cannot clear, or one an earlier file name left where the new
-/// path needs a directory or a file, never blocks it. The caller guarantees no earlier
-/// container is left to mount them.
-pub(crate) fn discard_staged_declared_trust(
-    tool: &str,
-    command: Option<&str>,
+/// Captured with the mount plan; preparation never reselects an agent.
+#[derive(Default)]
+pub(crate) enum FolderTrustPlan {
+    #[default]
+    None,
+    Native(&'static str),
+    Declared(Box<AgentTrustDeclaration>),
+}
+
+fn declared_trust_record(trust: &AgentTrustDeclaration, workdir: &str) -> String {
+    serde_json::json!([&trust.file, &trust.pointer, &trust.value, workdir]).to_string()
+}
+
+/// Prepare the selected input before removing a stopped guest or creating a new one.
+pub(crate) fn prepare_new_container_trust(
+    agent: ContainerAgentSelection<'_>,
     session_config: &super::SessionConfig,
     instance_id: &str,
-) {
-    if declared_sandbox_agent(tool, command, session_config)
-        .and_then(|declared| declared.contribution().trust.clone())
-        .is_none()
-    {
-        return;
-    }
-    let result = crate::hooks::declared_sandbox_dir(instance_id).and_then(|stage| {
-        match std::fs::remove_dir_all(stage.join("home")) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
+    yolo: SandboxYolo,
+    config: &ContainerConfig,
+) -> Result<Option<PreparedDeclaredTrust>> {
+    match &config.folder_trust {
+        FolderTrustPlan::None => Ok(None),
+        FolderTrustPlan::Native(tool) => {
+            prepare_native_folder_trust(
+                agent.tool,
+                tool,
+                session_config,
+                instance_id,
+                &config.working_dir,
+                yolo.enabled,
+            );
+            Ok(None)
         }
-    });
-    if let Err(e) = result {
-        tracing::warn!(target: "session.profile",
-            "Failed to discard the staged sandbox trust file for {tool}: {e:#}");
+        FolderTrustPlan::Declared(trust) => {
+            let stage = crate::hooks::declared_sandbox_dir(instance_id)?;
+            prepare_fresh_declared_trust(&stage, trust, &config.working_dir).map(Some).context(
+                "The sandbox's folder trust could not be saved, so the Session was not started. Check the permissions of AoE's app folder, then try again.",
+            )
+        }
     }
+}
+
+/// The stopped guest still owns its old trust until its removal succeeds.
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct PreparedDeclaredTrust {
+    scratch: Option<tempfile::TempDir>,
+    home: PathBuf,
+    marker: PathBuf,
+    had_home: bool,
+    had_marker: bool,
+    installed_home: bool,
+    installed_marker: bool,
+}
+
+impl PreparedDeclaredTrust {
+    pub(crate) fn commit(mut self) {
+        drop(self.scratch.take());
+    }
+}
+
+impl Drop for PreparedDeclaredTrust {
+    fn drop(&mut self) {
+        use std::fs;
+
+        let Some(scratch) = self.scratch.take() else {
+            return;
+        };
+        let previous_home = scratch.path().join("previous-home");
+        let previous_marker = scratch.path().join("previous-marker");
+        let restore_home = (|| {
+            if self.installed_home {
+                fs::rename(&self.home, scratch.path().join("home"))?;
+            }
+            if self.had_home {
+                fs::rename(&previous_home, &self.home)?;
+            }
+            Ok::<_, std::io::Error>(())
+        })();
+        let restore_marker = if !self.installed_marker {
+            Ok(())
+        } else if self.had_marker {
+            fs::rename(&previous_marker, &self.marker)
+        } else {
+            fs::rename(&self.marker, scratch.path().join("new-marker"))
+        };
+        if restore_home.is_err() || restore_marker.is_err() {
+            let recovery = scratch.keep();
+            tracing::error!(target: "session.profile", path = %recovery.display(),
+                ?restore_home, ?restore_marker, "sandbox trust rollback did not finish; previous files retained");
+        }
+    }
+}
+
+fn prepare_fresh_declared_trust(
+    stage: &Path,
+    trust: &AgentTrustDeclaration,
+    workdir: &str,
+) -> Result<PreparedDeclaredTrust> {
+    use std::{fs, io::Write};
+
+    fs::create_dir_all(stage)?;
+    let scratch = tempfile::tempdir_in(stage)?;
+    let new_home = scratch.path().join("home");
+    let previous_home = scratch.path().join("previous-home");
+    let previous_marker = scratch.path().join("previous-marker");
+    let file = new_home.join(&trust.file);
+    fs::create_dir_all(file.parent().expect("trust file under staged home"))?;
+    crate::hooks::write_declared_trust_in_place(&file, trust, workdir)?;
+    let mut record = tempfile::NamedTempFile::new_in(stage)?;
+    record.write_all(declared_trust_record(trust, workdir).as_bytes())?;
+
+    let mut prepared = PreparedDeclaredTrust {
+        scratch: Some(scratch),
+        home: stage.join("home"),
+        marker: stage.join("trust-applied.json"),
+        had_home: false,
+        had_marker: false,
+        installed_home: false,
+        installed_marker: false,
+    };
+    // Pin the original marker inode without opening a gap at its public path.
+    prepared.had_marker = match fs::hard_link(&prepared.marker, &previous_marker) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error).context("saving the sandbox folder-trust record"),
+    };
+    prepared.had_home = match fs::rename(&prepared.home, previous_home) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error).context("saving the previous sandbox trust files"),
+    };
+    fs::rename(new_home, &prepared.home)?;
+    prepared.installed_home = true;
+    record
+        .persist(&prepared.marker)
+        .context("saving the sandbox folder-trust record")?;
+    prepared.installed_marker = true;
+    Ok(prepared)
 }
 
 /// Blanks a staged file to `{}` through the same inode. A link, FIFO or hardlinked file
@@ -3439,24 +3836,6 @@ fn blank_staged_file(file: &Path) -> Result<()> {
                 .with_context(|| format!("blanking {}", file.display()))
         }
     }
-}
-
-/// Blanks every file under `dir` except `keep`, never following a symlink.
-fn blank_staged_tree(dir: &Path, keep: Option<&Path>) -> Result<()> {
-    let entries = match std::fs::read_dir(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        entries => entries.with_context(|| format!("reading {}", dir.display()))?,
-    };
-    for entry in entries {
-        let path = entry?.path();
-        let kind = std::fs::symlink_metadata(&path)?.file_type();
-        if kind.is_dir() {
-            blank_staged_tree(&path, keep)?;
-        } else if !kind.is_symlink() && keep != Some(path.as_path()) {
-            blank_staged_file(&path)?;
-        }
-    }
-    Ok(())
 }
 
 fn validate_managed_container_environment(
@@ -4100,39 +4479,6 @@ pub(crate) fn build_container_config(
         });
     }
 
-    // The agent registry distinguishes approval gates from startup-only trust prompts.
-    // A new container mounts only what applies, so a failed revocation is not fatal here.
-    if let Err(e) = ensure_folder_trust_config_for_active_agent(
-        agent_selection.tool,
-        agent_selection.command,
-        profile_session_config,
-        instance_id,
-        &workspace_path,
-        yolo.enabled,
-    ) {
-        tracing::warn!(target: "session.profile", "{e:#}");
-    }
-    if let Some(declared) = &plugin_agent {
-        match stage_declared_sandbox(
-            declared,
-            instance_id,
-            profile_config,
-            &volumes,
-            yolo.enabled,
-        ) {
-            Ok(staged) => {
-                volumes.extend(staged.volumes);
-                identity_output_path = identity_output_path.or(staged.identity_output);
-                if let Some(path) = staged.identity_publisher {
-                    identity_publisher_installed = true;
-                    identity_publisher_path = Some(path);
-                }
-            }
-            Err(e) => tracing::warn!(target: "session.profile",
-                "Failed to stage sandbox config for {}: {e:#}", agent_selection.tool),
-        }
-    }
-
     // Add extra_volumes from config (host:container format)
     // Also collect container paths to filter conflicting volume_ignores later
     tracing::debug!(target: "session.profile",
@@ -4141,6 +4487,7 @@ pub(crate) fn build_container_config(
     );
     let mut extra_volume_container_paths: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    let mut extra_volumes = Vec::new();
     for entry in &sandbox_config.extra_volumes {
         if let Some(volume) = parse_extra_volume(entry) {
             tracing::info!(target: "session.profile",
@@ -4150,11 +4497,39 @@ pub(crate) fn build_container_config(
                 volume.read_only
             );
             extra_volume_container_paths.insert(volume.container_path.clone());
-            volumes.push(volume);
+            extra_volumes.push(volume);
         } else {
             tracing::warn!(target: "session.profile", "Ignoring malformed extra_volume entry: {}", entry);
         }
     }
+    let mut declared_trust = None;
+    if let Some(declared) = &plugin_agent {
+        let staged = stage_declared_sandbox(
+            declared,
+            instance_id,
+            profile_config,
+            &volumes,
+            &extra_volume_container_paths,
+            yolo.enabled,
+            agent_selection.reuse,
+        )?;
+        volumes.extend(staged.volumes);
+        if let Some(mount) = staged.trust_mount {
+            let trust = declared
+                .contribution()
+                .trust
+                .as_ref()
+                .expect("selected declared trust");
+            volumes.push(mount.clone());
+            declared_trust = Some((mount, trust));
+        }
+        identity_output_path = identity_output_path.or(staged.identity_output);
+        if let Some(path) = staged.identity_publisher {
+            identity_publisher_installed = true;
+            identity_publisher_path = Some(path);
+        }
+    }
+    volumes.extend(extra_volumes);
 
     // Resolve volume_ignores into concrete container mount paths. Literal entries
     // mount unconditionally at every workspace base (the path need not exist yet,
@@ -4268,8 +4643,9 @@ pub(crate) fn build_container_config(
                 });
     }
 
-    Ok(ContainerConfig {
+    let mut config = ContainerConfig {
         working_dir: workspace_path,
+        folder_trust: FolderTrustPlan::None,
         volumes: deduped,
         anonymous_volumes,
         named_ignore_volumes,
@@ -4308,7 +4684,31 @@ pub(crate) fn build_container_config(
             security_opt: sandbox_config.security_opt.clone(),
             extra_run_args: sandbox_config.extra_run_args.clone(),
         },
-    })
+    };
+    config.folder_trust = if let Some((mount, declaration)) = declared_trust {
+        if config.path_is_mounted(
+            Path::new(&mount.host_path),
+            Path::new(&mount.container_path),
+            true,
+        ) {
+            FolderTrustPlan::Declared(Box::new(declaration.clone()))
+        } else {
+            FolderTrustPlan::None
+        }
+    } else if plugin_agent.as_ref().is_none_or(|agent| {
+        agent.contribution().trust.is_none()
+            && !crate::plugin::bundled_agents::contains(agent_selection.tool)
+    }) {
+        mounts
+            .iter()
+            .find(|mount| mount.tool_name == config_tool)
+            .map_or(FolderTrustPlan::None, |mount| {
+                FolderTrustPlan::Native(mount.tool_name)
+            })
+    } else {
+        FolderTrustPlan::None
+    };
+    Ok(config)
 }
 
 /// Normalize the configured `sandbox.network` into the value passed to
@@ -4383,7 +4783,7 @@ mod tests {
             &crate::session::config::effective_profile(profile),
             Path::new(project_path_str),
         );
-        super::build_container_config(
+        let config = super::build_container_config(
             project_path_str,
             sandbox_info,
             agent_selection,
@@ -4391,7 +4791,41 @@ mod tests {
             instance_id,
             workspace_info,
             &launch_config,
-        )
+        )?;
+        if let Some(trust) = prepare_new_container_trust(
+            agent_selection,
+            &launch_config.profile.session,
+            instance_id,
+            yolo,
+            &config,
+        )? {
+            trust.commit();
+        }
+        Ok(config)
+    }
+
+    fn staged_trust_mount(instance: &str, file: &str) -> VolumeMount {
+        let home = crate::hooks::declared_sandbox_dir(instance).unwrap();
+        VolumeMount {
+            host_path: home.join("home").join(file).to_string_lossy().into_owned(),
+            container_path: format!("/root/{file}"),
+            read_only: false,
+        }
+    }
+
+    /// A reused container that mounts these staged trust files.
+    fn mounting(instance: &str, files: &[&str]) -> crate::containers::InspectedContainer {
+        crate::containers::InspectedContainer {
+            id: "existing".into(),
+            running: false,
+            bind_mounts: files
+                .iter()
+                .map(|f| staged_trust_mount(instance, f))
+                .collect(),
+            ordinary_mounts: Vec::new(),
+            opaque_mounts: Vec::new(),
+            runtime_handler: None,
+        }
     }
 
     struct IsolatedHome {
@@ -6919,23 +7353,6 @@ sandbox = "SANDBOX"
             }
         }
 
-        // A later launch without Yolo drops a record an earlier Yolo launch staged.
-        crate::session::test_support::install_agent_plugin(
-            "acme.declared-sandbox",
-            &DECLARED_SANDBOX_PLUGIN.replace("SANDBOX", "yolo_only"),
-        );
-        assert!(mount_of(&launch("declared-flip", true), "/root/.example.json").is_some());
-        let staged = crate::hooks::declared_sandbox_dir("declared-flip")
-            .unwrap()
-            .join("home/.example.json");
-        let inode = |path: &Path| std::os::unix::fs::MetadataExt::ino(&fs::metadata(path).unwrap());
-        let mounted_inode = inode(&staged);
-        assert!(mount_of(&launch("declared-flip", false), "/root/.example.json").is_none());
-        // A running container keeps its mount on the old inode, so the record is
-        // blanked in place, not unlinked.
-        assert_eq!(inode(&staged), mounted_inode);
-        assert_eq!(fs::read_to_string(&staged).unwrap(), "{}");
-
         // A link planted in the staged directory is discarded on create, never followed.
         crate::session::test_support::install_agent_plugin(
             "acme.declared-sandbox",
@@ -6946,12 +7363,6 @@ sandbox = "SANDBOX"
         let stage = crate::hooks::declared_sandbox_dir("declared-link").unwrap();
         fs::create_dir_all(stage.join("home")).unwrap();
         std::os::unix::fs::symlink(&outside, stage.join("home/.example.json")).unwrap();
-        discard_staged_declared_trust(
-            "example-helper",
-            Some("example-helper"),
-            &super::super::SessionConfig::default(),
-            "declared-link",
-        );
         let config = launch("declared-link", false);
         assert_eq!(fs::read_to_string(&outside).unwrap(), "{}");
         let staged = mount_of(&config, "/root/.example.json").unwrap();
@@ -7023,6 +7434,7 @@ sandbox = "SANDBOX"
                 "declared-revoke",
                 "/workspace/project",
                 yolo,
+                Some(&mounting("declared-revoke", &[".example.json"])),
             )
         };
 
@@ -7031,11 +7443,7 @@ sandbox = "SANDBOX"
             eprintln!("the file is writable (privileged); revocation failure not exercised");
             return;
         }
-        let error = revoke(false).expect_err("a revocation that failed is an error");
-        assert!(
-            format!("{error:#}").contains("refusing to reuse the container"),
-            "{error:#}"
-        );
+        revoke(false).expect_err("a revocation that failed is an error");
         assert_eq!(
             fs::read_to_string(&file).unwrap(),
             r#"{"projects":{}}"#,
@@ -7070,6 +7478,7 @@ sandbox = "SANDBOX"
                 id,
                 "/workspace/project",
                 false,
+                None,
             )
             .unwrap()
         };
@@ -7146,6 +7555,7 @@ sandbox = "SANDBOX"
             "declared-hardlink",
             "/workspace/project",
             false,
+            Some(&mounting("declared-hardlink", &[".example.json"])),
         )
         .expect_err("a hardlinked file cannot be blanked in place");
 
@@ -7181,6 +7591,7 @@ sandbox = "SANDBOX"
                 "declared-held",
                 "/workspace/project",
                 yolo,
+                Some(&mounting("declared-held", &[".example.json"])),
             )
         };
         let file = crate::hooks::declared_sandbox_dir("declared-held")
@@ -7203,7 +7614,10 @@ sandbox = "SANDBOX"
         assert_eq!(fs::metadata(&file).unwrap().ino(), inode);
         assert_eq!(held()["projects"]["/workspace/project"]["trusted"], false);
 
+        let leftover = file.with_file_name("unmounted.json");
+        fs::write(&leftover, "left alone").unwrap();
         ensure(false).unwrap();
+        assert_eq!(fs::read_to_string(leftover).unwrap(), "left alone");
         assert_eq!(fs::metadata(&file).unwrap().ino(), inode);
         assert_eq!(held(), serde_json::json!({}));
     }
@@ -7236,6 +7650,7 @@ sandbox = "SANDBOX"
                 "declared-retire",
                 "/workspace/project",
                 false,
+                None,
             )
         };
         let file = crate::hooks::declared_sandbox_dir("declared-retire")
@@ -7285,6 +7700,7 @@ sandbox = "SANDBOX"
         let temp_home = TempDir::new().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(temp_home.path());
         let plugin = DECLARED_SANDBOX_PLUGIN.replace("SANDBOX", "always");
+        let mounted_files = mounting("declared-dropped", &[".example.json"]);
         let launch = || {
             ensure_folder_trust_config_for_active_agent(
                 "example-helper",
@@ -7293,6 +7709,7 @@ sandbox = "SANDBOX"
                 "declared-dropped",
                 "/workspace/project",
                 false,
+                Some(&mounted_files),
             )
             .unwrap()
         };
@@ -7329,7 +7746,7 @@ sandbox = "SANDBOX"
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let temp_home = TempDir::new().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(temp_home.path());
-        let try_launch = || {
+        let try_launch = |mounted: &[&str]| {
             ensure_folder_trust_config_for_active_agent(
                 "example-helper",
                 Some("example-helper"),
@@ -7337,12 +7754,14 @@ sandbox = "SANDBOX"
                 "declared-renamed",
                 "/workspace/project",
                 false,
+                Some(&mounting("declared-renamed", mounted)),
             )
         };
-        let launch = || try_launch().unwrap();
+        let launch = |mounted: &[&str]| try_launch(mounted).unwrap();
         let home = crate::hooks::declared_sandbox_dir("declared-renamed")
             .unwrap()
             .join("home");
+        let project = TempDir::new().unwrap();
         let install = |name: &str| {
             crate::session::test_support::install_agent_plugin(
                 "acme.declared-sandbox",
@@ -7355,13 +7774,13 @@ sandbox = "SANDBOX"
         };
 
         install(".a.json");
-        launch();
+        launch(&[]);
         let old = home.join(".a.json");
         let mounted = fs::metadata(&old).unwrap().ino();
         assert!(fs::read_to_string(&old).unwrap().contains("trusted"));
 
         install(".b.json");
-        launch();
+        launch(&[".a.json"]);
 
         assert_eq!(fs::read_to_string(&old).unwrap(), "{}");
         assert_eq!(fs::metadata(&old).unwrap().ino(), mounted);
@@ -7371,20 +7790,615 @@ sandbox = "SANDBOX"
 
         for (from, to) in [(".c.json", ".c.json/d.json"), (".e.json/f.json", ".e.json")] {
             install(from);
-            launch();
+            launch(&[]);
             install(to);
-            assert!(try_launch().is_err(), "{from} -> {to} reuses the container");
-            assert_eq!(fs::read_to_string(home.join(from)).unwrap(), "{}");
-            discard_staged_declared_trust(
-                "example-helper",
-                Some("example-helper"),
-                &super::super::SessionConfig::default(),
-                "declared-renamed",
+            assert!(
+                try_launch(&[from]).is_err(),
+                "{from} -> {to} reuses the container"
             );
-            launch();
+            assert_eq!(fs::read_to_string(home.join(from)).unwrap(), "{}");
+            build_container_config(
+                project.path().to_str().unwrap(),
+                &build_minimal_sandbox_info(),
+                ContainerAgentSelection::new("example-helper", Some("example-helper")),
+                SandboxYolo::default(),
+                "declared-renamed",
+                None,
+                "",
+            )
+            .unwrap();
             assert!(fs::read_to_string(home.join(to))
                 .unwrap()
                 .contains("trusted"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn reuse_revokes_same_filename_trust_at_an_obsolete_target() {
+        use std::os::unix::fs::MetadataExt;
+        let _home = IsolatedHome::new();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let project = TempDir::new().unwrap();
+        let explicit = project.path().join("explicit.json");
+        let contents = "{\"user\":true}";
+        fs::write(&explicit, contents).unwrap();
+        let instance = "moved-trust-target";
+        let stage = crate::hooks::declared_sandbox_dir(instance).unwrap();
+        let plugin = DECLARED_SANDBOX_PLUGIN.replace("SANDBOX", "always");
+        let install = |manifest: &str| {
+            crate::session::test_support::install_agent_plugin("acme.declared-sandbox", manifest);
+        };
+        let prepare = |mounts: Option<&crate::containers::InspectedContainer>| {
+            ensure_folder_trust_config_for_active_agent(
+                "example-helper",
+                Some("example-helper"),
+                &Default::default(),
+                instance,
+                "/workspace/project",
+                false,
+                mounts,
+            )
+            .unwrap();
+        };
+        install(&plugin);
+        prepare(None);
+        let mounted = mounting(instance, &[".example.json"]);
+        let old = PathBuf::from(&mounted.bind_mounts[0].host_path);
+        let inode = fs::metadata(&old).unwrap().ino();
+        assert!(fs::read_to_string(&old).unwrap().contains("trusted"));
+        let unmounted = old.with_file_name("unmounted.json");
+        fs::write(&unmounted, contents).unwrap();
+
+        install(&plugin.replace(
+            "file = \".example.json\"",
+            "file = \".example.json\"\nconfig_dir_env_var = \"EXAMPLE_CONFIG_DIR\"",
+        ));
+        // The new destination is absent, covered by a named volume, supplied by a
+        // nested explicit bind, or supplied by the staged file itself. The old
+        // file may only be prepared again when it actually wins at the new target.
+        let named = crate::containers::container_interface::InspectedMount {
+            kind: "volume".into(),
+            name: Some("explicit-settings".into()),
+            source: None,
+            container_path: "/opt".into(),
+            read_only: true,
+        };
+        let target = "/opt/example/.example.json";
+        let wanted = VolumeMount {
+            container_path: target.into(),
+            ..mounted.bind_mounts[0].clone()
+        };
+        let nested = |path: &Path| VolumeMount {
+            host_path: path.to_string_lossy().into_owned(),
+            container_path: target.into(),
+            read_only: path != old.as_path(),
+        };
+        for (case, volume, bind, present, automatic) in [
+            ("missing", None, None, false, false),
+            ("named volume", Some(named.clone()), None, true, false),
+            (
+                "nested explicit",
+                Some(named.clone()),
+                Some(nested(&explicit)),
+                true,
+                false,
+            ),
+            (
+                "nested automatic",
+                Some(named),
+                Some(nested(&old)),
+                true,
+                true,
+            ),
+        ] {
+            let mut observed = mounted.clone();
+            observed.ordinary_mounts.extend(volume);
+            observed.bind_mounts.extend(bind);
+            fs::write(&old, r#"{"stale":true}"#).unwrap();
+            assert_eq!(
+                inspected_trust_mount_present(&wanted, &observed, &stage, instance).unwrap(),
+                present,
+                "{case}"
+            );
+            prepare(Some(&observed));
+            let actual: serde_json::Value =
+                serde_json::from_slice(&fs::read(&old).unwrap()).unwrap();
+            if automatic {
+                assert_eq!(
+                    actual["projects"]["/workspace/project"]["trusted"], true,
+                    "{case}"
+                );
+            } else {
+                assert_eq!(
+                    actual,
+                    serde_json::json!({}),
+                    "{case}: obsolete trust was not revoked"
+                );
+            }
+        }
+        assert_eq!(fs::metadata(&old).unwrap().ino(), inode);
+        assert_eq!(fs::read_to_string(explicit).unwrap(), contents);
+        assert_eq!(fs::read_to_string(unmounted).unwrap(), contents);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn planning_a_container_writes_no_trust() {
+        let _home = IsolatedHome::new();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        crate::session::test_support::install_agent_plugin(
+            "acme.declared-sandbox",
+            &DECLARED_SANDBOX_PLUGIN.replace("SANDBOX", "always"),
+        );
+        let project = TempDir::new().unwrap();
+        let plan = |instance: &str, extra_volumes: Vec<String>| {
+            let mut launch =
+                crate::session::storage::local_launch_configuration("", project.path());
+            launch.profile.sandbox.extra_volumes = extra_volumes;
+            super::build_container_config(
+                project.path().to_str().unwrap(),
+                &build_minimal_sandbox_info(),
+                ContainerAgentSelection::new("example-helper", None),
+                SandboxYolo::default(),
+                instance,
+                None,
+                &launch,
+            )
+            .unwrap()
+            .volumes
+        };
+        let wanted = staged_trust_mount("plan", ".example.json");
+        assert!(plan("plan", vec![]).contains(&wanted));
+        assert!(!Path::new(&wanted.host_path).exists());
+
+        // `extra_volumes` override the automatic mount rather than refusing.
+        let own = plan("own", vec!["/host/own:/root/.example.json".into()]);
+        assert!(!own.contains(&staged_trust_mount("own", ".example.json")));
+        assert!(own.iter().any(|volume| volume.host_path == "/host/own"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn recreate_keeps_compatible_settings_when_status_hooks_are_disabled() {
+        let _home = IsolatedHome::new();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let plugin = DECLARED_SANDBOX_PLUGIN.replace("SANDBOX", "yolo_only");
+        crate::session::test_support::install_agent_plugin("acme.declared-sandbox", &plugin);
+        let project = TempDir::new().unwrap();
+        let mut launch = crate::session::storage::local_launch_configuration("", project.path());
+        let instance = "retain-config";
+        let settings = crate::hooks::declared_sandbox_dir(instance)
+            .unwrap()
+            .join("config/settings.json");
+        let plan = |launch: &crate::session::LaunchConfig| {
+            super::build_container_config(
+                project.path().to_str().unwrap(),
+                &build_minimal_sandbox_info(),
+                ContainerAgentSelection::new("example-helper", None),
+                SandboxYolo::default(),
+                instance,
+                None,
+                launch,
+            )
+            .unwrap()
+        };
+        launch.profile.session.agent_hooks = true;
+        let first = plan(&launch);
+        let target = Path::new("/opt/example/settings.json");
+        assert!(first.path_is_mounted(&settings, target, true));
+        let mut original: serde_json::Value =
+            serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+        original["agent_settings"] = serde_json::json!({"preserve":true});
+        let hooks = original["hooks"].as_object_mut().unwrap();
+        let event = hooks.keys().next().unwrap().clone();
+        let group = &mut hooks.get_mut(&event).unwrap()[0];
+        let user_hook = serde_json::json!({"type":"command","command":"user-hook"});
+        group["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .push(user_hook.clone());
+        let mut user_group = group.clone();
+        user_group["hooks"] = serde_json::json!([user_hook]);
+        hooks.insert("PreToolUse".into(), serde_json::json!([]));
+        let mut expected = original.clone();
+        expected["hooks"][&event] = serde_json::json!([user_group]);
+        fs::write(&settings, serde_json::to_vec(&original).unwrap()).unwrap();
+        launch.profile.session.agent_hooks = false;
+        let recreated = plan(&launch);
+        assert!(recreated.path_is_mounted(&settings, target, true));
+        let retained: serde_json::Value =
+            serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+        assert_eq!(retained, expected);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn nested_hook_bind_does_not_hide_the_selected_trust_file() {
+        let _home = IsolatedHome::new();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        crate::session::test_support::install_agent_plugin(
+            "acme.declared-sandbox",
+            &DECLARED_SANDBOX_PLUGIN
+                .replace("SANDBOX", "always")
+                .replace(
+                    "file = \".example.json\"",
+                    "file = \".example.json\"\nconfig_dir_env_var = \"EXAMPLE_CONFIG_DIR\"",
+                ),
+        );
+        let project = TempDir::new().unwrap();
+        let explicit_dir = project.path().join("example");
+        fs::create_dir(&explicit_dir).unwrap();
+        let explicit = explicit_dir.join(".example.json");
+        let original = r#"{"user":true}"#;
+        fs::write(&explicit, original).unwrap();
+        let agent = ContainerAgentSelection::new("example-helper", None);
+        let yolo = SandboxYolo::default();
+        for (instance, src, dest, hooks, automatic) in [
+            ("nested-hooks", project.path(), "/opt", true, true),
+            ("disabled-hooks", project.path(), "/opt", false, false),
+            (
+                "exact-directory",
+                explicit_dir.as_path(),
+                "/opt/example",
+                true,
+                false,
+            ),
+        ] {
+            let mut launch =
+                crate::session::storage::local_launch_configuration("", project.path());
+            launch.profile.session.agent_hooks = hooks;
+            launch.profile.sandbox.extra_volumes = vec![format!("{}:{dest}:ro", src.display())];
+            let plan = super::build_container_config(
+                project.path().to_str().unwrap(),
+                &build_minimal_sandbox_info(),
+                agent,
+                yolo,
+                instance,
+                None,
+                &launch,
+            )
+            .unwrap();
+            let staged = staged_trust_mount(instance, ".example.json");
+            let staged = Path::new(&staged.host_path);
+            let expected = if automatic { staged } else { &explicit };
+            assert!(
+                plan.path_is_mounted(expected, Path::new("/opt/example/.example.json"), false),
+                "{instance}: wrong effective trust source"
+            );
+            let prepared =
+                prepare_new_container_trust(agent, &launch.profile.session, instance, yolo, &plan)
+                    .unwrap();
+            if let Some(trust) = prepared {
+                trust.commit();
+            }
+            if automatic {
+                let trust = fs::read_to_string(staged).unwrap();
+                let trust: serde_json::Value = serde_json::from_str(&trust).unwrap();
+                assert_eq!(trust["projects"][&plan.working_dir]["trusted"], true);
+            } else {
+                assert!(!staged.exists());
+            }
+            assert_eq!(fs::read_to_string(&explicit).unwrap(), original);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn create_prepares_only_the_selected_trust_source() {
+        let _home = IsolatedHome::new();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        crate::session::test_support::install_agent_plugin(
+            "acme.declared-sandbox",
+            &DECLARED_SANDBOX_PLUGIN.replace("SANDBOX", "always"),
+        );
+        let project = TempDir::new().unwrap();
+        let mut launch = crate::session::storage::local_launch_configuration("", project.path());
+        let agent = ContainerAgentSelection::new("example-helper", None);
+        let stage = crate::hooks::declared_sandbox_dir("trust-input").unwrap();
+        // Cannot save the marker even after fresh-create cleanup of the staged home.
+        fs::create_dir_all(stage.join("trust-applied.json")).unwrap();
+        let old = stage.join("home/.example.json");
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(&old, "{}\n").unwrap();
+        let explicit = project.path().join("explicit.json");
+        fs::write(&explicit, "{\"kept\":true}").unwrap();
+        let prepare = |launch: &crate::session::storage::LaunchConfig| {
+            let yolo = SandboxYolo::default();
+            let plan = super::build_container_config(
+                project.path().to_str().unwrap(),
+                &build_minimal_sandbox_info(),
+                agent,
+                yolo,
+                "trust-input",
+                None,
+                launch,
+            )?;
+            prepare_new_container_trust(agent, &launch.profile.session, "trust-input", yolo, &plan)
+        };
+        for extra in [
+            format!("{}:/root/.example.json:ro", explicit.display()),
+            "named-settings:/root".into(),
+        ] {
+            launch.profile.sandbox.extra_volumes = vec![extra];
+            assert!(prepare(&launch).unwrap().is_none());
+            assert_eq!(fs::read_to_string(&old).unwrap(), "{}\n");
+            assert_eq!(fs::read_to_string(&explicit).unwrap(), "{\"kept\":true}");
+        }
+        launch.profile.sandbox.extra_volumes.clear();
+        let error = prepare(&launch).unwrap_err();
+        assert!(format!("{error:#}").contains("saving the sandbox folder-trust record"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn creates_with_planned_trust_even_after_plugin_is_removed() {
+        let _home = IsolatedHome::new();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let id = "acme.declared-sandbox";
+        crate::session::test_support::install_agent_plugin(
+            id,
+            &DECLARED_SANDBOX_PLUGIN.replace("SANDBOX", "always"),
+        );
+        let project = TempDir::new().unwrap();
+        let launch = crate::session::storage::local_launch_configuration("", project.path());
+        let agent = ContainerAgentSelection::new("example-helper", None);
+        let yolo = SandboxYolo::default();
+        let instance = "pinned-declared-trust";
+        let plan = super::build_container_config(
+            project.path().to_str().unwrap(),
+            &build_minimal_sandbox_info(),
+            agent,
+            yolo,
+            instance,
+            None,
+            &launch,
+        )
+        .unwrap();
+        let mount = staged_trust_mount(instance, ".example.json");
+        let source = Path::new(&mount.host_path);
+        assert!(plan.path_is_mounted(source, Path::new(&mount.container_path), true));
+        assert!(!source.exists());
+        fs::remove_dir_all(crate::plugin::plugins_dir().unwrap().join(id)).unwrap();
+        crate::plugin::reload_registry();
+        assert!(declared_sandbox_agent("example-helper", None, &launch.profile.session).is_none());
+        prepare_new_container_trust(agent, &launch.profile.session, instance, yolo, &plan)
+            .unwrap()
+            .unwrap()
+            .commit();
+        let config: serde_json::Value = serde_json::from_slice(&fs::read(source).unwrap()).unwrap();
+        assert_eq!(config["projects"][&plan.working_dir]["trusted"], true);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_stopped_container_needs_every_required_trust_bind() {
+        let _home = IsolatedHome::new();
+        let stage = crate::hooks::declared_sandbox_dir("stopped").unwrap();
+        let wanted = staged_trust_mount("stopped", ".example.json");
+        let readonly = VolumeMount {
+            read_only: true,
+            ..wanted.clone()
+        };
+        let foreign = VolumeMount {
+            host_path: "/foreign/config.json".into(),
+            ..wanted.clone()
+        };
+        for (case, binds, present) in [
+            ("mounted", vec![wanted.clone()], true),
+            ("added after create", vec![], false),
+            ("read-only automatic", vec![readonly], false),
+            ("retained explicit", vec![foreign], true),
+        ] {
+            let mut inspected = mounting("stopped", &[]);
+            inspected.bind_mounts = binds;
+            assert_eq!(
+                inspected_trust_mount_present(&wanted, &inspected, &stage, "stopped").unwrap(),
+                present,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn declared_nested_hooks_accept_exact_native_parent_override() {
+        let _home = IsolatedHome::new();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let project = TempDir::new().unwrap();
+        let plugin = DECLARED_SANDBOX_PLUGIN
+            .split("[agent_integrations.trust]")
+            .next()
+            .unwrap()
+            .replace("acme.declared-sandbox", "aoe.claude")
+            .replace("example-helper", "claude")
+            .replace(
+                ".example/settings.json",
+                ".claude/integration/settings.json",
+            )
+            .replace("config_dir_env_var = \"EXAMPLE_CONFIG_DIR\"\n", "");
+        crate::session::test_support::install_agent_plugin("aoe.claude", &plugin);
+        let explicit = project.path().join("explicit");
+        fs::create_dir(&explicit).unwrap();
+        let mut launch = crate::session::storage::local_launch_configuration("", project.path());
+        launch.profile.session.agent_hooks = true;
+        for (destination, allowed) in [("/root", false), ("/root/.claude", true)] {
+            launch.profile.sandbox.extra_volumes =
+                vec![format!("{}:{destination}:ro", explicit.display())];
+            let result = super::build_container_config(
+                project.path().to_str().unwrap(),
+                &build_minimal_sandbox_info(),
+                ContainerAgentSelection::new("claude", Some("claude")),
+                SandboxYolo::default(),
+                "nested-parent",
+                None,
+                &launch,
+            );
+            if allowed {
+                let settings = crate::hooks::declared_sandbox_dir("nested-parent")
+                    .unwrap()
+                    .join("config/settings.json");
+                let plan = result.unwrap();
+                assert!(plan.path_is_mounted(
+                    &settings,
+                    Path::new("/root/.claude/integration/settings.json"),
+                    true
+                ));
+                assert!(plan.path_is_mounted(&explicit, Path::new("/root/.claude"), false));
+            } else {
+                assert!(format!("{:#}", result.err().unwrap())
+                    .contains("overlaps another sandbox mount"));
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn claude_takeover_8471_refuses_declared_hooks_or_trust_over_native_mounts() {
+        let _home = IsolatedHome::new();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let project = TempDir::new().unwrap();
+        let hooks = r#"
+[agent_integrations.hooks]
+settings_rel_path = ".claude/settings.json"
+config_dir_env_var = "CLAUDE_CONFIG_DIR"
+format = "json_settings"
+[[agent_integrations.hooks.events]]
+event = "Stop"
+status = "idle"
+"#;
+        let trust = r#"
+[agent_integrations.trust]
+file = ".claude.json"
+location = "config_dir_or_home"
+config_dir_env_var = "CLAUDE_CONFIG_DIR"
+pointer = "/projects/{path}/hasTrustDialogAccepted"
+value = true
+sandbox = "always"
+"#;
+        let explicit = project.path().join("explicit-config");
+        fs::create_dir(&explicit).unwrap();
+        let explicit_trust = explicit.join(".claude.json");
+        fs::write(&explicit_trust, r#"{"user":true}"#).unwrap();
+        for (case, declarations, hooks_enabled, extra, overlaps) in [
+            (
+                "hooks-and-trust",
+                format!("{hooks}{trust}"),
+                true,
+                None,
+                true,
+            ),
+            ("trust-only", trust.to_string(), false, None, true),
+            (
+                "explicit-directory",
+                trust.to_string(),
+                false,
+                Some("/root/.claude"),
+                false,
+            ),
+            (
+                "broader-directory",
+                trust.to_string(),
+                false,
+                Some("/root"),
+                true,
+            ),
+            ("status-disabled", hooks.to_string(), false, None, false),
+            ("status-enabled", hooks.to_string(), true, None, true),
+            (
+                "status-disabled-retry",
+                hooks.to_string(),
+                false,
+                None,
+                false,
+            ),
+            (
+                "identity-active",
+                hooks.replace("status = \"idle\"", "identity_field = \"session_id\""),
+                false,
+                None,
+                true,
+            ),
+        ] {
+            let manifest = format!(
+                r#"
+id = "aoe.claude"
+name = "Claude"
+version = "2.0.0"
+api_version = 28
+[[agent_integrations]]
+tool = "claude"
+command = "claude-next"
+[agent_integrations.launch.container_env]
+CLAUDE_CONFIG_DIR = "/root/.claude"
+{declarations}
+"#
+            );
+            crate::session::test_support::install_agent_plugin("aoe.claude", &manifest);
+            let mut launch =
+                crate::session::storage::local_launch_configuration("", project.path());
+            launch.profile.session.agent_hooks = hooks_enabled;
+            if let Some(extra) = extra {
+                launch.profile.sandbox.extra_volumes =
+                    vec![format!("{}:{extra}:ro", explicit.display())];
+            }
+            let instance = if case == "status-disabled-retry" {
+                "status-enabled"
+            } else {
+                case
+            };
+            let stage = crate::hooks::declared_sandbox_dir(instance).unwrap();
+            if case == "status-disabled-retry" {
+                assert!(stage.join("config/settings.json").is_file());
+            }
+            let agent = ContainerAgentSelection::new("claude", Some("claude-next"));
+            let yolo = SandboxYolo::default();
+            let plan = super::build_container_config(
+                project.path().to_str().unwrap(),
+                &build_minimal_sandbox_info(),
+                agent,
+                yolo,
+                instance,
+                None,
+                &launch,
+            );
+            if overlaps {
+                let error = plan
+                    .err()
+                    .expect("the declaration must not be dropped silently");
+                assert!(
+                    format!("{error:#}").contains("overlaps"),
+                    "{case}: {error:#}"
+                );
+            } else {
+                let plan = plan.unwrap_or_else(|error| panic!("{case} must launch: {error:#}"));
+                assert!(!plan
+                    .volumes
+                    .iter()
+                    .any(|v| Path::new(&v.host_path).starts_with(&stage)));
+                if extra.is_some() {
+                    assert!(plan.path_is_mounted(
+                        &explicit_trust,
+                        Path::new("/root/.claude/.claude.json"),
+                        false,
+                    ));
+                    assert!(prepare_new_container_trust(
+                        agent,
+                        &launch.profile.session,
+                        instance,
+                        yolo,
+                        &plan,
+                    )
+                    .unwrap()
+                    .is_none());
+                    assert_eq!(
+                        fs::read_to_string(&explicit_trust).unwrap(),
+                        r#"{"user":true}"#
+                    );
+                }
+            }
+            assert!(!Path::new(&staged_trust_mount(instance, ".claude.json").host_path).exists());
         }
     }
 
