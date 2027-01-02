@@ -1256,10 +1256,31 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn retry_retries_a_failed_startup_append_without_relaunching() {
-        use crate::acp::state::StartupCause;
-        use crate::server::test_support as support;
+        use crate::acp::{
+            event_store::ControlKnowledge::Known, startup_claim::retry_test_gate::BlockingGate,
+            state::StartupCause, Event,
+        };
+        use crate::server::{peer::ConnectionPeer, test_support as support};
         use crate::session::Status;
+        use axum::{body::Body, extract::ConnectInfo, http::Request};
+        use std::{sync::atomic::Ordering, time::Duration};
+        use tokio::sync::broadcast::error::TryRecvError;
+        use tower::ServiceExt;
 
+        async fn assert_original_failure(response: Response) {
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body = std::str::from_utf8(&body).unwrap();
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert_eq!(
+                body,
+                "spawn failed: acp client error: test launcher: agent CLI missing"
+            );
+        }
+
+        let limit = Duration::from_secs(10);
         let project = tempfile::tempdir().unwrap();
         for persistent in [false, true] {
             let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -1270,10 +1291,62 @@ mod tests {
             support::select_retained_for_test(&mut inst);
             let (launcher, launches) = failing_startup_launcher("codex", true);
             let state = stored_retry_state(inst, launcher).await;
+            let store = &state.acp_event_store;
+            let supervisor = &state.acp_supervisor;
+            let app = support::build_router_for_test(state.clone());
+            let send_retry = || {
+                let mut request = Request::post(format!("/api/sessions/{id}/acp/spawn"))
+                    .header("host", "127.0.0.1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"agent":"codex"}"#))
+                    .unwrap();
+                request
+                    .extensions_mut()
+                    .insert(ConnectInfo(ConnectionPeer::Tcp(
+                        ([127, 0, 0, 1], 12345).into(),
+                    )));
+                app.clone().oneshot(request)
+            };
+            let assert_frontiers = |seq| {
+                assert_eq!(supervisor.latest_seq(id), seq, "allocated frontier");
+                assert_eq!(store.highest_seq(id).unwrap(), seq, "durable frontier");
+            };
+            let assert_clear_quota = || {
+                assert!(
+                    matches!(store.rate_limit_park(id).unwrap(), Known(None)),
+                    "warm quota"
+                );
+                store.control_cache().invalidate_fold(id);
+                assert!(
+                    matches!(store.rate_limit_park(id).unwrap(), Known(None)),
+                    "cold quota"
+                );
+            };
+
+            // An empty journal can look known-clear even after a failed allocation.
+            // Go through the real allocator to retain a nonempty prefix first.
+            assert!(supervisor.publish_notice(
+                &supervisor.notice_fence(id),
+                id,
+                "info",
+                "Retained history",
+                "A durable event before Retry",
+            ));
+            let before = store.highest_seq(id).unwrap();
+            assert!(before > 0);
+            let assert_contiguous = |rows: &[crate::acp::event_store::StoredEvent], through| {
+                assert!(
+                    rows.iter().map(|row| row.seq).eq(1..=through),
+                    "expected contiguous replay through {through}: {rows:?}"
+                );
+            };
+            assert_contiguous(&store.replay_from(id, 0).unwrap(), before);
+            assert_frontiers(before);
+            assert_clear_quota();
+
             let mut events = state.acp_events_tx.subscribe();
             if persistent {
-                state
-                    .acp_event_store
+                store
                     .hold_writer()
                     .execute_batch(
                         "CREATE TRIGGER reject_startup BEFORE INSERT ON acp_events \
@@ -1282,42 +1355,98 @@ mod tests {
                     )
                     .unwrap();
             } else {
-                state.acp_event_store.test_fail_next_startup_append();
+                store.test_fail_next_startup_append();
             }
-            let response = Box::pin(spawn_acp(
-                State(state.clone()),
-                Path(id.into()),
-                retry_request(),
-            ))
-            .await
-            .into_response();
-            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-            let body = axum::body::to_bytes(response.into_body(), 4096)
+
+            // Park the first write in the writer, then catch the retry before it is
+            // queued so the first rejection's frontiers cannot be hidden by success.
+            let (accepted, first_write) = BlockingGate::arm(&format!("{id}#accepted"));
+            let first_retry = tokio::spawn(send_retry());
+            tokio::time::timeout(limit, first_write)
                 .await
+                .expect("first primary reaches the writer")
                 .unwrap();
-            assert!(String::from_utf8_lossy(&body).contains("test launcher: agent CLI missing"));
+            let (queued, second_write) = BlockingGate::arm(&format!("{id}#queue"));
+            accepted.release();
+            tokio::time::timeout(limit, second_write)
+                .await
+                .expect("confirmed failure queues one retry")
+                .unwrap();
+            assert_eq!(store.test_claimed_startup_append_attempts(), 1);
+            assert_frontiers(before);
+            queued.release();
+
+            let response = tokio::time::timeout(limit, first_retry)
+                .await
+                .expect("first HTTP Retry settles")
+                .unwrap()
+                .unwrap();
+            assert_original_failure(response).await;
             support::drain_runtime_work_for_test(&state).await;
-            let failures = startup_failures(&state, id);
-            assert_eq!(failures.len(), usize::from(!persistent), "{failures:?}");
-            if let Some((message, cause)) = failures.first() {
-                assert!(message.ends_with("test launcher: agent CLI missing"));
-                assert_eq!(
-                    *cause,
-                    Some(StartupCause::AgentCliMissing {
-                        agent: "codex".into()
-                    })
+            supervisor.flush_events();
+            assert_eq!(store.test_claimed_startup_append_attempts(), 2);
+            let through = before + u64::from(!persistent);
+            assert_frontiers(through);
+            let rows = store.replay_from(id, 0).unwrap();
+            assert_contiguous(&rows, through);
+            let primary = |event: &Event| matches!(event, Event::AgentStartupError { .. });
+            assert_eq!(
+                rows.iter()
+                    .filter(|row| primary(row.event.as_ref()))
+                    .count(),
+                usize::from(!persistent),
+                "durable startup diagnostics: {rows:?}"
+            );
+            if !persistent {
+                let row = rows.last().unwrap();
+                assert_eq!(row.seq, before + 1);
+                assert!(
+                    matches!(
+                        row.event.as_ref(),
+                        Event::AgentStartupError {
+                            message,
+                            cause: Some(StartupCause::AgentCliMissing { agent }),
+                            ..
+                        } if agent == "codex" && message.ends_with("test launcher: agent CLI missing")
+                    ),
+                    "{row:?}"
                 );
             }
-            let mut rejected = 0;
-            while let Ok(frame) = events.try_recv() {
-                if matches!(frame.event.as_ref(), crate::acp::Event::SessionNotice { title, .. } if title == "Event storage failed")
-                {
-                    rejected += 1;
+            assert_clear_quota();
+
+            let mut live_primaries = 0;
+            loop {
+                match events.try_recv() {
+                    Ok(frame) if frame.session_id == id => match frame.event.as_ref() {
+                        Event::SessionNotice { title, .. } if title == "Event storage failed" => {
+                            panic!("failed primary broadcast a synthetic notice: {frame:?}");
+                        }
+                        event if primary(event) => {
+                            assert_eq!(frame.seq, before + 1, "live primary sequence");
+                            live_primaries += 1;
+                        }
+                        _ => {}
+                    },
+                    Ok(_) => {}
+                    Err(TryRecvError::Empty) => break,
+                    Err(error) => panic!("cannot inspect Retry broadcasts: {error}"),
                 }
             }
-            assert_eq!(rejected, if persistent { 2 } else { 1 });
-            assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(live_primaries, usize::from(!persistent));
+            assert_eq!(launches.load(Ordering::SeqCst), 1);
             assert_eq!(state.instances.read().await[0].status, Status::Error);
+
+            if !persistent {
+                assert!(supervisor.current_lease(id).is_none());
+                assert!(!supervisor.has_unstopped_worker(id));
+                let response = tokio::time::timeout(limit, send_retry())
+                    .await
+                    .expect("second ordinary HTTP Retry settles")
+                    .unwrap();
+                assert_original_failure(response).await;
+                assert_eq!(launches.load(Ordering::SeqCst), 2);
+                support::drain_runtime_work_for_test(&state).await;
+            }
         }
     }
 

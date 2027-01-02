@@ -186,8 +186,14 @@ pub struct EventStore {
     #[cfg(any(test, debug_assertions))]
     startup_append_fails_once: std::sync::atomic::AtomicBool,
     #[cfg(any(test, debug_assertions))]
+    claimed_startup_append_attempts: std::sync::atomic::AtomicUsize,
+    #[cfg(any(test, debug_assertions))]
     _temp_directory: Option<tempfile::TempDir>,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("claimed startup insert failed and rolled back")]
+pub(crate) struct StartupAppendNotCommitted;
 
 /// What recording a provider-pushed turn did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -578,6 +584,8 @@ impl EventStore {
             #[cfg(any(test, debug_assertions))]
             startup_append_fails_once: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, debug_assertions))]
+            claimed_startup_append_attempts: Default::default(),
+            #[cfg(any(test, debug_assertions))]
             _temp_directory: None,
         })
     }
@@ -729,6 +737,12 @@ impl EventStore {
     pub fn test_fail_next_startup_append(&self) {
         self.startup_append_fails_once
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_claimed_startup_append_attempts(&self) -> usize {
+        self.claimed_startup_append_attempts
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Make every append fail while reads keep working, or restore appends.
@@ -918,6 +932,47 @@ impl EventStore {
             crate::time::Timestamp::now().as_millis(),
             json,
         )
+    }
+
+    /// Append only at the durable frontier. The caller publishes the matching live sequence
+    /// under its authority fence, after SQLite commits but before the fold becomes visible.
+    pub(crate) fn record_claimed_launch_startup(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        metadata: &EventMetadata,
+        commit: impl FnOnce(rusqlite::Transaction<'_>) -> Result<()>,
+    ) -> Result<crate::time::Timestamp> {
+        metadata.validate_for_event(event)?;
+        let json = Self::encode_event(event)?;
+        let now_ms = crate::time::Timestamp::now().as_millis();
+        let insert = |tx: &rusqlite::Transaction<'_>| {
+            #[cfg(any(test, debug_assertions))]
+            if matches!(event, Event::AgentStartupError { .. }) {
+                use std::sync::atomic::Ordering::SeqCst;
+                self.claimed_startup_append_attempts.fetch_add(1, SeqCst);
+                anyhow::ensure!(
+                    !self.startup_append_fails_once.swap(false, SeqCst),
+                    "injected startup append failure"
+                );
+            }
+            Ok(
+                match Self::insert_scoped_event(tx, session_id, seq, &json, now_ms, metadata)? {
+                    0 => RecordDisposition::Existing { seq },
+                    _ => RecordDisposition::Inserted,
+                },
+            )
+        };
+        self.append_controlled_with_commit(
+            session_id,
+            seq,
+            event,
+            metadata,
+            now_ms,
+            (insert, Some(commit)),
+        )
+        .map(|(_, at)| at)
     }
 
     /// Append a `RateLimit` whose reset was copied from an earlier event, stamped with when that

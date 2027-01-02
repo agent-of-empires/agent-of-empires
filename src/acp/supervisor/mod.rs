@@ -1488,6 +1488,22 @@ impl<S: BroadcastSink> Supervisor<S> {
         f(*last)
     }
 
+    /// Settle a claimed launch receipt only on the counter life that issued it.
+    pub fn with_sequence_lock_for_receipt<T>(
+        &self,
+        session_id: &str,
+        life: Option<u64>,
+        f: impl FnOnce(u64) -> T,
+    ) -> Option<T> {
+        let counter = sequence_slot(&self.next_seqs, session_id);
+        let last = lock_recover(&counter.next);
+        if life.is_some_and(|life| life != counter.life || counter.retired.load(Ordering::Acquire))
+        {
+            return None;
+        }
+        Some(f(*last))
+    }
+
     /// Whether a publish holds the session's seq counter.
     #[cfg(any(test, debug_assertions))]
     pub fn test_seq_counter_held(&self, session_id: &str) -> bool {

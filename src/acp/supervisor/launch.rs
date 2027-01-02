@@ -1383,13 +1383,18 @@ impl<S: BroadcastSink> Supervisor<S> {
                             Some(true),
                             RetryStartupPublication::Stored {
                                 seq: receipt.seq,
+                                life: receipt.life,
                                 event: Box::new(outcome),
                                 detail: receipt.detail,
                             },
                         ),
                         Some(receipt) => (
                             Some(false),
-                            RetryStartupPublication::NotStored { seq: receipt.seq },
+                            RetryStartupPublication::NotStored {
+                                seq: receipt.seq,
+                                life: receipt.life,
+                                detail: receipt.detail,
+                            },
                         ),
                         // A history refusal is not a new launch error. An actual cancellation
                         // still takes precedence, just as it does before the first append.

@@ -11,7 +11,7 @@ use crate::acp::approvals::Nonce;
 use crate::acp::event_sender::{AcpEventData, EventMetadata, EventScope};
 use crate::acp::event_store::{
     AttachmentBlob, CheckpointWrite, EventStore, RecordDisposition, ResetProvenance,
-    UnresolvedBackgroundAgentLaunch,
+    StartupAppendNotCommitted, UnresolvedBackgroundAgentLaunch,
 };
 use crate::acp::startup_claim::{neutral_after_retry_failure, StartupErrorClaim};
 use crate::acp::state::{BackgroundTaskLaunch, Event, RateLimitInfo, SubagentRecord};
@@ -139,7 +139,8 @@ pub trait BroadcastSink: Send + Sync + 'static {
     }
     /// A Retry failure is history. The caller holding the exact row and
     /// receipt commits the status and start-error cache, not the listener.
-    /// Only an admitted append can return `Some((seq, false))`.
+    /// Preparation passes a reserved sequence. A launch passes its expected frontier:
+    /// the writer then returns the committed successor or the unchanged frontier on rollback.
     fn queue_retry_startup(
         &self,
         session_id: &str,
@@ -149,7 +150,9 @@ pub trait BroadcastSink: Send + Sync + 'static {
         claim: StartupErrorClaim,
         cancellation: Option<CancellationToken>,
     ) -> Persisted {
-        if !admits_retry_startup(session_id, seq, &counter, &claim, cancellation.as_ref()) {
+        // Only the journal writer can certify a contiguous launch append.
+        if cancellation.is_some() || !admits_retry_startup(session_id, seq, &counter, &claim, None)
+        {
             return Persisted(Receipt::Ready(None));
         }
         let stored = self.publish_persisted(session_id, seq, &AcpEventData::from_history(event));
@@ -1148,8 +1151,19 @@ impl Persister {
                 cancellation,
                 done,
             } => {
+                if let (Some(claim), Some(cancellation)) = (&claim, &cancellation) {
+                    _ = done.send(self.publish_claimed_launch_startup(
+                        &session_id,
+                        seq,
+                        &event,
+                        &counter,
+                        claim,
+                        cancellation,
+                    ));
+                    return;
+                }
                 let retired = lock_retired(&self.retired_lives);
-                // A queued worker can overtake a startup error allocated by the Retry owner.
+                // A queued worker can overtake a preparation diagnostic or notice.
                 let receipt = if counter.retired.load(std::sync::atomic::Ordering::Acquire)
                     || counter.last.load(std::sync::atomic::Ordering::Acquire) != seq
                     || retired
@@ -1232,6 +1246,89 @@ impl Persister {
                 tracing::warn!(target: "acp.event_store", session = %session_id, "build a transcript rung: {e:#}");
             }
         }));
+    }
+
+    fn publish_claimed_launch_startup(
+        &self,
+        session_id: &str,
+        frontier: u64,
+        data: &AcpEventData,
+        counter: &super::SeqCounter,
+        claim: &StartupErrorClaim,
+        cancellation: &CancellationToken,
+    ) -> Option<(u64, bool)> {
+        #[cfg(any(test, debug_assertions))]
+        crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
+            "{session_id}#accepted"
+        ));
+        use std::sync::atomic::Ordering::Acquire;
+        let retired = lock_retired(&self.retired_lives);
+        if retired
+            .get(session_id)
+            .is_some_and(|&life| counter.life <= life)
+        {
+            return None;
+        }
+        // Do not wait on a competing allocator from the writer. Compare its live
+        // frontier here and the durable frontier inside the same insert transaction.
+        let mut last = super::try_lock_recover(&counter.next)?;
+        if *last != frontier
+            || !admits_retry_startup(session_id, frontier, counter, claim, Some(cancellation))
+        {
+            return None;
+        }
+        let seq = frontier.checked_add(1)?;
+        let recorded_at = match self.event_store.record_claimed_launch_startup(
+            session_id,
+            seq,
+            &data.event,
+            &data.metadata,
+            |tx: rusqlite::Transaction<'_>| {
+                // SQLite and the control slot are already held. Retry admission samples
+                // last under the owner lock, so it cannot miss a committed predecessor.
+                let _owner = claim
+                    .delivery_owner()
+                    .ok_or_else(|| anyhow::anyhow!("startup owner changed"))?;
+                anyhow::ensure!(
+                    !counter.retired.load(Acquire) && !cancellation.is_cancelled(),
+                    "startup history retired"
+                );
+                tx.commit()?;
+                counter.allocate(&mut last);
+                Ok(())
+            },
+        ) {
+            Ok(at) => at,
+            Err(error) => {
+                tracing::warn!(target: "acp.event_store", session = %session_id, seq,
+                    "claimed startup not acknowledged: {error:#}");
+                // There is no live frame or failed observation at this unused slot.
+                return error
+                    .is::<StartupAppendNotCommitted>()
+                    .then_some((frontier, false));
+            }
+        };
+        let sidebar = self.event_store.control_cache().apply_if_cached(
+            session_id,
+            seq,
+            &data.event,
+            &data.metadata,
+        );
+        let mut frame = crate::acp::protocol::AcpBroadcastFrame::from_qualified(
+            session_id.to_owned(),
+            seq,
+            Arc::clone(&data.event),
+            &data.metadata,
+            None,
+            data.event.native_subject(),
+            sidebar,
+        );
+        frame.recorded_at = Some(recorded_at);
+        _ = self.tx.send(frame);
+        drop(last);
+        self.checkpoint(session_id, seq);
+        drop(retired);
+        Some((seq, true))
     }
 
     fn publish_tagged(
@@ -1655,6 +1752,59 @@ mod tests {
             0,
             "the purged topic stays empty"
         );
+    }
+
+    #[test]
+    fn claimed_startup_does_not_overtake_a_reserved_predecessor() {
+        use crate::acp::startup_claim::{RetryAttempt, RetryOrigin};
+
+        let (sink, store, mut frames, _tmp) = channel_sink();
+        let id = "prior-reservation";
+        let counter = Arc::new(super::super::SeqCounter::default());
+        let predecessor = counter.allocate_if_live().unwrap();
+        let claim = StartupErrorClaim {
+            owners: Arc::new(std::sync::Mutex::new(std::collections::HashMap::from([(
+                id.into(),
+                RetryAttempt {
+                    attempt: 1,
+                    watermark: 0,
+                    epoch: Some(1),
+                    origin: RetryOrigin::ResumedStop,
+                    rolled_back: false,
+                    resumed_row: None,
+                    restored_idle: false,
+                },
+            )]))),
+            id: id.into(),
+            attempt: 1,
+        };
+        let startup = || {
+            sink.queue_retry_startup(
+                id,
+                predecessor,
+                Event::startup_error("launch failed"),
+                Arc::clone(&counter),
+                claim.clone(),
+                Some(CancellationToken::new()),
+            )
+            .wait()
+        };
+        // The producer has reserved the predecessor but has not queued it. Matching
+        // the live frontier alone would allow an out-of-order startup append here.
+        assert_eq!(startup(), None);
+        assert_eq!(store.test_claimed_startup_append_attempts(), 0);
+        assert_eq!(store.highest_seq(id).unwrap(), 0);
+        assert_eq!(*super::super::lock_recover(&counter.next), predecessor);
+        assert!(frames.try_recv().is_err());
+        assert_eq!(
+            sink.queue_persisted_in_life(id, predecessor, Event::ThinkingStarted, counter.clone())
+                .wait(),
+            Some((predecessor, true))
+        );
+        assert_eq!(startup(), Some((predecessor + 1, true)));
+        assert_eq!(store.highest_seq(id).unwrap(), predecessor + 1);
+        assert_eq!(frames.try_recv().unwrap().seq, predecessor);
+        assert_eq!(frames.try_recv().unwrap().seq, predecessor + 1);
     }
 
     /// A failed writer job must not discard the publications queued behind it.

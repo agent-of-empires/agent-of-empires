@@ -88,11 +88,16 @@ pub enum RetryStartupPublication {
     Unavailable,
     /// The row, claim or counter refused publication, or the writer returned no receipt.
     Rejected,
-    /// Both appends failed; the final sequence fences any status-only fallback.
-    NotStored { seq: u64 },
+    /// Both appends rolled back; the unchanged frontier fences the acknowledged detail.
+    NotStored {
+        seq: u64,
+        life: u64,
+        detail: Option<Box<crate::acp::state::Event>>,
+    },
     /// A receipt for projection of both the row's status and the start-error cache.
     Stored {
         seq: u64,
+        life: u64,
         event: Box<crate::acp::state::Event>,
         detail: Option<Box<crate::acp::state::Event>>,
     },

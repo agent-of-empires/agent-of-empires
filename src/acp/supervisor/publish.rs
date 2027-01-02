@@ -67,9 +67,10 @@ pub(super) struct ClaimedStartupReceipt {
     pub seq: u64,
     pub stored: bool,
     pub detail: Option<Box<Event>>,
+    pub life: u64,
 }
 
-/// Allocate, submit and wait on one exact history. Only a launch may retry a confirmed failed
+/// Submit and wait on one exact history. Only a launch may retry a confirmed failed
 /// startup append, once. Preparation keeps its single attempt with no launch lease.
 pub(super) fn publish_claimed_startup(
     sink: &impl BroadcastSink,
@@ -108,7 +109,11 @@ pub(super) fn publish_claimed_startup(
                 let _owned = claim.owned()?;
                 #[cfg(any(test, debug_assertions))]
                 BlockingGate::wait(&format!("{session_id}#allocate"));
-                counter.allocate(&mut last)
+                if launch.is_some() {
+                    *last // The writer spends the proposed successor only on commit.
+                } else {
+                    counter.allocate(&mut last)
+                }
             };
             #[cfg(any(test, debug_assertions))]
             BlockingGate::wait(&format!("{session_id}#queue"));
@@ -126,13 +131,15 @@ pub(super) fn publish_claimed_startup(
             .wait()
         };
         // Detail is optional. The primary checks its own claim, lease and counter.
-        let detail = detail
-            .filter(|detail| matches!(submit(detail.clone(), None), Some((_, true))))
-            .map(Box::new);
+        let acknowledged = detail.and_then(|detail| match submit(detail.clone(), None) {
+            Some((seq, true)) => Some((seq, Box::new(detail))),
+            _ => None,
+        });
         let (seq, stored) = if launch.is_none() {
             submit(event.into_owned(), None)
         } else {
-            match submit(event.as_ref().clone(), None) {
+            let expected = acknowledged.as_ref().map(|(seq, _)| *seq);
+            match submit(event.as_ref().clone(), expected) {
                 Some((seq, false)) => submit(event.into_owned(), Some(seq)),
                 receipt => receipt,
             }
@@ -140,7 +147,8 @@ pub(super) fn publish_claimed_startup(
         Some(ClaimedStartupReceipt {
             seq,
             stored,
-            detail,
+            detail: acknowledged.map(|(_, detail)| detail),
+            life: counter.life,
         })
     })
 }

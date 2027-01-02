@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::IgnoredAny, Deserialize};
 
+use super::StartupAppendNotCommitted;
 use crate::acp::establishment::NativeOperationCorrelation;
 use crate::acp::event_sender::{EventMetadata, EventScope, LegacyIdleQuota};
 use crate::acp::operation_effect::{ControlEffect, ControlKind, OperationEffects};
@@ -918,9 +919,37 @@ impl super::EventStore {
         created_at_ms: i64,
         insert: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<super::RecordDisposition>,
     ) -> Result<(super::RecordDisposition, crate::time::Timestamp)> {
+        self.append_controlled_with_commit(
+            session_id,
+            seq,
+            event,
+            metadata,
+            created_at_ms,
+            (insert, None::<fn(rusqlite::Transaction<'_>) -> Result<()>>),
+        )
+    }
+
+    pub(super) fn append_controlled_with_commit(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &crate::acp::state::Event,
+        metadata: &EventMetadata,
+        created_at_ms: i64,
+        (insert, startup_commit): (
+            impl FnOnce(&rusqlite::Transaction<'_>) -> Result<super::RecordDisposition>,
+            Option<impl FnOnce(rusqlite::Transaction<'_>) -> Result<()>>,
+        ),
+    ) -> Result<(super::RecordDisposition, crate::time::Timestamp)> {
         self.control_cache.with_control(session_id, |cached| {
             let mut conn = self.conn();
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if startup_commit.is_some() {
+                anyhow::ensure!(
+                    Self::highest_seq_in_snapshot(&tx, session_id)?.checked_add(1) == Some(seq),
+                    "claimed startup cannot overtake the durable frontier"
+                );
+            }
             let mut next = match *cached {
                 Some(cursor) => cursor,
                 None => ControlCursor::load(&tx, &self.schema, session_id)?,
@@ -949,7 +978,16 @@ impl super::EventStore {
                     "autonomous quota no longer belongs to the active Native run"
                 );
             }
-            let recorded = insert(&tx)?;
+            let recorded = match insert(&tx) {
+                Err(error) if startup_commit.is_some() => {
+                    tx.rollback()?;
+                    return Err(error.context(StartupAppendNotCommitted));
+                }
+                result => result?,
+            };
+            if startup_commit.is_some() {
+                anyhow::ensure!(recorded == super::RecordDisposition::Inserted, "claimed startup slot was not inserted");
+            }
             if recorded == super::RecordDisposition::Inserted {
                 next.initialize_first_append_budget(seq);
                 super::wakeups::track_waits(&tx, session_id, seq, event, created_at_ms)?;
@@ -981,7 +1019,12 @@ impl super::EventStore {
                 }
             }
 let stored_ms=match recorded { super::RecordDisposition::Inserted=>created_at_ms, super::RecordDisposition::Existing{seq}=>tx.query_row("SELECT created_at FROM acp_events WHERE session_id=?1 AND seq=?2", rusqlite::params![session_id,i64::try_from(seq)?],|row| row.get::<_,i64>(0)).optional()?.unwrap_or(created_at_ms) };
-            tx.commit()?;
+            let recorded_at = crate::time::Timestamp::from_millis(stored_ms).context("invalid event recording time")?;
+            if let Some(commit) = startup_commit {
+                commit(tx)?;
+            } else {
+                tx.commit()?;
+            }
             *cached = Some(next);
             if recorded == super::RecordDisposition::Inserted {
         let pruned = crate::events::prune_retention(
@@ -1014,7 +1057,7 @@ let stored_ms=match recorded { super::RecordDisposition::Inserted=>created_at_ms
         }
 self.bump_revision();
             }
-            Ok((recorded,crate::time::Timestamp::from_millis(stored_ms).context("invalid event recording time")?))
+            Ok((recorded, recorded_at))
         })
     }
 
