@@ -7,6 +7,7 @@ import {
   type PluginUiState,
 } from "../lib/api";
 import { onDaemonChanged } from "../lib/connectionState";
+import { tellAppCount } from "../lib/phoneApp";
 import { reportError, reportInfo, reportOpenLink } from "../lib/toastBus";
 
 const POLL_INTERVAL = 3000;
@@ -106,6 +107,7 @@ export function usePluginUiState() {
       setRegistryRevision(state.registry_revision ?? 0);
       setConfigRevision(state.config_revision ?? 0);
       setPages((prev) => keepIfEqual(prev, state.pages ?? []));
+      if (state.needs_you) tellAppCount(state.needs_you);
       apply(state.notifications);
     };
 

@@ -3778,6 +3778,14 @@
       "components": ["web/src/lib/phoneApp.ts", "web/src/lib/fileEditGuard.ts", "web/src/App.tsx"]
     },
     {
+      "id": "phone-app.icon-number",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/hooks/usePluginUiState.test.tsx", "src/hooks/usePushSubscription.test.ts"],
+      "components": ["web/src/lib/phoneApp.ts", "web/src/hooks/usePluginUiState.ts"],
+      "notes": "The page gives the app the Daemon's number when it changes, and once more after notifications were turned on. It registers the phone again when the app's answer on silent messages differs from the stored one. Counting and sending are Rust tests in src/server/needs_you.rs and src/server/push_expo.rs."
+    },
+    {
       "id": "plugins.page-back-focus",
       "kind": "mocked-playwright",
       "risk": "low",

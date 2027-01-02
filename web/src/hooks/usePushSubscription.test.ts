@@ -4,6 +4,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setServerDown } from "../lib/connectionState";
+import { tellAppCount } from "../lib/phoneApp";
 import { APP_ANSWER_MS } from "../lib/pushDevice";
 import { usePushSubscription, type PushState } from "./usePushSubscription";
 
@@ -228,7 +229,7 @@ async function act_(result: { current: Hook }, action: keyof Omit<Hook, "state">
 }
 
 describe("usePushSubscription in the phone app", () => {
-  const subscription = { endpoint: "expo:example", keys: { p256dh: "key", auth: "auth" } };
+  const subscription = { endpoint: "expo:example", keys: { p256dh: "key", auth: "auth" }, silent: false };
 
   function installApp(permission: NotificationPermission) {
     let held: typeof subscription | null = null;
@@ -246,6 +247,20 @@ describe("usePushSubscription in the phone app", () => {
     setInsecureHost("192.168.1.5");
     return app;
   }
+
+  it("gives the app the number again once notifications are on, as it kept none before", async () => {
+    installApp("granted");
+    const setCount = vi.fn();
+    vi.stubGlobal("aoeApp", { setCount });
+    setUserAgent(`${IOS_UA} AoEApp/1`);
+    tellAppCount({ count: 3, at: 100 });
+    const { result } = await mountAndSettle();
+    await act_(result, "enable");
+    expect(setCount.mock.calls).toEqual([
+      [3, 100],
+      [3, 100],
+    ]);
+  });
 
   it("makes no keys when the phone refuses", async () => {
     const app = installApp("denied");
@@ -367,7 +382,7 @@ describe("usePushSubscription in the phone app", () => {
     const app = installApp("granted");
     const { result } = await mountAndSettle();
     await act_(result, "enable");
-    const row = { registered: false, owned: false, session_bound: false };
+    const row = { registered: false, owned: false, session_bound: false, silent: null };
     installFetch(statusWith(serverSub({ ...row, last_failure: "gone", last_failure_at: "2026-09-01T10:00:00Z" })));
     for (let i = 0; i < 2; i++) await act_(result, "refresh");
     expect(called("/api/push/subscribe")).toBe(false);
@@ -376,6 +391,24 @@ describe("usePushSubscription in the phone app", () => {
     expect(await act_(result, "enable")).toEqual({ kind: "enabled" });
     expect(app.unsubscribe).toHaveBeenCalledOnce();
     expect(app.subscribe).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    { stored: { silent: true }, subscribe: 200, again: true, health: "healthy" },
+    { stored: { silent: true }, subscribe: 500, again: true, health: "healthy" }, // what is stored still works
+    { stored: { silent: false }, subscribe: 200, again: false, health: "healthy" },
+    { stored: { silent: false, p256dh: "old" }, subscribe: 200, again: true, health: "healthy" },
+    { stored: { silent: true, p256dh: "old" }, subscribe: 500, again: true, health: "server-forgot" },
+  ])("registers again when the app takes something else or has other keys: %o", async (row) => {
+    const { stored, subscribe, again, health } = row;
+    installApp("granted");
+    const { result } = await mountAndSettle();
+    await act_(result, "enable");
+    installFetch({ subscribe, ...statusWith(serverSub(stored)) });
+    calls = [];
+    await act_(result, "refresh");
+    expect(called("/api/push/subscribe")).toBe(again);
+    expect(result.current.health).toBe(health);
   });
 
   it("registers no keys the app is still about to forget", async () => {

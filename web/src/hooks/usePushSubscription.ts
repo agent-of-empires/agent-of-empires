@@ -1,6 +1,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { onDaemonChanged } from "../lib/connectionState";
 import { isIOS, isNativeApp, isSecureOrigin, isStandalone, supportsPush } from "../lib/platform";
+import { tellAppCountAgain } from "../lib/phoneApp";
 import { AppTooSlow, inPhoneApp, pushDevice, type DeviceSubscription } from "../lib/pushDevice";
 import {
   classifyPushHealth,
@@ -223,21 +224,24 @@ async function refresh() {
     // The server would encrypt with keys this device no longer has.
     const serverKey = status.subscription?.p256dh;
     const otherKeys = !!serverKey && serverKey !== sub?.body.keys?.p256dh;
+    // An update of the app can change what it takes.
+    const stored = status.subscription?.silent;
+    const outdated = sub?.silent !== undefined && stored !== undefined && stored !== sub.silent;
     if (
       sub &&
       wanted &&
       perm === "granted" &&
       !isRetired(status.subscription ?? null) && // only Enable makes new keys
-      (next === "server-forgot" || (next === "healthy" && !status.subscription) || unbound || otherKeys)
+      (next === "server-forgot" || (next === "healthy" && !status.subscription) || unbound || otherKeys || outdated)
     ) {
       const post = postPush("subscribe", sub.body).catch(() => null);
       registration = Promise.all([registration, post]);
       // Re-posting only restores the server binding; it does not fix a browser key mismatch
       // or a permanent delivery failure, so those health states must survive a successful POST.
-      // A failed POST must not leave a missing or unbound row looking healthy.
+      // A failed POST must not leave a row looking healthy that is missing, unbound or for other keys.
       const ok = (await post)?.ok === true;
       if (ok && (next === "server-forgot" || next === "healthy")) next = "healthy";
-      else if (!ok && next === "healthy") next = "server-forgot";
+      else if (!ok && next === "healthy" && (!status.subscription || unbound || otherKeys)) next = "server-forgot";
     }
     if (perm === "denied") publish(gen, { health: next, state: { kind: "denied" } });
     else publish(gen, { health: next, state: { kind: perm === "granted" && sub && wanted ? "enabled" : "off" } });
@@ -323,6 +327,7 @@ async function enable() {
         state: { kind: "error", message: `Server returned ${subscribeResp.status} on subscribe` },
       });
     }
+    tellAppCountAgain();
     publish(gen, { health: "healthy", state: { kind: "enabled" } });
   } catch (e) {
     publish(gen, { state: errorState(e) });

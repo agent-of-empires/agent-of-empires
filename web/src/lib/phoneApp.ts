@@ -32,6 +32,8 @@ interface PhoneApp {
   pageIs?: (state: PageState) => void;
   /** Only where a page gets no microphone from its web view, as on a Mac. Rejects with a sentence for the user. */
   openMicrophone?: () => Promise<AppSound>;
+  /** What needs the user on this server, and when that changed last by its clock. Missing in the first apps. */
+  setCount?: (badge: number, badgeAt: number) => void;
 }
 
 declare global {
@@ -41,6 +43,20 @@ declare global {
 }
 
 export const phoneApp = () => (isNativeApp() ? window.aoeApp : undefined);
+
+let told: { count: number; at: number } | undefined;
+
+/** Passes the server's number on for the app's icon when it has changed. */
+export function tellAppCount(needsYou: { count: number; at: number }): void {
+  if (needsYou.at === told?.at) return;
+  told = needsYou;
+  phoneApp()?.setCount?.(told.count, told.at);
+}
+
+/** The app keeps a number only while its notifications are on, so it needs it once more after that. */
+export function tellAppCountAgain(): void {
+  if (told) phoneApp()?.setCount?.(told.count, told.at);
+}
 
 function onRename(listener: () => void) {
   window.addEventListener("aoe-app-renamed", listener);

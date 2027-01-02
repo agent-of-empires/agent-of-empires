@@ -358,6 +358,10 @@ pub struct Subscription {
     /// `None` on subscriptions stored before device tracking.
     #[serde(default)]
     pub client: Option<[u8; 32]>,
+    /// Whether the phone app takes messages that show nothing, as it said when it subscribed.
+    /// `None` for a browser.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent: Option<bool>,
 }
 
 impl Subscription {
@@ -894,6 +898,7 @@ impl SubscriptionStore {
                 created_at: retired.at,
                 registration: String::new(),
                 client: None,
+                silent: None,
                 ..sub
             },
             retired: Some(retired),
@@ -2360,7 +2365,7 @@ pub fn is_apple_endpoint(endpoint: &str) -> bool {
 }
 
 /// Whether a push that the service worker handles without showing anything may go to
-/// this subscription. Everything sent through Expo shows at least its neutral text.
+/// this subscription. Never to the phone app, which gets only its number that way (`push_expo`).
 pub fn accepts_silent_push(sub: &Subscription) -> bool {
     super::push_expo::token(&sub.endpoint).is_none() && !is_apple_endpoint(&sub.endpoint)
 }
@@ -2486,6 +2491,9 @@ use super::AppState;
 pub struct SubscribeBody {
     pub endpoint: String,
     pub keys: SubscribeKeys,
+    /// [`Subscription::silent`]. Browsers do not send it.
+    #[serde(default)]
+    pub silent: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -2612,6 +2620,8 @@ async fn subscription_status(
         // Another key than the device's own means that it can't read its messages.
         "p256dh": sub.as_ref().filter(|_| owned).map(|s| &s.p256dh),
         "session_bound": session_bound,
+        // After an update the phone app can answer otherwise; the dashboard then registers it again.
+        "silent": sub.as_ref().and_then(|s| s.silent),
         "owned": owned,
         "last_success_at": delivery.last_success_at,
         "last_failure_at": delivery.last_failure_at,
@@ -2706,6 +2716,7 @@ pub async fn subscribe(
         login: login_session.as_deref().map(login_binding),
         registration: new_registration_id(),
         client: Some(client),
+        silent: body.silent,
     };
     let stored = push
         .store
@@ -3174,6 +3185,7 @@ mod tests {
             login: login.map(login_binding),
             registration: TEST_REGISTRATION.into(),
             client: None,
+            silent: None,
         }
     }
 
@@ -3349,6 +3361,7 @@ mod tests {
                     p256dh: "pk".into(),
                     auth: "auth".into(),
                 },
+                silent: None,
             })),
         )
         .await;
@@ -3392,6 +3405,7 @@ mod tests {
                     p256dh: "pk".into(),
                     auth: "auth".into(),
                 },
+                silent: None,
             })),
         )
         .await;
@@ -3852,11 +3866,11 @@ mod tests {
         let live = gated
             .create_session(&[0xAB; 32], "203.0.113.7", "agent")
             .await;
-        push.store
-            .upsert(subscription("https://p/a", Some(&live)))
-            .await
-            .unwrap();
+        let mut row = subscription("https://p/a", Some(&live));
+        row.silent = Some(true);
+        push.store.upsert(row).await.unwrap();
         let status = subscription_status(&push, "https://p/a", None, Some("other"), &gated).await;
+        assert_eq!(status["silent"], true);
         assert_eq!(status["session_bound"], false);
         let status = subscription_status(&push, "https://p/a", None, Some(&live), &gated).await;
         assert_eq!(status["session_bound"], true);
@@ -4127,6 +4141,7 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
+            silent: None,
         };
         store.upsert(sub.clone()).await.unwrap();
         store.upsert(sub.clone()).await.unwrap();
@@ -4277,6 +4292,7 @@ mod tests {
                 login: None,
                 registration: String::new(),
                 client: None,
+                silent: None,
             })
             .await
             .unwrap();
@@ -4346,6 +4362,7 @@ mod tests {
             login: None,
             registration: "reg-1".into(),
             client,
+            silent: None,
         };
         let all = || {
             vec![
@@ -4417,6 +4434,7 @@ mod tests {
                 login: None,
                 registration: String::new(),
                 client: None,
+                silent: None,
             };
             assert_eq!(accepts_silent_push(&sub), silent_ok, "{endpoint}");
         }
@@ -4465,6 +4483,7 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
+            silent: None,
         };
         for endpoint in ["https://p/unsub", "https://p/dead"] {
             store.upsert(sub(endpoint)).await.unwrap();
@@ -4510,6 +4529,7 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
+            silent: None,
         };
         store.upsert(sub).await.unwrap();
 
@@ -4544,6 +4564,7 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
+            silent: None,
         };
         assert_eq!(
             build_push_url(&sub, "/session/abc").as_deref(),
@@ -4565,6 +4586,7 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
+            silent: None,
         };
         assert_eq!(
             build_push_url(&sub, "/").as_deref(),
@@ -4586,6 +4608,7 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
+            silent: None,
         };
         assert_eq!(build_push_url(&sub, "/session/abc"), None);
     }
@@ -5116,6 +5139,7 @@ mod tests {
                 p256dh: "key".into(),
                 auth: "auth".into(),
             },
+            silent: None,
         };
         let result = subscribe(
             State(state.clone()),
@@ -5242,6 +5266,7 @@ mod tests {
             login: None,
             registration: "reg-test".into(),
             client: None,
+            silent: None,
         };
         store.upsert(sub).await.unwrap();
         for path in [vapid, subs] {
@@ -5260,9 +5285,11 @@ mod tests {
         let queued = push.store.get(endpoint).await.unwrap();
 
         sub.registration = "fresh-id".into();
+        sub.silent = Some(true); // the app was updated
         push.store.upsert(sub.clone()).await.unwrap();
         let row = push.store.get(endpoint).await.unwrap();
         assert_eq!(row.registration, TEST_REGISTRATION);
+        assert_eq!(row.silent, Some(true));
         assert!(subscription_is_current(&push, &login, &queued).await);
 
         sub.auth = "new-auth".into();
