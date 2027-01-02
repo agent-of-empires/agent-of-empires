@@ -4706,3 +4706,22 @@ fn malformed_service_record_keeps_attach_working_and_refuses_stop() {
     std::fs::remove_file(app.join("service.json")).unwrap();
     h.run_cli_ok(&["serve", "--stop"]);
 }
+
+#[test]
+#[parallel]
+fn lifecycle_capabilities_probe_prints_only_json_with_stdout_logging() {
+    let h = TuiTestHarness::new_in_tmp("lifecycle_capabilities_stdout");
+    h.append_config("[logging]\noutput = \"stdout\"");
+    let output = h.run_cli(&["serve", "--lifecycle-capabilities"]);
+    assert!(
+        output.status.success(),
+        "probe failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(parsed["launch_report"], true);
+    assert_eq!(parsed["expected_pid"], true);
+    assert_eq!(parsed["daemon_identity"], true);
+    assert_eq!(stdout.trim().lines().count(), 1, "{stdout}");
+}

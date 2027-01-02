@@ -2,6 +2,26 @@ import AppKit
 import Foundation
 import SwiftUI
 
+private struct OwnedRecord: Equatable, Sendable {
+    let pid: Int
+    let identity: String
+    let version: String?
+    let build: String?
+}
+
+private struct PendingLaunch: Equatable, Sendable {
+    let pid: Int
+    let identity: String
+}
+
+private struct ActionOutcome: Sendable {
+    let status: DaemonStatus
+    let version: String?
+    let verified: OwnedRecord?
+    let pending: PendingLaunch?
+    let clearsOwnership: Bool
+}
+
 @MainActor
 public final class AppModel: ObservableObject {
     @Published public private(set) var status: DaemonStatus = .stopped
@@ -9,18 +29,23 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var message: String?
     @Published public private(set) var probeError: String?
     @Published public private(set) var serviceNotice: String?
+    @Published public private(set) var installNotice: String?
+    @Published public private(set) var ownershipNotice: String?
     @Published public private(set) var busy = false
     @Published public private(set) var loginItemState: LoginItemState = .notRegistered
     @Published public private(set) var binaryPath: String?
     @Published public private(set) var onboarding: OnboardingState?
     @Published public private(set) var onboardingBusy = false
     @Published public private(set) var pairing: PairingPhase = .idle
+    @Published public private(set) var daemonOwnedByApp = false
+    @Published public private(set) var upgradePending = false
     /// A failure shown beside the Allow and Deny buttons of a restored claim.
     @Published public private(set) var pairingNotice: String?
 
     private let controller: DaemonController?
     private let loginItem: LoginItemControlling
     private let probe = OnboardingProbe()
+    private let markerURL: URL
     private let tailnetProbe: @Sendable () -> Bool
     private var timer: Timer?
     private var monitoringWindows = 0
@@ -37,13 +62,24 @@ public final class AppModel: ObservableObject {
     private var onboardingNeedsRefresh = false
     private var statusGeneration = 0
     private var lifecycleGeneration = 0
+    private var currentBuild: String?
+    private var ownedRecord: OwnedRecord?
+    private var pendingLaunch: PendingLaunch?
+    private var upgradeRestartInFlight = false
+
+    private static let pendingStatusMessage =
+        "The Daemon started, but its status could not be read. The app will check again shortly."
 
     public init(
         controller: DaemonController? = nil,
         loginItem: LoginItemControlling = SystemLoginItem(),
-        tailnetProbe: @escaping @Sendable () -> Bool = { Tailscale.isUsable() }
+        tailnetProbe: @escaping @Sendable () -> Bool = { Tailscale.isUsable() },
+        markerURL: URL? = nil
     ) {
+        let supportDirectory = MacAppStorage.supportDirectory()
+        self.markerURL = markerURL ?? supportDirectory.appendingPathComponent("daemon.json")
         self.tailnetProbe = tailnetProbe
+        var installMessage: String?
         if let controller {
             self.controller = controller
         } else {
@@ -55,8 +91,19 @@ public final class AppModel: ObservableObject {
                 homeDirectory: home,
                 pathEnvironment: pathEnvironment
             ) {
+                var binaryToUse = binary
+                if binary.path.hasPrefix(bundleURL.path) {
+                    do {
+                        binaryToUse = try BinaryInstaller.install(
+                            bundled: binary,
+                            supportDirectory: supportDirectory
+                        )
+                    } catch {
+                        installMessage = "Could not copy the bundled aoe program. The app will use the copy inside the app. \(error.localizedDescription)"
+                    }
+                }
                 self.controller = DaemonController(
-                    binary: binary,
+                    binary: binaryToUse,
                     vault: PassphraseVault(store: KeychainStore())
                 )
             } else {
@@ -66,6 +113,8 @@ public final class AppModel: ObservableObject {
         self.loginItem = loginItem
         self.binaryPath = self.controller?.binary.path
         self.loginItemState = loginItem.state
+        self.installNotice = installMessage
+        self.currentBuild = self.controller.flatMap { BinaryInstaller.fingerprint(of: $0.binary) }
     }
 
     public var binaryMissing: Bool {
@@ -119,41 +168,261 @@ public final class AppModel: ObservableObject {
                 let changed = self.status != status
                 self.status = status
                 if changed { self.statusGeneration += 1 }
-                if let version { self.version = version }
+                self.version = version
                 self.probeError = nil
+                self.syncOwnership(status: status, version: version)
                 if status.running {
                     self.serviceNotice = nil
                 }
+                self.maybeRestartForUpgrade()
             case .failure(let error):
                 let changed = self.status != .unknown
                 self.status = .unknown
                 if changed { self.statusGeneration += 1 }
                 self.probeError = error.localizedDescription
+                self.daemonOwnedByApp = false
             }
             self.refreshOnboarding()
         }
     }
 
+    private nonisolated static func ownedRecord(
+        from start: DaemonStart,
+        version: String?,
+        build: String?
+    ) -> OwnedRecord? {
+        guard start.ownedByApp,
+              let pid = start.launchedPid,
+              let identity = start.launchedIdentity ?? start.status.identity,
+              !identity.isEmpty,
+              start.status.pid == pid,
+              start.status.identity == identity
+        else {
+            return nil
+        }
+        return OwnedRecord(pid: pid, identity: identity, version: version, build: build)
+    }
+
+    private func markerRecord() -> OwnedRecord? {
+        guard let marker = DaemonMarker.load(from: markerURL),
+              let identity = marker.identity,
+              !identity.isEmpty
+        else {
+            return nil
+        }
+        return OwnedRecord(
+            pid: marker.pid,
+            identity: identity,
+            version: marker.version,
+            build: marker.build
+        )
+    }
+
+    private func persistMarker(_ record: OwnedRecord) {
+        do {
+            try DaemonMarker.save(
+                OwnedDaemon(
+                    pid: record.pid,
+                    version: record.version,
+                    identity: record.identity,
+                    build: record.build
+                ),
+                to: markerURL
+            )
+            ownershipNotice = nil
+        } catch {
+            // Verified ownership stays in memory for this run.
+            ownershipNotice = "Could not save which Daemon this app started. The app can still control it until you quit."
+        }
+    }
+
+    private func syncOwnership(status: DaemonStatus, version: String?) {
+        guard status.running, let pid = status.pid else {
+            ownedRecord = nil
+            pendingLaunch = nil
+            daemonOwnedByApp = false
+            upgradePending = false
+            return
+        }
+        guard let identity = status.identity, !identity.isEmpty else {
+            daemonOwnedByApp = false
+            upgradePending = false
+            return
+        }
+        if let pending = pendingLaunch {
+            if pending.pid == pid, pending.identity == identity {
+                let record = OwnedRecord(
+                    pid: pid,
+                    identity: identity,
+                    version: version,
+                    build: currentBuild
+                )
+                ownedRecord = record
+                pendingLaunch = nil
+                persistMarker(record)
+                if message == Self.pendingStatusMessage {
+                    message = nil
+                }
+            } else {
+                pendingLaunch = nil
+            }
+        }
+        var matched: OwnedRecord?
+        if let owned = ownedRecord, owned.pid == pid, owned.identity == identity {
+            matched = owned
+        } else if let marker = markerRecord(), marker.pid == pid, marker.identity == identity {
+            matched = marker
+            ownedRecord = marker
+        }
+        if let matched {
+            ownedRecord = matched
+            daemonOwnedByApp = true
+            upgradePending = Self.isUpgradePending(
+                owned: matched,
+                version: version,
+                currentBuild: currentBuild
+            )
+        } else {
+            if ownedRecord != nil {
+                ownedRecord = nil
+            }
+            if let marker = DaemonMarker.load(from: markerURL),
+               marker.pid != pid || marker.identity != identity {
+                DaemonMarker.clear(at: markerURL)
+            }
+            daemonOwnedByApp = false
+            upgradePending = false
+        }
+    }
+
+    private nonisolated static func isUpgradePending(
+        owned: OwnedRecord,
+        version: String?,
+        currentBuild: String?
+    ) -> Bool {
+        if let version, owned.version != version { return true }
+        if let currentBuild, owned.build != currentBuild { return true }
+        return false
+    }
+
+    private func verifiedOwnedRecord() -> OwnedRecord? {
+        guard let statusPid = status.pid,
+              let statusIdentity = status.identity,
+              !statusIdentity.isEmpty
+        else {
+            return nil
+        }
+        if let owned = ownedRecord, owned.pid == statusPid, owned.identity == statusIdentity {
+            return owned
+        }
+        if let marker = markerRecord(), marker.pid == statusPid, marker.identity == statusIdentity {
+            return marker
+        }
+        return nil
+    }
+
+    private func maybeRestartForUpgrade() {
+        guard upgradePending,
+              daemonOwnedByApp,
+              status.running,
+              !busy,
+              !refreshing,
+              !upgradeRestartInFlight,
+              let controller
+        else {
+            return
+        }
+        upgradeRestartInFlight = true
+        Task { @MainActor [weak self] in
+            let idle = await Task.detached(priority: .utility) {
+                (try? controller.isIdle()) ?? false
+            }.value
+            guard let self else { return }
+            self.upgradeRestartInFlight = false
+            guard idle,
+                  self.upgradePending,
+                  self.daemonOwnedByApp,
+                  self.status.running,
+                  !self.busy
+            else {
+                return
+            }
+            self.restartOwnedDaemon()
+        }
+    }
+
     public func startDaemon() {
         let tailnetProbe = tailnetProbe
+        let currentBuild = currentBuild
         perform { controller in
-            let status = try controller.start(tailnetProbe: tailnetProbe)
-            return (status, try? controller.version())
+            let start = try controller.startOrAttach(tailnetProbe: tailnetProbe)
+            let version = try? controller.version()
+            return ActionOutcome(
+                status: start.status,
+                version: version,
+                verified: Self.ownedRecord(from: start, version: version, build: currentBuild),
+                pending: nil,
+                clearsOwnership: false
+            )
         }
     }
 
     public func stopDaemon() {
+        guard daemonOwnedByApp else {
+            message = "This Daemon was started outside Agent of Empires. Stop it with `aoe serve --stop`."
+            return
+        }
+        guard let expected = verifiedOwnedRecord() else {
+            message = "Could not verify which Daemon this app started. Refresh, then try again."
+            return
+        }
         perform { controller in
-            try controller.stop()
-            return (try controller.status(), try? controller.version())
+            try controller.stop(expectedPid: expected.pid, expectedIdentity: expected.identity)
+            return ActionOutcome(
+                status: try controller.status(),
+                version: try? controller.version(),
+                verified: nil,
+                pending: nil,
+                clearsOwnership: true
+            )
         }
     }
 
     public func restartDaemon() {
+        guard !status.running || daemonOwnedByApp else {
+            message = "This Daemon was started outside Agent of Empires. Use `aoe serve --stop` and start it again from this app."
+            return
+        }
+        restartOwnedDaemon()
+    }
+
+    private func restartOwnedDaemon() {
+        let expected: OwnedRecord?
+        if status.running {
+            guard let owned = verifiedOwnedRecord() else {
+                message = "Could not verify which Daemon this app started. Refresh, then try again."
+                return
+            }
+            expected = owned
+        } else {
+            expected = nil
+        }
         let tailnetProbe = tailnetProbe
+        let currentBuild = currentBuild
         perform { controller in
-            let status = try controller.restart(tailnetProbe: tailnetProbe)
-            return (status, try? controller.version())
+            let start = try controller.restart(
+                tailnetProbe: tailnetProbe,
+                expectedPid: expected?.pid,
+                expectedIdentity: expected?.identity
+            )
+            let version = try? controller.version()
+            return ActionOutcome(
+                status: start.status,
+                version: version,
+                verified: Self.ownedRecord(from: start, version: version, build: currentBuild),
+                pending: nil,
+                clearsOwnership: false
+            )
         }
     }
 
@@ -177,16 +446,14 @@ public final class AppModel: ObservableObject {
     }
 
     private func perform(
-        _ action: @escaping @Sendable (DaemonController) throws -> (DaemonStatus, String?)
+        _ action: @escaping @Sendable (DaemonController) throws -> ActionOutcome
     ) {
         guard let controller, !busy else { return }
         busy = true
         message = nil
         lifecycleGeneration += 1
         Task { @MainActor [weak self] in
-            let result: Result<(DaemonStatus, String?), Error> = await Task.detached(
-                priority: .userInitiated
-            ) {
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<ActionOutcome, Error> in
                 do {
                     return .success(try action(controller))
                 } catch {
@@ -196,16 +463,35 @@ public final class AppModel: ObservableObject {
             guard let self else { return }
             self.busy = false
             switch result {
-            case .success(let (status, version)):
-                if self.status != status {
-                    self.status = status
+            case .success(let outcome):
+                if self.status != outcome.status {
+                    self.status = outcome.status
                     self.statusGeneration += 1
                 }
-                if let version { self.version = version }
+                if let version = outcome.version { self.version = version }
                 self.probeError = nil
-                if status.running {
+                if outcome.clearsOwnership {
+                    self.ownedRecord = nil
+                    self.pendingLaunch = nil
+                    self.daemonOwnedByApp = false
+                    self.upgradePending = false
+                    DaemonMarker.clear(at: self.markerURL)
+                } else if let pending = outcome.pending {
+                    self.ownedRecord = nil
+                    self.pendingLaunch = pending
+                    self.daemonOwnedByApp = false
+                    self.upgradePending = false
+                    self.message = Self.pendingStatusMessage
+                } else if let verified = outcome.verified {
+                    self.ownedRecord = verified
+                    self.pendingLaunch = nil
+                    self.persistMarker(verified)
+                }
+                self.syncOwnership(status: outcome.status, version: self.version)
+                if outcome.status.running {
                     self.serviceNotice = nil
                 }
+                self.maybeRestartForUpgrade()
                 self.refreshOnboarding()
             case .failure(let error):
                 let text = error.localizedDescription
@@ -215,6 +501,17 @@ public final class AppModel: ObservableObject {
                         self.statusGeneration += 1
                     }
                     self.probeError = text
+                } else if case let DaemonControllerError.launchedButStatusUnavailable(_, pid, identity) = error,
+                          let identity {
+                    // Keep the verified launch receipt until a later status matches it.
+                    self.ownedRecord = nil
+                    self.pendingLaunch = PendingLaunch(pid: pid, identity: identity)
+                    self.daemonOwnedByApp = false
+                    self.upgradePending = false
+                    self.status = .unknown
+                    self.statusGeneration += 1
+                    self.probeError = nil
+                    self.message = text
                 } else if text.contains("login service is installed") {
                     self.serviceNotice = text
                 } else {

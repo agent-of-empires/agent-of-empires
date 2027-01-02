@@ -47,6 +47,7 @@ final class FakeRunner: CommandRunning, @unchecked Sendable {
 
     private(set) var invocations: [Invocation] = []
     private(set) var deadlines: [TimeInterval] = []
+    var supportsLifecycleCapabilities = true
     var handler: (Invocation) throws -> CommandResult = { _ in
         CommandResult(stdout: "", stderr: "", exitCode: 0)
     }
@@ -64,7 +65,28 @@ final class FakeRunner: CommandRunning, @unchecked Sendable {
             environment: environment
         )
         invocations.append(invocation)
-        return try handler(invocation)
+        if arguments == ["serve", "--lifecycle-capabilities"] {
+            if supportsLifecycleCapabilities {
+                return CommandResult(
+                    stdout: #"{"launch_report":true,"expected_pid":true,"daemon_identity":true}"#,
+                    stderr: "",
+                    exitCode: 0
+                )
+            }
+            return CommandResult(
+                stdout: "",
+                stderr: "error: unexpected argument '--lifecycle-capabilities' found\n",
+                exitCode: 2
+            )
+        }
+        let result = try handler(invocation)
+        if result.exitCode == 0,
+           let index = arguments.firstIndex(of: "--launch-report"),
+           arguments.indices.contains(index + 1) {
+            try Data(#"{"outcome":"started","pid":77,"identity":"identity-77"}"#.utf8)
+                .write(to: URL(fileURLWithPath: arguments[index + 1]))
+        }
+        return result
     }
 
     func run(
@@ -88,6 +110,7 @@ final class DaemonStatusParserTests: XCTestCase {
     func testParsesLocalTailnetStatus() {
         let output = """
         Daemon: running (PID 4242)
+        Identity: birth-4242
         Mode:   tailnet
         URL:    https://mac.example.ts.net
                 tailnet https://mac.example.ts.net
@@ -97,6 +120,7 @@ final class DaemonStatusParserTests: XCTestCase {
         let status = DaemonStatusParser.parse(output)
         XCTAssertTrue(status.running)
         XCTAssertEqual(status.pid, 4242)
+        XCTAssertEqual(status.identity, "birth-4242")
         XCTAssertEqual(status.mode, "tailnet")
         XCTAssertEqual(status.urls, [
             DaemonURL(label: nil, url: "https://mac.example.ts.net"),
@@ -129,7 +153,7 @@ final class DaemonStatusParserTests: XCTestCase {
 final class DaemonControllerTests: XCTestCase {
     private let binary = URL(fileURLWithPath: "/Applications/AoE.app/Contents/MacOS/aoe")
     private let runningStatus = CommandResult(
-        stdout: "Daemon: running (PID 77)\nMode:   local\nURL:    http://127.0.0.1:8080\n",
+        stdout: "Daemon: running (PID 77)\nIdentity: identity-77\nMode:   local\nURL:    http://127.0.0.1:8080\n",
         stderr: "",
         exitCode: 0
     )
@@ -156,12 +180,17 @@ final class DaemonControllerTests: XCTestCase {
         XCTAssertEqual(status.pid, 77)
 
         let start = try XCTUnwrap(runner.invocations.first(where: { $0.arguments.contains("serve")
-            && $0.arguments != ["serve", "--status"] }))
+            && $0.arguments != ["serve", "--status"]
+            && $0.arguments != ["serve", "--lifecycle-capabilities"] }))
         XCTAssertEqual(start.executable, binary)
-        XCTAssertEqual(start.arguments, [
-            "serve", "--no-open", "--attach-if-running", "--auth", "passphrase",
-            "--passphrase-stdin", "--tailnet",
-        ])
+        XCTAssertEqual(
+            Array(start.arguments.prefix(7)),
+            [
+                "serve", "--no-open", "--attach-if-running", "--auth", "passphrase",
+                "--passphrase-stdin", "--tailnet",
+            ]
+        )
+        XCTAssertTrue(start.arguments.contains("--launch-report"))
         let passphrase = try XCTUnwrap(start.stdin)
         XCTAssertTrue(passphrase.hasSuffix("\n"))
         XCTAssertFalse(start.arguments.joined(separator: " ").contains(passphrase.trimmingCharacters(in: .newlines)))
@@ -201,7 +230,7 @@ final class DaemonControllerTests: XCTestCase {
         )
         let probe = ProbeCounter()
         _ = try controller.start(tailnetProbe: { probe.bump(); return true })
-        _ = try controller.restart(tailnetProbe: { probe.bump(); return true })
+        _ = try controller.restart(tailnetProbe: { probe.bump(); return true }, expectedPid: 77)
         XCTAssertEqual(probe.calls, 0)
     }
 
@@ -243,6 +272,14 @@ final class DaemonControllerTests: XCTestCase {
                     exitCode: 0
                 )
             }
+            if let index = invocation.arguments.firstIndex(of: "--launch-report"),
+               index + 1 < invocation.arguments.count {
+                try? #"{"outcome":"started","pid":77,"identity":"identity-77"}"#.write(
+                    toFile: invocation.arguments[index + 1],
+                    atomically: true,
+                    encoding: .utf8
+                )
+            }
             return CommandResult(stdout: "", stderr: "", exitCode: 0)
         }
         let controller = DaemonController(
@@ -252,11 +289,29 @@ final class DaemonControllerTests: XCTestCase {
         )
         try controller.stop()
         XCTAssertTrue(runner.invocations.contains { $0.arguments == ["serve", "--stop"] })
-        let restarted = try controller.restart(tailnet: true)
-        XCTAssertTrue(restarted.running)
-        XCTAssertTrue(runner.invocations.contains { $0.arguments == ["serve", "--restart"] })
+        let restarted = try controller.restart(
+            tailnet: true,
+            expectedPid: 77,
+            expectedIdentity: "identity-77"
+        )
+        XCTAssertTrue(restarted.status.running)
+        XCTAssertTrue(restarted.ownedByApp)
+        XCTAssertTrue(runner.invocations.contains {
+            $0.arguments.contains("--restart")
+                && $0.arguments.contains("--expected-pid")
+                && $0.arguments.contains("--expected-instance")
+                && $0.arguments.contains("--launch-report")
+        })
         XCTAssertFalse(runner.invocations.contains { $0.arguments.contains("serve")
             && $0.arguments.contains("--no-open") })
+        XCTAssertThrowsError(try controller.stop(expectedPid: 9999)) { error in
+            XCTAssertEqual(error.localizedDescription, "A different Daemon is running now. Refresh, then try again.")
+        }
+        XCTAssertThrowsError(
+            try controller.stop(expectedPid: 77, expectedIdentity: "other-identity")
+        ) { error in
+            XCTAssertEqual(error.localizedDescription, "A different Daemon is running now. Refresh, then try again.")
+        }
     }
 
     func testStopRefusesADaemonManagedByTheLoginService() throws {
@@ -320,11 +375,14 @@ final class DaemonControllerTests: XCTestCase {
             runner: runner
         )
         let restarted = try controller.restart(tailnet: false)
-        XCTAssertTrue(restarted.running)
-        XCTAssertTrue(runner.invocations.contains { $0.arguments == [
-            "serve", "--no-open", "--attach-if-running", "--auth", "passphrase",
-            "--passphrase-stdin",
-        ] })
+        XCTAssertTrue(restarted.status.running)
+        XCTAssertTrue(restarted.ownedByApp)
+        XCTAssertTrue(runner.invocations.contains { invocation in
+            Array(invocation.arguments.prefix(6)) == [
+                "serve", "--no-open", "--attach-if-running", "--auth", "passphrase",
+                "--passphrase-stdin",
+            ] && invocation.arguments.contains("--launch-report")
+        })
     }
 
     func testFailedStatusProbeIsUnknownAndBlocksStartAndStop() throws {

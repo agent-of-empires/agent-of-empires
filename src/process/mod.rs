@@ -1901,6 +1901,23 @@ pub fn process_birth_fingerprint(identity: &ProcessBirthIdentity) -> ProcessBirt
     }
 }
 
+impl ProcessBirthFingerprint {
+    /// An opaque, stable token for one process incarnation.
+    pub fn to_hex(&self) -> String {
+        let mut token = String::with_capacity(128);
+        for byte in self.boot.into_iter().chain(self.process) {
+            use std::fmt::Write;
+            _ = write!(token, "{byte:02x}");
+        }
+        token
+    }
+}
+
+/// The birth token of `pid`, or `None` when the process is gone.
+pub fn process_birth_token(pid: u32) -> anyhow::Result<Option<String>> {
+    Ok(process_birth_identity(pid)?.map(|identity| process_birth_fingerprint(&identity).to_hex()))
+}
+
 /// A handle to one physical process incarnation, never its process group.
 /// Callers must establish their own custody before sending any signal.
 pub struct CapturedProcess {

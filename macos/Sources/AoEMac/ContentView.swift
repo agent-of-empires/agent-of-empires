@@ -116,9 +116,22 @@ struct ContentView: View {
                     }
                     row("Mode", modeLabel)
                     row("Address", model.status.primaryURL ?? "Not published")
+                    if model.status.running {
+                        row("Control", model.daemonOwnedByApp ? "This app" : "Started outside this app")
+                    }
                 }
             }
 
+            if model.status.running && !model.daemonOwnedByApp {
+                Text("This Daemon was started by another terminal or app. Use `aoe serve --stop` to stop it.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            if model.upgradePending {
+                Text("The Daemon is running an older version. It will restart when no session is running.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
             if !model.status.warnings.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(model.status.warnings, id: \.self) { warning in
@@ -134,9 +147,9 @@ struct ContentView: View {
                 Button("Start") { model.startDaemon() }
                     .disabled(!model.status.known || model.status.running || model.busy || model.binaryMissing)
                 Button("Stop") { model.stopDaemon() }
-                    .disabled(!model.status.running || model.busy)
+                    .disabled(!model.status.running || !model.daemonOwnedByApp || model.busy)
                 Button("Restart") { model.restartDaemon() }
-                    .disabled(!model.status.known || model.busy || model.binaryMissing)
+                    .disabled(!model.status.known || model.busy || model.binaryMissing || (model.status.running && !model.daemonOwnedByApp))
                 Spacer()
             }
 
@@ -152,6 +165,16 @@ struct ContentView: View {
             }
             if let serviceNotice = model.serviceNotice {
                 Text(serviceNotice)
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
+            }
+            if let installNotice = model.installNotice {
+                Text(installNotice)
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
+            }
+            if let ownershipNotice = model.ownershipNotice {
+                Text(ownershipNotice)
                     .foregroundStyle(.orange)
                     .textSelection(.enabled)
             }

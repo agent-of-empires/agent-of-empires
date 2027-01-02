@@ -15,6 +15,8 @@ public struct DaemonURL: Equatable, Sendable {
 public struct DaemonStatus: Equatable, Sendable {
     public var running: Bool
     public var pid: Int?
+    /// Opaque token for one process incarnation of the Daemon; a PID alone can be reused.
+    public var identity: String?
     public var mode: String?
     public var urls: [DaemonURL]
     public var logPath: String?
@@ -25,6 +27,7 @@ public struct DaemonStatus: Equatable, Sendable {
     public init(
         running: Bool,
         pid: Int? = nil,
+        identity: String? = nil,
         mode: String? = nil,
         urls: [DaemonURL] = [],
         logPath: String? = nil,
@@ -33,6 +36,7 @@ public struct DaemonStatus: Equatable, Sendable {
     ) {
         self.running = running
         self.pid = pid
+        self.identity = identity
         self.mode = mode
         self.urls = urls
         self.logPath = logPath
@@ -79,6 +83,8 @@ public enum DaemonStatusParser {
                 status.known = true
             } else if isNotRunning(line) {
                 status = .stopped
+            } else if let value = value(after: "Identity:", in: line), !value.isEmpty {
+                status.identity = value
             } else if let value = value(after: "Mode:", in: line), !value.isEmpty {
                 status.mode = value
             } else if let value = value(after: "URL:", in: line), !value.isEmpty {
@@ -139,5 +145,28 @@ public enum VersionParser {
         let token = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).last.map(String.init)
         guard let token, !token.isEmpty else { return nil }
         return token
+    }
+}
+
+/// Reads `aoe list --json --all` and says whether every session row is a
+/// live row with a quiet runtime `status`. `error` is not proof of exit, and
+/// an archived row may retain an active pane, so neither counts as idle.
+public enum SessionIdleParser {
+    private static let idleStates: Set<String> = ["idle", "stopped"]
+
+    public static func isIdle(json: String) -> Bool {
+        guard let data = json.data(using: .utf8),
+              let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
+        else {
+            return false
+        }
+        return rows.allSatisfy { row in
+            guard let state = row["state"] as? String, state.lowercased() == "live",
+                  let status = row["status"] as? String
+            else {
+                return false
+            }
+            return idleStates.contains(status.lowercased())
+        }
     }
 }

@@ -105,6 +105,12 @@ fn main() -> Result<()> {
     }
 
     cli.command = cli.command.map(Commands::resolve_daemon_alias);
+    // Answered before logging setup so the probe's stdout is always one JSON document.
+    if let Some(Commands::Serve(args)) = &cli.command {
+        if args.lifecycle_capabilities {
+            return cli::serve::print_lifecycle_capabilities();
+        }
+    }
     if let Some(Commands::PrimeRunner(args)) = cli.command {
         return tokio::runtime::Runtime::new()?
             .block_on(agent_of_empires::process::prime::run(args));
