@@ -152,6 +152,12 @@ pub fn supervisor() -> Option<&'static str> {
     supervised_by(&signals)
 }
 
+/// The launchd label or systemd user unit that starts this process as its
+/// direct child, when it can be named without trusting inherited markers.
+pub fn own_service_name() -> Option<String> {
+    platform::own_service_name()
+}
+
 /// The inherited env [`supervisor`] reads, for a child the user started by hand that
 /// must not stay in the foreground on its account.
 pub const SUPERVISOR_ENV_MARKERS: &[&str] = &["NOTIFY_SOCKET", "XPC_SERVICE_NAME"];
@@ -180,6 +186,10 @@ use macos as platform;
 mod platform {
     pub(super) fn supervisor_signals() -> super::SupervisorSignals {
         super::SupervisorSignals::default()
+    }
+
+    pub(super) fn own_service_name() -> Option<String> {
+        None
     }
 
     pub(super) fn configure_process_group(_: &mut std::process::Command) {}
