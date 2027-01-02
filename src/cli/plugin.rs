@@ -307,12 +307,29 @@ fn read_yes(input: &mut impl io::BufRead) -> io::Result<bool> {
     Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
 }
 
+fn sandbox_report_consent_line(
+    tool: &str,
+    host_only: bool,
+    report_tools: Option<&[String]>,
+    report_dir: &str,
+) -> Option<String> {
+    match report_tools {
+        Some(tools) if tools.iter().any(|entry| entry == tool) => {
+            Some(format!("  sandbox reports: {report_dir}/<session id>"))
+        }
+        None if !host_only => Some("  sandbox report mount eligibility unavailable".into()),
+        _ => None,
+    }
+}
+
 fn disclose(
     id: &str,
     capabilities: &[String],
     ui: &[UiView],
     build_steps: &[String],
     integrations: &[aoe_plugin_api::agent_integration::AgentIntegrationContribution],
+    sandbox_report_tools: Option<&[String]>,
+    sandbox_report_dir: &str,
 ) {
     println!("Plugin {id}:");
     for capability in capabilities {
@@ -349,6 +366,17 @@ fn disclose(
             .as_ref()
             .and_then(crate::plugin::agent_integration::launch_env_line)
         {
+            println!("{line}");
+        }
+        if let Some(line) = sandbox_report_consent_line(
+            &integration.tool,
+            integration
+                .launch
+                .as_ref()
+                .is_some_and(|launch| launch.host_only),
+            sandbox_report_tools,
+            sandbox_report_dir,
+        ) {
             println!("{line}");
         }
     }
@@ -391,6 +419,8 @@ async fn run_install(source: &str, yes: bool, dev: bool) -> Result<()> {
         &consent.ui,
         &consent.build_steps,
         &consent.agent_integrations,
+        consent.sandbox_report_tools.as_deref(),
+        &consent.sandbox_report_dir,
     );
     let needs_consent = !consent.capabilities.is_empty()
         || !consent.ui.is_empty()
@@ -462,6 +492,8 @@ async fn run_update(id: &str, yes: bool) -> Result<()> {
                 &consent.ui,
                 &consent.build_steps,
                 &consent.agent_integrations,
+                consent.sandbox_report_tools.as_deref(),
+                &consent.sandbox_report_dir,
             );
             if !yes && !confirm("Approve this update?", PLUGIN_NO_TERMINAL)? {
                 bail!("update cancelled; the installed version is unchanged");
@@ -605,6 +637,33 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
         Arc,
     };
+
+    #[test]
+    fn sandbox_report_consent_uses_daemon_eligibility() {
+        let eligible = vec!["reporting-agent".to_owned(), "other-agent".to_owned()];
+        let directory = "/daemon/report-mount";
+        assert_eq!(
+            sandbox_report_consent_line("reporting-agent", false, Some(&eligible), directory)
+                .as_deref(),
+            Some("  sandbox reports: /daemon/report-mount/<session id>")
+        );
+        assert_eq!(
+            sandbox_report_consent_line("reporting", false, Some(&eligible), directory),
+            None
+        );
+        assert_eq!(
+            sandbox_report_consent_line("reporting-agent", false, Some(&[]), directory),
+            None
+        );
+        assert_eq!(
+            sandbox_report_consent_line("reporting-agent", false, None, directory).as_deref(),
+            Some("  sandbox report mount eligibility unavailable")
+        );
+        assert_eq!(
+            sandbox_report_consent_line("host-agent", true, None, directory),
+            None
+        );
+    }
 
     #[test]
     fn only_a_yes_confirms() {
