@@ -233,7 +233,8 @@ pub struct ServeArgs {
     #[arg(long)]
     pub passphrase: Option<String>,
 
-    /// Read the passphrase from one line of piped stdin; a terminal is refused.
+    /// Read one passphrase line from stdin, or prompt with echo off on /dev/tty
+    /// when stdin is a terminal.
     /// Recommended over --passphrase, which is visible in shell history and
     /// process listings.
     #[arg(long, conflicts_with = "passphrase")]
@@ -352,16 +353,30 @@ impl ServeArgs {
         Ok(host_token::read(env, self.token_file.as_deref())?)
     }
 
-    /// Consume CLI-only secret inputs before any daemon lock is taken.
-    pub fn take_cli_secrets(&mut self) -> Result<()> {
-        if self.passphrase_stdin && std::io::stdin().is_terminal() {
-            bail!(
-                "--passphrase-stdin needs piped input (stdin is a terminal, so the passphrase \
-                 would be echoed); pipe it, e.g. `pass show aoe | aoe serve --passphrase-stdin`, \
-                 or set AOE_SERVE_PASSPHRASE"
-            );
-        }
-        if self.take_cli_secrets_from(std::io::stdin().lock())? {
+    /// Consume CLI-only secret inputs before any runtime signal handlers or daemon locks exist.
+    ///
+    /// # Safety
+    /// Call during single-threaded CLI startup; terminal input temporarily owns signals.
+    pub unsafe fn take_cli_secrets(&mut self) -> Result<()> {
+        if self.take_cli_secrets_from(|| {
+            if std::io::stdin().is_terminal() {
+                let mut verdict = Ok(());
+                // SAFETY: the caller guarantees single-threaded, pre-runtime startup.
+                let value = unsafe {
+                    crate::process::read_terminal_passphrase("Passphrase: ", |value| {
+                        verdict = validate_passphrase_input(value);
+                        verdict.is_ok()
+                    })
+                };
+                verdict?;
+                value.context(
+                    "Cannot read the passphrase from the terminal. No Daemon was started. \
+                     Try again, pipe a passphrase into --passphrase-stdin, or set AOE_SERVE_PASSPHRASE",
+                )
+            } else {
+                read_passphrase_line(std::io::stdin().lock())
+            }
+        })? {
             eprintln!(
                 "Warning: --passphrase is visible in shell history and process listings. \
                  Use --passphrase-stdin or AOE_SERVE_PASSPHRASE instead."
@@ -371,10 +386,10 @@ impl ServeArgs {
     }
 
     /// Returns whether the passphrase came from argv and deserves a warning.
-    fn take_cli_secrets_from(&mut self, input: impl std::io::BufRead) -> Result<bool> {
+    fn take_cli_secrets_from(&mut self, input: impl FnOnce() -> Result<String>) -> Result<bool> {
         let from_argv = self.passphrase.is_some();
         if std::mem::take(&mut self.passphrase_stdin) {
-            self.passphrase = Some(read_passphrase_line(input)?);
+            self.passphrase = Some(input()?);
         }
         Ok(from_argv)
     }
@@ -1076,13 +1091,18 @@ fn read_passphrase_line(mut input: impl std::io::BufRead) -> Result<String> {
         Some(v) => v.strip_suffix('\r').unwrap_or(v),
         None => &line,
     };
+    validate_passphrase_input(value)?;
+    Ok(value.to_string())
+}
+
+fn validate_passphrase_input(value: &str) -> Result<()> {
     if value.trim().is_empty() {
-        bail!("--passphrase-stdin read an empty passphrase from stdin");
+        bail!("--passphrase-stdin read an empty passphrase");
     }
     if value.contains(['\r', '\0']) {
         bail!("--passphrase-stdin passphrase must not contain a carriage return or NUL byte");
     }
-    Ok(value.to_string())
+    Ok(())
 }
 
 /// Resolve the passphrase for a launch that did not request one explicitly.
@@ -3788,7 +3808,8 @@ mod tests {
             }
             assert_eq!(args.bundle_token.as_deref(), Some("bundle"), "{argv:?}");
             assert_eq!(
-                args.take_cli_secrets_from(&b""[..]).unwrap(),
+                args.take_cli_secrets_from(|| read_passphrase_line(&b""[..]))
+                    .unwrap(),
                 from_argv,
                 "{argv:?} warning"
             );
@@ -4590,7 +4611,8 @@ mod tests {
                 panic!("not serve");
             };
             assert_eq!(
-                args.take_cli_secrets_from(stdin.as_bytes()).unwrap(),
+                args.take_cli_secrets_from(|| read_passphrase_line(stdin.as_bytes()))
+                    .unwrap(),
                 warned,
                 "{extra:?}"
             );

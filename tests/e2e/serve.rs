@@ -3332,11 +3332,598 @@ fn serve_tells_when_tmux_keeps_its_secrets() {
     h.run_cli_ok(&["serve", "--stop"]);
 }
 
+#[cfg(unix)]
+fn passphrase_terminal_output(h: &TuiTestHarness, args: &[&str]) -> String {
+    let output = h
+        .tmux()
+        .args(args)
+        .output()
+        .expect("query passphrase terminal");
+    assert!(
+        output.status.success(),
+        "tmux {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .trim_end()
+        .to_owned()
+}
+
+#[cfg(unix)]
+fn passphrase_terminal_echo(terminal: &std::fs::File) -> Result<bool, String> {
+    use std::os::fd::AsRawFd;
+
+    let mut attributes = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: tcgetattr initializes attributes on success; terminal owns a live PTY fd.
+    if unsafe { libc::tcgetattr(terminal.as_raw_fd(), attributes.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    // SAFETY: the successful tcgetattr call initialized attributes.
+    Ok(unsafe { attributes.assume_init() }.c_lflag & libc::ECHO != 0)
+}
+
+/// A `stty -g` snapshot without PENDIN, which macOS raises as kernel state when
+/// canonical mode returns. Linux snapshots have no `lflag=` field and pass unchanged.
+#[cfg(unix)]
+fn passphrase_stty(h: &TuiTestHarness, name: &str) -> String {
+    let state = std::fs::read_to_string(h.home_path().join(name)).expect("stty snapshot");
+    state
+        .split(':')
+        .map(|field| match field.strip_prefix("lflag=") {
+            Some(flags) => {
+                let flags = u64::from_str_radix(flags, 16).expect("stty lflag");
+                format!("lflag={:x}", flags & !(libc::PENDIN as u64))
+            }
+            None => field.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+#[cfg(unix)]
+struct PassphraseTerminal<'a> {
+    terminal: std::fs::File,
+    // Drop the observation fd before closing the pane's PTY.
+    _session: PassphraseSession<'a>,
+    pid: libc::pid_t,
+    exit_path: PathBuf,
+}
+
+#[cfg(unix)]
+struct PassphraseSession<'a>(&'a TuiTestHarness);
+
+#[cfg(unix)]
+impl Drop for PassphraseSession<'_> {
+    fn drop(&mut self) {
+        _ = self
+            .0
+            .tmux()
+            .args(["kill-session", "-t", "=passphrase"])
+            .output();
+    }
+}
+
+#[cfg(unix)]
+struct PassphraseShells {
+    /// Unlike Bash, dash does not restore terminal modes when a foreground job stops.
+    dash: std::path::PathBuf,
+    bash: std::path::PathBuf,
+}
+
+/// `None` skips the calling test.
+#[cfg(unix)]
+fn passphrase_shells() -> Option<PassphraseShells> {
+    let shells = which::which("dash")
+        .ok()
+        .zip(which::which("bash").ok())
+        .map(|(dash, bash)| PassphraseShells { dash, bash });
+    if shells.is_none() {
+        agent_of_empires::test_require::skip_or_fail("dash or bash not available");
+    }
+    shells
+}
+
+#[cfg(unix)]
+fn start_passphrase_terminal<'a>(
+    h: &'a TuiTestHarness,
+    shells: &PassphraseShells,
+    port: u16,
+) -> PassphraseTerminal<'a> {
+    start_passphrase_terminal_with_job_control(h, shells, port, false)
+}
+
+#[cfg(unix)]
+fn start_passphrase_terminal_with_job_control<'a>(
+    h: &'a TuiTestHarness,
+    shells: &PassphraseShells,
+    port: u16,
+    job_control: bool,
+) -> PassphraseTerminal<'a> {
+    use std::fmt::Write;
+
+    let port = port.to_string();
+    let cli = h.cli_command(&[
+        "serve",
+        "--port",
+        &port,
+        "--auth",
+        "token",
+        "--passphrase-stdin",
+        "--no-open",
+    ]);
+    // Reuse CLI isolation, including the browser sink and supervisor exclusions.
+    let mut launch = String::from("unset TMUX TMUX_PANE; ");
+    for (name, value) in cli.get_envs() {
+        let name = name.to_str().unwrap();
+        if let Some(value) = value {
+            write!(
+                launch,
+                "export {name}={}; ",
+                shell_words::quote(value.to_str().unwrap())
+            )
+            .unwrap();
+        } else {
+            write!(launch, "unset {name}; ").unwrap();
+        }
+    }
+    let pid_path = h.home_path().join("prompt-pid");
+    let exit_path = h.home_path().join("prompt-exit");
+    let inner = format!(
+        "printf '%s' \"$$\" > {}; exec {} {}",
+        shell_words::quote(pid_path.to_str().unwrap()),
+        shell_words::quote(cli.get_program().to_str().unwrap()),
+        shell_words::join(cli.get_args().map(|arg| arg.to_str().unwrap())),
+    );
+    let bash = shell_words::quote(shells.bash.to_str().unwrap());
+    let run = if job_control {
+        // Interactive Bash can catch inherited ignores; exec then restores defaults.
+        format!(
+            "set -m; {bash} --noprofile --norc -ic {}; status=$?; prompt=$(cat {}); \
+             if kill -0 \"$prompt\" 2>/dev/null; then stty -g > {}; \
+             {bash} -c 'read -r -t 10 resume' <> {}; fg %1; status=$?; fi",
+            shell_words::quote(&format!("trap ':' TSTP TTIN TTOU; {inner}")),
+            shell_words::quote(pid_path.to_str().unwrap()),
+            shell_words::quote(h.home_path().join("prompt-stty-stopped").to_str().unwrap()),
+            shell_words::quote(h.home_path().join("prompt-continue").to_str().unwrap()),
+        )
+    } else {
+        format!("/bin/sh -c {}; status=$?", shell_words::quote(&inner))
+    };
+    // Leave HUP at its default so destroying the pane retires the wrapper too.
+    write!(
+        launch,
+        "ulimit -c 0; trap ':' INT TERM QUIT; stty -g > {}; {}; stty -g > {}; \
+         printf '%s' \"$status\" > {}; printf ready > {}; {bash} -c {}; exec sleep 600",
+        shell_words::quote(h.home_path().join("prompt-stty-before").to_str().unwrap()),
+        run,
+        shell_words::quote(h.home_path().join("prompt-stty-after").to_str().unwrap()),
+        shell_words::quote(exit_path.to_str().unwrap()),
+        shell_words::quote(h.home_path().join("prompt-readback").to_str().unwrap()),
+        shell_words::quote("read -r -t 10 leftover; printf 'readback:%s\\n' \"$leftover\""),
+    )
+    .unwrap();
+    let launch = format!(
+        "{} -c {}",
+        shell_words::quote(shells.dash.to_str().unwrap()),
+        shell_words::quote(&launch)
+    );
+    h.tmux_new_detached("passphrase", &launch);
+    let session = PassphraseSession(h);
+    let tty = passphrase_terminal_output(
+        h,
+        &["display-message", "-p", "-t", "passphrase", "#{pane_tty}"],
+    );
+    let terminal = std::fs::File::open(tty).expect("open passphrase PTY for termios observation");
+    let pid = wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+        std::fs::read_to_string(&pid_path)
+            .map_err(|error| error.to_string())?
+            .parse::<libc::pid_t>()
+            .map_err(|error| error.to_string())
+    });
+    PassphraseTerminal {
+        terminal,
+        _session: session,
+        pid,
+        exit_path,
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[parallel]
+fn cli_serve_passphrase_cleanup_without_exit_marker() {
+    use std::process::{Command, Stdio};
+
+    use agent_of_empires::process::{
+        process_birth_identity, process_birth_is_live, wait_with_timeout,
+    };
+
+    require_tmux!();
+    let Some(shells) = passphrase_shells() else {
+        return;
+    };
+    for child_exited in [true, false] {
+        let h = TuiTestHarness::new("serve_prompt_cleanup");
+        let mut terminal = start_passphrase_terminal(&h, &shells, pick_free_port());
+        wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+            passphrase_terminal_output(&h, &["capture-pane", "-p", "-t", "passphrase"])
+                .contains("Passphrase:")
+                .then_some(())
+                .ok_or("prompt not visible".into())
+        });
+        let pid = terminal.pid as u32;
+        let birth = process_birth_identity(pid).unwrap().expect("live CLI");
+        if child_exited {
+            h.send_session_keys("passphrase", "Enter");
+            wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+                match std::fs::read_to_string(&terminal.exit_path).as_deref() {
+                    Ok("1") => Ok(()),
+                    status => Err(format!("expected empty passphrase to exit: {status:?}")),
+                }
+            });
+            std::fs::remove_file(&terminal.exit_path).unwrap();
+            // Stand in for a reused PID with an unrelated, test-owned child.
+            let mut sentinel = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+            terminal.pid = sentinel.id() as libc::pid_t;
+            drop(terminal);
+            drop(sentinel.stdin.take());
+            let status = wait_with_timeout(&mut sentinel, Duration::from_secs(5)).unwrap();
+            assert!(
+                status.is_some_and(|s| s.success()),
+                "cleanup signalled the sentinel: {status:?}"
+            );
+        } else {
+            assert!(!terminal.exit_path.exists());
+            drop(terminal);
+        }
+        assert!(!h.tmux_has_session("=passphrase"));
+        wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+            (!process_birth_is_live(pid, &birth).unwrap())
+                .then_some(())
+                .ok_or("prompt CLI survived session teardown".into())
+        });
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[parallel]
+fn cli_serve_passphrase_stdin_prompts_without_terminal_echo() {
+    require_tmux!();
+    let Some(shells) = passphrase_shells() else {
+        return;
+    };
+    let passphrase = format!(
+        "  terminal $'\"\\;&|<>% !\t雪🦦{}  ",
+        "long-secret".repeat(500)
+    );
+    let mut h = TuiTestHarness::new("serve_passphrase_terminal");
+    h.stop_daemon_on_drop();
+    h.run_cli_ok(&["hooks", "approve"]);
+    let port = pick_free_port();
+    let terminal = start_passphrase_terminal(&h, &shells, port);
+    let capture = || {
+        passphrase_terminal_output(
+            &h,
+            &["capture-pane", "-p", "-J", "-S", "-", "-t", "passphrase"],
+        )
+    };
+    wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+        capture()
+            .contains("Passphrase:")
+            .then_some(())
+            .ok_or("passphrase prompt is not visible".into())
+    });
+    assert!(
+        !passphrase_terminal_echo(&terminal.terminal).unwrap(),
+        "visible passphrase prompt must already have disabled echo"
+    );
+    passphrase_terminal_output(&h, &["send-keys", "-t", "passphrase", "-l", &passphrase]);
+    h.send_session_keys("passphrase", "Enter");
+    wait_until(Duration::from_secs(30), Duration::from_millis(20), || {
+        let status = std::fs::read_to_string(h.home_path().join("prompt-exit"))
+            .map_err(|error| format!("{error}: {}", capture()))?;
+        if status.is_empty() {
+            return Err("terminal serve has not written its exit status".into());
+        }
+        assert_eq!(status, "0", "terminal serve failed: {}", capture());
+        Ok(())
+    });
+    assert_eq!(
+        passphrase_stty(&h, "prompt-stty-before"),
+        passphrase_stty(&h, "prompt-stty-after"),
+        "successful passphrase input did not restore terminal settings"
+    );
+    assert!(
+        wait_for_port(port, Duration::from_secs(10)),
+        "daemon did not bind"
+    );
+    assert_original_passphrase_login(&h, &passphrase);
+    let output = capture();
+    for secret in ["terminal $", "long-secret", "雪🦦"] {
+        assert!(
+            !output.contains(secret),
+            "terminal output exposed {secret:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[parallel]
+fn cli_serve_passphrase_terminal_errors_restore_settings() {
+    require_tmux!();
+    let Some(shells) = passphrase_shells() else {
+        return;
+    };
+    let cases = [
+        ("empty", Some("Enter"), None, 1),
+        ("eof", Some("C-d"), None, 1),
+        ("keyboard_int", Some("C-c"), None, 128 + libc::SIGINT),
+        ("int", None, Some(libc::SIGINT), 128 + libc::SIGINT),
+        ("term", None, Some(libc::SIGTERM), 128 + libc::SIGTERM),
+        ("hup", None, Some(libc::SIGHUP), 128 + libc::SIGHUP),
+        ("quit", None, Some(libc::SIGQUIT), 128 + libc::SIGQUIT),
+    ];
+    for (case, key, signal, expected) in cases {
+        let mut h = TuiTestHarness::new(&format!("serve_passphrase_terminal_{case}"));
+        h.stop_daemon_on_drop();
+        h.run_cli_ok(&["hooks", "approve"]);
+        let port = pick_free_port();
+        let terminal = start_passphrase_terminal(&h, &shells, port);
+        let capture = || {
+            passphrase_terminal_output(
+                &h,
+                &["capture-pane", "-p", "-J", "-S", "-", "-t", "passphrase"],
+            )
+        };
+        wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+            capture()
+                .contains("Passphrase:")
+                .then_some(())
+                .ok_or("passphrase prompt is not visible".into())
+        });
+        assert!(
+            !passphrase_terminal_echo(&terminal.terminal).unwrap(),
+            "{case}: visible prompt has terminal echo enabled"
+        );
+        if case != "empty" && case != "eof" {
+            passphrase_terminal_output(
+                &h,
+                &["send-keys", "-t", "passphrase", "-l", "partial-secret-雪"],
+            );
+        }
+        if let Some(key) = key {
+            h.send_session_keys("passphrase", key);
+        }
+        if let Some(signal) = signal {
+            // SAFETY: the fixture records the foreground CLI pid before exec.
+            assert_eq!(unsafe { libc::kill(terminal.pid, signal) }, 0, "{case}");
+        }
+        let status = wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+            let status = std::fs::read_to_string(&terminal.exit_path)
+                .map_err(|error| format!("{case}: {error}: {}", capture()))?;
+            status.parse::<i32>().map_err(|error| error.to_string())
+        });
+        assert_eq!(status, expected, "{case}: exit status: {}", capture());
+        assert_eq!(
+            passphrase_stty(&h, "prompt-stty-before"),
+            passphrase_stty(&h, "prompt-stty-after"),
+            "{case}: failed input did not restore terminal settings"
+        );
+        let output = capture();
+        assert!(!output.contains("partial-secret"), "{case}: {output}");
+        assert!(!output.contains("雪"), "{case}: {output}");
+        assert!(
+            !app_dir_in(h.home_path()).join("serve.pid").exists(),
+            "{case}: failed input started a Daemon"
+        );
+        assert!(
+            std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).is_err(),
+            "{case}: failed input opened the Daemon port"
+        );
+    }
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn passphrase_terminal_queued(terminal: &std::fs::File) -> usize {
+    use std::os::fd::AsRawFd;
+
+    let mut queued: libc::c_int = 0;
+    // SAFETY: FIONREAD writes one int; terminal owns a live PTY fd.
+    let result = unsafe { libc::ioctl(terminal.as_raw_fd(), libc::FIONREAD as _, &mut queued) };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    queued as usize
+}
+
+/// The reader pauses at a gate, so queued input and late signals arrive in a known order.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+#[parallel]
+fn cli_serve_passphrase_completion_boundary() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::net::UnixListener;
+
+    require_tmux!();
+    let Some(shells) = passphrase_shells() else {
+        return;
+    };
+    const LINE: &str = "boundary-secret-雪";
+    const QUEUED: &str = "queued-secret";
+    let stop = |signal| (Some(LINE), None, Some(signal), 1, "");
+    // (typed line, signal while waiting, signal at the gate, exit status, input left to the shell)
+    let cases = [
+        ("tstp", stop(libc::SIGTSTP)),
+        ("ttin", stop(libc::SIGTTIN)),
+        ("ttou", stop(libc::SIGTTOU)),
+        ("refused", (Some(""), None, None, 1, "")),
+        ("type_ahead", (Some(LINE), None, None, 0, QUEUED)),
+        (
+            "term_after_stop",
+            (
+                None,
+                Some(libc::SIGTSTP),
+                Some(libc::SIGTERM),
+                128 + libc::SIGTERM,
+                "",
+            ),
+        ),
+    ];
+    for (case, (line, waiting, at_gate, expected, left)) in cases {
+        let mut h = TuiTestHarness::new(&format!("serve_prompt_boundary_{case}"));
+        h.stop_daemon_on_drop();
+        h.run_cli_ok(&["hooks", "approve"]);
+        let socket = h.home_path().join("prompt-boundary.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        h.set_env("AOE_TEST_PASSPHRASE_BOUNDARY", socket.to_str().unwrap());
+        // Pause once the line terminator is readable, or before restoration without one.
+        let pause_at = line.map_or(0, |line| line.len() + 1);
+        h.set_env("AOE_TEST_PASSPHRASE_BOUNDARY_BYTE", pause_at.to_string());
+        let fifo = h.home_path().join("prompt-continue");
+        let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: the isolated path is NUL-terminated and remains alive for the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let port = pick_free_port();
+        let terminal = start_passphrase_terminal_with_job_control(&h, &shells, port, true);
+        let capture = || {
+            passphrase_terminal_output(
+                &h,
+                &["capture-pane", "-p", "-J", "-S", "-", "-t", "passphrase"],
+            )
+        };
+        let read = |name: &str| {
+            wait_until(Duration::from_secs(30), Duration::from_millis(20), || {
+                std::fs::read_to_string(h.home_path().join(name))
+                    .ok()
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| format!("{case}: no {name}: {}", capture()))
+            })
+        };
+        wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+            capture()
+                .contains("Passphrase:")
+                .then_some(())
+                .ok_or("prompt not visible".into())
+        });
+        let (mut gate, _) = wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+            listener.accept().map_err(|error| error.to_string())
+        });
+        gate.set_nonblocking(false).unwrap();
+        gate.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let signal = |signal| {
+            // SAFETY: the fixture records the foreground CLI pid before exec.
+            assert_eq!(unsafe { libc::kill(terminal.pid, signal) }, 0, "{case}");
+        };
+        if let Some(line) = line {
+            let typed = format!("{line}\r{QUEUED}");
+            passphrase_terminal_output(&h, &["send-keys", "-t", "passphrase", "-l", &typed]);
+        }
+        if let Some(waiting) = waiting {
+            signal(waiting);
+        }
+        let mut ready = [0];
+        gate.read_exact(&mut ready).expect("reader gate");
+        if line.is_some() {
+            // The terminator and everything after it are in the input queue.
+            wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+                let queued = passphrase_terminal_queued(&terminal.terminal);
+                (queued == 1 + QUEUED.len())
+                    .then_some(())
+                    .ok_or_else(|| format!("{case}: {queued} bytes queued"))
+            });
+        }
+        if let Some(at_gate) = at_gate {
+            signal(at_gate);
+        }
+        gate.write_all(b"C").unwrap();
+        read("prompt-stty-before");
+        let before = passphrase_stty(&h, "prompt-stty-before");
+        if at_gate.is_some() && waiting.is_none() {
+            // Continue before asserting, leaving no stopped child behind.
+            read("prompt-stty-stopped");
+            let stopped = passphrase_stty(&h, "prompt-stty-stopped");
+            let mut resume = wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo)
+                    .map_err(|error| error.to_string())
+            });
+            resume.write_all(b"continue\n").unwrap();
+            assert_eq!(before, stopped, "{case}: settings during stop");
+        }
+        let status: i32 = read("prompt-exit").parse().unwrap();
+        assert_eq!(status, expected, "{case}: exit status: {}", capture());
+        read("prompt-stty-after");
+        assert_eq!(before, passphrase_stty(&h, "prompt-stty-after"), "{case}");
+        read("prompt-readback");
+        passphrase_terminal_output(
+            &h,
+            &["send-keys", "-t", "passphrase", "-l", "input-drained"],
+        );
+        h.send_session_keys("passphrase", "Enter");
+        let expected_readback = format!("readback:{left}input-drained");
+        wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+            capture()
+                .lines()
+                .any(|line| line == expected_readback)
+                .then_some(())
+                .ok_or_else(|| format!("{case}: {}", capture()))
+        });
+        assert!(!capture().contains("boundary-secret"), "{case}");
+        if expected == 0 {
+            assert!(wait_for_port(port, Duration::from_secs(10)), "{case}");
+        } else {
+            assert!(!capture().contains(QUEUED), "{case}: {}", capture());
+            assert!(!app_dir_in(h.home_path()).join("serve.pid").exists());
+            assert!(std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).is_err());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[parallel]
+async fn cli_serve_passphrase_rejects_non_utf8_profile_before_reading_stdin() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::Stdio;
+
+    let h = TuiTestHarness::new("serve_passphrase_invalid_profile");
+    let mut child = tokio::process::Command::from(h.cli_command(&["serve", "--passphrase-stdin"]))
+        .env("AGENT_OF_EMPIRES_PROFILE", OsStr::from_bytes(b"\xff"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn aoe serve");
+    // wait_with_output closes its stdin handle unless the writer is taken first.
+    let stdin = child.stdin.take().expect("piped stdin");
+    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("aoe must reject the profile while stdin is still open")
+        .expect("collect aoe serve output");
+    drop(stdin);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("AGENT_OF_EMPIRES_PROFILE must be valid UTF-8"),
+        "{stderr}"
+    );
+    assert!(!app_dir_in(h.home_path()).join("serve.pid").exists());
+}
+
 /// TCP requires login; native clients use kernel-authenticated Unix sockets.
 #[test]
 #[parallel]
 fn cli_serve_passphrase_keeps_unix_owner_access_without_tcp_bypass() {
-    let h = TuiTestHarness::new("serve_passphrase_native_owner");
+    let mut h = TuiTestHarness::new("serve_passphrase_native_owner");
+    h.stop_daemon_on_drop();
     let port = pick_free_port();
     let port_s = port.to_string();
 
@@ -3400,7 +3987,13 @@ fn cli_serve_passphrase_keeps_unix_owner_access_without_tcp_bypass() {
         Ok(())
     });
 
-    _ = h.run_cli(&["serve", "--stop"]);
+    // Stopping neither prompts nor reads stdin, so an empty one is not a refusal.
+    let stop = h.run_cli_with_stdin(&["serve", "--stop", "--passphrase-stdin"], "");
+    assert!(
+        stop.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
 
     if let Err(e) = result {
         panic!("{e}");

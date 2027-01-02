@@ -23,7 +23,43 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod terminal;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
+
+/// Read one UTF-8 passphrase from the foreground controlling terminal without echo.
+///
+/// Existing caught handlers are refused rather than replaced; inherited ignored signals
+/// stay ignored. Enter finishes the line, the terminal's EOF key finishes a nonempty
+/// value (empty EOF is an error), and its erase/kill keys edit the hidden value. Other
+/// bytes, including spaces and tabs, are preserved; input is not canonically truncated.
+/// The original terminal settings, signal dispositions and signal mask are restored
+/// before returning or propagating INT, TERM, HUP, QUIT, TSTP, TTIN or TTOU. A resumed
+/// job-control stop returns an interrupted-input error. SIGKILL and SIGSTOP cannot be
+/// caught, so no restoration is possible for them. Unsupported platforms return an
+/// error without opening a terminal or reading input.
+///
+/// A line `accept` refuses is an invalid-input error and, like every failed read,
+/// discards queued input. Input typed after an accepted line is kept.
+///
+/// # Safety
+/// Call only during single-threaded CLI startup, before installing signal handlers.
+/// The signal scope must exclusively own process signal dispositions and delivery.
+pub unsafe fn read_terminal_passphrase(
+    prompt: &str,
+    accept: impl FnOnce(&str) -> bool,
+) -> std::io::Result<String> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        unix::read_terminal_passphrase(prompt, accept)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (prompt, accept);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
 pub(crate) fn validate_recovery_file(file: &std::fs::File) -> anyhow::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {

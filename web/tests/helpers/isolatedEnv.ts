@@ -51,6 +51,9 @@ export const HOST_STATE_VARS = new Set([
   "AOE_E2E_PROMPT_COMPLETED_FILE",
   "AOE_E2E_STORAGE_LOCK_CONTENDED",
   "AOE_E2E_FAKE_AGENT", // a debug daemon would offer the Fake Agent; spawnAoeServe sets it
+  // A debug CLI's terminal passphrase prompt would connect to a host socket and pause.
+  "AOE_TEST_PASSPHRASE_BOUNDARY",
+  "AOE_TEST_PASSPHRASE_BOUNDARY_BYTE",
   "AOE_PROJECT_FIFO_TEST_CHILD",
   "AOE_PROJECT_FIFO_TEST_ENTERED",
   "AOE_HOOK_ATOMIC_UMASK_CHILD_BASE",

@@ -132,7 +132,7 @@ Use `aoe url` for the live URL (`--all` for labeled URLs). Use `--token-only` fo
 | `--host` | 127.0.0.1 | Bind address; `0.0.0.0` for LAN/VPN access |
 | `--auth` | `token` | `token` (URL token), `passphrase` (login wall only), `none` (requires `--behind-proxy` or `--tailnet`). `--no-auth` is an alias for `none` |
 | `--passphrase` | | Passphrase for the login wall, also read from `AOE_SERVE_PASSPHRASE`. Valid with `--auth=token` and `--auth=passphrase`. Single-quote values with shell characters: `--passphrase '$X%G&TEST.demo'`. Visible in shell history and process listings; prefer `--passphrase-stdin` |
-| `--passphrase-stdin` | | Read the passphrase from one line of piped stdin; a terminal is refused. Conflicts with `--passphrase` |
+| `--passphrase-stdin` | | Read one passphrase line from piped stdin, or prompt with echo off on `/dev/tty` when stdin is a terminal. Conflicts with `--passphrase` |
 | `--behind-proxy` | off | An external proxy terminates TLS: sets `; Secure` cookies and trusts `X-Forwarded-For` and `X-Forwarded-Proto` only from loopback peers. Spawns no tunnel and requires at least one `--allowed-host` |
 | `--dangerously-allow-plaintext-remote` | off | Accept plain HTTP from non-loopback peers instead of answering `426`; see [Security](#security) |
 | `--allowed-host` | | Extra `Host` the [DNS-rebinding gate](#dns-rebinding) accepts (repeatable) |
@@ -145,6 +145,8 @@ Use `aoe url` for the live URL (`--all` for labeled URLs). Use `--token-only` fo
 | `--foreground` / `--stop` | off | Stay in this terminal instead of the background, or stop a running daemon. `--daemon` is deprecated |
 
 `--auth=none` always requires `--behind-proxy` or `--tailnet`: a loopback TCP peer can be a sandbox container (Docker Desktop, OrbStack and Podman machine forward `host.docker.internal` to host `127.0.0.1`) or another local user, so it cannot be trusted as the owner. `--auth=passphrase` on a non-loopback bind requires `--behind-proxy` or `--tailnet`. Passphrase mode requires `--passphrase`, `--passphrase-stdin`, or `AOE_SERVE_PASSPHRASE`; combining a passphrase with `--auth=none` is refused. Public `--remote` tunnels require both token auth and a passphrase of at least 8 characters, and refuse reduced-auth modes. See [Authentication](#authentication).
+
+At the terminal passphrase prompt, spaces, tabs and Unicode are preserved and nothing is echoed. Press Enter to submit or Ctrl+C to cancel without starting a Daemon. Suspending the prompt restores the terminal; bringing it back to the foreground cancels that entry. Forced stops or kills (`SIGSTOP` and `SIGKILL`) cannot restore terminal settings.
 
 ### CityHall client mode
 

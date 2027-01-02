@@ -1,4 +1,7 @@
 use std::process::{Child, Command};
+
+pub(super) use super::terminal::read_terminal_passphrase;
+
 pub(super) fn validate_recovery_file(file: &std::fs::File) -> anyhow::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let metadata = file.metadata()?;

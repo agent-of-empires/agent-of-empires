@@ -119,14 +119,10 @@ fn main() -> Result<()> {
     }
     agent_of_empires::cli::daemon_start::set_autostart_disabled(cli.no_autostart);
     if let Some(Commands::Serve(args)) = &mut cli.command {
-        // SAFETY: no runtime or background work has started.
+        // SAFETY: no runtime, signal handlers or background work has started.
         unsafe { args.take_env_secrets() }?;
     }
-    seed_cityhall_env(&cli);
-    tokio::runtime::Runtime::new()?.block_on(run_cli(cli, read_source))
-}
-
-async fn run_cli(mut cli: Cli, read_source: cli::runtime_read::ReadRequestSource) -> Result<()> {
+    // Reject malformed profile input before a passphrase read can block.
     if cli.profile.is_none() {
         if let Some(profile) = read_source.env_profile.as_deref() {
             match profile.to_str() {
@@ -141,6 +137,18 @@ async fn run_cli(mut cli: Cli, read_source: cli::runtime_read::ReadRequestSource
         }
     }
 
+    if let Some(Commands::Serve(args)) = &mut cli.command {
+        // Stopping takes no credential: it neither prompts nor reads stdin.
+        if !args.stop {
+            // SAFETY: the terminal reader owns signals before the runtime starts.
+            unsafe { args.take_cli_secrets() }?;
+        }
+    }
+    seed_cityhall_env(&cli);
+    tokio::runtime::Runtime::new()?.block_on(run_cli(cli, read_source))
+}
+
+async fn run_cli(cli: Cli, read_source: cli::runtime_read::ReadRequestSource) -> Result<()> {
     // Before anything calls `get_app_dir()`, which would create the dev dir.
     let debug_namespace_drift = agent_of_empires::session::debug_namespace_drift();
 
@@ -493,7 +501,6 @@ async fn run(
 
     let serve_lock = match &mut cli.command {
         Some(Commands::Serve(args)) => {
-            args.take_cli_secrets()?;
             let startup = cli::serve::lock_for_startup(&profile, args, true).await?;
             if startup.is_none() {
                 return Ok(0);
