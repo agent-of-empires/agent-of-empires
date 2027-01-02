@@ -196,14 +196,16 @@ pub async fn acp_enable(
         .unwrap_or(false)
     };
     if !resolvable {
-        return (
-            StatusCode::BAD_REQUEST,
-            format!(
-                "no structured view agent registered for tool {:?}",
-                instance.tool
-            ),
-        )
-            .into_response();
+        let agent = instance
+            .agent_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&instance.tool);
+        let unknown = format!(
+            "no structured view agent registered for tool {:?}",
+            instance.tool
+        );
+        return no_agent_response(&state, &instance, agent, unknown).await;
     }
 
     let agent_name = pick_agent(&state, &instance, instance.agent_name.as_deref()).await;

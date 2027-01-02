@@ -224,6 +224,8 @@ pub struct PluginRegistry {
     page_folders: std::sync::Mutex<HashMap<(String, String), Arc<FolderListing>>>,
     /// A granted plugin's approved adapter digests, by plugin id then ACP agent id.
     adapter_grants: HashMap<String, BTreeMap<String, String>>,
+    /// Per approved plugin, its installed revision and the digests of the files it runs.
+    revisions: HashMap<String, String>,
 }
 
 fn page_revisions(plugins: &[LoadedPlugin]) -> HashMap<String, String> {
@@ -251,6 +253,7 @@ impl PluginRegistry {
             page_revisions: HashMap::new(),
             page_folders: Default::default(),
             adapter_grants: HashMap::new(),
+            revisions: HashMap::new(),
         }
     }
 
@@ -315,6 +318,17 @@ impl PluginRegistry {
                 Some((p.id().to_string(), grant.adapter_digests.clone()))
             })
             .collect();
+        let lock = super::lockfile::Lockfile::load().unwrap_or_default();
+        let revisions = plugins
+            .iter()
+            .filter(|p| p.granted && p.dir.is_some())
+            .filter_map(|p| {
+                let grant = config.plugins.get(p.id())?.grant.as_ref()?;
+                let installed = lock.get(p.id()).map(|locked| locked.revision());
+                let revision = format!("{installed:?} {:?}", grant.run_files);
+                Some((p.id().to_string(), revision))
+            })
+            .collect();
 
         let edited = plugins
             .iter()
@@ -335,6 +349,7 @@ impl PluginRegistry {
             page_revisions: page_revisions(&plugins),
             page_folders: Default::default(),
             adapter_grants,
+            revisions,
             plugins,
             load_errors,
             paused_sandbox_rewrites,
@@ -403,6 +418,11 @@ impl PluginRegistry {
             .map(|(id, _)| id.as_str())
             // A leftover copy of an active plugin pauses nothing.
             .find(|id| !self.get(id).is_some_and(LoadedPlugin::active))
+    }
+
+    /// Changes when an approved plugin's installed files or approved run files do.
+    pub fn approved_revision(&self, plugin_id: &str) -> Option<&str> {
+        self.revisions.get(plugin_id).map(String::as_str)
     }
 
     /// The adapter lock digest the user approved for `acp_id`, fixed when the registry loaded.

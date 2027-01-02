@@ -352,6 +352,23 @@ impl EventStore {
         })
     }
 
+    /// A retained compatibility failure not followed by a successful assignment.
+    pub fn unassigned_compatibility_failure(&self, session_id: &str) -> Result<bool> {
+        self.conn()
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM acp_events e
+                     WHERE e.session_id = ?1 AND e.discriminant = 'IncompatibleAgent'
+                       AND NOT EXISTS(
+                           SELECT 1 FROM acp_events a
+                           WHERE a.session_id = ?1 AND a.seq > e.seq
+                             AND a.discriminant = 'AcpSessionAssigned'))",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .context("read unresolved compatibility failure")
+    }
+
     /// The newest startup error, its recorded time (epoch ms) and its cause, unless a session
     /// assignment followed it: an assigned worker got past login.
     pub fn unassigned_startup_error(

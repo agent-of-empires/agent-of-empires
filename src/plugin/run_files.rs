@@ -133,10 +133,7 @@ pub fn check_approved(id: &str) -> Result<()> {
         });
     if !approved {
         super::reload_registry_if_config_reads()?;
-        bail!(
-            "plugin {id} is not approved as it is on disk; `aoe plugin update {id}` reinstalls it from \
-             its source, and the TUI's plugin manager can approve it as it is"
-        );
+        bail!(crate::acp::adapters::files_not_approved(id));
     }
     Ok(())
 }

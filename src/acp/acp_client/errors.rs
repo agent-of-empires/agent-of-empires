@@ -8,6 +8,9 @@ use thiserror::Error;
 pub enum AcpError {
     #[error("agent spawn failed: {0}")]
     Spawn(String),
+    /// The launch could not resolve the selected connector executable.
+    #[error("agent spawn failed: {0}")]
+    ConnectorMissing(String),
     /// The agent refused to start for want of a login.
     #[error("agent spawn failed: {0}")]
     AuthRequired(String),
@@ -204,7 +207,13 @@ impl AcpError {
         };
         match reason {
             Unresolved::NotBare | Unresolved::NotFound => {
-                Self::missing_binary_spawn_error(err, command, configured_path_source(config))
+                let message =
+                    Self::missing_binary_message(err, command, configured_path_source(config));
+                if *reason == Unresolved::NotFound {
+                    AcpError::ConnectorMissing(message)
+                } else {
+                    AcpError::Spawn(message)
+                }
             }
             // doctor never replaces an AOE_ACP_NODE override, so name that first.
             Unresolved::NodeTooOld if node_overridden() => Self::node_override_too_old(command),
@@ -245,11 +254,11 @@ impl AcpError {
     /// Appends the exact install command for a known ACP adapter so the web
     /// banner shows a copyable line instead of a guess (#2109). A configured
     /// PATH replaces the daemon's for the agent, so the advice names it.
-    fn missing_binary_spawn_error(
+    fn missing_binary_message(
         err: &std::io::Error,
         command: &str,
         configured_path: Option<&str>,
-    ) -> Self {
+    ) -> String {
         let hint = crate::acp::install_hints::install_hint_for(command)
             .map(|cmd| format!(". Install with: {cmd}"))
             .unwrap_or_default();
@@ -264,9 +273,7 @@ impl AcpError {
                  `which {command}` resolves"
             ),
         };
-        AcpError::Spawn(format!(
-            "{err} (binary `{command}` not found {place}){hint}"
-        ))
+        format!("{err} (binary `{command}` not found {place}){hint}")
     }
 }
 

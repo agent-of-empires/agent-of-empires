@@ -174,7 +174,9 @@ async fn github_available(
     };
     // Staging is shared with installs, so a check holds the operation lease it
     // stages under, as preview and update do.
-    let operation = super::install::begin_operation().map_err(|e| format!("{e:#}"))?;
+    let operation = super::install::begin_operation_async()
+        .await
+        .map_err(|e| format!("{e:#}"))?;
     let fetched = super::fetch::fetch(&candidate, Some(operation))
         .await
         .map_err(|e| format!("{e:#}"))?;

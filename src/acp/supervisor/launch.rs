@@ -1505,8 +1505,18 @@ impl<S: BroadcastSink> Supervisor<S> {
                         SupervisorError::Acp(err)
                     });
                 }
-                if blames_adapter_binary(&err) {
-                    self.mark_incompatible_binary(session_id, &config.spec.command);
+                {
+                    let lifecycle = lock_recover(&self.lifecycle);
+                    if lifecycle.current_lease(session_id).as_ref() == Some(&lease)
+                        && !lease.cancellation().is_cancelled()
+                    {
+                        super::IncompatibleAdapter::record_launch_failure(
+                            &self.incompatible_adapters,
+                            session_id,
+                            &config,
+                            &err,
+                        );
+                    }
                 }
                 let deferred =
                     matches!(err, AcpError::RateLimited(_)) && lease.defers_rate_limit_rejection();
@@ -1563,7 +1573,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
         drop(warmup_guard);
         info!(target: "acp.supervisor", session = %session_id, "structured view worker spawned");
-        lock_recover(&self.incompatible_binaries).remove(session_id);
+        lock_recover(&self.incompatible_adapters).remove(session_id);
 
         let kind = WorkerKind::Runner {
             spawn_config: Box::new(config),
@@ -2882,20 +2892,11 @@ fn is_proxy_failure(err: &AcpError) -> bool {
             matches!(error.detail, StartupErrorDetail::InvalidProxyHello { .. })
         }
         AcpError::Spawn(_)
+        | AcpError::ConnectorMissing(_)
         | AcpError::AuthRequired(_)
         | AcpError::Transport(_)
         | AcpError::Protocol(_)
         | AcpError::AgentExited => true,
-        _ => false,
-    }
-}
-
-/// Whether a launch failure is the adapter binary's incompatibility; a proxy's invalid hello is not.
-pub(super) fn blames_adapter_binary(err: &AcpError) -> bool {
-    match err {
-        AcpError::IncompatibleAgent(error) => {
-            !matches!(error.detail, StartupErrorDetail::InvalidProxyHello { .. })
-        }
         _ => false,
     }
 }
@@ -9094,6 +9095,35 @@ time.sleep(60)
             format!("{}/bin/opencode", data_dir.to_string_lossy())
         );
         assert_eq!(config.spec.args, ["--verbose", "acp"]);
+        // An install repairs the adapter a neutral boot failed on, until a launch fails without one.
+        let failed = std::sync::Mutex::default();
+        let record = |config: &SpawnConfig| {
+            super::super::IncompatibleAdapter::record(&failed, "s", config, None);
+            let failed = failed.lock().unwrap();
+            failed.get("s").is_some_and(|a| a.fallback)
+        };
+        assert!(!record(&config));
+        config.degraded = Some("Acme".into());
+        assert!(record(&config));
+        config.degraded = None;
+        assert!(!record(&config));
+
+        // A plugin updated since that launch no longer owns its failure.
+        let mut row = crate::acp::AgentRegistry::with_defaults()
+            .launched_row("opencode", &Default::default())
+            .unwrap()
+            .clone();
+        config.admitted = Some(Box::new(row.clone()));
+        config.degraded = Some("Acme".into());
+        record(&config);
+        let applies = |row: &_| {
+            let failed = failed.lock().unwrap();
+            failed["s"].spec_for("opencode", Some(row)).is_some()
+        };
+        assert!(applies(&row));
+        row.failure_policy = ProxyFailurePolicy::Refuse;
+        row.spec.command = "acme-acp-next".into();
+        assert!(!applies(&row));
     }
 
     /// A cold install checks the agent CLI without writing it into the launch env, so a

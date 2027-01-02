@@ -20,7 +20,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use super::super::spawn::ProxySpec;
+use super::super::spawn::{ProxyFailurePolicy, ProxySpec};
 use super::command_loop::Session;
 use super::notifications::{now_ms, Shared};
 use super::ReadyTx;
@@ -89,6 +89,7 @@ pub(super) struct EstablishCtx {
 /// with none launched, a hello is accepted as announced.
 fn proxy_verdict(
     expected: Option<&ProxySpec>,
+    adapter_compat: Option<&DeclaredCompat>,
     init: &InitializeResponse,
 ) -> Result<Option<aoe_meta::ProxyHello>, String> {
     let hello = init
@@ -108,13 +109,16 @@ fn proxy_verdict(
             hello.plugin_id, spec.plugin_id
         ));
     }
-    spec.compat.check(init.agent_info.as_ref())?;
+    // `refuse` has no fallback to choose, so `validate_declared` reports an old adapter as one,
+    // which the dashboard can update.
+    if spec.failure_policy != ProxyFailurePolicy::Refuse || adapter_compat.is_none() {
+        spec.compat.check(init.agent_info.as_ref())?;
+    }
     Ok(Some(hello))
 }
 
 /// The proxy's hello when the agent is proxied, or the typed refusal. The proxy verdict comes
-/// first so its failure policy sees every hello failure, even when the adapter
-/// would also fail the generic compatibility check.
+/// first so a `neutral_boot` policy sees every hello failure, an incompatible adapter included.
 fn vet_initialize(
     expected_agent: ExpectedAgent,
     proxy: Option<&ProxySpec>,
@@ -122,7 +126,7 @@ fn vet_initialize(
     init: &InitializeResponse,
     label: &str,
 ) -> Result<Option<aoe_meta::ProxyHello>, IncompatibleAgentError> {
-    let hello = proxy_verdict(proxy, init).map_err(|reason| {
+    let hello = proxy_verdict(proxy, adapter_compat, init).map_err(|reason| {
         warn!(
             target: "acp.protocol",
             session = %label,
@@ -936,7 +940,6 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::acp_client::ProxyFailurePolicy;
 
     #[test]
     fn a_proxied_adapter_is_held_to_its_declared_compat_not_its_command_policy() {
@@ -944,22 +947,23 @@ mod tests {
             r#"{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"acme","version":"0.0.1"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":[]}}}}"#,
         )
         .unwrap();
-        let spec = |min: Option<&str>| ProxySpec {
+        let declared = |min: Option<&str>| crate::acp::agent_compat::DeclaredCompat {
+            min_version: min.map(|v| v.parse().unwrap()),
+            ..Default::default()
+        };
+        let spec = |min, failure_policy| ProxySpec {
             plugin_id: "p".into(),
             command: "proxy".into(),
             args: vec![],
-            failure_policy: ProxyFailurePolicy::Refuse,
+            failure_policy,
             display_name: "P".into(),
-            compat: Default::default(),
-            adapter: Some(crate::acp::agent_compat::DeclaredCompat {
-                min_version: min.map(|v| v.parse().unwrap()),
-                ..Default::default()
-            }),
+            compat: declared(min).proxy_compat(),
+            adapter: Some(declared(min)),
             bundled: None,
         };
         // The Claude command policy would refuse this name and version; the declaration rules.
-        let vet = |min| {
-            let spec = spec(min);
+        let vet = |min, policy| {
+            let spec = spec(min, policy);
             vet_initialize(
                 ExpectedAgent::ClaudeAgentAcp,
                 Some(&spec),
@@ -968,10 +972,19 @@ mod tests {
                 "s",
             )
         };
-        assert!(vet(None).is_ok());
+        assert!(vet(None, ProxyFailurePolicy::Refuse).is_ok());
         assert!(matches!(
-            vet(Some("1.0.0")).unwrap_err().detail,
+            vet(Some("1.0.0"), ProxyFailurePolicy::Refuse)
+                .unwrap_err()
+                .detail,
             StartupErrorDetail::IncompatibleAgentVersion { .. }
+        ));
+        // The fallback starts on a refused hello, so an old adapter stays one there.
+        assert!(matches!(
+            vet(Some("1.0.0"), ProxyFailurePolicy::NeutralBoot)
+                .unwrap_err()
+                .detail,
+            StartupErrorDetail::InvalidProxyHello { .. }
         ));
     }
 }

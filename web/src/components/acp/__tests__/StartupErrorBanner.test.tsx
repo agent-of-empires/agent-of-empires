@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 
 import type { AgentInstallInfo } from "../../../lib/api";
 import type { AcpWorkerState } from "../../../lib/types";
@@ -23,11 +23,14 @@ const SPAWN_MSG =
   'Failed to start structured view agent "claude": acp client error: agent spawn failed: runner closed before Hello';
 const CLAUDE_NPM = "npm install -g @agentclientprotocol/claude-agent-acp@latest";
 
+const IN_CONTAINER = "podman exec -i aoe-sandbox-s1 sh -c install";
+
 const claude = (over: Partial<AgentInstallInfo> = {}): AgentInstallInfo => ({
   agent: "claude",
   display_name: "Claude",
   install_command: CLAUDE_NPM,
   npm_installable: true,
+  install_refused: null,
   install_allowed: false,
   install_blocked: "setting_off",
   sandboxed: false,
@@ -147,7 +150,7 @@ describe("StartupErrorBanner layout", () => {
       message: `Failed to start structured view agent "claude": acp client error: agent spawn failed: entity not found (binary \`claude-agent-acp\` not found on the daemon's PATH or in any known node-manager bin dir)`,
       headline: "Claude couldn't start in Structured view",
       command: CLAUDE_NPM,
-      texts: ["Claude's connector isn't installed where the Daemon runs."],
+      texts: ["Claude's connector wasn't found.", "binary `claude-agent-acp` not found"],
       absent: ["links AoE to"],
       actions: ["Retry", "Use Terminal view"],
     },
@@ -190,6 +193,33 @@ describe("StartupErrorBanner layout", () => {
       actions: ["Install in sandbox and retry", "Retry", "Use Terminal view"],
     },
     {
+      label: "sandboxed plugin adapter with install off: the Daemon's command, not an in-container one",
+      info: claude({ sandboxed: true, install_command: null, container_install_command: IN_CONTAINER }),
+      headline: "Claude couldn't start in Structured view",
+      command: IN_CONTAINER,
+      texts: ["Run this where the Daemon runs, then Retry"],
+      absent: ["inside the container, then", "refresh the Sandbox image"],
+      actions: ["Retry", "Use Terminal view"],
+    },
+    {
+      label: "sandboxed plugin adapter with a refused lock: the reason, not a host fix",
+      info: claude({
+        sandboxed: true,
+        install_allowed: true,
+        npm_installable: false,
+        install_command: null,
+        install_refused:
+          "Plugin `acme.zeta`'s files are not the ones you approved. Run `aoe plugin update acme.zeta` where the Daemon runs.",
+      }),
+      headline: "Claude couldn't start in Structured view",
+      command: null,
+      texts: [
+        "Plugin `acme.zeta`'s files are not the ones you approved. Run `aoe plugin update acme.zeta` where the Daemon runs. Then Retry.",
+      ],
+      absent: ["doctor --fix"],
+      actions: ["Retry", "Use Terminal view"],
+    },
+    {
       label: "sandboxed with install off: no host command, the image refresh hint",
       info: claude({ sandboxed: true }),
       headline: "Claude couldn't start in Structured view",
@@ -202,13 +232,23 @@ describe("StartupErrorBanner layout", () => {
       actions: ["Retry", "Use Terminal view"],
     },
     {
-      label: "no install info: the Agent from the message and doctor --fix",
+      label: "no install info: the Agent from the message and no guessed repair",
       info: null,
       message: SPAWN_MSG.replace('"claude"', '"codex"'),
       headline: "codex couldn't start in Structured view",
       command: null,
-      texts: ["If the connector is missing or out of date, run aoe acp doctor --fix"],
-      absent: [],
+      texts: ["AoE couldn't check how this connector is installed."],
+      absent: ["aoe acp doctor --fix", CLAUDE_NPM],
+      actions: ["Retry", "Use Terminal view"],
+    },
+    {
+      label: "a custom agent_acp_cmd with no repair gets neither a plugin refusal nor a generic install",
+      info: claude({ sandboxed: true, install_command: null, npm_installable: false, install_allowed: true }),
+      message: 'Failed to start structured view agent "claude": binary `custom-login` not found',
+      headline: "Claude couldn't start in Structured view",
+      command: null,
+      texts: ["binary `custom-login` not found"],
+      absent: ["doctor --fix", CLAUDE_NPM, "aoe plugin update", "signed in", "refresh the Sandbox image"],
       actions: ["Retry", "Use Terminal view"],
     },
     {
@@ -286,15 +326,87 @@ describe("StartupErrorBanner cause", () => {
     expect(container.textContent!.split("runner closed before Hello")).toHaveLength(2);
   });
 
+  it.each([null, "spawn failed: other"])("gives a refusal that is the error itself once", async (retriedError) => {
+    const refused = "Plugin `aoe.login`'s files are not the ones you approved.";
+    stubApi({ info: json(claude({ npm_installable: false, install_command: null, install_refused: refused })) });
+    const message = `Failed to start structured view agent "claude": binary \`claude-agent-acp\` not found\n${refused}`;
+    const { findByTestId, container } = renderBanner({ message, retriedError });
+    await findByTestId("startup-error-banner-refused");
+    expect(container.textContent!.split(refused)).toHaveLength(2);
+    expect(container.textContent!.split("binary `claude-agent-acp` not found")).toHaveLength(2);
+    expect(container.textContent).not.toContain("connector wasn't found");
+    expect(container.textContent).not.toContain("doctor --fix");
+    expect(container.textContent).not.toContain("signed in");
+  });
+
+  it.each([
+    { label: "unavailable", refused: null, status: 503 },
+    { label: "refused", refused: "Plugin `aoe.login`'s files are not the ones you approved.", status: 200 },
+    { label: "custom", refused: null, status: 200 },
+  ])(
+    "keeps a saved missing-binary install hint out of the summary when install-info is $label",
+    async ({ refused, status }) => {
+      const answer = Promise.withResolvers<Response>();
+      vi.stubGlobal("fetch", vi.fn().mockReturnValue(answer.promise));
+      const diagnostic =
+        "No such file or directory (os error 2) (binary `claude-agent-acp` not found on the daemon's PATH or in any known node-manager bin dir; install it where the daemon can see it, or restart `aoe serve` from a shell where `which claude-agent-acp` resolves)";
+      const message = `Failed to start structured view agent "claude": acp client error: agent spawn failed: ${diagnostic}. Install with: ${CLAUDE_NPM}`;
+      const { getByTestId, getByRole, queryByTestId, container } = renderBanner({ message, retriedError: SPAWN_MSG });
+      expect(getByTestId("startup-error-banner-install-info").textContent).toContain("Checking");
+      expect(getByRole("alert").textContent).toContain(diagnostic);
+      expect(container.textContent).not.toContain(CLAUDE_NPM);
+
+      const info = claude({ install_refused: refused, install_command: null, npm_installable: false });
+      await act(async () => {
+        answer.resolve(new Response(JSON.stringify(info), { status }));
+      });
+      if (status === 503) {
+        expect(getByTestId("startup-error-banner-install-info").textContent).toContain("couldn't check");
+      } else {
+        expect(queryByTestId("startup-error-banner-install-info")).toBeNull();
+      }
+      expect(getByRole("alert").textContent).toContain(diagnostic);
+      if (refused) expect(getByTestId("startup-error-banner-refused").textContent).toContain(refused);
+      expect(queryByTestId("startup-error-banner-command")).toBeNull();
+      expect(container.textContent).not.toContain(CLAUDE_NPM);
+      fireEvent.click(getByRole("button", { name: "Details" }));
+      expect(getByTestId("startup-error-banner-details-body").querySelector("pre")?.textContent).toBe(message);
+    },
+  );
+
+  it("keeps a missing-binary error separate from a custom command refusal", async () => {
+    const message = "entity not found (binary `custom-login` not found on the daemon's PATH)";
+    const refused =
+      "This Session's command override starts `custom-login`, which AoE does not install. Update the program it starts yourself.";
+    stubApi({ info: json(claude({ npm_installable: false, install_command: null, install_refused: refused })) });
+    const { findByTestId, getByTestId, queryByTestId, container } = renderBanner({ message });
+    await findByTestId("startup-error-banner-refused");
+    expect(getByTestId("startup-error-banner-cause").textContent).toBe(message);
+    expect(container.textContent!.split(refused)).toHaveLength(2);
+    expect(queryByTestId("startup-error-banner-command")).toBeNull();
+    expect(container.textContent).not.toMatch(/signed in|aoe plugin update|doctor --fix/);
+  });
+
   // A plugin adapter may share a bundled binary's name; only the qualified id selects it.
   const repair = "aoe acp doctor --fix --adapter acme:claude-agent-acp";
   it.each<StartupCause>([
     { kind: "adapter_unavailable", adapter: "claude-agent-acp", reason: "auto_install_off", repair },
     { kind: "adapter_setup_failed", adapter: "claude-agent-acp", repair },
   ])("names the Daemon's repair line: $kind", (cause) => {
-    stubApi({ info: json(claude()) });
+    stubApi({ info: json("unavailable", 503) });
     const { container } = renderBanner({ cause });
     expect(container.textContent).toContain(repair);
+  });
+
+  it("does not offer a saved adapter repair when install-info says the current target is a custom command", async () => {
+    const refused = "This Session's command override starts `my-runner`, which AoE does not install.";
+    stubApi({ info: json(claude({ npm_installable: false, install_command: null, install_refused: refused })) });
+    const { findByTestId, container } = renderBanner({
+      cause: { kind: "adapter_setup_failed", adapter: "claude-agent-acp", repair },
+    });
+    await findByTestId("startup-error-banner-refused");
+    expect(container.textContent).toContain(refused);
+    expect(container.textContent).not.toContain(repair);
   });
 
   it.each([
@@ -372,7 +484,7 @@ describe("StartupErrorBanner auth remediation", () => {
     },
   ])("names the $agent login step, not another agent's", async ({ agent, profile, info, present, absent }) => {
     stubApi({ info: json(info) });
-    const message = `Failed to start structured view agent "${agent}": authentication required`;
+    const message = `Failed to start structured view agent "${agent}": acp client error: agent spawn failed: Agent connection failed: Authentication required`;
     const { findByTestId } = renderBanner({ message, profile });
     const banner = await findByTestId("startup-error-banner");
     await waitFor(() => {
@@ -396,6 +508,44 @@ describe("StartupErrorBanner auth remediation", () => {
 });
 
 describe("StartupErrorBanner Retry", () => {
+  it.each(["session", "message", "Retry"] as const)(
+    "withdraws the previous install command across a new %s read and a failed response",
+    async (changed) => {
+      const answer = Promise.withResolvers<Response>();
+      const fetchMock = vi
+        .fn(async (url: string) => {
+          if (url.endsWith("/acp/spawn")) return new Response("{}");
+          return answer.promise;
+        })
+        .mockResolvedValueOnce(new Response(JSON.stringify(claude())));
+      vi.stubGlobal("fetch", fetchMock);
+      const { rerender, findByTestId, getByTestId, queryByTestId, container } = render(
+        <StartupErrorBanner sessionId="s1" message={SPAWN_MSG} acpWorkerState="absent" canRecover />,
+      );
+      expect((await findByTestId("startup-error-banner-command")).textContent).toBe(CLAUDE_NPM);
+
+      if (changed === "Retry") {
+        fireEvent.click(getByTestId("startup-error-banner-retry"));
+      } else {
+        rerender(
+          <StartupErrorBanner
+            sessionId={changed === "session" ? "s2" : "s1"}
+            message={changed === "message" ? "different error" : SPAWN_MSG}
+            acpWorkerState="absent"
+            canRecover
+          />,
+        );
+      }
+      expect(getByTestId("startup-error-banner-install-info").textContent).toContain("Checking");
+      expect(queryByTestId("startup-error-banner-command")).toBeNull();
+      await act(async () => answer.resolve(new Response(null, { status: 503 })));
+      expect(getByTestId("startup-error-banner-install-info").textContent).toContain("couldn't check");
+      expect(queryByTestId("startup-error-banner-command")).toBeNull();
+      expect(queryByTestId("startup-error-banner-install")).toBeNull();
+      expect(container.textContent).not.toContain("doctor --fix");
+    },
+  );
+
   it.each([
     ["spawns when no Worker is left", "absent", "/acp/spawn"],
     ["restarts a Worker that hasn't settled, so it can't refuse the Retry", "running", "/acp/restart"],

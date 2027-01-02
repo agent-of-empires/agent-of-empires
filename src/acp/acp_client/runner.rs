@@ -163,15 +163,22 @@ fn refuse_unresolved_adapter(
     let Some(reason) = unresolved.filter(|reason| **reason != Unresolved::NotBare) else {
         return Ok(());
     };
-    if *reason == Unresolved::NotFound
-        && on_agent_path(
-            &config.spec.command,
-            &config.cwd,
-            agent_environment,
-            inherited_path,
-        )
-    {
-        return Ok(());
+    if *reason == Unresolved::NotFound {
+        if !config.cwd.exists() {
+            return Err(AcpError::ProjectPathMissing {
+                path: config.cwd.clone(),
+            });
+        }
+        if !config.cwd.is_dir()
+            || on_agent_path(
+                &config.spec.command,
+                &config.cwd,
+                agent_environment,
+                inherited_path,
+            )
+        {
+            return Ok(());
+        }
     }
     Err(AcpError::unresolved_adapter_spawn_error(
         &std::io::Error::from(std::io::ErrorKind::NotFound),
@@ -598,6 +605,13 @@ async fn poll_runner_spawn(
         // fixed container mount in build_sandbox_docker_argv (#2587).
         cmd.env(crate::session::artifacts::ARTIFACT_DIR_ENV, dir);
     }
+    let sandbox_argv = match sandbox_argv {
+        Some(argv) => Some(
+            argv.check_connector(config, &session_id, cmd.as_std(), &host_environment)
+                .await?,
+        ),
+        None => None,
+    };
     if !config.uses_native_prime() {
         if let Some(lease) = &config.launch_lease {
             lease.record_prime(crate::acp::runner_lifecycle::PrimeOwnership::NotPrime);
@@ -874,7 +888,7 @@ mod tests {
             .err()
             .unwrap();
         assert!(
-            error.to_string().contains("not approved as it is on disk"),
+            error.to_string().contains("not the ones you approved"),
             "{error}"
         );
     }
@@ -1029,7 +1043,7 @@ mod tests {
             Ok(_) => panic!("spawn must fail"),
         };
         assert!(
-            matches!(&err, AcpError::Spawn(msg) if msg.contains("not found on the daemon's PATH")),
+            matches!(&err, AcpError::ConnectorMissing(msg) if msg.contains("not found on the daemon's PATH")),
             "{err:?}"
         );
         for path in [

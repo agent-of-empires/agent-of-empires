@@ -69,6 +69,68 @@ test("Use Terminal view confirms through the switch-view dialog, in keyboard ord
   expect(disables).toEqual([]);
 });
 
+for (const outcome of ["unavailable", "confirmed refusal"] as const) {
+  test(`keeps the plugin's launch refusal without guessing an install while pending, then ${outcome}`, async ({
+    page,
+  }) => {
+    const refused =
+      "Plugin `acme.login`'s files are not the ones you approved. Run `aoe plugin update acme.login` where the Daemon runs.";
+    const mock = await mockAcpSession(page, { agent: "claude", nativeAvailable: true });
+    const requested = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    await page.route("**/api/sessions/*/acp/install-info", async (route) => {
+      requested.resolve();
+      await release.promise;
+      if (outcome === "unavailable") {
+        await route.fulfill({ status: 503 });
+        return;
+      }
+      await route.fulfill({
+        json: {
+          agent: "claude",
+          display_name: "Claude",
+          sandboxed: true,
+          install_allowed: true,
+          npm_installable: false,
+          install_refused: refused,
+          install_command: null,
+          container_install_command: null,
+        },
+      });
+    });
+    await openStructuredSession(page, mock);
+    await waitForComposerConnected(page);
+    mock.setNativeState({ ready: false });
+    mock.pushEvents([{ AgentStartupError: { message: `Failed to start structured view agent "claude": ${refused}` } }]);
+
+    const banner = page.getByTestId("startup-error-banner");
+    const status = banner.getByTestId("startup-error-banner-install-info");
+    const assertNoConflictingAdvice = async () => {
+      await expect(banner.getByTestId("startup-error-banner-command")).toHaveCount(0);
+      await expect(banner.getByTestId("startup-error-banner-install")).toHaveCount(0);
+      await expect(banner).not.toContainText(/doctor --fix|isn't signed in|refresh the Sandbox image/i);
+      expect((await banner.textContent())?.split(refused)).toHaveLength(2);
+    };
+    try {
+      await requested.promise;
+      await expect(status).toHaveText("Checking how this connector is installed…");
+      await expect(banner.getByTestId("startup-error-banner-cause")).toHaveText(refused);
+      await assertNoConflictingAdvice();
+    } finally {
+      release.resolve();
+    }
+
+    if (outcome === "unavailable") {
+      await expect(status).toHaveText("AoE couldn't check how this connector is installed.");
+      await expect(banner.getByTestId("startup-error-banner-cause")).toHaveText(refused);
+    } else {
+      await expect(banner.getByTestId("startup-error-banner-refused")).toHaveText(`${refused} Then Retry.`);
+      await expect(status).toHaveCount(0);
+    }
+    await assertNoConflictingAdvice();
+  });
+}
+
 test.describe("Retry", () => {
   const CHIP = "Explain this codebase";
 
