@@ -172,6 +172,7 @@ pub struct EventStore {
     read_conn: Option<Mutex<Connection>>,
     readers: Mutex<Vec<Connection>>,
     db_path: std::path::PathBuf,
+    source_identity: Option<crate::migrations::v096_acp_checkpoint_archive::SourceIdentity>,
     schema: events::Schema,
     max_events_per_session: usize,
     /// Bumped after every committed write a projection of the log can see.
@@ -255,12 +256,20 @@ pub enum EventTableShape {
     Scoped,
 }
 
-fn open_reader(db_path: &Path) -> Result<Connection> {
-    let conn = Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-    )
-    .with_context(|| format!("open read-only handle at {}", db_path.display()))?;
+fn open_reader(
+    db_path: &Path,
+    source: Option<&crate::migrations::v096_acp_checkpoint_archive::SourceIdentity>,
+) -> Result<Connection> {
+    use rusqlite::OpenFlags;
+    let (path, flags) = match source {
+        Some(source) => (source.path(), OpenFlags::SQLITE_OPEN_NOFOLLOW),
+        None => (db_path, OpenFlags::SQLITE_OPEN_URI),
+    };
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | flags)
+        .with_context(|| format!("open read-only handle at {}", db_path.display()))?;
+    if let Some(source) = source {
+        source.recheck(&conn)?;
+    }
     conn.pragma_update(None, "query_only", "ON")
         .context("set query_only=ON on read handle")?;
     conn.busy_timeout(std::time::Duration::from_millis(1000))
@@ -537,9 +546,37 @@ impl EventStore {
         max_events_per_session: usize,
         control_cache: Arc<super::control_cache::ControlStateCache>,
     ) -> Result<Self> {
-        // Prefix "acp" maps to the existing acp_events / acp_attachments tables.
+        Self::open_connected(
+            db_path,
+            max_events_per_session,
+            control_cache,
+            events::connect(db_path)?,
+            None,
+        )
+    }
+
+    /// Open the installation's store only after its archive migration committed.
+    pub fn open_for_daemon(db_path: &Path, max_events_per_session: usize) -> Result<Self> {
+        let (conn, source) =
+            crate::migrations::v096_acp_checkpoint_archive::open_migrated(db_path)?;
+        events::configure_writer(&conn)?;
+        Self::open_connected(
+            db_path,
+            max_events_per_session,
+            Default::default(),
+            conn,
+            Some(source),
+        )
+    }
+
+    fn open_connected(
+        db_path: &Path,
+        max_events_per_session: usize,
+        control_cache: Arc<super::control_cache::ControlStateCache>,
+        mut conn: Connection,
+        source_identity: Option<crate::migrations::v096_acp_checkpoint_archive::SourceIdentity>,
+    ) -> Result<Self> {
         let schema = events::Schema::new("acp")?;
-        let mut conn = events::connect(db_path)?;
         let recovery = || {
             format!(
                 "Unsupported ACP event database at {db_path:?}. Preserve this file and its \
@@ -601,7 +638,7 @@ impl EventStore {
         let read_conn = if private_database {
             None
         } else {
-            Some(Mutex::new(open_reader(db_path)?))
+            Some(Mutex::new(open_reader(db_path, source_identity.as_ref())?))
         };
         debug!(
             target: "acp.event_store",
@@ -614,6 +651,7 @@ impl EventStore {
             read_conn,
             readers: Mutex::new(Vec::new()),
             db_path: db_path.to_path_buf(),
+            source_identity,
             schema,
             max_events_per_session,
             control_cache,
@@ -732,7 +770,10 @@ impl EventStore {
             return ReadConn::Writer(self.conn());
         }
         let idle = self.readers.lock().unwrap_or_else(|p| p.into_inner()).pop();
-        match idle.map_or_else(|| open_reader(&self.db_path), Ok) {
+        match idle.map_or_else(
+            || open_reader(&self.db_path, self.source_identity.as_ref()),
+            Ok,
+        ) {
             Ok(conn) => {
                 read_stats::record("pooled_read");
                 ReadConn::Pooled(self, Some(conn))
