@@ -105,12 +105,6 @@ fn shortcut_bar_tip_waits_for_idle_and_persists_seen_state() {
     env.view.live_send = Some(live_state());
     assert!(!env.view.try_present_shortcut_bar_tip());
     env.view.live_send = None;
-    let mut structured =
-        crate::tui::structured_view::embedded::EmbeddedView::offline_for_test("test");
-    structured.activate();
-    env.view.structured_preview = Some(structured);
-    assert!(!env.view.try_present_shortcut_bar_tip());
-    env.view.structured_preview.as_mut().unwrap().deactivate();
 
     // A queued tip must not swallow the key that opens another action.
     env.view.handle_key(key(KeyCode::Char('?')), None);

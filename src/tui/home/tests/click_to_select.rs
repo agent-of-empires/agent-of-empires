@@ -94,7 +94,7 @@ fn single_click_on_archived_row_selects_without_reviving() {
 #[serial]
 fn trash_inspection_never_requests_interaction() {
     use crate::session::config::ToolSessionConfig;
-    use crate::tui::home::{live_send::LiveSendState, ViewMode};
+    use crate::tui::home::{live_send::LiveSendState, PaneView};
     for archived in [false, true] {
         let mut env = create_test_env_with_sessions(3);
         let mut commands = env.view.session_feed.request_driver_for_test();
@@ -133,9 +133,9 @@ fn trash_inspection_never_requests_interaction() {
             None
         );
         for mode in [
-            ViewMode::Structured,
-            ViewMode::Terminal,
-            ViewMode::Tool("probe".into()),
+            PaneView::Agent,
+            PaneView::Terminal,
+            PaneView::Tool("probe".into()),
         ] {
             env.view.view_mode = mode;
             assert_eq!(env.view.activate_selected_session(), None);
@@ -147,7 +147,7 @@ fn trash_inspection_never_requests_interaction() {
             assert!(env.view.send_message_dialog.is_none());
             assert!(env.view.pending_paste.is_none());
         }
-        env.view.view_mode = ViewMode::Structured;
+        env.view.view_mode = PaneView::Agent;
         for background in [false, true] {
             env.view.tool_configs.insert(
                 "probe".into(),
@@ -164,7 +164,7 @@ fn trash_inspection_never_requests_interaction() {
                     .handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT), None),
                 None
             );
-            assert_eq!(env.view.view_mode, ViewMode::Structured);
+            assert_eq!(env.view.view_mode, PaneView::Agent);
         }
         for code in [KeyCode::Char('m'), KeyCode::Char('r'), KeyCode::Char('t')] {
             assert_eq!(env.view.handle_key(key(code), None), None);
@@ -230,7 +230,6 @@ fn trash_transition_discards_edit_dialog_and_stale_menu_actions() {
             None,
             None,
             false,
-            None,
         ));
         env.view.enforce_trash_read_only();
         assert!(env.view.context_menu.is_none());
@@ -250,45 +249,35 @@ fn trash_transition_discards_edit_dialog_and_stale_menu_actions() {
     }
 }
 
-/// A click on the live row leaves live mode, whatever the row's view. The second click of a
-/// double-click doesn't, and a double-click on the live row ends live too.
+/// A click on the live row leaves live mode. The second click of a double-click
+/// doesn't, and a double-click on the live row ends live too.
 #[test]
 #[serial]
 fn a_click_on_the_live_row_leaves_unless_it_ends_a_double_click() {
     use std::time::{Duration, Instant};
-    for structured in [false, true] {
-        let mut env = create_test_env_with_sessions(3);
-        setup_inner(&mut env);
-        env.view.cursor = 2;
-        env.view.update_selected();
-        let id = env.view.selected_session.clone().unwrap();
-        if structured {
-            env.view
-                .mutate_instance(&id, |inst| inst.runtime = crate::session::View::Structured);
-        }
-        let live = Some(live_send_state(&id, "row-2", "aoe_test_live_row"));
-        let t0 = Instant::now();
+    let mut env = create_test_env_with_sessions(3);
+    setup_inner(&mut env);
+    env.view.cursor = 2;
+    env.view.update_selected();
+    let id = env.view.selected_session.clone().unwrap();
+    let live = Some(live_send_state(&id, "row-2", "aoe_test_live_row"));
+    let t0 = Instant::now();
 
-        env.view.live_send = live.clone();
-        env.view.last_click = Some((t0, 5, 3, Some("another-session".into())));
-        assert_eq!(env.view.handle_click_at(t0, 5, 3), None);
-        assert!(env.view.live_send.is_none(), "structured {structured}");
+    env.view.live_send = live.clone();
+    env.view.last_click = Some((t0, 5, 3, Some("another-session".into())));
+    assert_eq!(env.view.handle_click_at(t0, 5, 3), None);
+    assert!(env.view.live_send.is_none());
 
-        let second = env
-            .view
-            .handle_click_at(t0 + Duration::from_millis(100), 5, 3);
-        if structured {
-            assert_eq!(second, Some(Action::OpenStructuredView(id)));
-            continue;
-        }
-        assert_eq!(second, Some(Action::EnterLiveSend(id)));
-        env.view.live_send = live;
-        let third = env
-            .view
-            .handle_click_at(t0 + Duration::from_millis(200), 5, 3);
-        assert_eq!(third, None);
-        assert!(env.view.live_send.is_some(), "the old double-click habit");
-    }
+    let second = env
+        .view
+        .handle_click_at(t0 + Duration::from_millis(100), 5, 3);
+    assert_eq!(second, Some(Action::EnterLiveSend(id)));
+    env.view.live_send = live;
+    let third = env
+        .view
+        .handle_click_at(t0 + Duration::from_millis(200), 5, 3);
+    assert_eq!(third, None);
+    assert!(env.view.live_send.is_some(), "the old double-click habit");
 }
 
 /// Presses on the preview frame and the divider keep live mode, and so do the pointer and
@@ -410,7 +399,7 @@ fn structured_click_leaves_a_relay_on_another_session() {
     env.view.mutate_instance(&target, |inst| {
         inst.runtime = crate::session::View::Structured
     });
-    env.view.view_mode = ViewMode::Structured;
+    env.view.view_mode = PaneView::Agent;
     env.view.live_send = Some(LiveSendState {
         session_id: Some(left_behind),
         title: "previous".into(),

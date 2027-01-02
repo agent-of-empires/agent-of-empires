@@ -519,19 +519,12 @@ fn open_in_source_is_offered_for_a_session_started_from_a_suggestion() {
     ));
     let opened = recorded_opens(|| {
         env.view.context_menu = Some(
-            crate::tui::dialogs::ContextMenuDialog::for_session(
-                (0, 0),
-                false,
-                None,
-                None,
-                false,
-                None,
-            )
-            .with_source_links([(
-                "Open in GitHub".to_string(),
-                "https://example.test/record".to_string(),
-                None,
-            )]),
+            crate::tui::dialogs::ContextMenuDialog::for_session((0, 0), false, None, None, false)
+                .with_source_links([(
+                    "Open in GitHub".to_string(),
+                    "https://example.test/record".to_string(),
+                    None,
+                )]),
         );
         env.view
             .dispatch_context_menu_action(crate::tui::dialogs::ContextMenuAction::OpenSource(0));
@@ -608,26 +601,19 @@ fn open_in_source_is_offered_for_plugin_row_status_links() {
 
     let opened = recorded_opens(|| {
         env.view.context_menu = Some(
-            crate::tui::dialogs::ContextMenuDialog::for_session(
-                (0, 0),
-                false,
-                None,
-                None,
-                false,
-                None,
-            )
-            .with_source_links([
-                (
-                    "Open PR #42 in GitHub".to_string(),
-                    "https://example.test/pr/42".to_string(),
-                    Some("gh".to_string()),
-                ),
-                (
-                    "Open ENG-7 in Linear".to_string(),
-                    "https://example.test/issue/7".to_string(),
-                    Some("linear".to_string()),
-                ),
-            ]),
+            crate::tui::dialogs::ContextMenuDialog::for_session((0, 0), false, None, None, false)
+                .with_source_links([
+                    (
+                        "Open PR #42 in GitHub".to_string(),
+                        "https://example.test/pr/42".to_string(),
+                        Some("gh".to_string()),
+                    ),
+                    (
+                        "Open ENG-7 in Linear".to_string(),
+                        "https://example.test/issue/7".to_string(),
+                        Some("linear".to_string()),
+                    ),
+                ]),
         );
         env.view
             .dispatch_context_menu_action(crate::tui::dialogs::ContextMenuAction::OpenSource(1));
@@ -641,19 +627,12 @@ fn open_in_source_is_offered_for_plugin_row_status_links() {
     .unwrap();
     let opened = recorded_opens(|| {
         env.view.context_menu = Some(
-            crate::tui::dialogs::ContextMenuDialog::for_session(
-                (0, 0),
-                false,
-                None,
-                None,
-                false,
-                None,
-            )
-            .with_source_links([(
-                "Open ENG-7 in Linear".to_string(),
-                "https://example.test/issue/7".to_string(),
-                Some("linear".to_string()),
-            )]),
+            crate::tui::dialogs::ContextMenuDialog::for_session((0, 0), false, None, None, false)
+                .with_source_links([(
+                    "Open ENG-7 in Linear".to_string(),
+                    "https://example.test/issue/7".to_string(),
+                    Some("linear".to_string()),
+                )]),
         );
         env.view
             .dispatch_context_menu_action(crate::tui::dialogs::ContextMenuAction::OpenSource(0));

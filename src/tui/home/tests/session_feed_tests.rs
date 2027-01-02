@@ -1,7 +1,6 @@
 //! Canonical session projection, including terminal and structured rows.
 use super::*;
 use crate::session::Status;
-use crate::tui::home::PendingStructuredInput;
 use crate::tui::session_feed::{SessionFeed, SessionFeedResult};
 
 fn structured_row(env: &mut TestEnv, status: Status) -> String {
@@ -14,18 +13,6 @@ fn structured_row(env: &mut TestEnv, status: Status) -> String {
     env.view.add_instance(inst);
     seed_profile("test", &env.view.cloned_instances());
     id
-}
-
-fn pending_daemon_approvals() -> Vec<crate::daemon::PendingApproval> {
-    vec![crate::daemon::PendingApproval {
-        nonce: format!("nonce-{}", uuid::Uuid::new_v4()),
-        tool_name: "Bash".to_string(),
-        target: "echo hi".to_string(),
-        destructive: false,
-        choice: false,
-        accepted_decision: None,
-        retry: false,
-    }]
 }
 
 fn update(view: &HomeView, id: &str, status: Status) -> crate::daemon::SessionResponse {
@@ -96,14 +83,6 @@ fn fresh_recovery_preserves_new_input_and_restores_old_input_only_on_rejection()
             .session_feed
             .publish_for_test(SessionFeedResult::Snapshot(snapshot.clone()));
         env.view.apply_session_feed();
-        env.view.pending_paste_for_structured_view.insert(
-            id.clone(),
-            PendingStructuredInput::from_parts(
-                vec!["previous submission".into()],
-                "previous draft".into(),
-            ),
-        );
-
         env.view
             .operation_retry_drafts
             .insert(id.clone(), "old Retry draft".into());
@@ -115,12 +94,6 @@ fn fresh_recovery_preserves_new_input_and_restores_old_input_only_on_rejection()
             })
             .unwrap();
         env.view.apply_restart_results();
-        assert!(!env.view.pending_paste_for_structured_view.contains_key(&id));
-        env.view.pending_paste_for_structured_view.insert(
-            id.clone(),
-            PendingStructuredInput::from_parts(vec!["new submission".into()], "new draft".into()),
-        );
-
         let committed = std::sync::Arc::make_mut(&mut snapshot);
         committed.cursor.revision += 1;
         let row = &mut committed.contents.sessions[0];
@@ -144,24 +117,10 @@ fn fresh_recovery_preserves_new_input_and_restores_old_input_only_on_rejection()
             .publish_for_test(SessionFeedResult::Snapshot(snapshot));
         env.view.apply_session_feed();
         env.view.apply_restart_results();
-        let (completed, draft) = env
-            .view
-            .pending_paste_for_structured_view
-            .remove(&id)
-            .expect("post-Fresh input survives")
-            .into_parts();
-        let completed: Vec<_> = completed
-            .iter()
-            .map(|prompt| prompt.text.as_str())
-            .collect();
         if accepted {
             assert!(!env.view.operation_retry_drafts.contains_key(&id));
-            assert_eq!(completed, ["new submission"]);
-            assert_eq!(draft.text, "new draft");
         } else {
             assert_eq!(env.view.operation_retry_drafts[&id], "old Retry draft");
-            assert_eq!(completed, ["previous submission", "new submission"]);
-            assert_eq!(draft.text, "previous draft\nnew draft");
         }
     }
 }
@@ -467,7 +426,7 @@ fn deferred_tool_preview_keeps_its_live_upgrade_and_cancellation_context() {
             .session_feed
             .publish_for_test(SessionFeedResult::Snapshot(snapshot.clone()));
         env.view.apply_session_feed();
-        env.view.view_mode = ViewMode::Tool("probe".into());
+        env.view.view_mode = PaneView::Tool("probe".into());
         env.view
             .session_feed
             .submit(id.clone(), SessionMutation::Access)
@@ -900,35 +859,6 @@ fn canonical_status_changes_never_persist_from_the_tui() {
     }
 }
 
-#[test]
-#[serial]
-fn daemon_update_clears_cached_approvals_when_a_row_is_sunk() {
-    for label in ["archived", "trashed"] {
-        let mut env = create_test_env_empty();
-        let id = structured_row(&mut env, Status::Waiting);
-        // Cache a pending approval the way the live-refresh path does.
-        env.view
-            .structured_pending_approvals
-            .insert(id.clone(), pending_daemon_approvals());
-        let now = crate::time::Timestamp::now();
-        env.view.mutate_instance(&id, |inst| {
-            if label == "archived" {
-                inst.archived_at = Some(now);
-            } else {
-                inst.trashed_at = Some(now);
-            }
-        });
-
-        env.view
-            .apply_daemon_status_update(&update(&env.view, &id, Status::Idle));
-
-        assert!(
-            !env.view.structured_pending_approvals.contains_key(&id),
-            "a {label} row must not keep cached approvals after the transition"
-        );
-    }
-}
-
 /// I5 freshness contract: a terminal row converges to the daemon snapshot
 /// within one feed apply, including the Running->Stopped transition that used
 /// to need the local 500ms poller. No tmux probe runs between publish and
@@ -1009,7 +939,7 @@ fn terminal_status_converges_in_one_feed_apply_without_a_local_probe() {
     );
     // The Terminal row seed reads through auxiliary_presence_for_view, so it
     // must flip from spinner to ICON_STOPPED input on the same apply.
-    env.view.view_mode = crate::tui::home::ViewMode::Terminal;
+    env.view.view_mode = crate::tui::home::PaneView::Terminal;
     let seed = {
         let instance = env.view.get_instance(&id).unwrap();
         env.view.auxiliary_presence_for_view(instance)
@@ -1769,7 +1699,7 @@ fn legacy_stop_confirmation_retains_the_original_exact_row_and_pane() {
     let mut respond = env.view.session_feed.command_driver_for_test();
     publish_canonical_snapshot(&mut env, vec![row], vec![], 1);
     env.view.select_session_by_id(&id);
-    env.view.view_mode = ViewMode::Tool("probe".into());
+    env.view.view_mode = PaneView::Tool("probe".into());
     env.view.stop_selected();
     let captured = env.view.pending_stop_auxiliary.as_ref().unwrap().1.clone();
     assert_eq!(
@@ -1845,7 +1775,7 @@ fn legacy_attach_live_send_and_send_require_confirmation_and_keep_its_capture() 
             let mut respond = env.view.session_feed.legacy_tool_driver_for_test();
             publish_canonical_snapshot(&mut env, vec![row], vec![], 1);
             env.view.select_session_by_id(&id);
-            env.view.view_mode = ViewMode::Tool("probe".into());
+            env.view.view_mode = PaneView::Tool("probe".into());
             let continuation = match intent {
                 0 => PaneIntent::Attach,
                 1 => PaneIntent::LiveSend(LiveSendTarget::Tool("probe".into())),
@@ -2043,7 +1973,7 @@ fn recovery_only_stop_never_adopts_current_legacy_replacement() {
         assert!(env.view.tool_picker_dialog.is_some());
         env.view
             .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), None);
-        assert_eq!(env.view.view_mode, ViewMode::Tool("probe".into()));
+        assert_eq!(env.view.view_mode, PaneView::Tool("probe".into()));
         assert!(
             env.view.confirm_dialog.is_none(),
             "selection must not ask to adopt replacement B"
@@ -3237,7 +3167,7 @@ fn purge_dialog_rejects_stale_target_on_keyboard_and_mouse() {
             env.view.trashed_section_collapsed = false;
             env.view.rebuild_flat_items();
             env.view.select_session_by_id(&id);
-            env.view.view_mode = ViewMode::Terminal;
+            env.view.view_mode = PaneView::Terminal;
             let other = env
                 .view
                 .instances()

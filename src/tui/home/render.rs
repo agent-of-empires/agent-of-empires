@@ -13,7 +13,7 @@ use super::bindings::ActionId;
 use super::hover_preview::HoverBody;
 use super::update_bar::UpdateBar;
 use super::{
-    get_indent, live_send, DragKind, HomeView, TerminalMode, ViewMode, ICON_ARCHIVED_SECTION,
+    get_indent, live_send, DragKind, HomeView, PaneView, TerminalMode, ICON_ARCHIVED_SECTION,
     ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED, ICON_HOME_TERMINAL,
     ICON_IDLE, ICON_PINNED, ICON_PLUGIN_PAGE, ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL,
     ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD,
@@ -30,13 +30,6 @@ use crate::tui::components::{
 use crate::tui::responsive;
 use crate::tui::session_state::StatusColor;
 use crate::tui::styles::{has_min_contrast, Theme};
-
-/// The working subagents to list (the daemon sends the newest, oldest first) and how many are left out.
-fn subagent_window(
-    (subagents, total): &(Vec<crate::daemon::SubagentSummary>, usize),
-) -> (&[crate::daemon::SubagentSummary], usize) {
-    (subagents, total.saturating_sub(subagents.len()))
-}
 
 /// Derive a frame offset from a session's creation timestamp so that
 /// sessions started at different times show visually distinct spinner positions.
@@ -1570,8 +1563,8 @@ impl HomeView {
     fn render_collapsed_strip(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         self.expand_strip_area = area;
         let border_color = match self.view_mode {
-            ViewMode::Structured => theme.border,
-            ViewMode::Terminal | ViewMode::Tool(_) => theme.terminal_border,
+            PaneView::Agent => theme.border,
+            PaneView::Terminal | PaneView::Tool(_) => theme.terminal_border,
         };
         let block = Block::default()
             .borders(ListLayout::Horizontal(self.sidebar_position).list_borders())
@@ -1649,9 +1642,9 @@ impl HomeView {
         self.list_area = area;
         let profile = self.active_profile_display();
         let prefix = match &self.view_mode {
-            ViewMode::Structured => "aoe".to_owned(),
-            ViewMode::Terminal => "Terminals".to_owned(),
-            ViewMode::Tool(name) => format!("Tool: {name}"),
+            PaneView::Agent => "aoe".to_owned(),
+            PaneView::Terminal => "Terminals".to_owned(),
+            PaneView::Tool(name) => format!("Tool: {name}"),
         };
         let mut title = compose_list_title(
             &prefix,
@@ -1674,8 +1667,8 @@ impl HomeView {
             title.push_str(&format!("  \u{26a0} {count} ambiguous session{plural}"));
         }
         let (border_color, title_color) = match self.view_mode {
-            ViewMode::Structured => (theme.border, theme.title),
-            ViewMode::Terminal | ViewMode::Tool(_) => {
+            PaneView::Agent => (theme.border, theme.title),
+            PaneView::Terminal | PaneView::Tool(_) => {
                 (theme.terminal_border, theme.terminal_border)
             }
         };
@@ -1869,9 +1862,6 @@ impl HomeView {
                     line = line.style(Style::default().bg(bg));
                 }
                 lines.push(line);
-                if let Item::Session { id, depth } = item {
-                    lines.extend(self.subagent_lines(id, *depth, theme, inner.width, pin_gutter));
-                }
             }
             if scroll.has_more_below {
                 let remaining = rows.end - first - scroll.list_visible;
@@ -2051,66 +2041,9 @@ impl HomeView {
         (scroll, heights)
     }
 
-    /// Line count of each of `rows`: a session row plus its display-only subagent lines.
+    /// Line count of each of `rows`, one per item.
     fn row_heights(&self, rows: std::ops::Range<usize>) -> Vec<usize> {
-        self.flat_items[rows]
-            .iter()
-            .map(|item| match item {
-                Item::Session { id, .. } => {
-                    1 + self.structured_subagents.get(id).map_or(0, |s| {
-                        let (shown, hidden) = subagent_window(s);
-                        shown.len() + usize::from(hidden > 0)
-                    })
-                }
-                _ => 1,
-            })
-            .collect()
-    }
-
-    /// The working subagents under a session row, then "+N more". Display-only.
-    fn subagent_lines(
-        &self,
-        id: &str,
-        depth: usize,
-        theme: &Theme,
-        width: u16,
-        pin_gutter: bool,
-    ) -> Vec<Line<'static>> {
-        let Some(subagents) = self.structured_subagents.get(id) else {
-            return Vec::new();
-        };
-        let (shown, hidden) = subagent_window(subagents);
-        let prefix = format!(
-            "{}{}  ",
-            if pin_gutter { "  " } else { "" },
-            get_indent(depth)
-        );
-        let budget = (width as usize).saturating_sub(rendered_width(&prefix) + 2);
-        let style = Style::default().fg(theme.dimmed);
-        let mut lines: Vec<Line<'static>> = shown
-            .iter()
-            .map(|child| {
-                let glyph = if child.state == "requires_action" {
-                    "!"
-                } else {
-                    "●"
-                };
-                Line::from(Span::styled(
-                    format!(
-                        "{prefix}{glyph} {}",
-                        truncate_to_width(&child.title, budget)
-                    ),
-                    style,
-                ))
-            })
-            .collect();
-        if hidden > 0 {
-            lines.push(Line::from(Span::styled(
-                format!("{prefix}+{hidden} more"),
-                style,
-            )));
-        }
-        lines
+        vec![1; rows.len()]
     }
 
     /// One list row, with `attention` counted once for the frame.
@@ -2242,7 +2175,7 @@ impl HomeView {
                     // Each view mode contributes only the live-state glyph and color for
                     // its own pane; the overlays on top belong to `decorate_row`.
                     let (seed, sunk) = match self.view_mode {
-                        ViewMode::Structured => {
+                        PaneView::Agent => {
                             // Idle sessions decay from `fresh_idle` toward `idle`
                             // over `idle_decay_window`, with a slow `breathe` rattle
                             // inside the window to match the other attention-worthy
@@ -2296,7 +2229,7 @@ impl HomeView {
                                 SunkRow::AgentStatus(agent_row_icon(inst)),
                             )
                         }
-                        ViewMode::Terminal | ViewMode::Tool(_) => {
+                        PaneView::Terminal | PaneView::Tool(_) => {
                             use crate::session::PanePresence;
                             let (icon, color) = match self.auxiliary_presence_for_view(inst) {
                                 PanePresence::Alive => {
@@ -2430,18 +2363,18 @@ impl HomeView {
         let show_structured =
             inst.is_structured() && self.show_structured_badge && unused_badge.is_none();
         let badge_text: Option<&'static str> =
-            if self.view_mode == ViewMode::Terminal && inst.is_sandboxed() {
+            if self.view_mode == PaneView::Terminal && inst.is_sandboxed() {
                 Some(match self.get_terminal_mode(id) {
                     TerminalMode::Container => " [container]",
                     TerminalMode::Host => " [host]",
                 })
             } else if show_structured {
-                Some(" [structured]")
+                Some(" [Web]")
             } else {
                 None
             };
         // Agent view only: Terminal view already shows the terminal's state in the icon.
-        let terminal_badge = (self.view_mode == ViewMode::Structured
+        let terminal_badge = (self.view_mode == PaneView::Agent
             && self.paired_terminal_running_for_display(inst))
         .then(|| format!(" {ICON_TERMINAL}"));
         // Its on_create hooks were skipped at creation, so their setup never ran.
@@ -2659,10 +2592,10 @@ impl HomeView {
     pub(super) fn pane_tmux_name(&self, id: &str) -> Option<String> {
         let inst = self.get_instance(id)?;
         let name = match &self.view_mode {
-            ViewMode::Structured => {
+            PaneView::Agent => {
                 crate::tmux::Session::resolve_name_for_display(&inst.id, &inst.title)
             }
-            ViewMode::Terminal => {
+            PaneView::Terminal => {
                 let mode = self.effective_terminal_mode(id);
                 match mode {
                     TerminalMode::Host => crate::tmux::TerminalSession::resolve_name_for_display(
@@ -2677,7 +2610,7 @@ impl HomeView {
                     }
                 }
             }
-            ViewMode::Tool(tool) => {
+            PaneView::Tool(tool) => {
                 crate::tmux::ToolSession::for_display(&inst.id, &inst.title, tool)
                     .session_name()
                     .to_string()
@@ -2690,7 +2623,7 @@ impl HomeView {
     /// tmux-backed agent in Agent or Terminal view, where `view_mode` names the focused
     /// half. A gone agent pane falls back to the single preview and its placeholder.
     pub(super) fn split_terminal_applies(&self) -> bool {
-        if !self.split_terminal || matches!(self.view_mode, ViewMode::Tool(_)) {
+        if !self.split_terminal || matches!(self.view_mode, PaneView::Tool(_)) {
             return false;
         }
         self.selected_session
@@ -2712,7 +2645,7 @@ impl HomeView {
     fn split_passive_tmux_name(&self) -> Option<String> {
         let id = self.selected_session.as_ref()?;
         let inst = self.get_instance(id)?;
-        if matches!(self.view_mode, ViewMode::Terminal) {
+        if matches!(self.view_mode, PaneView::Terminal) {
             return Some(crate::tmux::Session::resolve_name_for_display(
                 &inst.id,
                 &inst.title,
@@ -2743,7 +2676,7 @@ impl HomeView {
             self.split_capture_target = None;
             return;
         };
-        let forward_empty = !matches!(self.view_mode, ViewMode::Terminal);
+        let forward_empty = !matches!(self.view_mode, PaneView::Terminal);
         // A formerly focused recovery pane is not the passive agent window's capture.
         if !forward_empty
             && self
@@ -2786,7 +2719,7 @@ impl HomeView {
                 .title_style(Style::default().fg(theme.terminal_border)),
             split.divider,
         );
-        let terminal_focused = matches!(self.view_mode, ViewMode::Terminal);
+        let terminal_focused = matches!(self.view_mode, PaneView::Terminal);
         let rect = if terminal_focused {
             split.agent
         } else {
@@ -2960,7 +2893,7 @@ impl HomeView {
     /// arm the pipe, which this process's lease would otherwise hold.
     pub(super) fn preview_vt_enabled(&self, target: Option<&str>) -> bool {
         self.vt_live_enabled
-            && !matches!(self.view_mode, ViewMode::Terminal)
+            && !matches!(self.view_mode, PaneView::Terminal)
             && self
                 .live_takeover
                 .as_ref()
@@ -3015,7 +2948,7 @@ impl HomeView {
             worker.set_bound_target(desired.as_deref().unwrap_or_default(), pinned, receipt)
         });
         if retargeted || self.preview_capture_target != desired {
-            let terminal_mode = if matches!(&self.view_mode, ViewMode::Terminal) {
+            let terminal_mode = if matches!(&self.view_mode, PaneView::Terminal) {
                 self.selected_session
                     .as_ref()
                     .and_then(|id| self.get_instance(id).map(|inst| (id, inst)))
@@ -3033,9 +2966,9 @@ impl HomeView {
             let on_page = self.plugin_page_at_cursor().is_some();
             let cache = match &self.view_mode {
                 _ if on_page => &mut self.plugin_page_cache,
-                ViewMode::Structured => &mut self.preview_cache,
-                ViewMode::Tool(_) => &mut self.tool_preview_cache,
-                ViewMode::Terminal => match terminal_mode {
+                PaneView::Agent => &mut self.preview_cache,
+                PaneView::Tool(_) => &mut self.tool_preview_cache,
+                PaneView::Terminal => match terminal_mode {
                     TerminalMode::Container => &mut self.container_terminal_preview_cache,
                     TerminalMode::Host => &mut self.terminal_preview_cache,
                 },
@@ -3059,7 +2992,7 @@ impl HomeView {
             self.mouse_forward_btn = None;
         }
         // Shells forward clears; the worker handles a missing receipt pane independently.
-        let forward_empty = matches!(self.view_mode, ViewMode::Terminal);
+        let forward_empty = matches!(self.view_mode, PaneView::Terminal);
         if let Some(worker) = self.preview_capture_worker.as_ref() {
             worker.set_live(live);
             worker.set_forward_empty(forward_empty);
@@ -3530,9 +3463,9 @@ impl HomeView {
     pub(super) fn active_preview_cache(&self) -> &super::PreviewCache {
         match &self.view_mode {
             _ if self.plugin_page_at_cursor().is_some() => &self.plugin_page_cache,
-            ViewMode::Structured => &self.preview_cache,
-            ViewMode::Tool(_) => &self.tool_preview_cache,
-            ViewMode::Terminal => {
+            PaneView::Agent => &self.preview_cache,
+            PaneView::Tool(_) => &self.tool_preview_cache,
+            PaneView::Terminal => {
                 let mode = self
                     .selected_session
                     .as_ref()
@@ -3579,9 +3512,9 @@ impl HomeView {
     /// The view on screen, unless it is the agent's.
     fn preview_view_label(&self) -> Option<String> {
         match &self.view_mode {
-            ViewMode::Structured => None,
-            ViewMode::Terminal => Some("terminal".to_owned()),
-            ViewMode::Tool(name) => Some(name.clone()),
+            PaneView::Agent => None,
+            PaneView::Terminal => Some("terminal".to_owned()),
+            PaneView::Tool(name) => Some(name.clone()),
         }
     }
 
@@ -3649,8 +3582,8 @@ impl HomeView {
                 self.preview_title(inst, theme.title, theme),
                 self.hover_preview_body(inst),
                 match self.view_mode {
-                    ViewMode::Structured => preview::agent_info_height(inst),
-                    ViewMode::Terminal | ViewMode::Tool(_) => preview::terminal_info_height(inst),
+                    PaneView::Agent => preview::agent_info_height(inst),
+                    PaneView::Terminal | PaneView::Tool(_) => preview::terminal_info_height(inst),
                 },
             )
         }) else {
@@ -3690,7 +3623,7 @@ impl HomeView {
             }
         };
         let show_info = self.show_preview_info;
-        let agent_preview = matches!(self.view_mode, ViewMode::Structured);
+        let agent_preview = matches!(self.view_mode, PaneView::Agent);
         let output = preview::PreviewLayout::compute(inner, compact, show_info, info_height)
             .with_recovery(
                 agent_preview
@@ -3751,7 +3684,6 @@ impl HomeView {
             return;
         }
         self.drawn_preview = Some(self.preview_view());
-        self.structured_transcript_painted = false;
         if self.system_health_open {
             self.preview_outer_area = area;
             self.preview_area = area;
@@ -3774,8 +3706,8 @@ impl HomeView {
         }
         let compact = responsive::is_narrow(area.width, self.narrow_breakpoint);
         let (border_color, title_color) = match self.view_mode {
-            ViewMode::Structured => (theme.border, theme.title),
-            ViewMode::Terminal | ViewMode::Tool(_) => {
+            PaneView::Agent => (theme.border, theme.title),
+            PaneView::Terminal | PaneView::Tool(_) => {
                 (theme.terminal_border, theme.terminal_border)
             }
         };
@@ -3805,7 +3737,7 @@ impl HomeView {
         // Split mode hands the whole single-preview path the focused half, so geometry,
         // scroll, selection and mouse hits all describe it; the other half is paint-only.
         let inner = match (&split, &self.view_mode) {
-            (Some(s), ViewMode::Terminal) => s.terminal,
+            (Some(s), PaneView::Terminal) => s.terminal,
             (Some(s), _) => s.agent,
             (None, _) => block.inner(area),
         };
@@ -3845,11 +3777,8 @@ impl HomeView {
             // With the info section hidden the inner ` Output ` banner that usually
             // carries the scroll indicator is gone, so surface the indicator here. The
             // output paragraph then claims the full inner, so the visible height is
-            // `inner_height`, matching `PreviewLayout::compute(..).output.height`. A
-            // mounted structured preview owns its own scroll state, and the generic
-            // indicator reads the tmux cache, which is stale or empty for it.
-            let structured_mounted = self.structured_preview.is_some();
-            let scroll_indicator = if !show_info && !structured_mounted {
+            // `inner_height`, matching `PreviewLayout::compute(..).output.height`.
+            let scroll_indicator = if !show_info {
                 let visible_height = inner.height as usize;
                 let captured_lines = self.active_captured_lines();
                 format_scroll_indicator(captured_lines, visible_height, self.preview_scroll_offset)
@@ -3887,7 +3816,6 @@ impl HomeView {
         // Seed the text-view snapshot inert: the output branches refine it once they know
         // their pane rect and line count, and the no-scrollback paths leave it here so a
         // drag-select over them does nothing.
-        let previous_text_area = self.preview_text_view.pane;
         self.preview_text_view = crate::tui::home::PreviewTextView::default();
         frame.render_widget(block, area);
 
@@ -3918,7 +3846,7 @@ impl HomeView {
         let selected_stopped = !live_send_active
             && !selected_archived
             && !selected_trashed
-            && matches!(self.view_mode, ViewMode::Structured)
+            && matches!(self.view_mode, PaneView::Agent)
             && self
                 .selected_session
                 .as_ref()
@@ -3935,7 +3863,7 @@ impl HomeView {
         let selected_structured = !live_send_active
             && !selected_archived
             && !selected_trashed
-            && matches!(self.view_mode, ViewMode::Structured)
+            && matches!(self.view_mode, PaneView::Agent)
             && self
                 .selected_session
                 .as_ref()
@@ -3960,8 +3888,8 @@ impl HomeView {
         self.sync_split_capture_worker(passive);
 
         // The selected agent is observed, not resized, when Terminal view is split.
-        let selected_owns_sync = (matches!(self.view_mode, ViewMode::Structured)
-            || (matches!(self.view_mode, ViewMode::Terminal) && split.is_some()))
+        let selected_owns_sync = (matches!(self.view_mode, PaneView::Agent)
+            || (matches!(self.view_mode, PaneView::Terminal) && split.is_some()))
             && !selected_archived
             && !selected_trashed
             && !selected_stopped
@@ -3981,8 +3909,7 @@ impl HomeView {
         }
 
         if selected_trashed {
-            self.structured_transcript_painted = true;
-            self.render_trashed_preview(frame, inner, theme, previous_text_area);
+            self.render_trashed_preview(frame, inner, theme);
             self.paint_preview_selection(frame, theme);
             return;
         }
@@ -4000,68 +3927,6 @@ impl HomeView {
         }
 
         if selected_structured {
-            // A mounted structured preview is first-class preview content: info header
-            // on top (same `i` toggle as the terminal previews), streaming transcript
-            // below, drag-select pointed at the painted rows.
-            let selected_id = self.selected_session.clone();
-            let mounted_matches = self
-                .structured_preview
-                .as_ref()
-                .zip(selected_id.as_deref())
-                .is_some_and(|(v, id)| v.session_id() == id);
-            if mounted_matches {
-                // Take/put-back so the view's `&mut` render can't
-                // fight the instance lookup's shared borrow of self.
-                let mut view = self.structured_preview.take();
-                let inst = selected_id.as_deref().and_then(|id| self.get_instance(id));
-                let layout = preview::PreviewLayout::compute(
-                    inner,
-                    compact,
-                    show_info,
-                    inst.map(preview::agent_info_height).unwrap_or(0),
-                );
-                if let (Some(info_area), Some(inst)) = (layout.info, inst) {
-                    preview::Preview::render_info(
-                        frame,
-                        info_area,
-                        inst,
-                        theme,
-                        self.idle_decay_window,
-                    );
-                }
-                // No ` Output ` banner row: the transcript block has its own titled
-                // border, so the banner slot stays a blank separator.
-                let geometry = view
-                    .as_mut()
-                    .and_then(|v| v.render(frame, layout.output, theme));
-                self.structured_preview = view;
-                // The preview now carries the mounted transcript, so the live
-                // geometry no longer describes what is on screen: the link and
-                // copy guards read this to refuse the stale mapping.
-                self.structured_transcript_painted = true;
-                self.preview_pane_area = layout.output;
-                if let Some(g) = geometry {
-                    self.preview_visible_rows = g.text_area.height as usize;
-                    self.preview_text_view = crate::tui::home::PreviewTextView {
-                        pane: g.text_area,
-                        first_line: g.first_line,
-                        total_lines: g.total_lines,
-                    };
-                }
-                self.paint_preview_selection(frame, theme);
-                return;
-            }
-            if self.structured_preview_pending {
-                // A mount is underway: render a quiet beat instead of the wordy "press
-                // Enter" page, which would flash on every selection.
-                let para = Paragraph::new(Line::from(Span::styled(
-                    "…",
-                    Style::default().fg(theme.dimmed),
-                )))
-                .alignment(Alignment::Center);
-                frame.render_widget(para, inner);
-                return;
-            }
             self.render_structured_preview(frame, inner, theme);
             self.paint_preview_selection(frame, theme);
             return;
@@ -4072,7 +3937,7 @@ impl HomeView {
         }
 
         match self.view_mode {
-            ViewMode::Structured => {
+            PaneView::Agent => {
                 // Check if selected session is being created (show hook progress)
                 let is_creating = !live_send_active
                     && self
@@ -4155,7 +4020,7 @@ impl HomeView {
                     }
                 }
             }
-            ViewMode::Terminal => {
+            PaneView::Terminal => {
                 // Clone id early to avoid borrow conflicts
                 let selected_id = self.selected_session.clone();
 
@@ -4258,7 +4123,7 @@ impl HomeView {
                     frame.render_widget(hint, inner);
                 }
             }
-            ViewMode::Tool(ref tool_name) => {
+            PaneView::Tool(ref tool_name) => {
                 let tool_name = tool_name.clone();
                 let selected_id = self.selected_session.clone();
 
@@ -4727,13 +4592,7 @@ impl HomeView {
         );
     }
 
-    fn render_trashed_preview(
-        &mut self,
-        frame: &mut Frame,
-        area: Rect,
-        theme: &Theme,
-        previous_text_area: Rect,
-    ) {
+    fn render_trashed_preview(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let inst = self
             .selected_session
             .as_ref()
@@ -4753,43 +4612,11 @@ impl HomeView {
         let areas = Layout::vertical([Constraint::Length(height), Constraint::Min(0)]).split(area);
         frame.render_widget(Paragraph::new(errors).wrap(Wrap { trim: false }), areas[0]);
         let area = areas[1];
-        let matching = self
-            .retained_preview
-            .as_ref()
-            .is_some_and(|view| inst.is_some_and(|inst| view.matches(inst)));
-        let focused = self.retained_reader_focused();
-        if matching {
-            let (geometry, changed) = self.retained_preview.as_mut().unwrap().render(
-                frame,
-                area,
-                theme,
-                self.retained_scroll_offset,
-                focused,
-            );
-            if changed || previous_text_area != geometry.text_area {
-                self.clear_preview_selection();
-            }
-            if geometry.total_lines > 0 {
-                self.retained_scroll_offset = self.retained_scroll_offset.min(
-                    geometry
-                        .total_lines
-                        .saturating_sub(geometry.text_area.height as usize),
-                );
-            }
-            self.preview_pane_area = geometry.text_area;
-            self.preview_visible_rows = geometry.text_area.height as usize;
-            self.preview_text_view = crate::tui::home::PreviewTextView {
-                pane: geometry.text_area,
-                first_line: geometry.first_line,
-                total_lines: geometry.total_lines,
-            };
-        } else {
-            frame.render_widget(
-                Paragraph::new("Trash · read-only\nLoading retained transcript…")
-                    .style(Style::default().fg(theme.hint)),
-                area,
-            );
-        }
+        frame.render_widget(
+            Paragraph::new("Trash · read-only\nStructured view is in the Web dashboard.")
+                .style(Style::default().fg(theme.hint)),
+            area,
+        );
     }
 
     /// The action's primary key in the active hotkey mode, or "" when it is unbound.
@@ -4820,9 +4647,8 @@ impl HomeView {
         );
     }
 
-    /// Placeholder for a structured-view session: it has no agent tmux pane to capture
-    /// (the transcript lives in the `aoe serve` daemon), so explain how to open the real
-    /// view instead of leaving ` Output ` blank.
+    /// Placeholder for a worker-runtime session: the TUI has no terminal surface for it,
+    /// so point at the Web dashboard.
     fn render_structured_preview(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let recovery = self
             .selected_session
@@ -4839,35 +4665,16 @@ impl HomeView {
                 theme,
             );
         }
-        let inst = self
-            .selected_session
-            .as_ref()
-            .and_then(|id| self.get_instance(id));
-        let title = inst.map(|i| i.title.clone()).unwrap_or_default();
-        let agent = inst.and_then(|i| i.agent_name.clone());
-        let body = {
-            let name = if title.is_empty() {
-                "This session".to_string()
-            } else {
-                format!("\"{title}\"")
-            };
-            match agent {
-                Some(agent) => {
-                    format!("{name} runs {agent} as a structured transcript, not a terminal pane.")
-                }
-                None => format!("{name} renders as a structured transcript, not a terminal pane."),
-            }
-        };
         render_placeholder(
             frame,
             layout.output,
             theme,
             Placeholder {
                 heading: "Structured view",
-                body: body.into(),
+                body: "Structured view is in the Web dashboard.".into(),
                 inst: None,
-                hint: self.activate_hint(theme, " to open the transcript."),
-                wrap: false,
+                hint: None,
+                wrap: true,
             },
         );
     }
@@ -5210,7 +5017,7 @@ impl HomeView {
                 }
             }
 
-            // A structured view keeps the plain "Attach" label. Mirrors `HelpOverlay`'s wording.
+            // A worker row opens in the Web dashboard, so its key says so.
             // The Suggested row and a plugin row open with both keys, so they advertise only
             // Enter. Neither is a session: view, tool and group keys do not apply.
             let no_session_keys = self.on_suggested_row() || self.plugin_page_at_cursor().is_some();
@@ -5222,8 +5029,11 @@ impl HomeView {
                     collapsed: false, ..
                 }) => (Some("Collapse"), None),
                 Some(Item::Session { id, .. }) => {
-                    if self.structured_view_selected(id) {
-                        (Some("Attach"), None)
+                    if self
+                        .get_instance(id)
+                        .is_some_and(|inst| inst.is_structured())
+                    {
+                        (Some("Open Web"), None)
                     } else {
                         (Some("Live"), Some("Attach"))
                     }
@@ -5258,12 +5068,14 @@ impl HomeView {
                         Style::default().fg(theme.text).bold(),
                     )],
                 ));
-                // No key hint on a structured row, which has no live mode; the row's hints stay.
+                // No key hint on a worker row, which opens in the Web dashboard; the row's
+                // hints stay.
                 taken_back = kenter.is_some()
                     && self
                         .selected_session
                         .as_deref()
-                        .is_none_or(|id| !self.structured_view_selected(id));
+                        .and_then(|id| self.get_instance(id))
+                        .is_none_or(|inst| !inst.is_structured());
                 if taken_back {
                     groups.push((0, kenter, mk(&enter_label, "take control")));
                 }
@@ -5280,7 +5092,7 @@ impl HomeView {
             if !no_session_keys {
                 let (click, key) = bound(ActionId::ToggleView);
                 groups.push((2, click, mk(&key, "View")));
-                if matches!(self.view_mode, ViewMode::Tool(_)) {
+                if matches!(self.view_mode, PaneView::Tool(_)) {
                     let (click, key) = bound(ActionId::ToolPicker);
                     groups.push((1, click, mk(&key, "Back")));
                 } else if self.has_tool_targets() {
@@ -5292,7 +5104,7 @@ impl HomeView {
             }
 
             // c: container/host toggle hint for sandboxed sessions in Terminal view
-            if self.view_mode == ViewMode::Terminal {
+            if self.view_mode == PaneView::Terminal {
                 if let Some(id) = &self.selected_session {
                     if let Some(inst) = self.get_instance(id) {
                         if inst.is_sandboxed() {
@@ -5374,7 +5186,7 @@ impl HomeView {
             let (click, key) = bound(ActionId::Help);
             groups.push((0, click, mk_key(&key)));
         } else {
-            let focused = self.retained_reader_focused();
+            let focused = false;
             if focused {
                 groups.push((
                     0,

@@ -354,7 +354,7 @@ async fn native_delete_admission_does_not_take_lifecycle_flock_and_only_snapshot
         apply_published(&mut view, &state).await;
         view.selected_session = Some(victim.id.clone());
         disable_delete_to_trash();
-        view.view_mode = ViewMode::Structured;
+        view.view_mode = PaneView::Agent;
         view.open_delete_for_selected();
         let storage = Storage::new_unwatched("test").unwrap();
         let lock = storage.acquire_instance_lifecycle_lock(&victim.id).unwrap();

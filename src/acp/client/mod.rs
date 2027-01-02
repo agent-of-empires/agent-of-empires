@@ -4,8 +4,7 @@
 //! by:
 //!
 //! - The `aoe acp *` CLI verbs (history, status, prompt, approve,
-//!   cancel, tail, attach).
-//! - The TUI structured view (`src/tui/structured_view/`).
+//!   cancel, tail).
 //!
 //! Clients share endpoint discovery, bounded HTTP decoding and authenticated
 //! WebSocket transport. An explicit `AOE_DAEMON_URL` takes precedence; otherwise

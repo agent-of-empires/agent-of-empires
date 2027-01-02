@@ -1,7 +1,7 @@
 //! Tests for HomeView
 
 use super::watchers::ConfigWatchKey;
-use super::{HomeView, PreviewSelection, ViewMode};
+use super::{HomeView, PaneView, PreviewSelection};
 use crate::session::test_support::{isolate_app_dir_at, AppDirGuard};
 use crate::session::{
     Group, GroupTree, Instance, Item, LifecycleOperation, LifecycleReservation, Status, Storage,
@@ -772,7 +772,6 @@ fn creation_data(project_dir: &std::path::Path, title: &str, group: &str) -> New
         command_override: String::new(),
         scratch: false,
         fork_seed: None,
-        structured: false,
         initial_prompt: None,
         issue_text: None,
         suggestion: None,

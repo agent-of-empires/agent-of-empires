@@ -672,7 +672,7 @@ mod tests {
     /// `{"kind":"heartbeat"}` every `PING_INTERVAL` (30s); before it was
     /// handled it fell through to the `AcpBroadcastFrame` parse, failed on a
     /// missing field, and surfaced as `WsError::Parse`, which
-    /// `tui::structured_view` treats as a dropped socket: an error toast plus
+    /// a streaming client treats as a dropped socket: an error toast plus
     /// a full reconnect every 30 seconds on any quiet session.
     ///
     /// The `something_new` rows are the general case: a `frames=0` client

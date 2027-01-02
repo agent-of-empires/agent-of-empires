@@ -344,11 +344,11 @@ fn a_mixed_link_command_keeps_the_picker_and_blocks_paste() {
     assert!(env.view.send_message_dialog.is_none());
     assert!(env.view.pending_paste.is_none());
     // Terminal view would otherwise open a compose dialog for the paste.
-    env.view.view_mode = ViewMode::Terminal;
+    env.view.view_mode = PaneView::Terminal;
     env.view.handle_paste("ignored");
     assert!(env.view.send_message_dialog.is_none());
     assert!(env.view.pending_paste.is_none());
-    env.view.view_mode = ViewMode::Structured;
+    env.view.view_mode = PaneView::Agent;
 
     // The second option has no URL; choosing it explains why and opens nothing.
     env.view.handle_key(key(KeyCode::Down), None);

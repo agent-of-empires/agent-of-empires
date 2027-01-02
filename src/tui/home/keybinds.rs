@@ -506,7 +506,7 @@ mod tests {
         );
         assert!(warnings.is_empty(), "{warnings:?}");
         let ctx = Ctx {
-            view_mode: super::super::ViewMode::Structured,
+            view_mode: super::super::PaneView::Agent,
             has_search: false,
             session_selected: false,
             project_group_selected: false,

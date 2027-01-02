@@ -276,7 +276,7 @@ impl CommandPaletteDialog {
             listed: None,
             search_at: None,
             pending: None,
-            clock: MessageClock::default(),
+            clock: MessageClock,
             matches: Vec::new(),
             selected: 0,
             moved: false,

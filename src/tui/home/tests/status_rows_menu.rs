@@ -464,7 +464,7 @@ async fn captured_trash_purge_keeps_a_peer_restored_or_retrashed_row() {
         let state = native_state(&["test"]).await;
         apply_published(&mut env.view, &state).await;
         env.view.selected_session = Some(id.clone());
-        env.view.view_mode = ViewMode::Terminal;
+        env.view.view_mode = PaneView::Terminal;
         let mut requests = env.view.session_feed.request_driver_for_test();
         env.view.open_delete_for_selected();
         env.view

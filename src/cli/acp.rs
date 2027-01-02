@@ -227,10 +227,8 @@ pub enum AcpCommands {
         #[arg(long, default_value = "0")]
         since: u64,
     },
-    /// Open the TUI structured view directly for a known session id.
-    /// Combine with `AOE_DAEMON_URL` (+ `AOE_DAEMON_TOKEN`, or
-    /// `AOE_DAEMON_PASSPHRASE` against a `--auth=passphrase` daemon) to
-    /// attach across machines without going through the home session list.
+    /// Structured view is in the Web dashboard; this command does not open
+    /// a TUI view.
     Attach {
         /// Acp session id.
         session: String,
@@ -1753,7 +1751,8 @@ async fn switch_provider(session: &str, provider: &str) -> Result<()> {
 }
 
 async fn attach(session: &str) -> Result<()> {
-    crate::tui::structured_view::run_standalone(session).await
+    let _ = session;
+    anyhow::bail!("Structured view is in the Web dashboard. Open the session there instead.")
 }
 
 async fn tail(session: &str, since: u64) -> Result<()> {

@@ -357,11 +357,11 @@ pub(in crate::tui) enum LiveSendTarget {
 
 impl LiveSendTarget {
     /// The home view that previews this target's pane. A page shows in every view.
-    pub(in crate::tui) fn view_mode(&self) -> Option<super::ViewMode> {
+    pub(in crate::tui) fn view_mode(&self) -> Option<super::PaneView> {
         match self {
-            Self::Agent => Some(super::ViewMode::Structured),
-            Self::Terminal | Self::ContainerTerminal => Some(super::ViewMode::Terminal),
-            Self::Tool(name) => Some(super::ViewMode::Tool(name.clone())),
+            Self::Agent => Some(super::PaneView::Agent),
+            Self::Terminal | Self::ContainerTerminal => Some(super::PaneView::Terminal),
+            Self::Tool(name) => Some(super::PaneView::Tool(name.clone())),
             Self::Page(_) => None,
         }
     }

@@ -1,4 +1,4 @@
-//! Remote home screen for cross-machine structured-session attach.
+//! Remote home screen for cross-machine worker-runtime sessions.
 mod render;
 
 use std::io::Stdout;
@@ -25,7 +25,6 @@ pub struct RemoteSession {
 }
 
 pub struct RemoteHomeState {
-    pub endpoint: DaemonEndpoint,
     client: HttpClient,
     pub sessions: Vec<RemoteSession>,
     pub cursor: usize,
@@ -42,7 +41,6 @@ impl RemoteHomeState {
     pub fn new(endpoint: DaemonEndpoint) -> Result<Self> {
         let client = HttpClient::new(endpoint.clone())?;
         Ok(Self {
-            endpoint,
             client,
             sessions: Vec::new(),
             cursor: 0,
@@ -133,10 +131,9 @@ pub async fn run_standalone(endpoint: DaemonEndpoint) -> Result<()> {
         EnableBracketedPaste,
         EnableMouseCapture
     )?;
-    // Push the kitty enhancement stack so the remote picker and the
-    // structured-view it hands off to see `Shift+Enter` as a distinct
-    // KeyEvent (#2362). Best-effort like `TerminalGuard::enter`; the
-    // `AOE_DAEMON_URL` flow never enters via `TerminalGuard`.
+    // Push the kitty enhancement stack so the remote picker sees `Shift+Enter`
+    // as a distinct KeyEvent (#2362). Best-effort like `TerminalGuard::enter`;
+    // the `AOE_DAEMON_URL` flow never enters via `TerminalGuard`.
     #[cfg(unix)]
     {
         _ = execute!(
@@ -205,20 +202,8 @@ async fn run(
             KeyCode::Char('s') => state.cycle_sort(),
             KeyCode::Down | KeyCode::Char('j') => state.move_cursor(1),
             KeyCode::Up | KeyCode::Char('k') => state.move_cursor(-1),
-            KeyCode::Enter => {
-                if let Some(session) = state.sessions.get(state.cursor).cloned() {
-                    let endpoint = state.endpoint.clone();
-                    super::structured_view::run_for_endpoint(
-                        terminal,
-                        event_stream,
-                        theme,
-                        endpoint,
-                        &session.id,
-                    )
-                    .await?;
-                    // Avoid a cursor query that races the live event stream.
-                    crate::tui::clear_terminal(terminal)?;
-                }
+            KeyCode::Enter if state.sessions.get(state.cursor).is_some() => {
+                state.status_text = Some(super::home::input::STRUCTURED_VIEW_IS_IN_WEB.to_string());
             }
             _ => {}
         }

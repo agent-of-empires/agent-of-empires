@@ -109,8 +109,7 @@ fn refusal(error: HttpError, identifier: &str) -> anyhow::Error {
         "session_trashed" => anyhow::anyhow!(StartBlocked::Trashed),
         "surface_unavailable" => anyhow::anyhow!(
             "{identifier} runs in Structured view only and has no terminal. Open it in the Web \
-             dashboard, or run `aoe acp attach -- {}`. Nothing was sent.",
-            shell_words::quote(identifier)
+             dashboard. Nothing was sent."
         ),
         _ => error.into(),
     }
@@ -185,7 +184,7 @@ mod tests {
             (
                 "structured",
                 "structured runs in Structured view only and has no terminal. Open it in the Web \
-                 dashboard, or run `aoe acp attach -- structured`. Nothing was sent.",
+                 dashboard. Nothing was sent.",
             ),
         ] {
             let error = client.send_message(id, "hi", true).await.unwrap_err();

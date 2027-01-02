@@ -135,7 +135,6 @@ impl HomeView {
         self.system_health_scroll = 0;
         self.diff_view = None;
         self.live_send = None;
-        self.retained_focus = None;
         self.clear_preview_selection();
         self.request_metrics_refresh();
     }
@@ -301,7 +300,7 @@ impl HomeView {
             self.pending_created_attach = None;
             self.drop_native_attachment(send::Dropped::Refused(send::NATIVE_UNAVAILABLE));
             self.teardown_live_send();
-            self.close_structured_preview();
+
             self.preview_capture_worker = None;
             self.preview_capture_target = None;
         }
@@ -938,12 +937,6 @@ impl HomeView {
                                     }
                                 }
                                 self.prompt_failures_seeded = true;
-                                let ids: std::collections::HashSet<_> =
-                                    self.instances.keys().map(String::as_str).collect();
-                                self.structured_pending_approvals
-                                    .retain(|id, _| ids.contains(id.as_str()));
-                                self.structured_subagents
-                                    .retain(|id, _| ids.contains(id.as_str()));
                                 // Every profile's rows, not just the shown ones: a draft
                                 // goes only with its row.
                                 let live: std::collections::HashSet<_> = snapshot
@@ -1063,7 +1056,7 @@ impl HomeView {
         let Some(instance) = self.instances.get_mut(&row.id) else {
             return false;
         };
-        let mut changed = instance.status != status
+        let changed = instance.status != status
             || instance.last_error.as_deref() != row.last_error.as_deref()
             || instance.last_error_evidence != row.last_error_evidence
             || instance.pane_dead_observed != row.pane_dead_observed;
@@ -1074,17 +1067,6 @@ impl HomeView {
         }
         instance.last_error_evidence = row.last_error_evidence;
         instance.pane_dead_observed = row.pane_dead_observed;
-        if row.view != crate::session::View::Structured
-            || row.archived_at.is_some()
-            || row.trashed_at.is_some()
-            || row.pending_approvals.is_empty()
-        {
-            changed |= self.structured_pending_approvals.remove(&row.id).is_some();
-        } else if self.structured_pending_approvals.get(&row.id) != Some(&row.pending_approvals) {
-            self.structured_pending_approvals
-                .insert(row.id.clone(), row.pending_approvals.clone());
-            changed = true;
-        }
         if row.view == crate::session::View::Structured
             || row.archived_at.is_some()
             || row.trashed_at.is_some()
@@ -1094,19 +1076,6 @@ impl HomeView {
         } else if self.integration_pending_approvals.get(&row.id) != Some(&row.pending_approvals) {
             self.integration_pending_approvals
                 .insert(row.id.clone(), row.pending_approvals.clone());
-        }
-        if row.view != crate::session::View::Structured
-            || row.archived_at.is_some()
-            || row.trashed_at.is_some()
-            || row.subagents.is_empty()
-        {
-            changed |= self.structured_subagents.remove(&row.id).is_some();
-        } else {
-            let entry = (row.subagents.clone(), row.subagents_total);
-            if self.structured_subagents.get(&row.id) != Some(&entry) {
-                self.structured_subagents.insert(row.id.clone(), entry);
-                changed = true;
-            }
         }
         changed
     }
@@ -1129,7 +1098,6 @@ impl HomeView {
             return;
         }
         let decision = Self::approval_decision_wire(choice);
-        self.remove_structured_pending_approval(&session_id, &nonce);
         self.structured_approval_poller.request_resolve(
             crate::tui::approval_poller::ApprovalRequest {
                 session_id,
@@ -1177,19 +1145,6 @@ impl HomeView {
         }
     }
 
-    fn remove_structured_pending_approval(&mut self, session_id: &str, nonce: &str) {
-        let remove_empty = self
-            .structured_pending_approvals
-            .get_mut(session_id)
-            .is_some_and(|approvals| {
-                approvals.retain(|pending| pending.nonce != nonce);
-                approvals.is_empty()
-            });
-        if remove_empty {
-            self.structured_pending_approvals.remove(session_id);
-        }
-    }
-
     pub(super) fn apply_structured_approval_result(
         &mut self,
         result: crate::tui::approval_poller::ApprovalResult,
@@ -1197,18 +1152,12 @@ impl HomeView {
         use crate::tui::approval_poller::ApprovalResolution;
 
         match result.resolution {
-            // Success: the card is answered, so clear it. The optimistic removal in
-            // `resolve_structured_approval` already did, but a poll tick may have re-added
-            // the nonce between submit and apply.
-            ApprovalResolution::Resolved => {
-                self.remove_structured_pending_approval(&result.session_id, &result.nonce);
-            }
+            // Success: the prompt is answered.
+            ApprovalResolution::Resolved => {}
             // Already resolved elsewhere (the dashboard, or the server's compare-and-set
-            // lost the race): clear it and say so, matching the structured view's feedback
-            // instead of dropping it silently. Guarded so it can't stomp an info dialog the
-            // user is mid-read on.
+            // lost the race): say so instead of dropping it silently. Guarded so it can't
+            // stomp an info dialog the user is mid-read on.
             ApprovalResolution::Gone => {
-                self.remove_structured_pending_approval(&result.session_id, &result.nonce);
                 if self.info_dialog.is_none() {
                     self.info_dialog = Some(InfoDialog::new(
                         "Already Resolved",
@@ -1236,7 +1185,7 @@ impl HomeView {
     ) -> crate::session::PanePresence {
         use crate::session::{AuxiliaryTarget, PanePresence};
         match &self.view_mode {
-            ViewMode::Terminal => {
+            PaneView::Terminal => {
                 let target = if instance.is_sandboxed()
                     && self.get_terminal_mode(&instance.id) == TerminalMode::Container
                 {
@@ -1246,8 +1195,8 @@ impl HomeView {
                 };
                 instance.auxiliary_presence(&target)
             }
-            ViewMode::Tool(name) => instance.tool_presence(name),
-            ViewMode::Structured => PanePresence::Unknown,
+            PaneView::Tool(name) => instance.tool_presence(name),
+            PaneView::Agent => PanePresence::Unknown,
         }
     }
     pub(super) fn record_runtime_message(&mut self, message: String) {

@@ -94,16 +94,15 @@ fn narrow_one_pane_gives_live_mode_the_whole_screen() {
     assert_eq!(env.view.divider_row, None);
 }
 
-/// A Structured view Session has no live mode, so its interactive transcript is the signal
-/// that swaps `one_pane` over to the preview, the same way live-send is for a terminal.
+/// A worker-runtime Session has no live mode in the TUI, so `one_pane` stays on the list.
 #[test]
 #[serial]
-fn narrow_one_pane_swaps_to_an_interactive_structured_session() {
+fn narrow_one_pane_keeps_a_worker_session_on_the_list() {
     let mut inst = Instance::new("acp", "/tmp/acp");
     inst.runtime = crate::session::View::Structured;
     let mut env = seeded_env(test_home(), &[inst.clone()], true);
     env.view.select_session_by_id(&inst.id);
-    env.view.view_mode = ViewMode::Structured;
+    env.view.view_mode = PaneView::Agent;
     env.view.narrow_layout = NarrowLayout::OnePane;
     let width = 60;
     render(&mut env.view, width);
@@ -113,20 +112,6 @@ fn narrow_one_pane_swaps_to_an_interactive_structured_session() {
         Rect::default(),
         "a read-only transcript does not take the screen"
     );
-
-    let mut structured =
-        crate::tui::structured_view::embedded::EmbeddedView::offline_for_test(&inst.id);
-    structured.activate();
-    env.view.structured_preview = Some(structured);
-    render(&mut env.view, width);
-    let height = env.view.main_area_height;
-    assert_eq!(env.view.preview_outer_area, Rect::new(4, 2, width, height));
-    assert_eq!(env.view.list_area, Rect::default());
-
-    env.view.structured_preview.as_mut().unwrap().deactivate();
-    render(&mut env.view, width);
-    assert_eq!(env.view.list_area.width, width);
-    assert_eq!(env.view.preview_outer_area, Rect::default());
 }
 
 /// File reloads and a fresh view resolve the same persisted preference.

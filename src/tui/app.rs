@@ -217,9 +217,7 @@ pub struct App {
     /// Mosh mangles mouse-tracking escapes, so capture is never enabled under it.
     mosh_active: bool,
     // Actions that need the async loop, picked up after `execute_action`.
-    pending_structured_view_open: Option<String>,
     pending_operation_retry: Option<OperationRetryIntent>,
-    pending_view_switch: Option<String>,
 
     pending_smart_rename: Option<String>,
     daemon_restart: Option<DaemonRestart>,
@@ -230,25 +228,6 @@ pub struct App {
             Result<crate::cli::serve::TuiDashboardLaunch, crate::tui::dialogs::ServeLaunchFailure>,
         >,
     >,
-    /// Debounce for structured preview-on-select, so fast navigation doesn't
-    /// connect a WebSocket per keystroke.
-    preview_mount_pending: Option<(String, std::time::Instant)>,
-    /// A preview mount in flight and the row it targets. Connecting replays the
-    /// session's whole transcript, so it runs off the event loop.
-    structured_mount: Option<(
-        String,
-        tokio::sync::oneshot::Receiver<
-            Result<crate::tui::structured_view::embedded::EmbeddedView, String>,
-        >,
-    )>,
-    /// The row whose mount failed, so reselecting it doesn't retry every tick.
-    structured_mount_failed: Option<String>,
-    /// Set when Enter asked for a row whose mount was already in flight: the
-    /// completion takes over the screen instead of a second connect replaying it.
-    structured_mount_activate: Option<String>,
-    /// The row whose in-flight mount just took the screen for Enter: the run
-    /// loop delivers paste buffered for it once the poll returns.
-    structured_paste_drain: Option<String>,
     pending_install_version: Option<String>,
     /// The running binary keeps its old version until restart, so this stops
     /// periodic re-checks from re-offering a release we already installed.
@@ -516,15 +495,7 @@ impl App {
             mouse_capture_allowed: crate::tui::mouse_capture_requested(&config.session),
             host_title: super::host_title::HostTitleTracker::default(),
             mosh_active,
-            pending_structured_view_open: None,
             pending_operation_retry: None,
-            preview_mount_pending: None,
-            structured_mount: None,
-            structured_mount_failed: None,
-            structured_mount_activate: None,
-            structured_paste_drain: None,
-
-            pending_view_switch: None,
             pending_smart_rename: None,
             dashboard_launch: None,
             daemon_restart: None,
@@ -689,18 +660,12 @@ impl App {
     /// candidate window isn't dragged by transient cursor moves.
     fn draw(&mut self, terminal: &mut Terminal<TuiBackend>) -> Result<()> {
         super::draw_rate::note_draw();
-        // A visible caret (active embedded view, or live-send without an
-        // overlay) strobes if hidden before every redraw.
-        let embedded_active = self
-            .home
-            .structured_preview
-            .as_ref()
-            .is_some_and(|v| v.is_active());
-        let skip_hide = embedded_active
-            || skip_predraw_cursor_hide(
-                self.home.live_send.is_some(),
-                self.home.has_non_live_send_overlay(),
-            );
+        // A visible caret (live-send without an overlay) strobes if hidden before
+        // every redraw.
+        let skip_hide = skip_predraw_cursor_hide(
+            self.home.live_send.is_some(),
+            self.home.has_non_live_send_overlay(),
+        );
         // Queue, never execute: flushing the opener alone would put the widget
         // build inside the bracket and freeze the display for that time.
         crossterm::queue!(
@@ -924,8 +889,6 @@ impl App {
         crate::telemetry::spawn_process_start(crate::telemetry::Surface::Tui);
         crate::tui::telemetry::report_seen();
         let mut last_telemetry_seen = std::time::Instant::now();
-        // Previous iteration's deadline; a `continue` path can skip its repaint.
-        let mut unpainted_deadline: Option<std::time::Instant> = None;
         // Preserves a non-matching event (or I/O error) read while coalescing a wheel burst.
         let mut deferred_event: Option<std::io::Result<Event>> = None;
 
@@ -944,27 +907,6 @@ impl App {
             let preview_wake = self.home.preview_wake.clone();
             let mut woke_via_preview = false;
 
-            // True for a preview too: it streams into the pane.
-            let embedded_mounted = self.home.structured_preview.is_some();
-            let mut embedded_deadline = self
-                .home
-                .structured_preview
-                .as_ref()
-                .and_then(|v| v.next_deadline());
-
-            if unpainted_deadline.is_some_and(|d| d <= std::time::Instant::now()) {
-                if let Some(view) = self.home.structured_preview.as_mut() {
-                    view.tick();
-                }
-                self.draw(terminal)?;
-                embedded_deadline = self
-                    .home
-                    .structured_preview
-                    .as_ref()
-                    .and_then(|v| v.next_deadline());
-            }
-            unpainted_deadline = embedded_deadline;
-
             tokio::select! {
                 event = async {
                     match deferred_event.take() {
@@ -975,9 +917,6 @@ impl App {
                     // Keys reach the view before the next draw, so no dialog is promoted here.
                     self.home.apply_session_feed_before_input();
                     self.home.enforce_trash_read_only();
-                    if self.home.selected_is_trashed() {
-                        self.close_embedded_structured();
-                    }
                     if self.home.sidebar_source != crate::tui::session_feed::SidebarSource::Daemon
                         && self.home.serve_view.is_none() {
                         match event {
@@ -1084,8 +1023,7 @@ impl App {
                                                     MouseEventKind::ScrollUp if hit_scroll_target => { self.home.handle_scroll_up(mouse.column, mouse.row); }
                                                     MouseEventKind::ScrollDown if hit_scroll_target => { self.home.handle_scroll_down(mouse.column, mouse.row); }
                                                     // Mid-burst a click selects and enters or
-                                                    // leaves live mode; opening a structured
-                                                    // view would race the draining keys.
+                                                    // leaves live mode.
                                                     MouseEventKind::Down(MouseButton::Left) => {
                                                         let _ = self.home.leave_live_on_click_away(mouse.column, mouse.row);
                                                         // As on the normal path, a press on a link is not a focus.
@@ -1160,53 +1098,6 @@ impl App {
                             if ended_hover {
                                 self.draw(terminal)?;
                             }
-                            // Only the wheel and clicks that enter or leave the
-                            // pane are claimed; drags and double-clicks go through
-                            // home like terminal previews.
-                                let in_pane = self.over_structured_view(mouse.column, mouse.row);
-                                if in_pane
-                                    && matches!(
-                                        mouse.kind,
-                                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                                    )
-                                {
-                                    self.route_structured_event(Event::Mouse(mouse)).await;
-                                    if !self.needs_redraw {
-                                        self.draw(terminal)?;
-                                    }
-                                    continue;
-                                }
-                                let active = self
-                                    .home
-                                    .structured_preview
-                                    .as_ref()
-                                    .is_some_and(|v| v.is_active());
-                                if active
-                                    && !in_pane
-                                    && matches!(
-                                        mouse.kind,
-                                        MouseEventKind::Down(MouseButton::Left)
-                                            | MouseEventKind::Down(MouseButton::Right)
-                                    )
-                                {
-                                    if let Some(v) = self.home.structured_preview.as_mut() {
-                                        v.deactivate();
-                                    }
-                                }
-                                if active
-                                    && in_pane
-                                    && matches!(
-                                        mouse.kind,
-                                        MouseEventKind::Down(MouseButton::Left)
-                                    )
-                                    && !mouse.modifiers.contains(KeyModifiers::SHIFT)
-                                {
-                                    self.route_structured_event(Event::Mouse(mouse)).await;
-                                    if !self.needs_redraw {
-                                        self.draw(terminal)?;
-                                    }
-                                    continue;
-                                }
                             // Not drawn before the press is routed: the Home footer would
                             // put its buttons under the pointer.
                             let left_live =
@@ -1400,9 +1291,6 @@ impl App {
                                             .home
                                             .handle_diff_hover(mouse.column, mouse.row);
                                     }
-                                    if let Some(view) = self.home.structured_preview.as_mut() {
-                                        changed |= view.handle_hover(mouse.column, mouse.row);
-                                    }
                                     changed
                                 }
                                 _ => false,
@@ -1421,9 +1309,6 @@ impl App {
                             if let Some(action) = self.home.pending_dialog_click_action.take() {
                                 self.execute_action(action, terminal)?;
                                 self.drain_pending_session_actions().await?;
-                                if let Some(session_id) = self.pending_view_switch.take() {
-                                    self.perform_view_switch(&session_id, terminal).await?;
-                                }
                                 if let Some(session_id) = self.pending_smart_rename.take() {
                                     self.perform_smart_rename(&session_id);
                                 }
@@ -1457,26 +1342,7 @@ impl App {
                         }
                     }
                 }
-                // `next_event` is cancel-safe; the apply runs in the arm body.
-                ev = async {
-                        self.home.structured_preview
-                            .as_mut()
-                            .expect("guarded by embedded_mounted")
-                            .next_event()
-                            .await
-                }, if embedded_mounted => {
-                        if let Some(view) = self.home.structured_preview.as_mut() {
-                            view.apply_event(ev).await;
-                        }
-                        self.draw(terminal)?;
-                }
                 _ = refresh_interval.tick() => {}
-                _ = async {
-                    match embedded_deadline {
-                        Some(at) => tokio::time::sleep_until(at.into()).await,
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {}
                 _ = preview_wake.notified() => {
                     woke_via_preview = true;
                 }
@@ -1766,16 +1632,7 @@ impl App {
                 needs_full_refresh = true;
             }
 
-            needs_full_refresh |= self.reconcile_structured_preview();
-            needs_full_refresh |= self.poll_structured_mount();
-            self.drain_structured_paste().await;
-
-            if let Some(view) = self.home.structured_preview.as_mut() {
-                // Another arm can win while the deadline has also elapsed; paint it once.
-                let deadline_elapsed =
-                    embedded_deadline.is_some_and(|d| d <= std::time::Instant::now());
-                needs_full_refresh |= view.tick() || deadline_elapsed;
-            }
+            self.home.enforce_trash_read_only();
 
             // Live-send refreshes on every tick; preview wakes carry changed content.
             refresh_needed |= needs_full_refresh
@@ -2558,28 +2415,10 @@ impl App {
             return Ok(());
         }
         let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL;
-        if !ctrl_c
-            && (self.home.retained_reader_focused() || self.home.suggestions_pane_focused())
-            && !self.home.has_non_live_send_overlay()
+        if !ctrl_c && self.home.suggestions_pane_focused() && !self.home.has_non_live_send_overlay()
         {
             self.pull.other_key(done_drawn);
             let _ = self.home.handle_key(key, self.update_info.as_ref());
-            return Ok(());
-        }
-        // Hold input for a connecting mount or one still waiting for Fresh.
-        if !ctrl_c && !self.home.has_dialog() && self.hold_key_for_pending_structured_view(&key) {
-            self.pull.other_key(done_drawn);
-            return Ok(());
-        }
-        // An ACTIVE embedded view owns the keyboard; a mere preview does not.
-        if self
-            .home
-            .structured_preview
-            .as_ref()
-            .is_some_and(|v| v.is_active())
-        {
-            self.pull.other_key(done_drawn);
-            self.route_structured_event(Event::Key(key)).await;
             return Ok(());
         }
         let cancels_pull = bindings::is_bound(
@@ -2676,10 +2515,6 @@ impl App {
         }
 
         // Drained after the key: `execute_action` may have just stashed them.
-        if let Some(session_id) = self.pending_view_switch.take() {
-            self.perform_view_switch(&session_id, terminal).await?;
-        }
-
         self.drain_pending_session_actions().await?;
 
         if let Some(session_id) = self.pending_smart_rename.take() {
@@ -2702,56 +2537,6 @@ impl App {
             Ok(()) => self.set_status(format!("auto-naming \"{title}\"…")),
             Err(error) => self.set_status(format!("auto-name failed: {error}")),
         }
-    }
-
-    /// Switch views against the located runtime without changing daemon exposure.
-    async fn perform_view_switch(
-        &mut self,
-        session_id: &str,
-        terminal: &mut Terminal<TuiBackend>,
-    ) -> Result<()> {
-        use crate::acp::client::{locate_daemon, HttpClient};
-
-        let Some(inst) = self.home.get_instance(session_id) else {
-            return Ok(());
-        };
-        let to_structured = !inst.is_structured();
-        let title = inst.title.clone();
-
-        self.set_status("Connecting to the daemon…");
-        self.draw(terminal)?;
-        let endpoint = match locate_daemon().await {
-            Ok(endpoint) => endpoint,
-            Err(e) => {
-                // The failure hint is multi-line; a status is one row.
-                let first = e
-                    .to_string()
-                    .lines()
-                    .next()
-                    .unwrap_or("unknown error")
-                    .to_string();
-                self.set_status(format!("view switch failed: {first}"));
-                return Ok(());
-            }
-        };
-        let http = match HttpClient::new(endpoint) {
-            Ok(h) => h,
-            Err(e) => {
-                self.set_status(format!("view switch failed: {e}"));
-                return Ok(());
-            }
-        };
-        let result = if to_structured {
-            http.acp_enable(session_id).await
-        } else {
-            http.acp_disable(session_id).await
-        };
-        self.set_status(match result {
-            Ok(()) if to_structured => format!("\"{title}\" switched to the structured view"),
-            Ok(()) => format!("\"{title}\" switched to the terminal view"),
-            Err(e) => format!("view switch failed: {e}"),
-        });
-        Ok(())
     }
 
     async fn submit_operation_retry(&mut self, intent: OperationRetryIntent) {
@@ -2851,146 +2636,18 @@ impl App {
         if let Some(intent) = self.pending_operation_retry.take() {
             self.submit_operation_retry(intent).await;
         }
-        if let Some(id) = self.pending_structured_view_open.take() {
-            self.open_structured_view(&id).await?;
-        }
         Ok(())
-    }
-
-    /// Enter the structured view against the located runtime.
-    async fn open_structured_view(&mut self, session_id: &str) -> Result<()> {
-        use crate::acp::client::locate_daemon;
-
-        // Archived rows render a placeholder; an active view would capture keys invisibly.
-        if self
-            .home
-            .get_instance(session_id)
-            .is_some_and(|inst| inst.is_archived() || inst.is_trashed())
-        {
-            self.set_status(
-                "This session is archived; restore it first to open the structured view",
-            );
-            return Ok(());
-        }
-        if self
-            .home
-            .structured_preview
-            .as_ref()
-            .is_some_and(|v| v.session_id() == session_id)
-        {
-            self.activate_embedded();
-            self.drain_pending_paste_for_structured_view(session_id)
-                .await;
-            return Ok(());
-        }
-        // A mount for this row is already connecting off the loop: a second
-        // connect here would block the loop and replay what it is about to
-        // install, so it hands the screen over when it lands.
-        if self
-            .structured_mount
-            .as_ref()
-            .is_some_and(|(target, _)| target == session_id)
-        {
-            self.structured_mount_activate = Some(session_id.to_owned());
-            return Ok(());
-        }
-        match locate_daemon().await {
-            Ok(endpoint) => {
-                self.connect_embedded_structured(endpoint, session_id).await;
-                self.activate_embedded();
-                self.drain_pending_paste_for_structured_view(session_id)
-                    .await;
-            }
-            Err(e) => {
-                let first = e
-                    .to_string()
-                    .lines()
-                    .next()
-                    .unwrap_or("unknown error")
-                    .to_string();
-                self.set_status(format!("structured view: {first}"));
-            }
-        }
-        Ok(())
-    }
-
-    /// Live-send is exited first: both own the preview pane and keyboard.
-    fn activate_embedded(&mut self) {
-        self.home.exit_live_send_if_active();
-        if let Some(v) = self.home.structured_preview.as_mut() {
-            v.activate();
-        }
-    }
-
-    async fn route_structured_event(&mut self, event: Event) {
-        let Some(view) = &mut self.home.structured_preview else {
-            return;
-        };
-        match view.handle_event(event).await {
-            Ok(true) => view.deactivate(),
-            Ok(false) => {}
-            Err(error) => {
-                self.close_embedded_structured();
-                self.set_status(format!("structured view: {error}"));
-            }
-        }
-    }
-
-    /// Where pasted text goes: the row Enter is waiting for, else the active
-    /// view, else Home. Every paste path (bracketed paste and a Mosh-stripped
-    /// burst replayed as keys) routes through here.
-    async fn route_pasted_text(&mut self, text: &str) {
-        if let Some(target) = self.pending_structured_owner() {
-            self.home
-                .pending_paste_for_structured_view
-                .entry(target)
-                .or_default()
-                .push_str(text);
-            return;
-        }
-        if let Some(view) = self
-            .home
-            .structured_preview
-            .as_mut()
-            .filter(|v| v.is_active())
-        {
-            if let Err(e) = view.handle_event(Event::Paste(text.to_owned())).await {
-                self.close_embedded_structured();
-                self.update_status = Some(UpdateStatus::transient(format!("structured view: {e}")));
-            }
-            return;
-        }
-        if !self.home.hold_paste(text) {
-            self.home.handle_paste(text);
-        }
-    }
-
-    /// Whether a cell belongs to the mounted structured view. In Terminal and Tool view it is
-    /// behind the pane on screen.
-    fn over_structured_view(&self, col: u16, row: u16) -> bool {
-        let cell = ratatui::layout::Position::from((col, row));
-        self.home.structured_preview.is_some()
-            && self.home.view_mode == crate::tui::home::ViewMode::Structured
-            && self.home.preview_pane_area.contains(cell)
     }
 
     /// Finish a click on a pane.
     fn focus_pressed_pane(&mut self, col: u16, row: u16) -> bool {
-        let focused = self.home.focus_pressed_pane(col, row);
-        if focused {
-            self.release_structured_input();
-        }
-        focused
+        self.home.focus_pressed_pane(col, row)
     }
 
-    /// A terminal pane takes the input from the row's structured view, active or still
-    /// connecting. A draft stays with the view; a prompt already submitted goes out when the
-    /// view is opened again.
-    fn release_structured_input(&mut self) {
-        self.structured_mount_activate = None;
-        self.structured_paste_drain = None;
-        if let Some(view) = self.home.structured_preview.as_mut() {
-            view.deactivate();
+    /// Where pasted text goes: an active live send, else Home.
+    async fn route_pasted_text(&mut self, text: &str) {
+        if !self.home.hold_paste(text) {
+            self.home.handle_paste(text);
         }
     }
 
@@ -3008,443 +2665,6 @@ impl App {
             }
         }
         Ok(())
-    }
-
-    /// The row Enter is still connecting or waiting for Fresh, while it is
-    /// still selected. A click may move selection before reconciliation.
-    fn pending_structured_owner(&mut self) -> Option<String> {
-        let target = self.structured_mount_activate.clone().or_else(|| {
-            self.structured_paste_drain
-                .as_ref()
-                .filter(|id| self.home.fresh_restart_in_flight.contains_key(*id))
-                .cloned()
-        })?;
-        if self.home.selected_structured_session().as_deref() == Some(target.as_str()) {
-            return Some(target);
-        }
-        self.structured_mount_activate = None;
-        None
-    }
-
-    /// Hold keys while the mount is connecting or waiting for Fresh. Returns
-    /// true when the key was consumed.
-    fn hold_key_for_pending_structured_view(&mut self, key: &KeyEvent) -> bool {
-        let Some(target) = self.pending_structured_owner() else {
-            return false;
-        };
-        match (key.code, key.modifiers) {
-            (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-                self.home
-                    .pending_paste_for_structured_view
-                    .entry(target)
-                    .or_default()
-                    .push_str(&c.to_string());
-            }
-            // Enter is a submit, not text: it freezes what precedes it so no
-            // later key can rewrite a segment already on its way.
-            (KeyCode::Enter, KeyModifiers::NONE) => {
-                self.home
-                    .pending_paste_for_structured_view
-                    .entry(target)
-                    .or_default()
-                    .submit();
-            }
-            (KeyCode::Backspace, KeyModifiers::NONE) => {
-                if let Some(pending) = self.home.pending_paste_for_structured_view.get_mut(&target)
-                {
-                    pending.backspace();
-                }
-            }
-            // Esc gives up the hold instead of being swallowed until the
-            // connect settles. The text stays this row's unsent draft: Home's
-            // paste buffer belongs to whichever row is selected next.
-            (KeyCode::Esc, _) => {
-                self.release_structured_input();
-                return false;
-            }
-            _ => {}
-        }
-        true
-    }
-
-    /// Deliver paste buffered for the row whose in-flight mount just took the
-    /// screen for Enter; `poll_structured_mount` names that row.
-    async fn drain_structured_paste(&mut self) {
-        let Some(sid) = self.structured_paste_drain.as_deref() else {
-            return;
-        };
-        if self.home.fresh_restart_in_flight.contains_key(sid) {
-            return;
-        }
-        match self.home.structured_preview.as_ref() {
-            Some(view) if view.session_id() == sid => {
-                if !view.can_submit_prompt_intent()
-                    && self
-                        .home
-                        .pending_paste_for_structured_view
-                        .get(sid)
-                        .is_some_and(|pending| !pending.has_draft())
-                {
-                    return;
-                }
-                if let Some(sid) = self.structured_paste_drain.take() {
-                    self.drain_pending_paste_for_structured_view(&sid).await;
-                }
-            }
-            _ => self.structured_paste_drain = None,
-        }
-    }
-
-    /// Consume the requested session's pending input only if that session mounted.
-    async fn drain_pending_paste_for_structured_view(&mut self, session_id: &str) {
-        if self.home.fresh_restart_in_flight.contains_key(session_id) {
-            self.structured_paste_drain = Some(session_id.to_owned());
-            return;
-        }
-        let Some(view) = self
-            .home
-            .structured_preview
-            .as_mut()
-            .filter(|view| view.session_id() == session_id)
-        else {
-            return;
-        };
-        let pending_inputs = &mut self.home.pending_paste_for_structured_view;
-        if !view.can_submit_prompt_intent() {
-            let Some(pending) = pending_inputs.get_mut(session_id) else {
-                return;
-            };
-            let draft = pending.take_draft();
-            if pending.has_completed() {
-                self.structured_paste_drain = Some(session_id.to_owned());
-            } else {
-                pending_inputs.remove(session_id);
-            }
-            // Readiness gates replay, not visibility of the unsent draft.
-            if !draft.text.is_empty() {
-                let mut held = view.take_held_draft();
-                held.append(draft, "\n");
-                view.paste_draft(held).await;
-            }
-            return;
-        }
-        let Some(pending) = pending_inputs.remove(session_id) else {
-            return;
-        };
-        let (mut unsent, mut draft) = pending.into_parts();
-
-        // A restored submit owns its original Enter. The later draft waits for replay.
-        if view.last_submit_rejected() {
-            if let Some(restored) = view.take_restored_prompt() {
-                unsent.insert(0, restored);
-            }
-        }
-        let mut held = view.take_held_draft();
-        if !held.text.trim().is_empty() {
-            held.append(draft, "\n");
-            draft = held;
-        }
-        while let Some(segment) = unsent.first().cloned() {
-            let accepted = view.accepted_submits();
-            view.submit_replayed_segment(segment).await;
-            if view.accepted_submits() == accepted {
-                let restored = view.take_unsubmitted_draft();
-                if restored.id.is_some() {
-                    unsent[0] = restored;
-                }
-                break;
-            }
-            unsent.remove(0);
-        }
-        let mut remaining = crate::tui::structured_view::PromptDraft::default();
-        for segment in unsent {
-            remaining.append(segment, "\n");
-        }
-        remaining.append(draft, "\n");
-        if !remaining.text.is_empty() {
-            view.paste_draft(remaining).await;
-        }
-    }
-
-    /// Mount in preview state; the caller activates it when entering.
-    async fn connect_embedded_structured(
-        &mut self,
-        endpoint: crate::daemon::DaemonEndpoint,
-        session_id: &str,
-    ) {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-
-        match EmbeddedView::connect(endpoint, session_id).await {
-            Ok(view) => {
-                self.home.close_structured_preview();
-                self.home.structured_preview = Some(view);
-                self.preview_mount_pending = None;
-                self.structured_mount_failed = None;
-                // Enter mounted this session itself: a connect still queued for it
-                // would land on a view the user is already typing into.
-                if self
-                    .structured_mount
-                    .as_ref()
-                    .is_some_and(|(target, _)| target == session_id)
-                {
-                    self.structured_mount = None;
-                }
-            }
-            Err(e) => {
-                self.set_status(format!("structured view: {e}"));
-            }
-        }
-    }
-
-    /// Connect a preview mount off the event loop. Selecting a row must never
-    /// wait on this: the connect replays every transcript page in turn, which is
-    /// long enough that awaiting it here freezes both render and input.
-    fn start_structured_mount(
-        &mut self,
-        endpoint: crate::daemon::DaemonEndpoint,
-        session_id: &str,
-    ) {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-
-        let (mut tx, rx) = tokio::sync::oneshot::channel();
-        let mount_session = session_id.to_owned();
-        tokio::spawn(async move {
-            // A mount the selection left behind replays the whole transcript for
-            // nobody unless it is cut short when the receiver goes away.
-            let result = tokio::select! {
-                result = EmbeddedView::connect(endpoint, &mount_session) => {
-                    result.map_err(|e| format!("structured view: {e}"))
-                }
-                _ = tx.closed() => return,
-            };
-            _ = tx.send(result);
-        });
-        self.structured_mount = Some((session_id.to_owned(), rx));
-    }
-
-    /// Install a finished preview mount, or drop one the selection left behind.
-    /// Returns true when the pane or its loading state changed, which a discarded
-    /// mount also does: the placeholder and any error status are only painted by
-    /// a redraw.
-    fn poll_structured_mount(&mut self) -> bool {
-        use tokio::sync::oneshot::error::TryRecvError;
-
-        let Some((target, mut rx)) = self.structured_mount.take() else {
-            return false;
-        };
-        let result = match rx.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Empty) => {
-                self.structured_mount = Some((target, rx));
-                return false;
-            }
-            Err(TryRecvError::Closed) => Err("structured view: mount was cancelled".to_owned()),
-        };
-        // Leave another row's debounce and loading flag alone: a stale
-        // completion for this row must not restart them.
-        let another_row_pending = self
-            .preview_mount_pending
-            .as_ref()
-            .is_some_and(|(pending, _)| *pending != target);
-        if !another_row_pending {
-            self.clear_preview_mount_pending();
-        }
-        // A completion is only wanted while the daemon sidebar is still the
-        // source: the row can survive going offline, and its mount must not.
-        let wanted = self.home.sidebar_source == crate::tui::session_feed::SidebarSource::Daemon
-            && self.home.selected_structured_session().as_deref() == Some(target.as_str());
-        // The target may have mounted while this connected, whether Enter opened
-        // it or it is a view the user has since left. Either way it already holds
-        // a draft that a replacement would drop.
-        let mounted = self
-            .home
-            .structured_preview
-            .as_ref()
-            .is_some_and(|view| view.session_id() == target.as_str());
-        match result {
-            Ok(view) if wanted && !mounted => {
-                self.structured_mount_failed = None;
-                self.home.close_structured_preview();
-                self.home.structured_preview = Some(view);
-                if self.structured_mount_activate.as_deref() == Some(target.as_str()) {
-                    self.structured_mount_activate = None;
-                    self.activate_embedded();
-                    self.structured_paste_drain = Some(target);
-                }
-                true
-            }
-            Ok(_) => true,
-            Err(e) => {
-                self.structured_mount_activate = None;
-                if wanted {
-                    self.structured_mount_failed = Some(target);
-                    self.set_status(e);
-                }
-                true
-            }
-        }
-    }
-
-    /// No `needs_redraw`: the diffed draw covers the pane, a full clear would flash.
-    fn close_embedded_structured(&mut self) {
-        self.home.close_structured_preview();
-    }
-
-    fn clear_preview_mount_pending(&mut self) {
-        self.preview_mount_pending = None;
-        self.home.structured_preview_pending = false;
-    }
-
-    /// Keep a streaming preview mounted for the selected structured session,
-    /// debounced and only while a daemon is already reachable. Only starts the
-    /// mount; `poll_structured_mount` installs it once it lands. Returns true if
-    /// the mount set changed.
-    fn reconcile_structured_preview(&mut self) -> bool {
-        self.home.enforce_trash_read_only();
-        // A mount whose row the selection has left would replay the whole
-        // transcript before `poll_structured_mount` discarded it, so drop the
-        // receiver and let the task's `tx.closed()` cut it short.
-        let selected = self.home.selected_structured_session();
-        if self
-            .structured_mount
-            .as_ref()
-            .is_some_and(|(target, _)| selected.as_deref() != Some(target.as_str()))
-        {
-            self.structured_mount = None;
-            self.structured_mount_activate = None;
-        }
-        // A failure is remembered only for the row it belongs to, so the early
-        // returns below cannot strand it on a row the user has come back to.
-        let selecting_failed_row = self
-            .structured_mount_failed
-            .as_deref()
-            .is_some_and(|failed| {
-                self.home.selected_structured_session().as_deref() == Some(failed)
-            });
-        if !selecting_failed_row {
-            self.structured_mount_failed = None;
-        }
-        let retained = self
-            .home
-            .selected_session
-            .as_deref()
-            .and_then(|id| self.home.get_instance(id))
-            .filter(|inst| inst.is_trashed());
-        if let Some(inst) = retained {
-            let matches = self
-                .home
-                .retained_preview
-                .as_ref()
-                .is_some_and(|view| view.matches(inst));
-            if !matches {
-                let view = crate::tui::structured_view::embedded::RetainedView::new(
-                    crate::acp::client::discover().ok(),
-                    inst,
-                );
-                if self.home.retained_preview.is_some() && !self.home.retained_reader_focused() {
-                    self.home.retained_scroll_offset = 0;
-                    self.home.retained_focus = None;
-                }
-                self.home.retained_preview = Some(view);
-                self.home.clear_preview_selection();
-            }
-            self.clear_preview_mount_pending();
-            self.close_embedded_structured();
-            let changed = self
-                .home
-                .retained_preview
-                .as_mut()
-                .is_some_and(|view| view.tick());
-            if changed {
-                self.home.clear_preview_selection();
-            }
-            return changed || !matches;
-        }
-        let removed_retained = self.home.retained_preview.take().is_some();
-        if removed_retained {
-            self.home.retained_focus = None;
-            self.home.retained_scroll_offset = 0;
-        }
-        if self.home.sidebar_source != crate::tui::session_feed::SidebarSource::Daemon {
-            self.clear_preview_mount_pending();
-            self.structured_mount = None;
-            self.structured_mount_activate = None;
-            self.structured_mount_failed = None;
-            return self.home.close_structured_preview();
-        }
-        if removed_retained {
-            self.home.clear_preview_selection();
-            self.home.close_structured_preview();
-        }
-        // An active view stays unless a peer deleted, flipped, or archived its
-        // session, or the selection moved: it would capture keys invisibly.
-        if let Some(view) = self
-            .home
-            .structured_preview
-            .as_ref()
-            .filter(|view| view.is_active())
-        {
-            let still_valid =
-                self.home.selected_structured_session().as_deref() == Some(view.session_id());
-            self.clear_preview_mount_pending();
-            if !still_valid {
-                self.close_embedded_structured();
-            }
-            return !still_valid;
-        }
-        let desired = self.home.selected_structured_session();
-        let mounted = self
-            .home
-            .structured_preview
-            .as_ref()
-            .map(|v| v.session_id());
-        if desired.as_deref() == mounted {
-            self.clear_preview_mount_pending();
-            return false;
-        }
-        let Some(sid) = desired else {
-            self.clear_preview_mount_pending();
-            return self.home.close_structured_preview();
-        };
-        if self.structured_mount_failed.as_deref() == Some(sid.as_str()) {
-            // The row already failed to connect: keep the "press Enter" page
-            // rather than retrying it on every tick.
-            self.clear_preview_mount_pending();
-            return false;
-        }
-        // Cheap discovery only: a down daemon keeps the "press Enter"
-        // placeholder, and a stale mount is dropped.
-        let Ok(endpoint) = crate::acp::client::discover() else {
-            self.clear_preview_mount_pending();
-            return self.home.close_structured_preview();
-        };
-        self.home.structured_preview_pending = true;
-        if self
-            .structured_mount
-            .as_ref()
-            .is_some_and(|(target, _)| *target == sid)
-        {
-            return false;
-        }
-        const PREVIEW_MOUNT_DEBOUNCE: Duration = Duration::from_millis(120);
-        let now = std::time::Instant::now();
-        match &self.preview_mount_pending {
-            Some((pending, _)) if *pending == sid => {}
-            _ => {
-                self.preview_mount_pending = Some((sid, now));
-                return self.home.close_structured_preview();
-            }
-        }
-        let settled = self
-            .preview_mount_pending
-            .as_ref()
-            .is_some_and(|(_, at)| now.duration_since(*at) >= PREVIEW_MOUNT_DEBOUNCE);
-        if !settled {
-            return false;
-        }
-        let sid = self.preview_mount_pending.take().unwrap().0;
-        self.start_structured_mount(endpoint, &sid);
-        true
     }
 
     fn start_dashboard_launch(&mut self) {
@@ -3776,8 +2996,6 @@ impl App {
             | Action::EnterLiveSend(id)
             | Action::AttachToolSession(id, _)
             | Action::RunBackgroundToolSession(id, _)
-            | Action::OpenStructuredView(id)
-            | Action::SwitchSessionView(id)
             | Action::SmartRenameNow(id)
             | Action::StopSession(id) => Some(id),
             _ => None,
@@ -3851,7 +3069,6 @@ impl App {
                 }
             }
             Action::EnterLiveSend(id) => {
-                self.release_structured_input();
                 let target = self.home.take_live_send_target();
                 if let Some(feedback) = self.home.input_preparation_feedback(&id, &target) {
                     self.set_status(feedback);
@@ -3875,9 +3092,6 @@ impl App {
             Action::RunBackgroundToolSession(id, tool_name) => {
                 self.run_background_tool_session(&id, &tool_name);
             }
-            // These need the async loop, which drains them after this returns.
-            Action::OpenStructuredView(id) => self.pending_structured_view_open = Some(id),
-            Action::SwitchSessionView(id) => self.pending_view_switch = Some(id),
             Action::SmartRenameNow(id) => self.pending_smart_rename = Some(id),
         }
         Ok(())
@@ -3898,7 +3112,7 @@ impl App {
             return Ok(());
         };
         if structured {
-            self.pending_structured_view_open = Some(session_id.to_string());
+            self.set_status(crate::tui::home::input::STRUCTURED_VIEW_IS_IN_WEB.to_owned());
             return Ok(());
         }
         self.execute_action(Action::EnterLiveSend(session_id.to_string()), terminal)
@@ -3914,8 +3128,9 @@ impl App {
             None => return Ok(()),
         };
 
-        // Structured sessions have no tmux pane.
+        // Worker-runtime sessions have no tmux pane in the TUI.
         if instance.is_structured() {
+            self.set_status(crate::tui::home::input::STRUCTURED_VIEW_IS_IN_WEB.to_owned());
             return Ok(());
         }
 
@@ -4337,10 +3552,6 @@ pub enum Action {
     AttachToolSession(String, String),
     /// Run a tool command detached in the session's workdir.
     RunBackgroundToolSession(String, String),
-    // Stashed for the async loop.
-    OpenStructuredView(String),
-    SwitchSessionView(String),
-
     SmartRenameNow(String),
 }
 
@@ -4356,150 +3567,14 @@ mod tests {
     use super::*;
     use crate::containers::image_pull::PullState;
     use crate::tui::home::update_bar::PullLine;
-    use crate::tui::home::PendingStructuredInput;
-
-    /// An app whose selected row is a previewable structured session, with the
-    /// row's id so a mount can name it.
-    fn app_on_a_structured_row() -> (App, crate::session::test_support::AppDirGuard, String) {
-        let (app, guard, ids) = app_on_two_structured_rows();
-        (app, guard, ids[0].clone())
-    }
-
-    /// Two structured rows, with the first selected.
-    fn app_on_two_structured_rows() -> (App, crate::session::test_support::AppDirGuard, Vec<String>)
-    {
-        use crate::session::{GroupTree, Instance, Storage, View};
-        let guard = crate::session::test_support::isolate_app_dir();
-        crate::session::get_profile_dir("test").unwrap();
-        let mut rows = Vec::new();
-        for title in ["first", "second"] {
-            let cwd = std::env::temp_dir().join(title);
-            let mut inst = Instance::new(title, &cwd.to_string_lossy());
-            inst.runtime = View::Structured;
-            inst.source_profile = "test".into();
-            rows.push(inst);
-        }
-        Storage::new_unwatched("test")
-            .unwrap()
-            .update(|instances, groups| {
-                *instances = rows.clone();
-                *groups = GroupTree::new_with_groups(instances, &[]).get_all_groups();
-                Ok(())
-            })
-            .unwrap();
-        let mut app = App::new(
-            "test",
-            AvailableTools::with_tools(&[]),
-            false,
-            false,
-            crate::file_watch::FileWatchService::noop(),
-        )
-        .unwrap();
-
-        app.home.sidebar_source = crate::tui::session_feed::SidebarSource::Daemon;
-        let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
-        app.home.selected_session = Some(ids[0].clone());
-        assert_eq!(
-            app.home.selected_structured_session(),
-            Some(ids[0].clone()),
-            "fixture must select a previewable structured row"
-        );
-        (app, guard, ids)
-    }
-
-    /// Seeking through the list must not wait on the preview: the connect runs
-    /// on its own task, and this poll installs it only once it lands on the row
-    /// that is still selected.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_structured_mount_lands_off_the_event_loop() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        let (mut app, _guard, id) = app_on_a_structured_row();
-
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((id.clone(), rx));
-        app.home.structured_preview_pending = true;
-        assert!(!app.poll_structured_mount(), "still connecting");
-        assert!(app.structured_mount.is_some(), "the mount stays queued");
-        assert!(app.home.structured_preview.is_none());
-
-        assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
-        assert!(app.poll_structured_mount(), "the landed mount redraws");
-        assert_eq!(
-            app.home.structured_preview.as_ref().map(|v| v.session_id()),
-            Some(id.as_str())
-        );
-        assert!(
-            !app.home.structured_preview_pending,
-            "the placeholder must clear once the transcript is mounted"
-        );
-    }
-
-    /// A completion for a row the user already left must not clear the
-    /// debounce and loading flag of the row they are on now.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_stale_completion_leaves_the_new_rows_pending_mount_alone() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        let (mut app, _guard, ids) = app_on_two_structured_rows();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((ids[0].clone(), rx));
-        app.home.selected_session = Some(ids[1].clone());
-        app.preview_mount_pending = Some((ids[1].clone(), std::time::Instant::now()));
-        app.home.structured_preview_pending = true;
-
-        assert!(tx.send(Ok(EmbeddedView::for_test(&ids[0]))).is_ok());
-        assert!(app.poll_structured_mount(), "the stale mount is consumed");
-
-        assert_eq!(
-            app.preview_mount_pending
-                .as_ref()
-                .map(|(pending, _)| pending.as_str()),
-            Some(ids[1].as_str()),
-            "the row now selected keeps its debounce"
-        );
-        assert!(
-            app.home.structured_preview_pending,
-            "and its loading placeholder"
-        );
-    }
-
-    /// Enter on a row whose mount is already connecting must not start a second
-    /// blocking connect: it hands the row over when that mount lands.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn enter_hands_over_an_in_flight_mount_instead_of_reconnecting() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        let (mut app, _guard, id) = app_on_a_structured_row();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((id.clone(), rx));
-
-        app.open_structured_view(&id).await.unwrap();
-
-        assert!(
-            app.structured_mount.is_some(),
-            "the in-flight mount stays the only connect"
-        );
-        assert_eq!(app.structured_mount_activate.as_deref(), Some(id.as_str()));
-
-        assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
-        assert!(app.poll_structured_mount());
-        assert!(app.structured_mount_activate.is_none());
-        assert!(
-            app.home
-                .structured_preview
-                .as_ref()
-                .is_some_and(|view| view.is_active()),
-            "the landed mount takes the screen Enter asked for"
-        );
-    }
 
     #[tokio::test]
     #[serial_test::serial]
     async fn operation_retry_preserves_refused_input_but_does_not_restore_uncertain_delivery() {
         use crate::acp::client::HttpError;
 
-        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (mut app, _terminal) = key_app();
+        let id = "retry-session".to_string();
         let intent = |text: &str| OperationRetryIntent {
             session_id: id.clone(),
             text: text.into(),
@@ -4542,1110 +3617,6 @@ mod tests {
         let message = app.home.info_dialog.as_ref().unwrap().message();
         assert!(message.contains(crate::tmux::InputLine::UNREADABLE_MESSAGE));
         assert!(!message.contains("unconfirmed delivery"));
-    }
-
-    /// Paste or dictation typed while a mount was connecting must reach the
-    /// composer once that mount hands the screen over.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn paste_buffered_for_enter_lands_when_the_mount_hands_over() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        let (mut app, _guard, id) = app_on_a_structured_row();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((id.clone(), rx));
-        app.home.pending_paste_for_structured_view.insert(
-            id.clone(),
-            PendingStructuredInput::from_parts(Vec::new(), "typed while connecting".to_owned()),
-        );
-
-        app.open_structured_view(&id).await.unwrap();
-        assert_eq!(app.structured_mount_activate.as_deref(), Some(id.as_str()));
-
-        assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
-        assert!(app.poll_structured_mount());
-        assert_eq!(
-            app.structured_paste_drain.as_deref(),
-            Some(id.as_str()),
-            "the landed mount names its row for the run loop to drain"
-        );
-        app.drain_structured_paste().await;
-
-        assert_eq!(
-            app.home
-                .structured_preview
-                .as_ref()
-                .map(|view| view.composer_text()),
-            Some("typed while connecting".to_owned()),
-            "the buffered paste reaches the view Enter opened"
-        );
-        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn fresh_settlement_shows_new_draft_before_prompt_channel_is_ready() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        let (mut app, _guard, id) = app_on_a_structured_row();
-        let (receipt_tx, receipt_rx) = tokio::sync::oneshot::channel();
-        app.home.fresh_restart_in_flight.insert(
-            id.clone(),
-            (
-                receipt_rx,
-                Some(PendingStructuredInput::from_parts(
-                    Vec::new(),
-                    "old draft".into(),
-                )),
-            ),
-        );
-        let (mount_tx, mount_rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((id.clone(), mount_rx));
-        app.open_structured_view(&id).await.unwrap();
-        app.route_pasted_text("new submission").await;
-        assert!(app.hold_key_for_pending_structured_view(&KeyEvent::from(KeyCode::Enter)));
-        app.route_pasted_text("new draft").await;
-        assert!(mount_tx
-            .send(Ok(EmbeddedView::offline_for_test(&id)))
-            .is_ok());
-        assert!(app.poll_structured_mount());
-        app.drain_structured_paste().await;
-        assert_eq!(
-            app.home
-                .structured_preview
-                .as_ref()
-                .unwrap()
-                .composer_text(),
-            ""
-        );
-
-        drop(receipt_tx);
-        app.home.apply_restart_results();
-        app.drain_structured_paste().await;
-
-        let view = app.home.structured_preview.as_ref().unwrap();
-        assert!(!view.can_submit_prompt_intent());
-        assert_eq!(view.composer_text(), "new draft");
-        assert!(view.submitted_prompts().is_empty());
-        assert_eq!(
-            app.home.pending_paste_for_structured_view[&id].text(),
-            "new submission",
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn fresh_reply_loss_replays_only_post_request_input() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        let (mut app, _guard, id) = app_on_a_structured_row();
-        let (receipt_tx, receipt_rx) = tokio::sync::oneshot::channel();
-        app.home.fresh_restart_in_flight.insert(
-            id.clone(),
-            (
-                receipt_rx,
-                Some(PendingStructuredInput::from_parts(
-                    vec!["old submission".into()],
-                    "old draft".into(),
-                )),
-            ),
-        );
-        let (mount_tx, mount_rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((id.clone(), mount_rx));
-        app.open_structured_view(&id).await.unwrap();
-        app.route_pasted_text("new submission").await;
-        assert!(app.hold_key_for_pending_structured_view(&KeyEvent::from(KeyCode::Enter)));
-
-        assert!(mount_tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
-        assert!(app.poll_structured_mount());
-        app.drain_structured_paste().await;
-        app.route_pasted_text("new draft").await;
-        assert!(app
-            .home
-            .structured_preview
-            .as_ref()
-            .unwrap()
-            .submitted_prompts()
-            .is_empty());
-
-        drop(receipt_tx);
-        app.home.apply_restart_results();
-        app.drain_structured_paste().await;
-
-        let view = app.home.structured_preview.as_ref().unwrap();
-        assert_eq!(view.submitted_prompts(), ["new submission"]);
-        // The fake daemon refuses the new submit and leaves it with the later draft.
-        assert_eq!(view.composer_text(), "new submission\nnew draft");
-    }
-
-    /// A click on the row, or a double-click on its pane, goes live without a pane click.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn going_live_ends_the_claim_of_a_connecting_structured_view() {
-        let (mut app, _guard, id) = app_on_a_structured_row();
-        let (_tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((id.clone(), rx));
-        app.open_structured_view(&id).await.unwrap();
-        assert!(app.structured_mount_activate.is_some());
-        let backend =
-            crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
-        let area = ratatui::layout::Rect::new(0, 0, 100, 40);
-        let viewport = ratatui::Viewport::Fixed(area);
-        let options = ratatui::TerminalOptions { viewport };
-        let mut terminal = Terminal::with_options(backend, options).unwrap();
-
-        app.home.view_mode = crate::tui::home::ViewMode::Terminal;
-        app.execute_action(Action::EnterLiveSend(id), &mut terminal)
-            .unwrap();
-        assert!(app.structured_mount_activate.is_none());
-    }
-
-    /// Keys typed while the mount Enter asked for is still connecting belong to
-    /// the composer, not to Home: `q` must not quit.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn typing_while_enter_connects_is_held_for_the_composer() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        let (mut app, _guard, id) = app_on_a_structured_row();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((id.clone(), rx));
-        let backend =
-            crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
-        let mut terminal = Terminal::with_options(
-            backend,
-            ratatui::TerminalOptions {
-                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 40)),
-            },
-        )
-        .unwrap();
-
-        app.open_structured_view(&id).await.unwrap();
-        assert_eq!(app.structured_mount_activate.as_deref(), Some(id.as_str()));
-
-        for c in ['q', 'u', 'i', 't'] {
-            app.handle_key(KeyEvent::from(KeyCode::Char(c)), &mut terminal)
-                .await
-                .unwrap();
-        }
-        app.handle_key(
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            &mut terminal,
-        )
-        .await
-        .unwrap();
-        assert!(!app.should_quit, "`q` must be composer text, not Quit");
-
-        assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
-        assert!(app.poll_structured_mount());
-        app.drain_structured_paste().await;
-
-        let view = app
-            .home
-            .structured_preview
-            .as_ref()
-            .expect("the mount Enter asked for is on screen");
-        assert_eq!(
-            view.submitted_prompts(),
-            ["quit".to_string()],
-            "the keys reach the view Enter opened, and Enter is not kept as a newline"
-        );
-        assert!(
-            view.toast_text().is_some(),
-            "the Enter submits the draft it restores instead of leaving it unsent"
-        );
-        // The fake daemon refuses, so the prompt is back in the composer.
-        assert_eq!(view.composer_text(), "quit");
-        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
-    }
-
-    /// Text typed after Enter must not ride along on that submission: the Enter
-    /// sends what preceded it, and the rest waits in the composer.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn text_typed_after_enter_waits_in_the_composer() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        let (mut app, _guard, id) = app_on_a_structured_row();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((id.clone(), rx));
-        app.open_structured_view(&id).await.unwrap();
-
-        app.route_pasted_text("send this").await;
-        assert!(app.hold_key_for_pending_structured_view(&KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )));
-        app.route_pasted_text(" not this").await;
-
-        assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
-        assert!(app.poll_structured_mount());
-        app.drain_structured_paste().await;
-
-        let view = app
-            .home
-            .structured_preview
-            .as_ref()
-            .expect("the mount Enter asked for is on screen");
-        assert_eq!(
-            view.submitted_prompts(),
-            ["send this".to_string()],
-            "only the text before Enter is submitted"
-        );
-        assert_eq!(
-            view.composer_text(),
-            "send this\n not this",
-            "the refused prompt and the later text wait in the composer, whitespace intact"
-        );
-        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
-    }
-
-    /// Two Enter presses while the mount connects are two submissions, not one
-    /// draft with the boundary lost.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn repeated_enter_presses_stay_separate_submissions() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        let (mut app, _guard, id) = app_on_a_structured_row();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((id.clone(), rx));
-        app.open_structured_view(&id).await.unwrap();
-
-        for (text, enter) in [("first", true), ("second", true)] {
-            app.route_pasted_text(text).await;
-            if enter {
-                app.hold_key_for_pending_structured_view(&KeyEvent::new(
-                    KeyCode::Enter,
-                    KeyModifiers::NONE,
-                ));
-            }
-        }
-
-        assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
-        assert!(app.poll_structured_mount());
-        app.drain_structured_paste().await;
-
-        // The fake daemon refuses every send and puts the prompt back in the
-        // composer. Replaying on that would paste "second" onto "first" and
-        // submit both, so the refused prompt is the last one this mount sends.
-        let view = app
-            .home
-            .structured_preview
-            .as_ref()
-            .expect("the mount Enter asked for is on screen");
-        assert_eq!(view.submitted_prompts(), ["first".to_string()]);
-        assert_eq!(
-            view.composer_text(),
-            "first\nsecond",
-            "the refused prompt and the one behind it wait in the composer"
-        );
-        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
-
-        // Reopening the retained view has nothing buffered to replay.
-        app.open_structured_view(&id).await.unwrap();
-        let view = app
-            .home
-            .structured_preview
-            .as_ref()
-            .expect("the retained view is still on screen");
-        assert_eq!(view.submitted_prompts(), ["first".to_string()]);
-        assert_eq!(view.composer_text(), "first\nsecond");
-    }
-
-    /// A click on the row's terminal takes the input from the row's structured view, whenever
-    /// that view connects. What was typed for the view before the click stays there.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_clicked_terminal_owns_the_input_whenever_the_structured_view_connects() {
-        use crate::tui::home::tests::pane_focus::{held_text, terminal_receipt};
-        use crate::tui::home::tests::{fixture_snapshot, live_send_state};
-        use crate::tui::session_feed::SessionFeedResult;
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        let cases = [
-            "before the press",
-            "while pressed",
-            "before the pane",
-            "after the pane",
-        ];
-        for connects in cases {
-            let (mut app, _guard, id) = app_on_a_structured_row();
-            app.home.mutate_instance(&id, |inst| {
-                inst.auxiliary = vec![crate::session::AuxiliaryObservation {
-                    target: crate::session::AuxiliaryTarget::Host { index: 0 },
-                    pane: crate::session::PaneObservation {
-                        state: crate::session::PanePresence::Alive,
-                        tmux_session: Some("aoe_test_term".into()),
-                        legacy_tool: None,
-                    },
-                }];
-            });
-            let session = crate::server::api::sessions::session_response_from_instance(
-                app.home.get_instance(&id).unwrap(),
-            );
-            let publish = |app: &mut App, revision| {
-                let snapshot = fixture_snapshot(vec![session.clone()], "test", "test", revision);
-                let snapshot = SessionFeedResult::Snapshot(std::sync::Arc::new(snapshot));
-                app.home.session_feed.publish_for_test(snapshot);
-                app.home.apply_session_feed();
-            };
-            let mut sent = app.home.session_feed.capture_request_driver_for_test();
-            publish(&mut app, 1);
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let mut tx = Some(tx);
-            app.structured_mount = Some((id.clone(), rx));
-            app.open_structured_view(&id).await.unwrap();
-            app.route_pasted_text("for the view").await;
-            app.home.view_mode = crate::tui::home::ViewMode::Terminal;
-            Terminal::new(ratatui::backend::TestBackend::new(120, 40))
-                .unwrap()
-                .draw(|frame| {
-                    let theme = crate::tui::styles::Theme::default();
-                    app.home.render(frame, frame.area(), &theme, None)
-                })
-                .unwrap();
-            let outer = app.home.preview_outer_area;
-            let (col, row) = (outer.x + outer.width / 2, outer.y + outer.height / 2);
-
-            for now in cases {
-                if now == "while pressed" {
-                    assert!(!app.over_structured_view(col, row), "{connects}");
-                    app.home.view_mode = crate::tui::home::ViewMode::Structured;
-                    let mounted = app.home.structured_preview.is_some();
-                    assert_eq!(app.over_structured_view(col, row), mounted, "{connects}");
-                    app.home.view_mode = crate::tui::home::ViewMode::Terminal;
-                    let press = MouseEventKind::Down(MouseButton::Left);
-                    let tracked = app
-                        .home
-                        .track_pane_press(press, KeyModifiers::NONE, col, row);
-                    assert!(tracked, "{connects}");
-                } else if now == "before the pane" {
-                    assert!(app.focus_pressed_pane(col, row), "{connects}");
-                    app.route_pasted_text("for the terminal").await;
-                } else if now == "after the pane" {
-                    let epoch = "test".into();
-                    let cursor = crate::daemon::RuntimeCursor { epoch, revision: 2 };
-                    let receipt = terminal_receipt(&app.home, &id, 7);
-                    sent().unwrap().prepared(cursor, receipt);
-                    publish(&mut app, 2);
-                    assert!(app.home.take_native_attachment().is_some(), "{connects}");
-                    // Stands in for the worker that live mode starts.
-                    let live = live_send_state(&id, "first", "aoe_test_term");
-                    app.home.live_send = Some(live);
-                }
-                if now == connects {
-                    let view = Ok(EmbeddedView::for_test(&id));
-                    assert!(tx.take().unwrap().send(view).is_ok());
-                    assert!(app.poll_structured_mount(), "{connects}");
-                    app.drain_structured_paste().await;
-                }
-            }
-
-            let view = app.home.structured_preview.as_ref().expect("mounted");
-            assert!(!view.is_active(), "{connects}: it kept the screen");
-            assert!(app.home.live_send.is_some(), "{connects}");
-            let waiting = app.home.pending_paste_for_structured_view.get(&id);
-            let draft = waiting.map_or_else(|| view.composer_text(), PendingStructuredInput::text);
-            assert_eq!(draft, "for the view", "{connects}");
-            assert_eq!(held_text(&mut app.home), "for the terminal", "{connects}");
-        }
-    }
-
-    /// Esc while a mount connects gives up the hold without handing the text to
-    /// Home, whose paste buffer feeds whichever row is selected next.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn esc_leaves_the_held_text_with_its_own_row() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        let (mut app, _guard, ids) = app_on_two_structured_rows();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((ids[0].clone(), rx));
-        app.open_structured_view(&ids[0]).await.unwrap();
-
-        app.route_pasted_text("typed for the first row").await;
-        assert!(!app.hold_key_for_pending_structured_view(&KeyEvent::new(
-            KeyCode::Esc,
-            KeyModifiers::NONE
-        )));
-
-        assert!(
-            app.home.pending_paste.is_none(),
-            "Esc must not put one row's text in Home's paste buffer"
-        );
-        assert_eq!(
-            app.home
-                .pending_paste_for_structured_view
-                .get(&ids[0])
-                .map(PendingStructuredInput::text)
-                .as_deref(),
-            Some("typed for the first row"),
-            "the text stays the first row's unsent draft"
-        );
-
-        // Selecting the other row and sending there drains the buffer that fed
-        // Send Message; with nothing in it, the text cannot follow the reader.
-        app.home.selected_session = Some(ids[1].clone());
-        assert!(
-            app.home.pending_paste.is_none(),
-            "Send Message on the second row finds nothing to prefill"
-        );
-
-        // The first row still gets its text back when its mount lands.
-        app.home.selected_session = Some(ids[0].clone());
-        assert!(tx.send(Ok(EmbeddedView::for_test(&ids[0]))).is_ok());
-        assert!(app.poll_structured_mount());
-        // Esc dropped the activation request, so the drain belongs to the next
-        // Enter on this row, which replays the draft it kept.
-        app.drain_pending_paste_for_structured_view(&ids[0]).await;
-        let view = app
-            .home
-            .structured_preview
-            .as_ref()
-            .expect("the mount is on screen");
-        assert_eq!(view.composer_text(), "typed for the first row");
-    }
-
-    /// Backspace after a buffered Enter edits only the draft that has not been
-    /// submitted: the frozen segment keeps its text, so no byte offset can ever
-    /// land inside a multibyte character.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn backspace_after_enter_leaves_the_frozen_segment_alone() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        let (mut app, _guard, id) = app_on_a_structured_row();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((id.clone(), rx));
-        app.open_structured_view(&id).await.unwrap();
-
-        let hold = |app: &mut App, code| {
-            app.hold_key_for_pending_structured_view(&KeyEvent::new(code, KeyModifiers::NONE))
-        };
-        // Enter, then Backspace, then a multibyte character: with byte offsets
-        // into one flat string the Backspace shifts the draft under the frozen
-        // boundary and the replay slices inside 界.
-        app.route_pasted_text("éa").await;
-        hold(&mut app, KeyCode::Enter);
-        hold(&mut app, KeyCode::Backspace);
-        app.route_pasted_text("界").await;
-
-        assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
-        assert!(app.poll_structured_mount());
-        app.drain_structured_paste().await;
-
-        let view = app
-            .home
-            .structured_preview
-            .as_ref()
-            .expect("the mount Enter asked for is on screen");
-        assert_eq!(
-            view.submitted_prompts(),
-            ["éa".to_string()],
-            "the segment frozen by Enter is submitted whole"
-        );
-        assert_eq!(
-            view.composer_text(),
-            "éa\n界",
-            "the refused segment and the multibyte draft both wait in the composer"
-        );
-    }
-
-    /// An accepted segment leaves the submit lock held, so the segment after it
-    /// waits. That wait belongs to this row's buffer alone: reopening after the
-    /// lock clears must replay it once, never onto a copy the composer kept.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_held_segment_after_an_accepted_one_replays_once_on_reopen() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        let (mut app, _guard, id) = app_on_a_structured_row();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((id.clone(), rx));
-        app.open_structured_view(&id).await.unwrap();
-        for text in ["first", "second"] {
-            app.route_pasted_text(text).await;
-            assert!(app.hold_key_for_pending_structured_view(&KeyEvent::new(
-                KeyCode::Enter,
-                KeyModifiers::NONE,
-            )));
-        }
-
-        let mut view = EmbeddedView::for_test(&id);
-        view.accept_submits_for_test(2);
-        assert!(tx.send(Ok(view)).is_ok());
-        assert!(app.poll_structured_mount());
-        app.drain_structured_paste().await;
-
-        let view = app
-            .home
-            .structured_preview
-            .as_ref()
-            .expect("the mount is on screen");
-        assert_eq!(
-            view.submitted_prompts(),
-            ["first".to_string()],
-            "the submit lock holds the second segment instead of sending it"
-        );
-        assert_eq!(
-            view.composer_text(),
-            "second",
-            "the held segment waits in the composer, its only owner"
-        );
-        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
-
-        // Reopening after the lock clears has nothing buffered, so the segment
-        // is not submitted behind the reader's back.
-        app.home
-            .structured_preview
-            .as_mut()
-            .expect("mounted")
-            .end_turn_for_test();
-        app.drain_pending_paste_for_structured_view(&id).await;
-        let view = app.home.structured_preview.as_ref().expect("mounted");
-        assert_eq!(view.submitted_prompts(), ["first".to_string()]);
-        assert_eq!(view.composer_text(), "second");
-    }
-
-    /// Text the reader typed after the last frozen segment is theirs: a replay
-    /// must not paste onto it, and a blocked send must not take it away.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn reader_text_in_the_composer_is_not_replayed_with_the_held_segment() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        let (mut app, _guard, id) = app_on_a_structured_row();
-        app.home.structured_preview = Some(EmbeddedView::for_test(&id));
-        app.home.pending_paste_for_structured_view.insert(
-            id.clone(),
-            PendingStructuredInput::from_parts(vec!["frozen".into()], String::new()),
-        );
-
-        // The reader typed in the mounted composer, and the submit lock is held,
-        // so the replay cannot send the frozen segment either.
-        let view = app.home.structured_preview.as_mut().expect("mounted");
-        view.paste_text_with_file_load("also do X").await;
-        view.accept_submits_for_test(0);
-        app.drain_pending_paste_for_structured_view(&id).await;
-
-        assert_eq!(
-            app.home
-                .structured_preview
-                .as_ref()
-                .expect("mounted")
-                .submitted_prompts(),
-            ["frozen".to_string()],
-            "the segment goes out alone rather than merged with the reader's text"
-        );
-        assert_eq!(
-            app.home
-                .structured_preview
-                .as_ref()
-                .expect("mounted")
-                .composer_text(),
-            "frozen\nalso do X",
-            "the reader's text follows the segment, on its own line"
-        );
-        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
-    }
-
-    /// A landing mount for another row replaces the mounted preview; the
-    /// outgoing composer text must survive as that row's draft.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_replacing_mount_parks_the_outgoing_previews_draft() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        let (mut app, _guard, ids) = app_on_two_structured_rows();
-        app.home.structured_preview = Some(EmbeddedView::for_test(&ids[0]));
-        app.home
-            .structured_preview
-            .as_mut()
-            .expect("mounted")
-            .paste_text_with_file_load("unsent for the first row")
-            .await;
-
-        app.home.selected_session = Some(ids[1].clone());
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((ids[1].clone(), rx));
-        assert!(tx.send(Ok(EmbeddedView::for_test(&ids[1]))).is_ok());
-        assert!(app.poll_structured_mount());
-
-        assert_eq!(
-            app.home
-                .structured_preview
-                .as_ref()
-                .map(|view| view.session_id().to_owned()),
-            Some(ids[1].clone())
-        );
-        assert_eq!(
-            app.home
-                .pending_paste_for_structured_view
-                .get(&ids[0])
-                .map(PendingStructuredInput::text)
-                .as_deref(),
-            Some("unsent for the first row")
-        );
-    }
-
-    /// The held text is parked as the reader typed it: trimming would drop
-    /// their leading indent and fuse it to the draft that follows.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn parked_reader_text_keeps_its_whitespace() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        let (mut app, _guard, id) = app_on_a_structured_row();
-        app.home.structured_preview = Some(EmbeddedView::for_test(&id));
-        app.home.pending_paste_for_structured_view.insert(
-            id.clone(),
-            PendingStructuredInput::from_parts(vec![], "  indented".into()),
-        );
-        app.home
-            .structured_preview
-            .as_mut()
-            .expect("mounted")
-            .paste_text_with_file_load("  held line\n")
-            .await;
-
-        app.drain_pending_paste_for_structured_view(&id).await;
-
-        assert_eq!(
-            app.home
-                .structured_preview
-                .as_ref()
-                .expect("mounted")
-                .composer_text(),
-            "  held line\n\n  indented",
-            "both sides keep their whitespace and the draft stays after the held text"
-        );
-    }
-
-    /// A pasted segment can open the composer's slash picker. The replay must
-    /// submit it anyway: an Enter that accepts a completion leaves the segment
-    /// in the buffer, so reopening would strand it and everything behind it.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_segment_that_opens_a_picker_is_submitted_not_completed() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        let (mut app, _guard, id) = app_on_a_structured_row();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((id.clone(), rx));
-        app.open_structured_view(&id).await.unwrap();
-        app.route_pasted_text("/compact").await;
-        assert!(app.hold_key_for_pending_structured_view(&KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )));
-        app.route_pasted_text("then explain").await;
-
-        let mut view = EmbeddedView::for_test(&id);
-        view.offer_commands_for_test(&["compact", "clear"]);
-        view.accept_submits_for_test(1);
-        assert!(tx.send(Ok(view)).is_ok());
-        assert!(app.poll_structured_mount());
-        app.drain_structured_paste().await;
-
-        let view = app
-            .home
-            .structured_preview
-            .as_ref()
-            .expect("the mount is on screen");
-        assert_eq!(
-            view.submitted_prompts(),
-            ["/compact".to_string()],
-            "the frozen segment goes out as typed, not as an accepted completion"
-        );
-        assert_eq!(
-            view.composer_text(),
-            "then explain",
-            "the input behind it is still in the composer, not stranded behind a picker"
-        );
-    }
-
-    /// A refused segment sits in the composer, and leaving the row keeps it as
-    /// the row's draft: returning shows it again without submitting it.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_refused_segment_survives_leaving_the_row() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        let (mut app, _guard, ids) = app_on_two_structured_rows();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((ids[0].clone(), rx));
-        app.open_structured_view(&ids[0]).await.unwrap();
-        app.route_pasted_text("  refused  ").await;
-        assert!(app.hold_key_for_pending_structured_view(&KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )));
-
-        assert!(tx.send(Ok(EmbeddedView::for_test(&ids[0]))).is_ok());
-        assert!(app.poll_structured_mount());
-        app.drain_structured_paste().await;
-        assert_eq!(
-            app.home
-                .structured_preview
-                .as_ref()
-                .expect("mounted")
-                .submitted_prompts(),
-            ["refused".to_string()]
-        );
-
-        let view = app.home.structured_preview.as_ref().expect("mounted");
-        assert_eq!(view.composer_text(), "refused");
-        let first_id = view.retry_prompt_id_for_test().unwrap().to_owned();
-        assert!(!app
-            .home
-            .pending_paste_for_structured_view
-            .contains_key(&ids[0]));
-
-        // The selection moves to the other row, which drops this preview.
-        app.home.selected_session = Some(ids[1].clone());
-        assert!(app.home.close_structured_preview());
-        assert_eq!(
-            app.home
-                .pending_paste_for_structured_view
-                .get(&ids[0])
-                .map(PendingStructuredInput::text)
-                .as_deref(),
-            Some("refused"),
-            "the refused prompt outlives the preview it failed in"
-        );
-
-        // Coming back shows it as a draft; nothing is submitted again.
-        app.home.selected_session = Some(ids[0].clone());
-        app.home.structured_preview = Some(EmbeddedView::for_test(&ids[0]));
-        app.drain_pending_paste_for_structured_view(&ids[0]).await;
-        let view = app.home.structured_preview.as_mut().expect("mounted");
-        assert!(view.submitted_prompts().is_empty());
-        assert_eq!(view.composer_text(), "refused");
-        assert_eq!(view.retry_prompt_id_for_test(), Some(first_id.as_str()));
-        view.handle_event(crossterm::event::Event::Key(KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )))
-        .await
-        .unwrap();
-        assert_eq!(view.retry_prompt_id_for_test(), Some(first_id.as_str()));
-        assert!(!app
-            .home
-            .pending_paste_for_structured_view
-            .contains_key(&ids[0]));
-
-        app.home.close_structured_preview();
-        app.home
-            .pending_paste_for_structured_view
-            .get_mut(&ids[0])
-            .unwrap()
-            .submit();
-        app.home.structured_preview = Some(EmbeddedView::for_test(&ids[0]));
-        app.drain_pending_paste_for_structured_view(&ids[0]).await;
-        let view = app.home.structured_preview.as_ref().expect("mounted");
-        assert_eq!(view.submitted_prompts(), ["refused"]);
-        assert_eq!(view.retry_prompt_id_for_test(), Some(first_id.as_str()));
-    }
-
-    /// Text edited after a refusal is the reader's draft, not the refused
-    /// segment: reopening must not submit it.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn editing_a_refused_prompt_keeps_it_out_of_the_replay() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        use crossterm::event::Event;
-        let (mut app, _guard, id) = app_on_a_structured_row();
-        app.home.structured_preview = Some(EmbeddedView::for_test(&id));
-        app.home.pending_paste_for_structured_view.insert(
-            id.clone(),
-            PendingStructuredInput::from_parts(Vec::new(), " typed later".into()),
-        );
-
-        // The reader submits from the mounted composer and the daemon refuses,
-        // restoring the prompt.
-        let view = app.home.structured_preview.as_mut().expect("mounted");
-        view.paste_text_with_file_load("refused").await;
-        view.handle_event(Event::Key(KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )))
-        .await
-        .unwrap();
-        assert!(view.last_submit_rejected());
-        // They edit it, then leave and reopen the row without pressing Enter.
-        view.handle_event(Event::Key(KeyEvent::new(
-            KeyCode::Char('!'),
-            KeyModifiers::NONE,
-        )))
-        .await
-        .unwrap();
-        assert_eq!(view.composer_text(), "refused!");
-
-        app.drain_pending_paste_for_structured_view(&id).await;
-
-        let view = app.home.structured_preview.as_ref().expect("mounted");
-        assert_eq!(
-            view.submitted_prompts(),
-            ["refused".to_string()],
-            "the edit is a draft, so reopening submits nothing"
-        );
-        assert_eq!(
-            view.composer_text(),
-            "refused!\n typed later",
-            "the edit stays in the composer, unchanged, with the text typed after its Enter"
-        );
-        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
-    }
-
-    /// Whitespace-only edits to a refused prompt still make it a draft.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn whitespace_edits_to_a_refused_prompt_keep_it_a_draft() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        use crossterm::event::Event;
-        for (suffix, expected) in [(" ", "refused "), ("\n", "refused\n")] {
-            let (mut app, _guard, id) = app_on_a_structured_row();
-            app.home.structured_preview = Some(EmbeddedView::for_test(&id));
-            let view = app.home.structured_preview.as_mut().expect("mounted");
-            view.paste_text_with_file_load("refused").await;
-            view.handle_event(Event::Key(KeyEvent::new(
-                KeyCode::Enter,
-                KeyModifiers::NONE,
-            )))
-            .await
-            .unwrap();
-            assert!(view.last_submit_rejected());
-            view.paste_text_with_file_load(suffix).await;
-            assert_eq!(view.composer_text(), expected);
-
-            app.home
-                .pending_paste_for_structured_view
-                .insert(id.clone(), PendingStructuredInput::default());
-            app.drain_pending_paste_for_structured_view(&id).await;
-
-            let view = app.home.structured_preview.as_ref().expect("mounted");
-            assert_eq!(
-                view.submitted_prompts(),
-                ["refused".to_string()],
-                "{suffix:?}: the edit is a draft, so reopening submits nothing more"
-            );
-            assert_eq!(view.composer_text(), expected, "{suffix:?}");
-        }
-    }
-
-    /// A stopped replay leaves every unsent segment and the draft in the
-    /// composer, in order, whitespace intact, with nothing past the stop sent.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_stopped_replay_shows_everything_unsent_in_the_composer() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        // Refused by the daemon, then held by the submit lock after an accept.
-        for (accepted, sent) in [(0, Vec::<String>::new()), (1, vec!["first".to_string()])] {
-            let (mut app, _guard, id) = app_on_a_structured_row();
-            let mut view = EmbeddedView::for_test(&id);
-            view.accept_submits_for_test(accepted);
-            app.home.structured_preview = Some(view);
-            let mut segments = vec!["blocked".to_string(), "later".to_string()];
-            if accepted == 1 {
-                segments.insert(0, "first".to_string());
-            }
-            app.home.pending_paste_for_structured_view.insert(
-                id.clone(),
-                PendingStructuredInput::from_parts(segments, "  draft \n".into()),
-            );
-
-            app.drain_pending_paste_for_structured_view(&id).await;
-
-            let view = app.home.structured_preview.as_ref().expect("mounted");
-            assert_eq!(view.submitted_prompts().len(), sent.len() + 1 - accepted);
-            assert_eq!(&view.submitted_prompts()[..sent.len()], &sent[..]);
-            assert_eq!(
-                view.composer_text(),
-                "blocked\nlater\n  draft \n",
-                "accepted={accepted}"
-            );
-            assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
-        }
-    }
-
-    /// A click can move the selection before the mount is reconciled, so the
-    /// next paste must not still be buffered for the row the user left.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_paste_after_clicking_another_row_does_not_use_the_old_owner() {
-        let (mut app, _guard, ids) = app_on_two_structured_rows();
-        let (_tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((ids[0].clone(), rx));
-        app.open_structured_view(&ids[0]).await.unwrap();
-        assert_eq!(
-            app.structured_mount_activate.as_deref(),
-            Some(ids[0].as_str())
-        );
-
-        // The click lands before the event loop reconciles the mount target.
-        app.home.selected_session = Some(ids[1].clone());
-        app.route_pasted_text("pasted after the click").await;
-
-        assert!(
-            app.structured_mount_activate.is_none(),
-            "the row Enter asked for no longer owns new input"
-        );
-        assert!(
-            !app.home
-                .pending_paste_for_structured_view
-                .contains_key(&ids[0]),
-            "the paste must not be buffered for the row the user left"
-        );
-        assert!(
-            app.home.send_message_dialog.is_some()
-                || app.home.pending_paste.as_deref() == Some("pasted after the click"),
-            "the paste goes where Home's paste target is now"
-        );
-    }
-
-    /// A paste burst is replayed through the same owner check as a bracketed
-    /// paste: while a mount connects, neither may fall through to Home.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_paste_burst_while_enter_connects_stays_with_the_requested_row() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        let (mut app, _guard, id) = app_on_a_structured_row();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((id.clone(), rx));
-
-        app.open_structured_view(&id).await.unwrap();
-        app.route_pasted_text("pasted while connecting").await;
-
-        assert!(
-            app.home.pending_paste.is_none(),
-            "a burst must not fall through to Home's paste target"
-        );
-        assert_eq!(
-            app.home
-                .pending_paste_for_structured_view
-                .get(&id)
-                .map(PendingStructuredInput::text)
-                .as_deref(),
-            Some("pasted while connecting")
-        );
-
-        assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
-        assert!(app.poll_structured_mount());
-        app.drain_structured_paste().await;
-
-        assert_eq!(
-            app.home
-                .structured_preview
-                .as_ref()
-                .map(|view| view.composer_text()),
-            Some("pasted while connecting".to_owned()),
-            "the burst reaches the view Enter opened"
-        );
-    }
-
-    /// The daemon connection can drop while its row stays selected, and a
-    /// completion from before the drop must not be installed on it.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn losing_the_daemon_sidebar_drops_the_pending_mount() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        let (mut app, _guard, id) = app_on_a_structured_row();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((id.clone(), rx));
-        app.home.sidebar_source = crate::tui::session_feed::SidebarSource::Disconnected;
-
-        app.reconcile_structured_preview();
-
-        assert!(app.structured_mount.is_none(), "the mount is dropped");
-        assert!(tx.is_closed(), "the connect sees its receiver go away");
-
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((id.clone(), rx));
-        assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
-        assert!(app.poll_structured_mount(), "the completion still redraws");
-        assert!(
-            app.home.structured_preview.is_none(),
-            "a connect from before the drop is not installed"
-        );
-        assert_eq!(
-            app.structured_mount_failed, None,
-            "and its failure is not cached against the row"
-        );
-    }
-
-    /// A connect that finishes after the user kept moving is dropped, not
-    /// painted over the row they are on now.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_structured_mount_for_a_row_left_behind_is_dropped() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        let (mut app, _guard, id) = app_on_a_structured_row();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((id.clone(), rx));
-        app.home.selected_session = None;
-
-        assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
-        assert!(app.poll_structured_mount(), "the placeholder clears");
-        assert!(app.home.structured_preview.is_none());
-    }
-
-    /// A failed connect reports once and leaves the row on its "press Enter"
-    /// page instead of retrying the socket on every tick.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_failed_structured_mount_is_not_retried_while_selected() {
-        let (mut app, _guard, id) = app_on_a_structured_row();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((id.clone(), rx));
-        assert!(tx.send(Err("ws connect failed".to_owned())).is_ok());
-
-        assert!(app.poll_structured_mount(), "the error status is painted");
-        assert_eq!(app.structured_mount_failed.as_deref(), Some(id.as_str()));
-        assert!(app
-            .update_status
-            .as_ref()
-            .is_some_and(|s| s.text.contains("ws connect failed")));
-        assert!(
-            !app.reconcile_structured_preview(),
-            "a row that already failed is not remounted"
-        );
-        assert!(app.structured_mount.is_none());
-        assert!(!app.home.structured_preview_pending);
-    }
-
-    /// Enter opens the same session while the preview connect is still running;
-    /// that opened view owns the keyboard and must survive the late arrival.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_late_mount_does_not_replace_the_open_view() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        let (mut app, _guard, id) = app_on_a_structured_row();
-        let mut opened = EmbeddedView::for_test(&id);
-        opened.activate();
-        app.home.structured_preview = Some(opened);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((id.clone(), rx));
-
-        assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
-        assert!(app.poll_structured_mount());
-        assert!(
-            app.home
-                .structured_preview
-                .as_ref()
-                .is_some_and(|v| v.is_active()),
-            "the view the user opened keeps the keyboard"
-        );
-    }
-
-    /// Leaving a view the user typed into does not unmount it, so a duplicate
-    /// connect landing afterwards must not take its draft away.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_late_mount_does_not_replace_a_view_the_user_left() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        let (mut app, _guard, id) = app_on_a_structured_row();
-        app.home.structured_preview = Some(EmbeddedView::for_test(&id));
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((id.clone(), rx));
-
-        assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
-        assert!(
-            app.poll_structured_mount(),
-            "the pending placeholder clears"
-        );
-        assert!(
-            app.home
-                .structured_preview
-                .as_ref()
-                .is_some_and(|v| v.session_id() == id),
-            "the mounted view is kept rather than rebuilt underneath the user"
-        );
     }
 
     fn key_app() -> (App, Terminal<TuiBackend>) {
@@ -5834,10 +3805,43 @@ mod tests {
         assert_eq!(dismissed(), Some("1.1.0".into()));
     }
 
+    fn app_on_two_rows() -> (App, crate::session::test_support::AppDirGuard) {
+        use crate::session::{GroupTree, Instance, Storage};
+        let guard = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        let mut rows = Vec::new();
+        for title in ["first", "second"] {
+            let cwd = std::env::temp_dir().join(title);
+            let mut inst = Instance::new(title, &cwd.to_string_lossy());
+            inst.runtime = crate::session::View::Terminal;
+            inst.source_profile = "test".into();
+            rows.push(inst);
+        }
+        Storage::new_unwatched("test")
+            .unwrap()
+            .update(|instances, groups| {
+                *instances = rows.clone();
+                *groups = GroupTree::new_with_groups(instances, &[]).get_all_groups();
+                Ok(())
+            })
+            .unwrap();
+        let mut app = App::new(
+            "test",
+            AvailableTools::with_tools(&[]),
+            false,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        app.home.sidebar_source = crate::tui::session_feed::SidebarSource::Daemon;
+        app.home.selected_session = Some(rows[0].id.clone());
+        (app, guard)
+    }
+
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_key_the_update_bar_takes_ends_the_pointer_preview() {
-        let (mut app, _guard, _) = app_on_two_structured_rows();
+    async fn a_key_the_update_bar_takes_the_pointer_preview() {
+        let (mut app, _guard) = app_on_two_rows();
         let (_, mut terminal) = key_app();
         hold_dismiss_requests(&mut app);
         app.update_info = Some(app_update());
@@ -5854,17 +3858,6 @@ mod tests {
         app.handle_key(CTRL_X, &mut terminal).await.unwrap();
         assert!(app.update_info.is_none(), "the bar took the key");
         assert!(!draw(&mut app).contains("pointer preview"));
-    }
-
-    /// Records each pull request instead of sending it.
-    fn record_pull_requests(app: &mut App) -> std::sync::Arc<std::sync::Mutex<Vec<PullRequest>>> {
-        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sent = log.clone();
-        app.pull_runner = Box::new(move |request, _, _| {
-            sent.lock().unwrap().push(request);
-            tokio::sync::oneshot::channel().1
-        });
-        log
     }
 
     type SentPulls = std::sync::Arc<
@@ -6226,106 +4219,6 @@ mod tests {
             app.image_update, None,
             "a pull first seen at Done: the offer"
         );
-    }
-
-    /// One trashed row, selected, for its retained reader.
-    fn retained_app() -> (App, crate::session::test_support::AppDirGuard, String) {
-        let guard = crate::session::test_support::isolate_app_dir();
-        crate::session::get_profile_dir("test").unwrap();
-        let mut inst = crate::session::Instance::new("retained", "/tmp");
-        inst.trash();
-        inst.source_profile = "test".into();
-        crate::session::Storage::new_unwatched("test")
-            .unwrap()
-            .update(|rows, _| {
-                *rows = vec![inst.clone()];
-                Ok(())
-            })
-            .unwrap();
-        let mut app = App::new(
-            "test",
-            AvailableTools::with_tools(&["claude"]),
-            true,
-            false,
-            crate::file_watch::FileWatchService::noop(),
-        )
-        .unwrap();
-        app.home.selected_session = Some(inst.id.clone());
-        (app, guard, inst.id)
-    }
-
-    /// A key a retained reader, an embedded view, or a view still mounting takes ends the cancel
-    /// prompt as any key does, so a `y` after it doesn't cancel, and acknowledges a drawn Done.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_key_routed_past_the_pull_ends_its_cancel_prompt() {
-        use crate::tui::structured_view::embedded::EmbeddedView;
-        let ctrl_e = bindings::key_event(bindings::ActionId::CancelImagePull, false).unwrap();
-        let confirm = KeyEvent::new(CONFIRM_CANCEL_PULL, KeyModifiers::NONE);
-        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-        let typed = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
-        let paths = ["retained reader", "embedded view", "mounting view"];
-        // The cancel prompt, a Done line on screen, and one not drawn yet, which stays.
-        for (path, case) in paths
-            .into_iter()
-            .flat_map(|path| ["prompt", "drawn done", "undrawn done"].map(|case| (path, case)))
-        {
-            let (mut app, _guard, id) = if path == "retained reader" {
-                retained_app()
-            } else {
-                app_on_a_structured_row()
-            };
-            let (_, mut terminal) = key_app();
-            let sent = record_pull_requests(&mut app);
-            app.pull.start();
-            app.pull.note_flight(Some(1));
-            if case == "prompt" {
-                app.handle_key(ctrl_e, &mut terminal).await.unwrap();
-                assert!(app.pull.cancel_prompt(std::time::Instant::now()), "{path}");
-            } else {
-                app.pull.apply(
-                    PullRequest::Poll,
-                    PullReport::State(PullState::Done { digest: None }),
-                );
-                if case == "drawn done" {
-                    app.drawn_bar = app.pull.drawn().map(DrawnBar::Pull);
-                }
-            }
-            match path {
-                "retained reader" => {
-                    let generation = app.home.get_instance(&id).unwrap().lifecycle_generation;
-                    app.home.retained_focus = Some((id.clone(), generation));
-                    assert!(app.home.retained_reader_focused(), "{path}");
-                    app.handle_key(esc, &mut terminal).await.unwrap();
-                    assert!(!app.home.retained_reader_focused(), "{path}: Esc closes it");
-                }
-                "embedded view" => {
-                    let mut view = EmbeddedView::for_test(&id);
-                    view.activate();
-                    app.home.structured_preview = Some(view);
-                    app.handle_key(typed, &mut terminal).await.unwrap();
-                    app.home.structured_preview = None;
-                }
-                _ => {
-                    app.structured_mount_activate = Some(id.clone());
-                    app.handle_key(typed, &mut terminal).await.unwrap();
-                    assert!(
-                        app.home.pending_paste_for_structured_view.contains_key(&id),
-                        "{path}: the key was held"
-                    );
-                    app.structured_mount_activate = None;
-                }
-            }
-            match case {
-                "prompt" => {
-                    assert!(!app.pull.cancel_prompt(std::time::Instant::now()), "{path}");
-                    app.handle_key(confirm, &mut terminal).await.unwrap();
-                    assert!(sent.lock().unwrap().is_empty(), "{path}: y cancelled");
-                }
-                "drawn done" => assert_eq!(app.pull.line(), None, "{path}: Done stayed"),
-                _ => assert_eq!(app.pull.line(), Some(&PullLine::Done), "{path}"),
-            }
-        }
     }
 
     /// The store-move line has nothing to dismiss: Ctrl+X and the pull key leave the image
@@ -6765,364 +4658,6 @@ mod tests {
             (SigHandler::SigAction(f1), SigHandler::SigAction(f2)) => f1 as usize == f2 as usize,
             _ => false,
         }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn retained_reader_ctrl_c_quits_or_confirms_pending_creation() {
-        let _guard = crate::session::test_support::isolate_app_dir();
-        crate::session::get_profile_dir("test").unwrap();
-        let mut inst = crate::session::Instance::new("retained quit", "/tmp");
-        inst.trash();
-        inst.source_profile = "test".into();
-        crate::session::Storage::new_unwatched("test")
-            .unwrap()
-            .update(|rows, _| {
-                *rows = vec![inst.clone()];
-                Ok(())
-            })
-            .unwrap();
-        let mut app = App::new(
-            "test",
-            AvailableTools::with_tools(&["claude"]),
-            true,
-            false,
-            crate::file_watch::FileWatchService::noop(),
-        )
-        .unwrap();
-        app.home.selected_session = Some(inst.id.clone());
-        app.home.retained_focus = Some((inst.id.clone(), inst.lifecycle_generation));
-        assert!(app.home.retained_reader_focused());
-        let backend =
-            crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
-        let mut terminal = Terminal::with_options(
-            backend,
-            ratatui::TerminalOptions {
-                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 40)),
-            },
-        )
-        .unwrap();
-        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        app.handle_key(ctrl_c, &mut terminal).await.unwrap();
-        assert!(app.should_quit);
-        app.should_quit = false;
-        app.home.pending_creation = Some(crate::tui::home::PendingCreation {
-            request: crate::tui::home::CreationRequest {
-                data: Default::default(),
-                trust_hooks: None,
-                trust_review: None,
-                skip_on_create: false,
-            },
-            daemon_id: None,
-            request_key: "other-creation".into(),
-            origin_epoch: "test".into(),
-            cancel_requested: false,
-            cancel_sent: false,
-            outcome_unknown: false,
-            confirmation: None,
-            reload_retry_at: None,
-        });
-        app.handle_key(ctrl_c, &mut terminal).await.unwrap();
-        assert!(!app.should_quit);
-        assert!(app.home.confirm_dialog.is_some());
-        assert!(app.home.is_creation_pending());
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn retained_refresh_discards_captured_selection_without_resetting_reader() {
-        use crate::acp::state::Event as AcpEvent;
-        use axum::{routing::get, Router};
-        let temp = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-        crate::session::get_profile_dir("test").unwrap();
-        let mut inst = crate::session::Instance::new("retained selection", "/tmp");
-        inst.trash();
-        inst.source_profile = "test".into();
-        crate::session::Storage::new_unwatched("test")
-            .unwrap()
-            .update(|rows, groups| {
-                *rows = vec![inst.clone()];
-                *groups = crate::session::GroupTree::new_with_groups(rows, &[]).get_all_groups();
-                Ok(())
-            })
-            .unwrap();
-        let id = inst.id.clone();
-        let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
-        state
-            .acp_event_store
-            .record(
-                &id,
-                1,
-                &AcpEvent::AgentMessageChunk {
-                    text: "OLD-RETAINED\n\n".repeat(80),
-                    message_id: None,
-                },
-                &crate::acp::event_sender::EventMetadata::history(),
-            )
-            .unwrap();
-        let router = Router::new()
-            .route(
-                "/api/sessions/{id}/acp/replay",
-                get(crate::server::api::acp_replay),
-            )
-            .with_state(state.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = crate::daemon::DaemonEndpoint::new(
-            format!("http://{}", listener.local_addr().unwrap()),
-            None,
-            crate::daemon::Source::Env,
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let mut app = App::new(
-            "test",
-            AvailableTools::with_tools(&["claude"]),
-            true,
-            false,
-            crate::file_watch::FileWatchService::noop(),
-        )
-        .unwrap();
-        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        let snapshot = state.runtime.publish(&state).await.unwrap().value.clone();
-        app.home.session_feed.publish_for_test(
-            crate::tui::session_feed::SessionFeedResult::Snapshot(std::sync::Arc::new(snapshot)),
-        );
-        app.home.apply_session_feed();
-        app.home.selected_session = Some(id.clone());
-        app.home.retained_preview = Some(crate::tui::structured_view::embedded::RetainedView::new(
-            Some(endpoint),
-            &inst,
-        ));
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(200, 40)).unwrap();
-        let theme = crate::tui::styles::Theme::default();
-        let mut ticker = tokio::time::interval(Duration::from_millis(10));
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                ticker.tick().await;
-                app.reconcile_structured_preview();
-                terminal
-                    .draw(|frame| {
-                        app.home.render(frame, frame.area(), &theme, None);
-                    })
-                    .unwrap();
-                if app
-                    .home
-                    .retained_preview
-                    .as_ref()
-                    .unwrap()
-                    .rendered_text(app.home.preview_text_view.pane.width)
-                    .is_some_and(|text| text.to_string().contains("OLD-RETAINED"))
-                {
-                    break;
-                }
-            }
-        })
-        .await
-        .unwrap();
-        app.home.retained_focus = Some((id.clone(), inst.lifecycle_generation));
-        app.home.retained_scroll_offset = 7;
-        terminal
-            .draw(|frame| {
-                app.home.render(frame, frame.area(), &theme, None);
-            })
-            .unwrap();
-        let pane = app.home.preview_text_view.pane;
-        let (x, y) = (pane.y..pane.bottom())
-            .find_map(|y| {
-                let line: String = (pane.x..pane.right())
-                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
-                    .collect();
-                line.find("OLD-RETAINED").map(|byte| {
-                    (
-                        pane.x + unicode_width::UnicodeWidthStr::width(&line[..byte]) as u16,
-                        y,
-                    )
-                })
-            })
-            .expect("retained text must be painted before selecting it");
-        assert!(app.home.handle_drag_start(x, y));
-        assert!(app.home.handle_drag_move(x + 8, y));
-        app.home.handle_drag_end();
-        terminal
-            .draw(|frame| {
-                app.home.render(frame, frame.area(), &theme, None);
-            })
-            .unwrap();
-        assert!(app
-            .home
-            .preview_copy_text
-            .as_ref()
-            .is_some_and(|text| text.contains("OLD")));
-        terminal
-            .draw(|frame| {
-                app.home.render(frame, frame.area(), &theme, None);
-            })
-            .unwrap();
-        assert!(
-            app.home.preview_selection.is_some(),
-            "unchanged repaint keeps selection"
-        );
-        assert!(app.home.preview_copy_text.is_some());
-        for resize in [false, true] {
-            let changed_theme = crate::tui::styles::Theme {
-                text: ratatui::style::Color::Yellow,
-                ..theme.clone()
-            };
-            terminal = Terminal::new(ratatui::backend::TestBackend::new(
-                if resize { 180 } else { 200 },
-                40,
-            ))
-            .unwrap();
-            terminal
-                .draw(|frame| {
-                    app.home.render(
-                        frame,
-                        frame.area(),
-                        if resize { &theme } else { &changed_theme },
-                        None,
-                    );
-                })
-                .unwrap();
-            assert!(app.home.preview_selection.is_none());
-            assert!(!app.home.preview_copy_pending);
-            assert!(app.home.take_preview_copy_text().is_none());
-            assert!(app.home.retained_reader_focused());
-            assert_eq!(app.home.retained_scroll_offset, 7);
-            terminal = Terminal::new(ratatui::backend::TestBackend::new(200, 40)).unwrap();
-            terminal
-                .draw(|frame| {
-                    app.home.render(frame, frame.area(), &theme, None);
-                })
-                .unwrap();
-            assert!(app.home.handle_drag_start(x, y));
-            assert!(app.home.handle_drag_move(x + 8, y));
-            app.home.handle_drag_end();
-            terminal
-                .draw(|frame| {
-                    app.home.render(frame, frame.area(), &theme, None);
-                })
-                .unwrap();
-            assert!(app
-                .home
-                .preview_copy_text
-                .as_ref()
-                .is_some_and(|text| text.contains("OLD")));
-        }
-        state
-            .acp_event_store
-            .record(
-                &id,
-                2,
-                &AcpEvent::AgentMessageChunk {
-                    text: "NEW-RETAINED".into(),
-                    message_id: Some("next".into()),
-                },
-                &crate::acp::event_sender::EventMetadata::history(),
-            )
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(8), async {
-            loop {
-                ticker.tick().await;
-                app.reconcile_structured_preview();
-                terminal
-                    .draw(|frame| {
-                        app.home.render(frame, frame.area(), &theme, None);
-                    })
-                    .unwrap();
-                if app
-                    .home
-                    .retained_preview
-                    .as_ref()
-                    .unwrap()
-                    .rendered_text(app.home.preview_text_view.pane.width)
-                    .is_some_and(|text| text.to_string().contains("NEW-RETAINED"))
-                {
-                    break;
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert!(app.home.preview_selection.is_none());
-        assert!(!app.home.preview_copy_pending);
-        assert!(app.home.take_preview_copy_text().is_none());
-        assert!(app.home.retained_reader_focused());
-        assert_eq!(app.home.retained_scroll_offset, 7);
-        server.abort();
-        if let Err(error) = server.await {
-            assert!(error.is_cancelled(), "fixture server failed: {error}");
-        }
-    }
-
-    /// A failed replacement must not consume the previous view's draft.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn drain_paste_forwards_to_the_mounted_view_and_keeps_other_targets() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        crate::session::get_profile_dir("test").unwrap();
-        let mut app = App::new(
-            "test",
-            crate::tmux::AvailableTools::with_tools(&["claude"]),
-            true,
-            false,
-            crate::file_watch::FileWatchService::noop(),
-        )
-        .expect("app");
-        app.home.pending_paste_for_structured_view.insert(
-            "s-1".into(),
-            PendingStructuredInput::from_parts(Vec::new(), "buffered draft".into()),
-        );
-        app.home.pending_paste_for_structured_view.insert(
-            "s-2".into(),
-            PendingStructuredInput::from_parts(Vec::new(), "other target".into()),
-        );
-        app.home.structured_preview =
-            Some(crate::tui::structured_view::embedded::EmbeddedView::for_test("s-1"));
-
-        // A failed attempt to mount s-2 can leave s-1 mounted.
-        app.drain_pending_paste_for_structured_view("s-2").await;
-        assert_eq!(
-            app.home
-                .structured_preview
-                .as_ref()
-                .unwrap()
-                .composer_text(),
-            ""
-        );
-        assert_eq!(
-            app.home
-                .pending_paste_for_structured_view
-                .get("s-1")
-                .map(PendingStructuredInput::text)
-                .as_deref(),
-            Some("buffered draft"),
-        );
-
-        app.drain_pending_paste_for_structured_view("s-1").await;
-        app.drain_pending_paste_for_structured_view("s-1").await;
-
-        let preview = app.home.structured_preview.as_ref().expect("mounted");
-        assert_eq!(
-            preview.composer_text(),
-            "buffered draft",
-            "the captured buffer must land in the mounted composer"
-        );
-        assert!(
-            !app.home
-                .pending_paste_for_structured_view
-                .contains_key("s-1"),
-            "a forwarded buffer must be consumed"
-        );
-        assert_eq!(
-            app.home
-                .pending_paste_for_structured_view
-                .get("s-2")
-                .map(PendingStructuredInput::text)
-                .as_deref(),
-            Some("other target"),
-            "another target's unsent draft must survive the drain"
-        );
     }
 
     #[test]

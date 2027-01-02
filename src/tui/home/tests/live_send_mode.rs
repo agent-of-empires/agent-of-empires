@@ -1369,7 +1369,7 @@ fn a_superseded_send_keeps_its_text_as_a_draft() {
             By::Esc => {
                 let _ = env.view.handle_key(key(KeyCode::Esc), None);
             }
-            By::TogglingTheView => env.view.view_mode = ViewMode::Terminal,
+            By::TogglingTheView => env.view.view_mode = PaneView::Terminal,
             By::TogglingTheTerminalMode => env.view.toggle_terminal_mode(&id),
             By::SwitchingTheProfile => {
                 env.view
@@ -1535,7 +1535,7 @@ fn a_send_draft_belongs_to_its_session_until_sent() {
             "paste-opener" => {
                 // Terminal view: an Agent paste needs a live tmux pane to resolve a target,
                 // and unit tests have none. The draft is the terminal pane's.
-                env.view.view_mode = ViewMode::Terminal;
+                env.view.view_mode = PaneView::Terminal;
                 env.view.select_session_by_id(&id);
                 env.view
                     .send_drafts

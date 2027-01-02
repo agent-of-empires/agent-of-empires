@@ -388,10 +388,8 @@ pub async fn terminal_attach_target(
             Ok((_, row)) if row.is_structured() => {
                 return refuse(
                     ApiErrorCode::SurfaceUnavailable,
-                    format!(
-                        "This is a Structured session. Use `aoe acp attach -- {}` instead.",
-                        shell_words::quote(&row.id),
-                    ),
+                    "This is a Structured session. Open it in the Web dashboard instead."
+                        .to_string(),
                 );
             }
             Ok((_, row)) => row.clone(),

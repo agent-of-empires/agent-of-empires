@@ -171,7 +171,7 @@ fn an_offline_daemon_takes_over_the_home_screen_as_connections() {
     assert!(!screen.contains("Runtime unavailable"), "{screen}");
 }
 
-/// Enter opens a structured Session's transcript, but goes live in its terminal.
+/// Worker-runtime Sessions show the Web-dashboard action, not Live or Attach.
 #[test]
 #[serial]
 fn opening_hints_follow_the_view_on_screen() {
@@ -180,11 +180,12 @@ fn opening_hints_follow_the_view_on_screen() {
     env.view.mutate_instance(&id, |inst| {
         inst.runtime = crate::session::View::Structured;
     });
-    for (mode, live) in [(ViewMode::Structured, false), (ViewMode::Terminal, true)] {
+    for mode in [PaneView::Agent, PaneView::Terminal] {
         env.view.view_mode = mode;
         let shown = render_home_to_string(&mut env.view, 160, 24);
         let footer = shown.lines().last().unwrap_or_default();
-        assert!(footer.contains("Attach"), "{footer}");
-        assert_eq!(footer.contains("Live"), live, "{footer}");
+        assert!(footer.contains("Open Web"), "{footer}");
+        assert!(!footer.contains("Live"), "{footer}");
+        assert!(!footer.contains("Attach"), "{footer}");
     }
 }

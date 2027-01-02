@@ -38,7 +38,7 @@ fn split_preview_layout_and_focus() {
     struct Case {
         name: &'static str,
         structured: bool,
-        mode: ViewMode,
+        mode: PaneView,
         agent_alive: bool,
         running: bool,
         height: u16,
@@ -47,7 +47,7 @@ fn split_preview_layout_and_focus() {
     let base = |name| Case {
         name,
         structured: false,
-        mode: ViewMode::Structured,
+        mode: PaneView::Agent,
         agent_alive: true,
         running: true,
         height: 40,
@@ -56,7 +56,7 @@ fn split_preview_layout_and_focus() {
     let cases = [
         base("agent focused"),
         Case {
-            mode: ViewMode::Terminal,
+            mode: PaneView::Terminal,
             ..base("terminal focused")
         },
         Case {
@@ -74,7 +74,7 @@ fn split_preview_layout_and_focus() {
             ..base("short preview stays single")
         },
         Case {
-            mode: ViewMode::Terminal,
+            mode: PaneView::Terminal,
             agent_alive: false,
             expect_split: false,
             ..base("gone agent stays single")
@@ -110,7 +110,7 @@ fn split_preview_layout_and_focus() {
         let midpoint = outer.y + outer.height / 2;
         let preview = env.view.preview_area;
         match mode {
-            ViewMode::Terminal => assert!(preview.y > midpoint, "{name}: {preview:?}"),
+            PaneView::Terminal => assert!(preview.y > midpoint, "{name}: {preview:?}"),
             _ => assert!(preview.bottom() <= midpoint + 1, "{name}: {preview:?}"),
         }
         assert_eq!(
@@ -120,7 +120,7 @@ fn split_preview_layout_and_focus() {
         );
         assert_eq!(
             env.view.split_capture_worker.is_some(),
-            running || mode == ViewMode::Terminal,
+            running || mode == PaneView::Terminal,
             "{name}: the passive half polls only a pane that exists"
         );
     }
