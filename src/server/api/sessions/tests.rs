@@ -1702,6 +1702,10 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
                 .await
                 .into_response();
             assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                response.headers()[crate::daemon::ERROR_CODE_HEADER],
+                crate::daemon::ApiErrorCode::WorktreeRestoreFailed.as_str()
+            );
             assert_eq!(std::fs::read(worktree.join("unrelated"))?, b"keep me");
             assert_eq!(
                 std::fs::read(std::path::Path::new(&stored.project_path).join("payload"))?,
@@ -7864,6 +7868,92 @@ async fn permanent_deletion_waits_for_an_in_flight_submission() {
     tokio::time::timeout(Duration::from_secs(10), workspace)
         .await
         .expect("the workspace teardown lands once the sibling submission releases");
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn retention_purges_only_expired_trash_including_dirty_worktrees() -> anyhow::Result<()> {
+    use crate::git::test_support::{in_git_test_child, isolate_git_in_test_child};
+
+    if !in_git_test_child(
+        module_path!(),
+        "retention_purges_only_expired_trash_including_dirty_worktrees",
+    ) {
+        return Ok(());
+    }
+    let _home = crate::session::test_support::isolate_app_dir();
+    let git_config = tempfile::tempdir()?;
+    let _git = isolate_git_in_test_child(git_config.path());
+    let app = crate::session::get_app_dir()?;
+    crate::tmux::tool_retirement::initialize(&app)?;
+    std::fs::write(
+        app.join("config.toml"),
+        "[session]\ntrash_retention_minutes = 60\n[worktree]\nauto_cleanup = true\n",
+    )?;
+    let (main_repo, workspace) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let repo = git2::Repository::init_opts(
+        main_repo.path(),
+        git2::RepositoryInitOptions::new().external_template(false),
+    )?;
+    let excludes = repo.path().canonicalize()?.join(".empty-excludes");
+    std::fs::write(&excludes, b"")?;
+    repo.config()?.set_str(
+        "core.excludesFile",
+        excludes.to_str().expect("UTF-8 fixture path"),
+    )?;
+    let signature = git2::Signature::now("Test", "test@example.com")?;
+    let tree = repo.find_tree(repo.index()?.write_tree()?)?;
+    repo.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])?;
+    let checkout = workspace.path().join("repo");
+    crate::git::GitWorktree::new(main_repo.path().into())?
+        .create_worktree("expired", &checkout, true, None)?;
+    std::fs::write(checkout.join("uncommitted"), b"expired work")?;
+    assert_eq!(
+        crate::git::test_support::run_git(&checkout, &["status", "--porcelain", "-uall"]).trim(),
+        "?? uncommitted",
+        "the expired checkout must be dirty before the retention sweep"
+    );
+    let mut expired = Instance::new("expired", workspace.path().to_str().unwrap());
+    expired.workspace_info = Some(serde_json::from_value(serde_json::json!({
+        "branch": "expired",
+        "workspace_dir": workspace.path(),
+        "created_at": crate::time::Timestamp::now(),
+        "repos": [{
+            "name": "repo", "source_path": main_repo.path(), "branch": "expired",
+            "worktree_path": checkout, "main_repo_path": main_repo.path(),
+            "managed_by_aoe": true,
+        }],
+    }))?);
+    expired.trash();
+    expired.trashed_at = Some(crate::time::Timestamp::now() - crate::time::Duration::days(2));
+    let other = tempfile::tempdir()?;
+    let mut fresh = Instance::new("fresh", other.path().to_str().unwrap());
+    fresh.trash();
+    let mut restored = fresh.clone();
+    restored.id = "restored".into();
+    restored.untrash();
+    let expected = vec![(fresh.id.clone(), true), (restored.id.clone(), false)];
+    let state =
+        crate::server::test_support::build_native_test_app_state(vec![expired, fresh, restored])
+            .await;
+
+    purge_expired_trash(&state).await;
+
+    assert!(
+        !checkout.exists(),
+        "expired dirty checkout must be force-deleted"
+    );
+    let identities = |rows: &[Instance]| {
+        rows.iter()
+            .map(|row| (row.id.clone(), row.is_trashed()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(identities(&state.instances.read().await), expected);
+    assert_eq!(
+        identities(&crate::server::test_support::load_instances_from_disk_for_test("default")),
+        expected
+    );
+    Ok(())
 }
 
 /// Retention waits for submissions, then rechecks restores under the instance lock.

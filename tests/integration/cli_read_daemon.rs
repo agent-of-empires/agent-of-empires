@@ -1,7 +1,8 @@
-//! Daemon-only CLI reads against isolated homes and owned endpoints.
+//! CLI reads and destructive commands against isolated homes and owned endpoints.
 
-use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 
 use agent_of_empires::session::{Instance, View, APP_DIR_NAME_XDG};
 use serial_test::parallel;
@@ -62,6 +63,54 @@ impl Fixture {
         self.command(args).output().unwrap()
     }
 
+    fn run_with_stdin(&self, args: &[&str], input: &[u8]) -> Output {
+        output_with_stdin(self.command(args), input)
+    }
+
+    fn tmux(&self, args: &[&str]) -> Output {
+        Command::new("tmux")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self.home.path())
+            .args(["-S"])
+            .arg(self.home.path().join("tmux.sock"))
+            .args(["-f", "/dev/null"])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn worker(&self, id: &str) -> (tokio::process::Child, PathBuf) {
+        use agent_of_empires::process::worker_registry::WorkerRecord;
+        let worker = tokio::process::Command::new("sleep")
+            .arg("600")
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let dir = self.app.join("acp-workers");
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = WorkerRecord::new(
+            id.into(),
+            worker.id().unwrap(),
+            dir.join(format!("{id}.sock")),
+            "fixture".into(),
+            "fixture".into(),
+            self.home.path().to_owned(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some("main".into()),
+        )
+        .with_generation(1);
+        assert!(record.runner_identity.is_some());
+        let path = dir.join(format!("{id}.json"));
+        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        (worker, path)
+    }
+
     fn assert_not_started(&self) {
         for path in [
             "serve.pid",
@@ -87,6 +136,168 @@ impl Drop for Fixture {
         // npm outlives the Daemon and would fill the deleted home again.
         if !std::thread::panicking() {
             assert!(!self.app.join("acp-worker/adapter-versions").exists());
+        }
+    }
+}
+
+fn output_with_stdin(mut command: Command, input: &[u8]) -> Output {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+#[parallel]
+fn profile_delete_decline_and_eof_preserve_data_without_starting_daemon() {
+    let fixture = Fixture::new();
+    let profile = fixture.app.join("profiles/main");
+    std::fs::create_dir_all(fixture.app.join("profiles/other")).unwrap();
+    std::fs::write(profile.join("config.toml"), "# Profile settings\n").unwrap();
+    std::fs::write(profile.join("groups.json"), "[]\n").unwrap();
+    let paths = [
+        fixture.app.join("config.toml"),
+        profile.join("sessions.json"),
+        profile.join("config.toml"),
+        profile.join("groups.json"),
+    ];
+    // Startup migrations may reformat these files, so compare what they hold.
+    let held = || {
+        let text = |path: &Path| std::fs::read_to_string(path).unwrap();
+        let config: toml::Value = toml::from_str(&text(&paths[0])).unwrap();
+        let rows: Vec<Instance> = serde_json::from_str(&text(&paths[1])).unwrap();
+        (
+            config["default_profile"].as_str().unwrap().to_owned(),
+            rows.into_iter().map(|row| row.id).collect::<Vec<_>>(),
+            text(&paths[2]),
+            text(&paths[3]),
+        )
+    };
+    let before = held();
+
+    for input in [b"n\n".as_slice(), b""] {
+        let output = fixture.run_with_stdin(&["profile", "delete", "main"], input);
+        assert!(output.status.success(), "{output:?}");
+        assert!(profile.is_dir());
+        assert_eq!(held(), before);
+        fixture.assert_not_started();
+    }
+
+    let start = fixture.run(&["-p", "other", "serve", "--core-only"]);
+    assert!(start.status.success(), "{start:?}");
+    let output = fixture.run_with_stdin(&["profile", "delete", "main"], b"y\n");
+    assert!(output.status.success(), "{output:?}");
+    assert!(!profile.exists());
+    let config: toml::Value = toml::from_str(&std::fs::read_to_string(&paths[0]).unwrap()).unwrap();
+    assert_eq!(config["default_profile"].as_str(), Some("other"));
+}
+
+#[cfg(unix)]
+struct FixtureDaemon(agent_of_empires::process::CapturedProcess);
+
+#[cfg(unix)]
+impl FixtureDaemon {
+    fn start(fixture: &Fixture) -> Self {
+        use agent_of_empires::process::{process_birth_identity, CapturedProcess};
+
+        let start = fixture.run(&["serve", "--core-only"]);
+        assert!(start.status.success(), "{start:?}");
+        let raw = std::fs::read_to_string(fixture.app.join("serve.pid")).unwrap();
+        let pid = agent_of_empires::daemon::status::parse_positive_pid(&raw).unwrap() as u32;
+        let birth = process_birth_identity(pid)
+            .unwrap()
+            .expect("Daemon exited at startup");
+        Self(
+            CapturedProcess::capture(pid, &birth)
+                .unwrap()
+                .expect("Daemon identity changed at startup"),
+        )
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FixtureDaemon {
+    fn drop(&mut self) {
+        // The captured incarnation cannot target a recycled PID, even without serve.pid.
+        drop(self.0.signal(nix::libc::SIGKILL));
+    }
+}
+
+#[tokio::test]
+#[parallel]
+#[cfg(unix)]
+async fn killall_stops_owned_runtimes_without_confirmation_and_keeps_stored_sessions() {
+    if !Command::new("tmux")
+        .args(["-L", "aoe-version-probe", "-V"])
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        agent_of_empires::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    // A running Daemon reaps workers no session owns, so the worker cases run without one.
+    for (daemon, keep_daemon) in [(false, false), (false, true), (true, false), (true, true)] {
+        let fixture = Fixture::new();
+        let daemon = daemon.then(|| FixtureDaemon::start(&fixture));
+        let pid = std::fs::read(fixture.app.join("serve.pid")).ok();
+        let sessions = fixture.app.join("profiles/main/sessions.json");
+        let owned = format!("{}killall_fixture", agent_of_empires::tmux::SESSION_PREFIX);
+        for name in [owned.as_str(), "bystander"] {
+            let output = fixture.tmux(&["new-session", "-d", "-s", name, "sleep 600"]);
+            assert!(output.status.success(), "{output:?}");
+        }
+        let mut worker = daemon.is_none().then(|| fixture.worker("owned-worker"));
+        let mut command = tokio::process::Command::from(fixture.command(&["killall"]));
+        if keep_daemon {
+            command.arg("--keep-daemon");
+        }
+        let mut killall = command.stdin(Stdio::null()).spawn().unwrap();
+        // One deadline for both. The worker is reaped while `killall` waits for it, as its
+        // real parent would.
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let worker_exit = async {
+                if let Some((worker, _)) = &mut worker {
+                    worker.wait().await.unwrap();
+                }
+            };
+            tokio::join!(killall.wait(), worker_exit).0.unwrap()
+        })
+        .await;
+        let Ok(status) = stopped else {
+            // Either process may already be gone.
+            drop(killall.kill().await);
+            if let Some((mut worker, _)) = worker {
+                drop(worker.kill().await);
+            }
+            panic!("killall or its owned worker was still running after 30s");
+        };
+        assert!(status.success(), "{status}");
+        if let Some((_, record)) = worker {
+            assert!(!record.exists());
+        }
+        let has = |name: &str| fixture.tmux(&["has-session", "-t", name]).status.success();
+        assert!(!has(&owned));
+        assert!(has("bystander"));
+        let stored: Vec<Instance> =
+            serde_json::from_slice(&std::fs::read(&sessions).unwrap()).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].id, "daemon-only-row");
+        let after = std::fs::read(fixture.app.join("serve.pid")).ok();
+        assert_eq!(after, if keep_daemon { pid } else { None });
+        if let Some(daemon) = daemon {
+            assert_eq!(
+                daemon.0.exited().unwrap(),
+                !keep_daemon,
+                "original Daemon liveness"
+            );
+            if keep_daemon {
+                let stop = fixture.run(&["serve", "--stop"]);
+                assert!(stop.status.success(), "{stop:?}");
+            }
         }
     }
 }
@@ -827,33 +1038,8 @@ async fn acp_stop_and_kill_worker_never_replay_or_use_local_store() {
     let session_bytes = std::fs::read(&sessions).unwrap();
     #[cfg(unix)]
     let (mut worker, record_path, record_bytes) = {
-        use agent_of_empires::process::worker_registry::WorkerRecord;
-        let worker = tokio::process::Command::new("sleep")
-            .arg("600")
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let dir = fixture.app.join("acp-workers");
-        std::fs::create_dir(&dir).unwrap();
-        let record = WorkerRecord::new(
-            "absent".into(),
-            worker.id().unwrap(),
-            dir.join("absent.sock"),
-            "fixture".into(),
-            "fixture".into(),
-            fixture.home.path().to_owned(),
-            None,
-            Vec::new(),
-            Vec::new(),
-            None,
-            Some("main".into()),
-        )
-        .with_generation(1);
-        assert!(record.runner_identity.is_some());
-        let path = dir.join("absent.json");
-        let bytes = serde_json::to_vec(&record).unwrap();
-        std::fs::write(&path, &bytes).unwrap();
+        let (worker, path) = fixture.worker("absent");
+        let bytes = std::fs::read(&path).unwrap();
         (worker, path, bytes)
     };
     let seen = Arc::new(Mutex::new(Vec::new()));

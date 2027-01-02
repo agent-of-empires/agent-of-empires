@@ -50,8 +50,30 @@ pub fn hook_base_path() -> PathBuf {
         if let Some(p) = HOOK_BASE_OVERRIDE.with(|c| c.borrow().clone()) {
             return p;
         }
+        // A test that spawns `aoe` cannot reach the thread-local.
+        if let Some(p) = std::env::var_os("AOE_HOOK_BASE").filter(|p| !p.is_empty()) {
+            return p.into();
+        }
     }
+    default_hook_base_path()
+}
+
+fn default_hook_base_path() -> PathBuf {
     PathBuf::from(format!("/tmp/aoe-hooks-{}", geteuid().as_raw()))
+}
+
+pub(super) fn uninstall_hook_base() -> Option<PathBuf> {
+    let default = default_hook_base_path();
+    #[cfg(any(test, debug_assertions))]
+    {
+        let resolved = hook_base_path();
+        if resolved != default {
+            // Overrides can direct hook I/O, but only the fixed fixture directory is removable.
+            let fixture = crate::session::get_app_dir_path().ok()?.join("test-hooks");
+            return (resolved == fixture).then_some(fixture);
+        }
+    }
+    Some(default)
 }
 
 #[cfg(any(test, debug_assertions))]
@@ -655,6 +677,57 @@ mod tests {
     use serial_test::serial;
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn hook_base_override_treats_empty_as_unset() {
+        const EXPECTED_BASE: &str = "AOE_HOOK_BASE_TEST_EXPECTED";
+        const CHECKED: &str = "checked hook base resolution";
+        if let Some(expected) = std::env::var_os(EXPECTED_BASE) {
+            let expected = PathBuf::from(expected);
+            assert_eq!(hook_base_path(), expected);
+            assert_eq!(
+                crate::hooks::status_file::hook_status_dir("instance").unwrap(),
+                expected.join("instance")
+            );
+            eprintln!("{CHECKED}");
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let custom = tmp.path().join("hooks");
+        let default = PathBuf::from(format!("/tmp/aoe-hooks-{}", geteuid().as_raw()));
+        let module = module_path!().split_once("::").unwrap().1;
+        let test = format!("{module}::hook_base_override_treats_empty_as_unset");
+        let exe = std::env::current_exe().unwrap();
+        for (value, expected) in [
+            (None, &default),
+            (Some(std::ffi::OsStr::new("")), &default),
+            (Some(custom.as_os_str()), &custom),
+        ] {
+            let mut command = std::process::Command::new(&exe);
+            command
+                .args(["--exact", &test, "--nocapture", "--test-threads=1"])
+                .current_dir(tmp.path())
+                .env_clear()
+                .env(EXPECTED_BASE, expected)
+                .stdin(std::process::Stdio::null());
+            match value {
+                None => command.env_remove("AOE_HOOK_BASE"),
+                Some(value) => command.env("AOE_HOOK_BASE", value),
+            };
+            let output = crate::process::run_with_timeout_process_group(
+                &mut command,
+                std::time::Duration::from_secs(10),
+            )
+            .unwrap()
+            .expect("hook base override child timed out");
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stderr).contains(CHECKED),
+                "value={value:?}: {output:?}"
+            );
+        }
+    }
 
     #[test]
     #[serial(hook_base)]
