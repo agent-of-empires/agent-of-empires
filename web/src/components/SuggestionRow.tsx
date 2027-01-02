@@ -42,6 +42,7 @@ function StartedReason({ session }: { session: StartedSession }) {
 }
 
 interface RowProps {
+  nested?: boolean;
   title: string;
   /** Shown above the title when non-empty. */
   sourceRef?: string;
@@ -112,6 +113,7 @@ function SourceRef({ value, href, linkTitle }: { value: string; href?: string; l
 }
 
 export function SuggestionRow({
+  nested = false,
   title,
   sourceRef,
   sourceUrl,
@@ -134,7 +136,7 @@ export function SuggestionRow({
       className={`flex items-center gap-3 border-t border-surface-700/40 px-3 py-2.5 first:rounded-t-lg first:border-t-0 last:rounded-b-lg ${
         // On a phone the failure's two buttons go under the text, which keeps the full width.
         failure ? "flex-wrap bg-status-error/[0.07] md:flex-nowrap" : ""
-      }`}
+      } ${nested ? "ml-3 border-l-2 border-l-brand-500/40 md:ml-6" : ""}`}
     >
       {select && (
         <input

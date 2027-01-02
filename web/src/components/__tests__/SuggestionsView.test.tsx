@@ -122,6 +122,88 @@ describe("SuggestionsView", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: new RegExp(`^${name}`) }));
   };
 
+  const grouped = () => {
+    const base = {
+      ...item,
+      trigger: "base-v1",
+      mapping_key: "acme/api",
+      source_ref: "acme/api#1",
+      resolved_project: { name: "API", path: "/work/api" },
+    };
+    const anchor = { ...item, id: "pr-2", title: "Handle retries", trigger: "pr-v2", mapping_key: "acme/web" };
+    const ids = [base.id, anchor.id];
+    const groups = [{ member_ids: ids, anchor_order: [anchor.id, base.id] }];
+    return snapshot({
+      profile: "demo",
+      items: [base, anchor],
+      providers: [{ ...snapshot().providers[0]!, groups }],
+    });
+  };
+
+  it("filters before choosing an anchor and starts only the displayed occurrence", async () => {
+    startSuggestion.mockResolvedValueOnce({ kind: "stale" });
+    await open(grouped());
+    await screen.findByText("Handle retries");
+    expect(screen.queryByText("Fix lifecycle")).toBeNull();
+    expect(screen.getByText("Manual start · Separate drafts")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Search suggestions"), { target: { value: "lifecycle" } });
+    expect(screen.queryByText("Handle retries")).toBeNull();
+    expect(screen.getByText("Fix lifecycle")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() =>
+      expect(startSuggestion).toHaveBeenCalledWith("github", "issue-1", {
+        trigger: "base-v1",
+        expected_profile: "demo",
+      }),
+    );
+    expect(startSuggestion).toHaveBeenCalledTimes(1);
+  });
+
+  it("never batches folded siblings and retains cross-repo provenance while expanded", async () => {
+    startSuggestions.mockResolvedValueOnce([{ kind: "stale" }]);
+    await open(grouped());
+    fireEvent.click(await screen.findByRole("button", { name: /Show related/ }));
+    expect(screen.getByText("acme/api#1")).toBeTruthy();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select all shown" }));
+    fireEvent.click(screen.getByRole("button", { name: /Hide related/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Start 1" }));
+    await waitFor(() =>
+      expect(startSuggestions).toHaveBeenCalledWith([{ provider_id: "github", id: "pr-2", trigger: "pr-v2" }], "demo"),
+    );
+  });
+
+  it("keeps a group in the best visible slot, without merging matching IDs across providers", async () => {
+    const snap = grouped();
+    const [base, anchor] = snap.items;
+    const provider = snap.providers[0]!;
+    snap.providers.push({ ...provider, id: "other", name: "Other", groups: [] });
+    snap.items = [
+      base!,
+      { ...anchor!, id: "third", title: "Third" },
+      anchor!,
+      { ...base!, provider_id: "other", title: "Elsewhere" },
+    ];
+    await open(snap);
+    await screen.findByText("Handle retries");
+    expect(screen.getAllByRole("checkbox").map((el) => el.getAttribute("aria-label"))).toEqual([
+      "Select all shown",
+      "Select Handle retries",
+      "Select Third",
+      "Select Elsewhere",
+    ]);
+  });
+
+  it("sends the same member occurrence on permanent dismissal and Undo", async () => {
+    dismissSuggestion.mockResolvedValue(ok);
+    restoreSuggestion.mockResolvedValue(ok);
+    await open(grouped());
+    fireEvent.click(await screen.findByRole("button", { name: "Dismiss" }));
+    fireEvent.click(await screen.findByRole("button", { name: /Dismiss forever, even/ }));
+    await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "pr-2", "item", "pr-v2", "demo"));
+    fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
+    await waitFor(() => expect(restoreSuggestion).toHaveBeenCalledWith("github", "pr-2", "pr-v2", "demo"));
+  });
+
   it("Start runs the kind's preset, toasts the Session with Open, and opens no wizard", async () => {
     startSuggestion.mockResolvedValue({ kind: "started", sessionId: "s1", title: "Fix lifecycle" });
     const infoAction = vi.fn();

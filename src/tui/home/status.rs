@@ -1349,7 +1349,7 @@ impl HomeView {
                     {
                         if let Some(retry) = self.start_after_trash.take() {
                             if retry.epoch == receipt.cursor.epoch {
-                                self.suggestions_feed.start_from(retry.key, retry.origin);
+                                self.suggestions_feed.start_from(retry.target);
                             }
                         }
                     }

@@ -2476,3 +2476,173 @@ async fn an_auto_start_refuses_a_dismissed_suggestion() {
     });
     assert_eq!(linked, 0, "no link was created");
 }
+
+/// Grouped actions submit the occurrence shown, even if a refresh changes its
+/// draft after the card was rendered. An unlinked sibling never becomes target.
+#[tokio::test]
+#[serial_test::serial]
+async fn grouped_router_actions_require_the_selected_members_occurrence() {
+    let f = fixture();
+    f.seed_item("a", Some("acme/web"), "42");
+    f.seed_item("b", Some("acme/other"), "43");
+    f.host.with_suggestions_db(|conn, profile| {
+        // The store's actual publication path is exercised by core's groups
+        // tests; here seed the generated presentation rows for the HTTP router.
+        conn.execute(
+            "INSERT INTO suggestion_group_members VALUES (?1, ?2, 'a', 0, 0, 1), (?1, ?2, 'b', 0, 1, 0)",
+            rusqlite::params![profile, PROVIDER],
+        ).unwrap();
+    });
+    let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
+    assert_eq!(
+        snapshot["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == PROVIDER)
+            .unwrap()["groups"][0]["anchor_order"],
+        json!(["b", "a"])
+    );
+    let trigger = snapshot["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "a")
+        .unwrap()["trigger"]
+        .clone();
+    let worker = worker_ctx(&[crate::plugin::suggestions_rpc::CAP_SUGGESTIONS_WRITE]);
+    let err = call_rpc(
+        &f.state,
+        &worker,
+        "suggestions.start",
+        json!({"provider_id":PROVIDER, "id":"a", "trigger":trigger}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.data.unwrap()["kind"], "stale_suggestion");
+    for route in ["prepare", "start", "dismiss", "undismiss"] {
+        let uri = format!("/api/suggestions/{route}");
+        let (status, code, _) = f
+            .call(
+                Method::POST,
+                &uri,
+                json!({"provider_id":PROVIDER, "id":"a", "trigger":"obsolete"}),
+            )
+            .await;
+        assert_eq!(
+            (status, code.as_str()),
+            (StatusCode::CONFLICT, "stale_suggestion"),
+            "{route}"
+        );
+    }
+    for route in ["prepare", "start", "dismiss", "undismiss"] {
+        let uri = format!("/api/suggestions/{route}");
+        let (status, code, _) = f
+            .call(
+                Method::POST,
+                &uri,
+                json!({"provider_id":PROVIDER, "id":"a"}),
+            )
+            .await;
+        assert_eq!(
+            (status, code.as_str()),
+            (StatusCode::CONFLICT, "stale_suggestion"),
+            "missing trigger: {route}"
+        );
+    }
+    let (status, code, _) = f.call(Method::POST, "/api/suggestions/start",
+        json!({"provider_id":PROVIDER, "id":"a", "trigger":"obsolete", "project":{"path":f.repo}})).await;
+    assert_eq!(
+        (status, code.as_str()),
+        (StatusCode::CONFLICT, "stale_suggestion")
+    );
+    let (_, _, mappings) = f
+        .call(Method::GET, "/api/suggestions/mappings", Value::Null)
+        .await;
+    assert_eq!(mappings["mappings"], json!([]));
+    // The trigger is unchanged when an item closes. Start-in may not link
+    // its repo after it becomes stale.
+    f.host.with_suggestions_db(|conn, profile| {
+        conn.execute("UPDATE suggestion_items SET item_json = json_set(item_json, '$.stale', json('true')) WHERE profile=?1 AND provider_id=?2 AND item_id='a'", rusqlite::params![profile, PROVIDER]).unwrap();
+    });
+    let (status, code, _) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/start",
+            json!({"provider_id":PROVIDER, "id":"a", "trigger":trigger, "project":{"path":f.repo}}),
+        )
+        .await;
+    assert_eq!(
+        (status, code.as_str()),
+        (StatusCode::CONFLICT, "stale_suggestion")
+    );
+    let (_, _, mappings) = f
+        .call(Method::GET, "/api/suggestions/mappings", Value::Null)
+        .await;
+    assert_eq!(mappings["mappings"], json!([]));
+    f.host.with_suggestions_db(|conn, profile| {
+        conn.execute("UPDATE suggestion_items SET item_json = json_remove(item_json, '$.stale') WHERE profile=?1 AND provider_id=?2 AND item_id='a'", rusqlite::params![profile, PROVIDER]).unwrap();
+    });
+    let (status, code, response) = f.call(Method::POST, "/api/sessions", json!({
+        "title":"wrong suggestion source", "path":f.repo, "tool":"claude",
+        "view":"terminal", "suggestion":{"provider_id":PROVIDER, "id":"a", "profile":"another-source"},
+        "suggestion_trigger":trigger
+    })).await;
+    assert_eq!(
+        (status, code.as_str()),
+        (StatusCode::CONFLICT, "stale_suggestion"),
+        "{response}"
+    );
+    assert!(f.state.instances.read().await.is_empty());
+    let (status, _, prepared) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/prepare",
+            json!({"provider_id":PROVIDER,"id":"a","trigger":trigger}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    let (_, _, batch) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/start-batch",
+            json!({"items":[{"provider_id":PROVIDER,"id":"a","trigger":"obsolete"}]}),
+        )
+        .await;
+    assert_eq!(batch["results"][0]["body"]["error"], "stale_suggestion");
+    let (status, _, _) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/dismiss",
+            json!({"provider_id":PROVIDER,"id":"a","trigger":trigger}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, latest) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
+    let items = latest["items"].as_array().unwrap();
+    assert_eq!(
+        items.iter().find(|i| i["id"] == "a").unwrap()["dismissed"],
+        true
+    );
+    assert_eq!(
+        items.iter().find(|i| i["id"] == "b").unwrap()["dismissed"],
+        false
+    );
+    // Legacy, flat RPC Start proceeds to the ordinary no-project refusal.
+    f.host.with_suggestions_db(|conn, profile| {
+        conn.execute(
+            "DELETE FROM suggestion_group_members WHERE profile=?1 AND provider_id=?2",
+            rusqlite::params![profile, PROVIDER],
+        )
+        .unwrap();
+    });
+    let err = call_rpc(
+        &f.state,
+        &worker,
+        "suggestions.start",
+        json!({"provider_id":PROVIDER, "id":"b"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.data.unwrap()["kind"], "no_project");
+}

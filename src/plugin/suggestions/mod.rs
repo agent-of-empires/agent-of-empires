@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use aoe_plugin_api::suggestions::{MAX_KEY_BYTES, SUGGESTIONS_FIX_PREFIX};
 use aoe_plugin_api::{
     SetChecks, SetSuggestions, SetupCheck, Suggestion, SuggestionDraft, SuggestionFix,
-    SuggestionsError, SuggestionsSpec,
+    SuggestionGroup, SuggestionsError, SuggestionsSpec,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -39,6 +39,7 @@ const MAX_CHECK_TEXT_BYTES: usize = 2048;
 const AUTHOR_API_VERSION: u32 = 33;
 /// The payload `api_version` a suggestion's `previous_ids` field needs.
 const PREVIOUS_IDS_API_VERSION: u32 = 75;
+const GROUPS_API_VERSION: u32 = 76;
 const MAX_PREVIOUS_IDS: usize = 32;
 pub const MAX_MAPPING_PROJECTS: usize = 16;
 
@@ -264,7 +265,29 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
              PRIMARY KEY (profile, provider_id, item_id)
          );",
     )?;
+    init_group_schema(conn)?;
     Ok(())
+}
+
+/// The additive v95 schema; also creates empty stores initialized after migration.
+pub(crate) fn init_group_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS suggestion_group_members (
+             profile     TEXT NOT NULL,
+             provider_id TEXT NOT NULL,
+             item_id     TEXT NOT NULL,
+             group_order INTEGER NOT NULL,
+             member_order INTEGER NOT NULL,
+             anchor_order INTEGER NOT NULL,
+             PRIMARY KEY (profile, provider_id, item_id)
+         );
+         CREATE TRIGGER IF NOT EXISTS suggestion_group_member_deleted
+         AFTER DELETE ON suggestion_items
+         BEGIN
+             DELETE FROM suggestion_group_members WHERE profile = OLD.profile
+                 AND provider_id = OLD.provider_id AND item_id = OLD.item_id;
+         END;",
+    )
 }
 
 fn db_error(e: rusqlite::Error) -> DispatchError {
@@ -302,6 +325,7 @@ fn effective_enabled(
 
 mod agent;
 mod auto;
+mod groups;
 mod ingest;
 mod links;
 mod prefs;
@@ -313,6 +337,8 @@ pub mod test_support;
 
 pub use agent::{push as push_agent, Push as AgentPush, PROVIDER_ID as AGENT_PROVIDER_ID};
 pub use auto::*;
+pub use groups::is_grouped;
+use groups::{grouped_ids, read_groups, replace_groups, validate_groups};
 pub(crate) use ingest::*;
 pub use links::*;
 pub use prefs::*;

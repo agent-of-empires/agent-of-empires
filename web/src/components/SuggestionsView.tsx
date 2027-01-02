@@ -2,7 +2,14 @@ import { useRef, useState } from "react";
 import { useReportFeatureOnce } from "../hooks/useReportFeatureOnce";
 import { ChevronDown, ChevronRight, RefreshCw, Search, Settings, X } from "lucide-react";
 import { agoLabel } from "../lib/suggestionTime";
-import { chipId, filterSuggestions, keyChipGroups, type KeyChip } from "../lib/suggestionFilter";
+import {
+  chipId,
+  filterSuggestions,
+  keyChipGroups,
+  suggestionCards,
+  type SuggestionCard,
+  type KeyChip,
+} from "../lib/suggestionFilter";
 import type { SessionResponse, SuggestionItem, SuggestionProvider } from "../lib/types";
 import { suggestionKey, useDismissUndo, useSuggestions } from "../hooks/useSuggestions";
 import { SuggestionFilterMenu, FilterMenuItem } from "./SuggestionFilterMenu";
@@ -63,16 +70,18 @@ function providerStatus(provider: SuggestionProvider, itemCount: number) {
   return { text: `${provider.name} · ${updated}`, tone: "text-text-secondary" };
 }
 
-/** The `#12` of a `owner/repo#12` reference, which the group header already names. */
+/** Never carry a selection over to a changed draft with the same member ID. */
+function selectionKey(item: SuggestionItem) {
+  return JSON.stringify([item.memberProfile, item.provider_id, item.id, item.trigger]);
+}
 
-/** Items by repo (`mapping_key`) in first-seen order, items with no repo last. */
-function groupByRepo(items: SuggestionItem[]) {
-  const groups = new Map<string, { key: string; name: string; items: SuggestionItem[] }>();
-  for (const item of items) {
-    const key = item.mapping_key ?? "";
+function groupByRepo(cards: SuggestionCard[]) {
+  const groups = new Map<string, { key: string; name: string; cards: SuggestionCard[] }>();
+  for (const card of cards) {
+    const key = card.anchor.mapping_key ?? "";
     const name = key === "" ? "Other" : key.slice(key.indexOf("/") + 1);
-    const group = groups.get(key) ?? { key, name, items: [] };
-    group.items.push(item);
+    const group = groups.get(key) ?? { key, name, cards: [] };
+    group.cards.push(card);
     groups.set(key, group);
   }
   return [...groups.values()].sort((a, b) => Number(a.key === "") - Number(b.key === ""));
@@ -101,6 +110,7 @@ export function SuggestionsView({
   const [keyChips, setKeyChips] = useState<KeyChip[]>([]);
   const [kinds, setKinds] = useState<string[]>([]);
   const [collapsed, setCollapsed] = useState<string[]>([]);
+  const [expanded, setExpanded] = useState<string[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
   const [batching, setBatching] = useState(false);
 
@@ -116,7 +126,8 @@ export function SuggestionsView({
 
   const items = snapshot?.items ?? [];
   const active = items.filter((item) => !item.dismissed);
-  const dismissedCount = items.length - active.length;
+  const activeCount = suggestionCards(active).length;
+  const dismissedCount = suggestionCards(items.filter((i) => i.dismissed)).length;
   const showDismissed = filter === "dismissed";
   const listed =
     filter === "all"
@@ -127,7 +138,7 @@ export function SuggestionsView({
   const chipGroups = keyChipGroups(listed);
   const narrowed = query.trim() !== "" || keyChips.length > 0 || kinds.length > 0;
   const kindId = (i: { provider_id: string; criterion: string }) => `${i.provider_id}:${i.criterion}`;
-  const visible = filterSuggestions(listed, query, keyChips).filter(
+  const filtered = filterSuggestions(listed, query, keyChips).filter(
     (i) => kinds.length === 0 || kinds.includes(kindId(i)),
   );
   const toggleChip = (chip: KeyChip) =>
@@ -140,11 +151,23 @@ export function SuggestionsView({
   const providers = snapshot?.providers.filter((p) => p.enabled) ?? [];
   const allOff = !!snapshot && snapshot.providers.length > 0 && providers.length === 0;
   const anyRefreshing = refreshing || providers.some((p) => p.refreshing);
-  const groups = groupByRepo(visible);
+  const cards = suggestionCards(filtered);
+  const groups = groupByRepo(cards);
+  const members = (card: SuggestionCard) =>
+    expanded.includes(card.key) ? [card.anchor, ...card.others] : [card.anchor];
+  const visible = cards.filter((card) => !collapsed.includes(card.anchor.mapping_key ?? "")).flatMap(members);
+  const toggleMembers = (card: SuggestionCard) => {
+    const open = expanded.includes(card.key);
+    setExpanded((keys) => (open ? keys.filter((k) => k !== card.key) : [...keys, card.key]));
+    if (open) {
+      const hidden = new Set(card.others.map(selectionKey));
+      setSelected((keys) => keys.filter((k) => !hidden.has(k)));
+    }
+  };
   // What Start would act on: not dismissed, closed or already started.
   const startable = (i: SuggestionItem) => !i.dismissed && !i.stale && !i.started_session;
   const canSelect = !readOnly && !offline;
-  const chosen = visible.filter((i) => startable(i) && selected.includes(suggestionKey(i)));
+  const chosen = visible.filter((i) => startable(i) && selected.includes(selectionKey(i)));
   const allChosen = visible.filter(startable).length > 0 && visible.filter(startable).every((i) => chosen.includes(i));
   const toggleSelected = (key: string, on: boolean) =>
     setSelected((c) => (on ? (c.includes(key) ? c : [...c, key]) : c.filter((k) => k !== key)));
@@ -212,7 +235,7 @@ export function SuggestionsView({
             {snapshot && snapshot.providers.length > 0 && (
               <ul aria-label="Provider status" className="mt-1 flex flex-wrap gap-x-3 text-meta text-text-secondary">
                 <li>
-                  {active.length} suggestion{active.length === 1 ? "" : "s"}
+                  {activeCount} suggestion{activeCount === 1 ? "" : "s"}
                 </li>
                 {providers.map((provider) => {
                   const { text, tone } = providerStatus(
@@ -371,9 +394,7 @@ export function SuggestionsView({
                   type="checkbox"
                   aria-label="Select all shown"
                   checked={allChosen}
-                  onChange={(e) =>
-                    setSelected(e.target.checked ? visible.filter(startable).map((i) => suggestionKey(i)) : [])
-                  }
+                  onChange={(e) => setSelected(e.target.checked ? visible.filter(startable).map(selectionKey) : [])}
                   className="h-4 w-4 cursor-pointer accent-brand-500"
                 />
                 Select all shown
@@ -389,7 +410,7 @@ export function SuggestionsView({
                       onClick={() => changeFilter("all")}
                       className={chip(filter === "all")}
                     >
-                      All <span className="text-text-dim">{active.length}</span>
+                      All <span className="text-text-dim">{activeCount}</span>
                     </button>
                     {providers.map((p) => {
                       const selected = typeof filter === "object" && filter.provider === p.id;
@@ -402,7 +423,9 @@ export function SuggestionsView({
                           className={chip(selected)}
                         >
                           {p.name}{" "}
-                          <span className="text-text-dim">{active.filter((i) => i.provider_id === p.id).length}</span>
+                          <span className="text-text-dim">
+                            {suggestionCards(active.filter((i) => i.provider_id === p.id)).length}
+                          </span>
                         </button>
                       );
                     })}
@@ -432,7 +455,9 @@ export function SuggestionsView({
           <>
             {groups.map((group) => {
               const closed = collapsed.includes(group.key);
-              const unlinked = group.key !== "" && group.items.every((i) => !i.resolved_project);
+              const unlinked =
+                group.key !== "" &&
+                group.cards.every((c) => !c.anchor.resolved_project && c.others.every((i) => !i.resolved_project));
               return (
                 <section key={group.key} aria-label={`Repo ${group.name}`}>
                   <h2 className="mx-1 mb-1.5 mt-4 font-mono text-xs md:text-meta text-text-secondary">
@@ -444,7 +469,7 @@ export function SuggestionsView({
                       className="inline-flex cursor-pointer items-center gap-1.5 hover:text-text-primary"
                     >
                       {closed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-                      {group.name} <span className="text-text-dim">{group.items.length}</span>
+                      {group.name} <span className="text-text-dim">{group.cards.length}</span>
                       {unlinked && (
                         <span className="font-sans text-meta text-text-secondary"> · No Project linked</span>
                       )}
@@ -452,62 +477,96 @@ export function SuggestionsView({
                   </h2>
                   {!closed && (
                     <ul className="rounded-lg border border-surface-700/40 bg-surface-900">
-                      {group.items.map((item) => {
-                        const key = suggestionKey(item);
-                        return (
-                          <SuggestionRow
-                            key={key}
-                            title={item.title}
-                            inlineRef={snapshot.prefs.show_source_ref ? shortRef(item.source_ref) : ""}
-                            sourceUrl={item.source_url}
-                            providerName={
-                              snapshot.providers.find((p) => p.id === item.provider_id)?.name ?? item.provider_id
-                            }
-                            reason={item.reason}
-                            author={item.author}
-                            session={liveSession(item.started_session, sessions)}
-                            stale={item.stale}
-                            failure={failures[key]}
-                            select={
-                              canSelect && startable(item)
-                                ? {
-                                    checked: selected.includes(key),
-                                    onChange: (on) => toggleSelected(key, on),
-                                    label: `Select ${item.title}`,
-                                  }
-                                : undefined
-                            }
-                            note={
-                              <>
-                                <StartedPromptNote
-                                  session={liveSession(item.started_session, sessions)}
-                                  onTryAgain={() => ctrl.retryBlocked(item)}
-                                  disabled={disabled}
+                      {group.cards.flatMap((card) =>
+                        members(card).map((item) => {
+                          const key = suggestionKey(item);
+                          const primary = item === card.anchor;
+                          const open = expanded.includes(card.key);
+                          return (
+                            <SuggestionRow
+                              key={selectionKey(item)}
+                              nested={!primary}
+                              title={item.title}
+                              inlineRef={
+                                snapshot.prefs.show_source_ref
+                                  ? item.mapping_key !== card.anchor.mapping_key
+                                    ? item.source_ref
+                                    : shortRef(item.source_ref)
+                                  : ""
+                              }
+                              sourceUrl={item.source_url}
+                              providerName={
+                                snapshot.providers.find((p) => p.id === item.provider_id)?.name ?? item.provider_id
+                              }
+                              reason={item.reason}
+                              author={item.author}
+                              session={liveSession(item.started_session, sessions)}
+                              stale={item.stale}
+                              failure={failures[key]}
+                              select={
+                                canSelect && startable(item)
+                                  ? {
+                                      checked: selected.includes(selectionKey(item)),
+                                      onChange: (on) => toggleSelected(selectionKey(item), on),
+                                      label: `Select ${item.title}`,
+                                    }
+                                  : undefined
+                              }
+                              note={
+                                <>
+                                  {primary && item.memberGroup && (
+                                    <div className="mt-1 flex flex-wrap items-center gap-x-2 text-meta text-text-muted">
+                                      {card.others.length > 0 && (
+                                        <button
+                                          type="button"
+                                          aria-expanded={open}
+                                          aria-label={
+                                            (open ? "Hide" : "Show") + " related suggestions for " + item.title
+                                          }
+                                          className="inline-flex min-h-11 cursor-pointer items-center gap-1 text-brand-500 hover:underline md:min-h-7"
+                                          onClick={() => toggleMembers(card)}
+                                        >
+                                          {open ? (
+                                            <ChevronDown className="h-3.5 w-3.5" />
+                                          ) : (
+                                            <ChevronRight className="h-3.5 w-3.5" />
+                                          )}
+                                          {card.others.length + 1} related
+                                        </button>
+                                      )}
+                                      <span>Manual start · Separate drafts</span>
+                                    </div>
+                                  )}
+                                  <StartedPromptNote
+                                    session={liveSession(item.started_session, sessions)}
+                                    onTryAgain={() => ctrl.retryBlocked(item)}
+                                    disabled={disabled}
+                                  />
+                                  {item.auto_note && !item.started_session && (
+                                    <p className="mt-0.5 break-words text-meta text-text-secondary">{item.auto_note}</p>
+                                  )}
+                                </>
+                              }
+                              actions={
+                                <SuggestionItemActions
+                                  item={item}
+                                  snapshot={snapshot}
+                                  ctrl={ctrl}
+                                  readOnly={readOnly}
+                                  cityhall={cityhall}
+                                  agentName={agentName}
+                                  presetOf={presetOf}
+                                  onOpenSession={onOpenSession}
+                                  onToggleDismiss={() => void dismiss(item, !item.dismissed)}
+                                  onDismissForever={() => void dismissForever(item)}
+                                  onEditPreset={onEditPreset}
+                                  canLink={canLink}
                                 />
-                                {item.auto_note && !item.started_session && (
-                                  <p className="mt-0.5 break-words text-meta text-text-secondary">{item.auto_note}</p>
-                                )}
-                              </>
-                            }
-                            actions={
-                              <SuggestionItemActions
-                                item={item}
-                                snapshot={snapshot}
-                                ctrl={ctrl}
-                                readOnly={readOnly}
-                                cityhall={cityhall}
-                                agentName={agentName}
-                                presetOf={presetOf}
-                                onOpenSession={onOpenSession}
-                                onToggleDismiss={() => void dismiss(item, !item.dismissed)}
-                                onDismissForever={() => void dismissForever(item)}
-                                onEditPreset={onEditPreset}
-                                canLink={canLink}
-                              />
-                            }
-                          />
-                        );
-                      })}
+                              }
+                            />
+                          );
+                        }),
+                      )}
                     </ul>
                   )}
                 </section>
@@ -522,7 +581,7 @@ export function SuggestionsView({
                   act={act}
                 />
               )}
-              {visible.length === 0 && !allOff && (
+              {cards.length === 0 && !allOff && (
                 <li className={SUGGESTION_NOTE_CLASS}>
                   {narrowed && listed.length > 0
                     ? "No suggestions match the filters."

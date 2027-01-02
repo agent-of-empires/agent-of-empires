@@ -1,3 +1,4 @@
+import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
 import { MOCK_AGENT, showMoreOptions } from "./helpers/wizard";
@@ -38,7 +39,17 @@ const prefs = {
 // main requires a runtime cursor on session responses; without it the client marks the daemon offline.
 const CURSOR = { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" };
 
-test("Start with changes opens the wizard with the draft prompt and creates nothing until Launch", async ({ page }) => {
+async function openDrafts(page: Page, grouped: boolean) {
+  const pr = {
+    ...item,
+    id: "pr-2",
+    title: "Keep retries idempotent",
+    reason: "Your pull request",
+    source_ref: "example/2",
+    source_url: "https://example.test/pull/2",
+    trigger: "pr-v2",
+    draft: { title: "Keep retries idempotent", prompt: "Check the failing CI job." },
+  };
   await mockTerminalApis(page);
   const sessionPosts: string[] = [];
   await page.route("**/api/sessions", (route) => {
@@ -49,7 +60,18 @@ test("Start with changes opens the wizard with the draft prompt and creates noth
     return route.fulfill({ headers: CURSOR, json: { sessions: [], workspace_ordering: [] } });
   });
   await page.route("**/api/suggestions", (route) =>
-    route.fulfill({ json: { providers: [provider], items: [item], prefs } }),
+    route.fulfill({
+      json: {
+        profile: "demo",
+        providers: [
+          grouped
+            ? { ...provider, groups: [{ member_ids: [item.id, pr.id], anchor_order: [pr.id, item.id] }] }
+            : provider,
+        ],
+        items: grouped ? [{ ...item, trigger: "issue-v1" }, pr] : [item],
+        prefs,
+      },
+    }),
   );
   await page.route("**/api/suggestions/prepare", (route) =>
     route.fulfill({
@@ -75,6 +97,11 @@ test("Start with changes opens the wizard with the draft prompt and creates noth
   await page.goto("/suggestions");
 
   await expect(page.getByRole("heading", { name: "Suggested sessions" })).toBeVisible();
+  return sessionPosts;
+}
+
+test("Start with changes opens the wizard with the draft prompt and creates nothing until Launch", async ({ page }) => {
+  const sessionPosts = await openDrafts(page, false);
   await expect(page.getByText(/Assigned to you/)).toBeVisible();
   await expect(page.getByText("UNTRUSTED PROVIDER BODY")).toHaveCount(0);
 
@@ -96,6 +123,29 @@ test("Start with changes opens the wizard with the draft prompt and creates noth
   const create = page.waitForRequest((r) => r.url().endsWith("/api/sessions") && r.method() === "POST");
   await page.getByRole("button", { name: /Launch/ }).click();
   expect((await create).postDataJSON()).toMatchObject({ initial_prompt: item.draft.prompt, path: "/work/aoe" });
+});
+
+test("a related member opens only its own draft and carries its occurrence through Launch", async ({ page }) => {
+  const posts = await openDrafts(page, true);
+  await expect(page.getByText("Keep retries idempotent", { exact: true })).toBeVisible();
+  await expect(page.getByText(item.title, { exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: /Show related/ }).click();
+  const member = page.getByRole("listitem").filter({ hasText: item.title });
+  await expect(member).toBeVisible();
+  await member.getByRole("button", { name: "Start options" }).click();
+  const prepare = page.waitForRequest((r) => r.url().endsWith("/api/suggestions/prepare"));
+  await page.getByRole("menuitem", { name: /^Start with changes/ }).click();
+  const link = { provider_id: item.provider_id, id: item.id };
+  expect((await prepare).postDataJSON()).toEqual({ ...link, trigger: "issue-v1", expected_profile: "demo" });
+  await expect(page.getByLabel("First message", { exact: true })).toHaveValue(item.draft.prompt);
+  expect(posts).toEqual([]);
+  const create = page.waitForRequest((r) => r.url().endsWith("/api/sessions") && r.method() === "POST");
+  await page.getByRole("button", { name: /Launch/ }).click();
+  expect((await create).postDataJSON()).toMatchObject({
+    suggestion: { ...link, profile: "demo" },
+    suggestion_trigger: "issue-v1",
+    initial_prompt: item.draft.prompt,
+  });
 });
 
 test("dismissed items move to the dismissed list and can be restored", async ({ page }) => {

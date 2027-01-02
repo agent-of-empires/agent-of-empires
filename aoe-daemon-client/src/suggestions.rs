@@ -70,6 +70,15 @@ pub struct Provider {
     pub checks: Vec<Check>,
     #[serde(default)]
     pub sources: Vec<Source>,
+    /// Absence denotes a daemon without grouped suggestions.
+    #[serde(default)]
+    pub groups: Option<Vec<Group>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Group {
+    pub member_ids: Vec<String>,
+    pub anchor_order: Vec<String>,
 }
 
 /// One kind of suggestion a provider declares.
@@ -350,6 +359,8 @@ impl DaemonClient {
         if dismissed && scope == DismissScope::Trigger {
             body["scope"] = scope.as_str().into();
             body["trigger"] = trigger.into();
+        } else if let Some(trigger) = trigger {
+            body["trigger"] = trigger.into();
         }
         self.suggestion_post(&format!("suggestions/{verb}"), body)
             .await
@@ -393,13 +404,17 @@ impl DaemonClient {
         expected_profile: Option<&str>,
         provider_id: &str,
         id: &str,
+        trigger: Option<&str>,
     ) -> Result<Prepared, DaemonClientError> {
         let url = self.suggestions_url("suggestions/prepare")?;
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "expected_profile": expected_profile,
             "provider_id": provider_id,
             "id": id,
         });
+        if let Some(trigger) = trigger {
+            body["trigger"] = trigger.into();
+        }
         let response = self
             .send_suggestion_request(self.http.post(url).json(&body))
             .await?;

@@ -12,6 +12,7 @@ pub(crate) fn forget_publication(conn: &Connection, provider_id: &str) -> rusqli
         "suggestion_fixes",
         "suggestion_checks",
         "suggestion_stale",
+        "suggestion_group_members",
         "suggestion_items",
         "suggestion_providers",
     ] {
@@ -233,7 +234,9 @@ pub fn set_dismissed(
         return Ok(false);
     };
     let trigger = trigger_hash(&item);
-    if dismissed && scope == DismissScope::Trigger && expected.is_some_and(|e| e != trigger) {
+    if expected.is_some_and(|e| e != trigger)
+        || expected.is_none() && is_grouped(conn, profile, &provider.id, id)?
+    {
         return Ok(false);
     }
     if dismissed {
@@ -363,6 +366,7 @@ pub fn snapshot(conn: &Connection, profile: &str, providers: &[Provider]) -> any
                 "enabled": effective_enabled(&provider.spec, &overrides, &s.criterion),
             })).collect::<Vec<_>>(),
             "checks": load_checks(conn, profile, &provider.id)?,
+            "groups": [],
         });
         if provider.spec.uses_agent {
             entry["uses_agent"] = json!(true);
@@ -383,12 +387,17 @@ pub fn snapshot(conn: &Connection, profile: &str, providers: &[Provider]) -> any
                 }
             }
         }
-        out_providers.push(entry);
         if !enabled {
+            out_providers.push(entry);
             continue;
         }
+        let loaded = load_items(conn, profile, provider)?;
+        let visible_ids = loaded.iter().map(|item| item.id.as_str()).collect();
+        let groups = read_groups(conn, profile, &provider.id, &visible_ids)?;
+        entry["groups"] = json!(groups);
+        out_providers.push(entry);
         let mut items = Vec::new();
-        for item in load_items(conn, profile, provider)? {
+        for item in loaded {
             let dismissal = dismissals.get(&(provider.id.clone(), item.id.clone()));
             let mut value = serde_json::to_value(&item)?;
             value["provider_id"] = json!(provider.id);

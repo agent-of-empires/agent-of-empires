@@ -178,7 +178,8 @@ export interface WizardPrefill {
   /** Set when a kind's preset produced `initialPrompt`. */
   template?: { providerId: string; criterion: string };
   /** Suggestion to link the created Session to. */
-  suggestion?: { provider_id: string; id: string };
+  suggestion?: { provider_id: string; id: string; profile?: string };
+  suggestionTrigger?: string;
 }
 
 function initialWizardData(prefill: WizardPrefill | undefined, nameOnly: boolean): WizardData {
@@ -341,6 +342,7 @@ export interface WizardRestore {
   /** The create's last progress snapshot, for a failed hook's output tail. */
   progress?: CreateProgress | null;
   suggestion?: WizardPrefill["suggestion"];
+  suggestionTrigger?: string;
   /** The source text the Issue text switch offers; the reopened wizard has no prefill to read it from. */
   issueText?: string;
   /** The failed create was a Create without setup, which Allow and launch resends. */
@@ -1272,6 +1274,7 @@ export function SessionWizard({
             failure,
             progress: lastProgressRef.current,
             suggestion: body.suggestion,
+            suggestionTrigger: body.suggestion_trigger,
             issueText,
             skipOnCreate: !!body.skip_on_create,
             promptShown: showPrompt,
@@ -1368,6 +1371,7 @@ export function SessionWizard({
       // Always named: the Daemon that takes the request may serve another Profile than the form shows.
       profile: d.profile || servedProfile,
       suggestion: prefill?.suggestion ?? restore?.suggestion,
+      suggestion_trigger: prefill ? prefill.suggestionTrigger : restore?.suggestionTrigger,
       idempotency_key: newRandomId(),
     };
     // Taken before any await, so every path that sends this body keeps later edits as the draft.

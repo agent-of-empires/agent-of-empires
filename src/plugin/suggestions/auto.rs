@@ -103,7 +103,8 @@ pub fn claim_auto_occurrence(
     selected: &Suggestion,
 ) -> anyhow::Result<Option<i64>> {
     let tx = conn.unchecked_transaction()?;
-    if selected.criterion != criterion
+    if is_grouped(&tx, profile, &provider.id, &selected.id)?
+        || selected.criterion != criterion
         || find_item(conn, profile, provider, &selected.id)? != Some(selected.clone())
     {
         return Ok(None);
@@ -206,11 +207,13 @@ pub fn auto_candidates(
         .filter(|link| link.provider_id == provider.id)
         .map(|link| link.item_id)
         .collect();
+    let grouped = grouped_ids(conn, profile, &provider.id)?;
     Ok(load_items(conn, profile, provider)?
         .into_iter()
         .filter(|item| {
             item.criterion == criterion
                 && !item.stale
+                && !grouped.contains(&item.id)
                 && !dismissed.contains(&item.id)
                 && !attempted.contains(&item.id)
                 && !linked.contains(&item.id)

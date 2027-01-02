@@ -5,6 +5,7 @@
 //! prompt Enter will send is visible before it.
 
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
@@ -116,6 +117,7 @@ pub(super) struct Start {
     pub preset: Preset,
     /// Links the created Session to the suggestion; `None` for "Start another".
     pub suggestion: Option<crate::session::SuggestionOrigin>,
+    pub suggestion_trigger: Option<String>,
 }
 
 /// What `POST /api/suggestions/start` answered, as the TUI acts on it.
@@ -222,18 +224,20 @@ enum Req {
     Prepare {
         provider_id: String,
         id: String,
+        trigger: Option<String>,
         origin: Option<Origin>,
     },
     /// Starts the item with its preset; `review_fingerprint` approves the repo hooks it names.
     Start {
         provider_id: String,
         id: String,
+        trigger: Option<String>,
         review_fingerprint: Option<serde_json::Value>,
         origin: Option<Origin>,
     },
     /// Starts the items with their presets in one daemon call, never approving hooks.
     StartBatch {
-        items: Vec<ItemKey>,
+        items: Vec<ActionTarget>,
         origin: Option<Origin>,
     },
     /// Turns on `pre_trust_agent_folders` through the daemon's settings API.
@@ -474,7 +478,7 @@ async fn run(req: &Req) -> Res {
                 "expected_profile": expected,
                 "items": items
                     .iter()
-                    .map(|(provider_id, id)| serde_json::json!({ "provider_id": provider_id, "id": id }))
+                    .map(ActionTarget::body)
                     .collect::<Vec<_>>(),
             });
             Res::StartedBatch(
@@ -493,6 +497,7 @@ async fn run(req: &Req) -> Res {
         Req::Start {
             provider_id,
             id,
+            trigger,
             review_fingerprint,
             ..
         } => {
@@ -501,6 +506,9 @@ async fn run(req: &Req) -> Res {
                 "provider_id": provider_id,
                 "id": id,
             });
+            if let Some(trigger) = trigger {
+                body["trigger"] = trigger.clone().into();
+            }
             if let Some(fingerprint) = review_fingerprint {
                 body["approve_hooks"] = true.into();
                 body["review_fingerprint"] = fingerprint.clone();
@@ -514,10 +522,13 @@ async fn run(req: &Req) -> Res {
             )
         }
         Req::Prepare {
-            provider_id, id, ..
+            provider_id,
+            id,
+            trigger,
+            ..
         } => Res::Prepared(
             client
-                .prepare_suggestion(expected, provider_id, id)
+                .prepare_suggestion(expected, provider_id, id, trigger.as_deref())
                 .await
                 .map_err(refusal),
         ),
@@ -609,7 +620,8 @@ pub(crate) fn plain_line(s: &str) -> String {
 
 /// Resolves a prepared suggestion into a dialog `Start`. A prepare response
 /// without a project (none mapped, or several) leaves the path for the user.
-fn start_for(snapshot: Option<&Snapshot>, key: &ItemKey, prepared: Prepared) -> Start {
+fn start_for(snapshot: Option<&Snapshot>, target: &ActionTarget, prepared: Prepared) -> Start {
+    let key = &target.key;
     let item = snapshot
         .iter()
         .flat_map(|s| &s.items)
@@ -643,10 +655,16 @@ fn start_for(snapshot: Option<&Snapshot>, key: &ItemKey, prepared: Prepared) -> 
             sandbox: prepared.sandbox,
             yolo: prepared.yolo,
         },
+        suggestion_trigger: target.trigger.clone(),
         suggestion: Some(crate::session::SuggestionOrigin {
             provider_id: key.0.clone(),
             id: key.1.clone(),
-            profile: None,
+            profile: target.trigger.as_ref().and_then(|_| {
+                target
+                    .origin
+                    .as_ref()
+                    .and_then(|origin| origin.profile.clone())
+            }),
             source_url: None,
         }),
     }
@@ -742,7 +760,7 @@ pub(super) enum SuggestionsAction {
     /// Ask before turning on `pre_trust_agent_folders`.
     TurnOnPreTrust,
     /// Trash the item's Session, whose prompt was blocked, then start it again.
-    TryAgain(ItemKey, String),
+    TryAgain(ActionTarget, String),
     /// Ask before turning on auto start for a kind; `yolo` says its preset is never auto started.
     ConfirmAutoStart {
         provider_id: String,
@@ -753,10 +771,88 @@ pub(super) enum SuggestionsAction {
 
 type ItemKey = (String, String);
 
+/// The member and occurrence displayed when an action was requested.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ActionTarget {
+    pub(super) key: ItemKey,
+    pub(super) trigger: Option<String>,
+    pub(super) origin: Option<Origin>,
+}
+
+impl ActionTarget {
+    #[cfg(not(test))]
+    fn body(&self) -> serde_json::Value {
+        let mut body = serde_json::json!({ "provider_id": self.key.0, "id": self.key.1 });
+        if let Some(trigger) = &self.trigger {
+            body["trigger"] = trigger.clone().into();
+        }
+        body
+    }
+}
+
+/// Expansion is local to this exact set of members, never persisted against an anchor.
+type GroupKey = (String, Vec<String>);
+
+struct DisplayGroup {
+    key: GroupKey,
+    anchor: ItemKey,
+    members: Vec<ItemKey>,
+}
+
+fn display_groups(store: &SuggestionsFeed, listed: &[ItemKey]) -> Vec<DisplayGroup> {
+    let listed: HashSet<ItemKey> = listed.iter().cloned().collect();
+    let mut groups = Vec::new();
+    for provider in store
+        .snapshot
+        .iter()
+        .flat_map(|s| &s.providers)
+        .filter(|p| p.enabled)
+    {
+        for group in provider.groups.iter().flatten() {
+            let member_key = |id: &String| (provider.id.clone(), id.clone());
+            let members: Vec<_> = group
+                .member_ids
+                .iter()
+                .map(&member_key)
+                .filter(|key| listed.contains(key))
+                .collect();
+            if members.len() < 2 {
+                continue;
+            }
+            let Some(anchor) = group
+                .anchor_order
+                .iter()
+                .map(&member_key)
+                .find(|key| members.contains(key))
+            else {
+                continue;
+            };
+            let mut ids = group.member_ids.clone();
+            ids.sort_unstable();
+            groups.push(DisplayGroup {
+                key: (provider.id.clone(), ids),
+                anchor,
+                members,
+            });
+        }
+    }
+    groups
+}
+
+#[derive(Clone)]
+struct GroupRow {
+    key: GroupKey,
+    anchor: ItemKey,
+    count: usize,
+}
+
 pub(super) struct SuggestionsView {
     /// Listed items in display order (core interleaves providers), rebuilt
     /// when the store's snapshot or the dismissed filter changes.
     order: Vec<ItemKey>,
+    group_rows: HashMap<ItemKey, GroupRow>,
+    expanded: HashSet<GroupKey>,
+    order_origin: Option<Origin>,
     pub(super) error: Option<String>,
     pub(super) notice: Option<String>,
     /// The resolved prefill, for the caller to open the dialog with.
@@ -785,11 +881,11 @@ pub(super) struct SuggestionsView {
     /// Another Try again waits for its Trash, so none can start now.
     pub(super) retry_pending: bool,
     /// Items marked with Space; Enter starts them all.
-    marked: Vec<ItemKey>,
+    marked: Vec<ActionTarget>,
     /// The item the first `X` asked to dismiss for good, the origin it was
     /// listed under, and when; Enter on the same item within
     /// [`FOREVER_ARM_TTL`] confirms. Enter cannot come from key repeat.
-    forever_pending: Option<(ItemKey, Option<Origin>, Instant)>,
+    forever_pending: Option<(ActionTarget, Instant)>,
 }
 
 impl SuggestionsView {
@@ -802,6 +898,9 @@ impl SuggestionsView {
     fn empty() -> Self {
         Self {
             order: Vec::new(),
+            group_rows: HashMap::new(),
+            expanded: HashSet::new(),
+            order_origin: None,
             error: None,
             notice: None,
             prepared: None,
@@ -835,7 +934,7 @@ impl SuggestionsView {
 
     /// Takes an armed permanent dismissal with the notice that asks for its
     /// Enter, so a key that ends the ask cannot leave the ask's text behind.
-    fn take_forever_pending(&mut self) -> Option<(ItemKey, Option<Origin>, Instant)> {
+    fn take_forever_pending(&mut self) -> Option<(ActionTarget, Instant)> {
         let pending = self.forever_pending.take();
         if pending.is_some() {
             self.notice = None;
@@ -874,9 +973,13 @@ impl SuggestionsView {
 
     /// The group an item sits under; empty when it names no repo and resolved to no Project.
     fn group_key<'a>(&self, store: &'a SuggestionsFeed, index: usize) -> &'a str {
-        self.item_at(store, index)
-            .and_then(item_group)
-            .map_or("", |(key, _)| key)
+        let item = self
+            .order
+            .get(index)
+            .and_then(|key| self.group_rows.get(key))
+            .and_then(|row| store.item(&row.anchor))
+            .or_else(|| self.item_at(store, index));
+        item.and_then(item_group).map_or("", |(key, _)| key)
     }
 
     /// Headings show only once some item has a group.
@@ -888,35 +991,120 @@ impl SuggestionsView {
     /// last (snapshot order holds within a group), keeping the selection on
     /// `key` when it is still listed.
     fn reorder(&mut self, store: &SuggestionsFeed, key: Option<ItemKey>) {
-        let listed: Vec<&Item> = store
+        let listed: Vec<_> = store
             .snapshot
             .iter()
             .flat_map(|s| &s.items)
             .filter(|i| store.is_listed(i, self.show_dismissed))
+            .map(|i| (i.provider_id.clone(), i.id.clone()))
             .collect();
-        let mut seen: Vec<&str> = Vec::new();
-        for (group, _) in listed.iter().filter_map(|item| item_group(item)) {
-            if !seen.contains(&group) {
-                seen.push(group);
+        let groups = display_groups(store, &listed);
+        if self.order_origin != store.origin() {
+            self.expanded.clear();
+            self.order_origin = store.origin();
+        }
+        self.expanded
+            .retain(|key| groups.iter().any(|g| &g.key == key));
+        // A rank change must not silently retarget the selected member.
+        if let Some(selected) = &key {
+            if let Some(group) = groups
+                .iter()
+                .find(|g| &g.anchor != selected && g.members.contains(selected))
+            {
+                self.expanded.insert(group.key.clone());
             }
         }
-        let mut ranked: Vec<(usize, &Item)> = listed
-            .into_iter()
-            .map(|i| {
-                let rank = item_group(i)
-                    .and_then(|(g, _)| seen.iter().position(|s| *s == g))
-                    .unwrap_or(usize::MAX);
-                (rank, i)
-            })
-            .collect();
+        let mut membership = HashMap::new();
+        self.group_rows.clear();
+        for (index, group) in groups.iter().enumerate() {
+            for member in &group.members {
+                membership.insert(member.clone(), index);
+            }
+        }
+        let mut emitted = HashSet::new();
+        self.order.clear();
+        for member in listed {
+            let Some(&group_index) = membership.get(&member) else {
+                self.order.push(member);
+                continue;
+            };
+            if !emitted.insert(group_index) {
+                continue;
+            }
+            let group = &groups[group_index];
+            let row = GroupRow {
+                key: group.key.clone(),
+                anchor: group.anchor.clone(),
+                count: group.members.len(),
+            };
+            self.order.push(group.anchor.clone());
+            self.group_rows.insert(group.anchor.clone(), row.clone());
+            if self.expanded.contains(&group.key) {
+                for member in group
+                    .members
+                    .iter()
+                    .filter(|member| *member != &group.anchor)
+                {
+                    self.order.push(member.clone());
+                    self.group_rows.insert(member.clone(), row.clone());
+                }
+            }
+        }
+        // Assign the whole card to its anchor's heading, after flattening by
+        // snapshot rank. A cross-repo member must not split that heading.
+        let mut headings = Vec::new();
+        let mut ranked = Vec::with_capacity(self.order.len());
+        for member in std::mem::take(&mut self.order) {
+            let anchor = self
+                .group_rows
+                .get(&member)
+                .map_or(&member, |row| &row.anchor);
+            let heading = store.item(anchor).and_then(item_group).map(|(key, _)| key);
+            let rank = if let Some(heading) = heading {
+                if let Some(rank) = headings.iter().position(|h| *h == heading) {
+                    rank
+                } else {
+                    headings.push(heading);
+                    headings.len() - 1
+                }
+            } else {
+                usize::MAX
+            };
+            ranked.push((rank, member));
+        }
         ranked.sort_by_key(|(rank, _)| *rank);
-        self.order = ranked
-            .into_iter()
-            .map(|(_, i)| (i.provider_id.clone(), i.id.clone()))
-            .collect();
+        self.order = ranked.into_iter().map(|(_, member)| member).collect();
         let kept = key.and_then(|key| self.order.iter().position(|k| *k == key));
         self.selected =
             kept.unwrap_or_else(|| self.selected.min(self.order.len().saturating_sub(1)));
+        // Keep the batch intent until Enter, even if every mark became invalid.
+        // Otherwise Enter would fall through to starting the selected item.
+        if self
+            .marked
+            .iter()
+            .any(|target| !self.order.contains(&target.key) || store.target(&target.key) != *target)
+        {
+            self.notice = Some("Hidden or changed marked suggestions will not start.".into());
+        }
+    }
+
+    fn expand_group(&mut self, store: &SuggestionsFeed, expanded: Option<bool>) {
+        let Some(key) = self.selected_key() else {
+            return;
+        };
+        let Some(row) = self.group_rows.get(&key) else {
+            return;
+        };
+        let expanded = expanded.unwrap_or_else(|| !self.expanded.contains(&row.key));
+        let anchor = row.anchor.clone();
+        if expanded {
+            self.expanded.insert(row.key.clone());
+            self.reorder(store, Some(key));
+        } else {
+            self.expanded.remove(&row.key);
+            self.reorder(store, Some(anchor));
+        }
+        self.detail_scroll = 0;
     }
 
     fn sync(&mut self, store: &SuggestionsFeed) {
@@ -995,13 +1183,11 @@ impl SuggestionsView {
                 self.error = Some(block_note(block).to_string());
                 return SuggestionsAction::Continue;
             }
-            let confirmed = forever_pending
-                .as_ref()
-                .is_some_and(|(pending, listed, armed)| {
-                    now.saturating_duration_since(*armed) < FOREVER_ARM_TTL
-                        && store.origin().as_ref() == listed.as_ref()
-                        && self.selected_key().as_ref() == Some(pending)
-                });
+            let confirmed = forever_pending.as_ref().is_some_and(|(pending, armed)| {
+                now.saturating_duration_since(*armed) < FOREVER_ARM_TTL
+                    && self.selected_key().as_ref() == Some(&pending.key)
+                    && store.target(&pending.key) == *pending
+            });
             if confirmed {
                 if let Some(item) = self.item_at(store, self.selected) {
                     let key = (item.provider_id.clone(), item.id.clone());
@@ -1018,6 +1204,9 @@ impl SuggestionsView {
             KeyCode::Esc | KeyCode::Char('q') => return SuggestionsAction::Unfocus,
             KeyCode::Up | KeyCode::Char('k') => self.select(self.selected.saturating_sub(1)),
             KeyCode::Down | KeyCode::Char('j') => self.select(self.selected + 1),
+            KeyCode::Right => self.expand_group(store, Some(true)),
+            KeyCode::Left => self.expand_group(store, Some(false)),
+            KeyCode::Tab => self.expand_group(store, None),
             KeyCode::PageUp => self.detail_scroll = self.detail_scroll.saturating_sub(8),
             KeyCode::PageDown => self.detail_scroll = self.detail_scroll.saturating_add(8),
             KeyCode::Char('d') => {
@@ -1077,7 +1266,7 @@ impl SuggestionsView {
                 if let Some(item) = self.item_at(store, self.selected) {
                     let key = (item.provider_id.clone(), item.id.clone());
                     let permanent = item.dismissal == Some(DismissScope::Item);
-                    let origin = store.origin();
+                    let target = store.target(&key);
                     self.begin();
                     if permanent {
                         self.notice = Some(format!(
@@ -1090,7 +1279,7 @@ impl SuggestionsView {
                     } else {
                         // A held key repeats ordinary presses, so the ask waits for
                         // Enter rather than for a second press of this key.
-                        self.forever_pending = Some((key.clone(), origin, now));
+                        self.forever_pending = Some((target, now));
                         self.notice = Some(format!(
                             "Press Enter to dismiss {}/{} for good.",
                             key.0, key.1
@@ -1115,10 +1304,10 @@ impl SuggestionsView {
                 {
                     self.notice =
                         Some("Only an open suggestion that is not started can be marked.".into());
-                } else if let Some(at) = self.marked.iter().position(|k| *k == key) {
+                } else if let Some(at) = self.marked.iter().position(|k| k.key == key) {
                     self.marked.remove(at);
                 } else {
-                    self.marked.push(key);
+                    self.marked.push(store.target(&key));
                 }
                 self.begin();
                 self.notice = (!self.marked.is_empty())
@@ -1156,9 +1345,17 @@ impl SuggestionsView {
                     self.error = Some(block_note(block).to_string());
                     return SuggestionsAction::Continue;
                 }
-                let keys: Vec<ItemKey> = std::mem::take(&mut self.marked)
+                if store.batch.is_some() {
+                    self.notice = Some("A batch is still starting. Your marks are kept.".into());
+                    return SuggestionsAction::Continue;
+                }
+                let keys: Vec<ActionTarget> = std::mem::take(&mut self.marked)
                     .into_iter()
-                    .filter(|key| store.item(key).is_some_and(item_startable))
+                    .filter(|target| {
+                        self.order.contains(&target.key)
+                            && store.target(&target.key) == *target
+                            && store.item(&target.key).is_some_and(item_startable)
+                    })
                     .collect();
                 self.begin();
                 if keys.is_empty() {
@@ -1174,13 +1371,13 @@ impl SuggestionsView {
                 let Some(key) = self.selected_key() else {
                     return SuggestionsAction::Continue;
                 };
-                let item = self.item_at(store, self.selected);
-                if let Some(started) = item
-                    .and_then(|i| i.started_session.as_ref())
-                    .filter(|_| !another)
-                {
-                    if item.is_some_and(|i| self.retries(store, i, block)) {
-                        return SuggestionsAction::TryAgain(key, started.id.clone());
+                let Some(item) = self.item_at(store, self.selected) else {
+                    self.notice = Some("Suggestions changed. Reload and try again.".into());
+                    return SuggestionsAction::Continue;
+                };
+                if let Some(started) = item.started_session.as_ref().filter(|_| !another) {
+                    if self.retries(store, item, block) {
+                        return SuggestionsAction::TryAgain(store.target(&key), started.id.clone());
                     }
                     return SuggestionsAction::OpenSession(started.id.clone());
                 }
@@ -1188,7 +1385,7 @@ impl SuggestionsView {
                     self.error = Some(block_note(block).to_string());
                     return SuggestionsAction::Continue;
                 }
-                if item.is_some_and(|i| i.stale) {
+                if item.stale {
                     self.notice = Some(STALE_NOTE.to_string());
                     return SuggestionsAction::Continue;
                 }
@@ -1243,16 +1440,25 @@ impl SuggestionsView {
 
     /// Asks for `key`'s prefill; the dialog opens when it arrives.
     pub(super) fn prepare(&mut self, key: ItemKey, another: bool, store: &mut SuggestionsFeed) {
+        self.prepare_target(store.target(&key), another, store);
+    }
+
+    pub(super) fn prepare_target(
+        &mut self,
+        target: ActionTarget,
+        another: bool,
+        store: &mut SuggestionsFeed,
+    ) {
         self.begin();
         store.failed = None;
-        self.preparing = Some(key.clone());
+        self.preparing = Some(target.key.clone());
         self.prepare_another = another;
         if another {
             crate::tui::telemetry::report_feature_use(
                 crate::telemetry::feature_use::FeatureUse::SuggestStartAnother,
             );
         }
-        store.prepare(key);
+        store.prepare(target);
     }
 
     /// The prefill a prepare resolved, for the caller to open the dialog with.
@@ -1300,6 +1506,7 @@ impl SuggestionsView {
                 self.preparing = None;
                 if self.prepare_another {
                     start.suggestion = None;
+                    start.suggestion_trigger = None;
                 }
                 self.prepared = Some(start);
                 changed = true;
@@ -1330,6 +1537,16 @@ impl SuggestionsView {
         let mut keys = Vec::new();
         if let Some(item) = self.item_at(store, self.selected) {
             let key = (item.provider_id.clone(), item.id.clone());
+            if let Some(row) = self.group_rows.get(&key) {
+                keys.push(
+                    if self.expanded.contains(&row.key) {
+                        "← collapse"
+                    } else {
+                        "→ expand"
+                    }
+                    .into(),
+                );
+            }
             if item.started_session.is_some() {
                 let retry = self.retries(store, item, block);
                 keys.push(if retry { "↵ try again" } else { "↵ open" }.to_string());
@@ -1377,6 +1594,10 @@ impl SuggestionsView {
         };
         vec![
             ("j/k".to_string(), "select"),
+            (
+                "←/→ or Tab".to_string(),
+                "collapse or expand grouped suggestions",
+            ),
             (
                 "↵".to_string(),
                 "start with the preset, or open a started one",
@@ -1729,9 +1950,28 @@ impl SuggestionsView {
                 ]));
             }
             let current = index == self.selected;
+            let group_prefix = self
+                .group_rows
+                .get(&item_key)
+                .map(|row| {
+                    if item_key == row.anchor {
+                        format!(
+                            "{}{} ",
+                            if self.expanded.contains(&row.key) {
+                                "▾"
+                            } else {
+                                "▸"
+                            },
+                            row.count
+                        )
+                    } else {
+                        "  ↳ ".into()
+                    }
+                })
+                .unwrap_or_default();
             let marker = format!(
                 "{}{}",
-                if self.marked.contains(&item_key) {
+                if self.marked.iter().any(|target| target.key == item_key) {
                     "✓ "
                 } else {
                     "  "
@@ -1756,7 +1996,11 @@ impl SuggestionsView {
             let source_ref = store
                 .source_ref(item)
                 .map(|r| {
-                    let short = item.mapping_key.as_deref().and_then(|k| r.strip_prefix(k));
+                    let short = item
+                        .mapping_key
+                        .as_deref()
+                        .filter(|k| *k == group)
+                        .and_then(|k| r.strip_prefix(k));
                     plain_line(short.filter(|r| r.starts_with('#')).unwrap_or(r))
                 })
                 .unwrap_or_default();
@@ -1767,7 +2011,7 @@ impl SuggestionsView {
                 Span::styled(format!("{icon} "), icon_style),
                 Span::styled(
                     fixed_width(
-                        &plain_line(&format!("{marker}{}{state}", item.title)),
+                        &plain_line(&format!("{marker}{group_prefix}{}{state}", item.title)),
                         title_width,
                     ),
                     title_style,
@@ -1781,7 +2025,7 @@ impl SuggestionsView {
                     dim,
                 ),
             ]));
-            lines.push(self.subtitle(store, item, headed, mutation_block, theme));
+            lines.push(self.subtitle(store, item, headed, group, mutation_block, theme));
             selected_rows = if current {
                 (first, lines.len())
             } else {
@@ -1840,6 +2084,7 @@ impl SuggestionsView {
         store: &SuggestionsFeed,
         item: &Item,
         headed: bool,
+        group: &str,
         block: Option<MutationBlock>,
         theme: &Theme,
     ) -> Line<'static> {
@@ -1873,13 +2118,21 @@ impl SuggestionsView {
             ));
         }
         let mut parts = vec![item.reason.clone()];
+        if item_startable(item)
+            && self
+                .group_rows
+                .get(&item_key)
+                .is_some_and(|row| row.anchor != item_key)
+        {
+            parts.push("Manual start".into());
+        }
         // A heading already names the Project, or says there is none.
         let named = item
             .resolved_project
             .as_ref()
             .map(|p| p.name.clone())
             .or_else(|| item.project.clone());
-        if !(headed && item_group(item).is_some()) {
+        if !(headed && item_group(item).is_some_and(|(key, _)| key == group)) {
             parts.extend(named.or_else(|| (!headed).then(|| "No project".to_string())));
         }
         if let Some(author) = item.author.as_deref().filter(|a| !a.trim().is_empty()) {
@@ -1983,7 +2236,7 @@ const MAX_START_BATCH: usize = 25;
 
 /// A set of marked suggestions started through the daemon's batch start.
 struct Batch {
-    pending: Vec<ItemKey>,
+    pending: Vec<ActionTarget>,
     started: usize,
     /// Left for a hooks review the user has to read.
     review: usize,
@@ -1999,6 +2252,13 @@ pub(super) struct BatchStep {
     pub summary: Option<String>,
 }
 
+/// One worker response, with the tally for its own batch (never another Start).
+pub(super) struct StartReceipt {
+    pub target: ActionTarget,
+    pub answer: StartAnswer,
+    pub batch: Option<BatchStep>,
+}
+
 pub(super) struct FeedPoll {
     pub changed: bool,
     /// The daemon accepted a refresh request.
@@ -2006,7 +2266,7 @@ pub(super) struct FeedPoll {
     /// A prepared suggestion, with its key.
     pub start: Option<(ItemKey, Start)>,
     /// What the daemon answered to each start, with the item it was for.
-    pub started: Vec<(ItemKey, StartAnswer)>,
+    pub started: Vec<StartReceipt>,
     /// Failure of a user-initiated request; background reloads only log.
     pub error: Option<String>,
     /// The item whose prepare `error` belongs to; `None` for a reload, refresh or dismiss.
@@ -2024,10 +2284,10 @@ pub(super) struct SuggestionsFeed {
     profile: Option<String>,
     /// The other profile the daemon's suggestions belong to, while it differs.
     foreign_profile: Option<String>,
-    prepare_key: Option<ItemKey>,
-    start_key: Option<ItemKey>,
+    prepare_key: Option<ActionTarget>,
+    start_key: Option<ActionTarget>,
     /// The hooks review on screen: its item, the fingerprint it shows and the origin it was issued for.
-    held_trust: Option<(ItemKey, serde_json::Value, Option<Origin>)>,
+    held_trust: Option<(ActionTarget, serde_json::Value)>,
     /// The Home row setting the `ShowOnHome` in flight asks for.
     home_in_flight: Option<bool>,
     /// The origin the pre-trust confirmation on screen was opened for.
@@ -2036,6 +2296,9 @@ pub(super) struct SuggestionsFeed {
     held_auto_start: Option<(String, String, Option<Origin>)>,
     /// The batch being started: what is still waiting for an answer, and the tally.
     batch: Option<Batch>,
+    /// The actual chunk sent to the sequential worker. Invalidating a batch
+    /// clears this, so an old reply cannot consume a newly queued batch.
+    in_flight_batch: Option<Vec<ActionTarget>>,
     /// The last start or prepare that failed, shown on its row in the pane
     /// until the next try.
     pub(super) failed: Option<(ItemKey, String)>,
@@ -2086,6 +2349,7 @@ impl SuggestionsFeed {
             held_pre_trust: None,
             held_auto_start: None,
             batch: None,
+            in_flight_batch: None,
             home_in_flight: None,
             failed: None,
             blocked_prompts: std::collections::HashMap::new(),
@@ -2110,11 +2374,31 @@ impl SuggestionsFeed {
             Req::Load => self.load_attempt_at = Some(std::time::Instant::now()),
             Req::ShowOnHome { shown, .. } => self.home_in_flight = Some(*shown),
             Req::Prepare {
-                provider_id, id, ..
-            } => self.prepare_key = Some((provider_id.clone(), id.clone())),
+                provider_id,
+                id,
+                trigger,
+                origin,
+            } => {
+                self.prepare_key = Some(ActionTarget {
+                    key: (provider_id.clone(), id.clone()),
+                    trigger: trigger.clone(),
+                    origin: origin.clone(),
+                })
+            }
             Req::Start {
-                provider_id, id, ..
-            } => self.start_key = Some((provider_id.clone(), id.clone())),
+                provider_id,
+                id,
+                trigger,
+                origin,
+                ..
+            } => {
+                self.start_key = Some(ActionTarget {
+                    key: (provider_id.clone(), id.clone()),
+                    trigger: trigger.clone(),
+                    origin: origin.clone(),
+                })
+            }
+            Req::StartBatch { items, .. } => self.in_flight_batch = Some(items.clone()),
             Req::Dismiss {
                 provider_id,
                 id,
@@ -2145,6 +2429,19 @@ impl SuggestionsFeed {
             daemon: s.daemon.clone(),
             profile: s.profile.clone(),
         })
+    }
+
+    fn target(&self, key: &ItemKey) -> ActionTarget {
+        let trigger = self
+            .provider(&key.0)
+            .filter(|p| p.groups.is_some())
+            .and_then(|_| self.item(key))
+            .and_then(|item| item.trigger.clone());
+        ActionTarget {
+            key: key.clone(),
+            trigger,
+            origin: self.origin(),
+        }
     }
 
     fn item(&self, key: &ItemKey) -> Option<&Item> {
@@ -2226,9 +2523,11 @@ impl SuggestionsFeed {
             self.held_trust = None;
             self.loaded_at = None;
             self.load_attempt_at = None;
-            // Adopting the first profile keeps a prepare in flight unless its snapshot was foreign.
+            // Adopting the first profile keeps requests bound to a compatible
+            // snapshot. Leaving it invalidates their replies and queued starts
+            // even if the user later returns to exactly the same profile.
             if left_a_profile || foreign {
-                self.prepare_key = None;
+                self.abandon_starts();
             }
         }
     }
@@ -2300,7 +2599,8 @@ impl SuggestionsFeed {
     /// open, not started and undismissed, or dismissed within the undo window,
     /// in snapshot order. A started one is listed as its Session.
     pub(super) fn keys(&self) -> Vec<ItemKey> {
-        self.snapshot
+        let keys: Vec<_> = self
+            .snapshot
             .iter()
             .flat_map(|s| &s.items)
             .filter(|i| {
@@ -2310,6 +2610,16 @@ impl SuggestionsFeed {
                     && self.provider(&i.provider_id).is_some()
             })
             .map(|i| (i.provider_id.clone(), i.id.clone()))
+            .collect();
+        let groups = display_groups(self, &keys);
+        let mut seen = HashSet::new();
+        keys.into_iter()
+            .filter_map(|key| {
+                let Some(group) = groups.iter().find(|g| g.members.contains(&key)) else {
+                    return Some(key);
+                };
+                seen.insert(group.key.clone()).then(|| group.anchor.clone())
+            })
             .collect()
     }
 
@@ -2493,9 +2803,16 @@ impl SuggestionsFeed {
                     Res::Snapshot(parse())
                 }
                 Req::Prepare {
-                    provider_id, id, ..
+                    provider_id,
+                    id,
+                    trigger,
+                    ..
                 } => {
-                    _ = sink.send(format!("prepare {provider_id}/{id}"));
+                    let shown = trigger
+                        .as_ref()
+                        .map(|t| format!(" on {t}"))
+                        .unwrap_or_default();
+                    _ = sink.send(format!("prepare {provider_id}/{id}{shown}"));
                     Res::Prepared(Ok(Prepared {
                         title: "Prepared title".into(),
                         initial_prompt: "Prepared prompt".into(),
@@ -2516,19 +2833,35 @@ impl SuggestionsFeed {
                 Req::Start {
                     provider_id,
                     id,
+                    trigger,
                     review_fingerprint,
                     ..
                 } => {
                     let approved = review_fingerprint.map_or(String::new(), |f| format!(" {f}"));
-                    _ = sink.send(format!("start {provider_id}/{id}{approved}"));
+                    let shown = trigger
+                        .as_ref()
+                        .map(|t| format!(" on {t}"))
+                        .unwrap_or_default();
+                    _ = sink.send(format!("start {provider_id}/{id}{approved}{shown}"));
                     Res::Started(Ok(started.clone()))
                 }
                 Req::StartBatch { items, .. } => {
-                    let keys: Vec<String> = items.iter().map(|(p, i)| format!("{p}/{i}")).collect();
+                    let keys: Vec<String> = items
+                        .iter()
+                        .map(|target| {
+                            let (p, i) = &target.key;
+                            let shown = target
+                                .trigger
+                                .as_ref()
+                                .map(|t| format!(" on {t}"))
+                                .unwrap_or_default();
+                            format!("{p}/{i}{shown}")
+                        })
+                        .collect();
                     _ = sink.send(format!("start-batch {}", keys.join(" ")));
                     Res::StartedBatch(Ok(items
                         .into_iter()
-                        .map(|k| (k, started.clone()))
+                        .map(|target| (target.key, started.clone()))
                         .collect()))
                 }
                 Req::Refresh { .. } => Res::Refreshed(Ok(())),
@@ -2574,7 +2907,11 @@ impl SuggestionsFeed {
         if !pending.contains(key) {
             pending.push(key.clone());
         }
-        let trigger = self.item(key).and_then(|item| item.trigger.clone());
+        let trigger = if dismissed && !forever {
+            self.item(key).and_then(|item| item.trigger.clone())
+        } else {
+            self.target(key).trigger
+        };
         self.submit(Req::Dismiss {
             provider_id: key.0.clone(),
             id: key.1.clone(),
@@ -2587,15 +2924,12 @@ impl SuggestionsFeed {
 
     /// Starts the item with its preset, behind the request in flight.
     pub(super) fn start(&mut self, key: ItemKey) {
-        let origin = self.origin();
-        self.start_from(key, origin);
+        self.start_from(self.target(&key));
     }
 
-    /// Starts `key` bound to `origin`, which the worker refuses if the daemon
-    /// or profile changed since.
-    pub(super) fn start_from(&mut self, key: ItemKey, origin: Option<Origin>) {
+    pub(super) fn start_from(&mut self, target: ActionTarget) {
         self.failed = None;
-        self.submit_start(key, None, origin);
+        self.submit_start(target, None);
     }
 
     /// The daemon's `pre_trust_agent_folders` as of the last load, when it answered.
@@ -2652,8 +2986,30 @@ impl SuggestionsFeed {
         Ok(())
     }
 
+    /// Drop only work belonging to the abandoned batch, never any single Start.
+    fn abandon_batch(&mut self) {
+        self.batch = None;
+        self.in_flight_batch = None;
+        self.queued
+            .retain(|req| !matches!(req, Req::StartBatch { .. }));
+    }
+
+    /// The worker still finishes an already sent request; its reply must no
+    /// longer be attributed to this view or to any future request.
+    fn abandon_starts(&mut self) {
+        self.prepare_key = None;
+        self.start_key = None;
+        self.held_trust = None;
+        self.abandon_batch();
+        self.queued
+            .retain(|req| !matches!(req, Req::Prepare { .. } | Req::Start { .. }));
+    }
+
     /// Starts every key through the daemon's batch start, each as a one-click start.
-    pub(super) fn start_batch(&mut self, keys: Vec<ItemKey>) {
+    fn start_batch(&mut self, keys: Vec<ActionTarget>) {
+        if self.batch.is_some() || keys.is_empty() {
+            return;
+        }
         let origin = self.origin();
         self.failed = None;
         self.batch = Some(Batch {
@@ -2671,17 +3027,12 @@ impl SuggestionsFeed {
         }
     }
 
-    /// Counts the answer for `key` when it belongs to the batch; the caller
-    /// shows the step. `None` for a start that is not part of one.
-    pub(super) fn batch_answer(
-        &mut self,
-        key: &ItemKey,
-        answer: &StartAnswer,
-    ) -> Option<BatchStep> {
+    /// Count an answer only after matching it to the sent batch chunk.
+    fn batch_answer(&mut self, target: &ActionTarget, answer: &StartAnswer) -> Option<BatchStep> {
         let batch = self.batch.as_mut()?;
         batch
             .pending
-            .remove(batch.pending.iter().position(|k| k == key)?);
+            .remove(batch.pending.iter().position(|pending| pending == target)?);
         let failure = match answer {
             StartAnswer::Started { .. } | StartAnswer::AlreadyStarted(_) => {
                 batch.started += 1;
@@ -2755,14 +3106,14 @@ impl SuggestionsFeed {
     }
 
     /// Remembers the hooks review shown for `key`, bound to the list on screen.
-    pub(super) fn hold_trust(&mut self, key: ItemKey, fingerprint: serde_json::Value) {
-        self.held_trust = Some((key, fingerprint, self.origin()));
+    pub(super) fn hold_trust(&mut self, target: ActionTarget, fingerprint: serde_json::Value) {
+        self.held_trust = Some((target, fingerprint));
     }
 
     /// Asks for a fresh review after the daemon found the hooks changed.
-    pub(super) fn restart_after_trust_change(&mut self, key: ItemKey) {
+    pub(super) fn restart_after_trust_change(&mut self, target: ActionTarget) {
         self.hooks_changed = true;
-        self.start(key);
+        self.start_from(target);
     }
 
     pub(super) fn take_hooks_changed(&mut self) -> bool {
@@ -2784,18 +3135,18 @@ impl SuggestionsFeed {
 
     /// Starts again with the hooks the user approved, to the daemon and profile the review came from.
     pub(super) fn approve_held_trust(&mut self) {
-        if let Some((key, fingerprint, origin)) = self.held_trust.take() {
-            self.submit_start(key, Some(fingerprint), origin);
+        if let Some((target, fingerprint)) = self.held_trust.take() {
+            self.submit_start(target, Some(fingerprint));
         }
     }
 
     fn submit_start(
         &mut self,
-        key: ItemKey,
+        target: ActionTarget,
         review_fingerprint: Option<serde_json::Value>,
-        origin: Option<Origin>,
     ) {
-        let pending = (self.busy && self.start_key.as_ref() == Some(&key))
+        let key = &target.key;
+        let pending = (self.busy && self.start_key.as_ref().is_some_and(|a| &a.key == key))
             || self.queued.iter().any(|req| {
                 matches!(req, Req::Start { provider_id, id, .. }
                     if (provider_id, id) == (&key.0, &key.1))
@@ -2805,17 +3156,19 @@ impl SuggestionsFeed {
             return;
         }
         self.submit(Req::Start {
-            provider_id: key.0,
-            id: key.1,
+            provider_id: target.key.0,
+            id: target.key.1,
+            trigger: target.trigger,
             review_fingerprint,
-            origin,
+            origin: target.origin,
         });
     }
 
     /// Asks for `key`'s prefill. A second press while the first answer is
     /// pending must not queue a second dialog.
-    fn prepare(&mut self, key: ItemKey) {
-        let pending = (self.busy && self.prepare_key.as_ref() == Some(&key))
+    fn prepare(&mut self, target: ActionTarget) {
+        let key = &target.key;
+        let pending = (self.busy && self.prepare_key.as_ref().is_some_and(|a| &a.key == key))
             || self.queued.iter().any(|req| {
                 matches!(req, Req::Prepare { provider_id, id, .. }
                     if (provider_id, id) == (&key.0, &key.1))
@@ -2823,11 +3176,11 @@ impl SuggestionsFeed {
         if pending {
             return;
         }
-        let origin = self.origin();
         self.submit(Req::Prepare {
-            provider_id: key.0,
-            id: key.1,
-            origin,
+            provider_id: target.key.0,
+            id: target.key.1,
+            trigger: target.trigger,
+            origin: target.origin,
         });
     }
 
@@ -2846,7 +3199,7 @@ impl SuggestionsFeed {
             Err(TryRecvError::Disconnected) if self.busy => {
                 self.busy = false;
                 self.queued.clear();
-                self.batch = None;
+                self.abandon_starts();
                 self.home_in_flight = None;
                 out.error = Some("The suggestions worker stopped".into());
                 return out;
@@ -2857,6 +3210,7 @@ impl SuggestionsFeed {
         self.home_in_flight = None;
         let user = std::mem::take(&mut self.in_flight_user);
         let in_flight_dismiss = self.in_flight_dismiss.take();
+        let in_flight_batch = self.in_flight_batch.take();
         let req_kind = match &res {
             Res::Snapshot(_) => ResKind::Snapshot,
             Res::Prepared(_) => ResKind::Prepare,
@@ -2876,6 +3230,7 @@ impl SuggestionsFeed {
                 // dismissing or preparing from it would act on the wrong one.
                 self.foreign_profile = snapshot.profile;
                 self.snapshot = None;
+                self.abandon_starts();
                 self.loaded_at = Some(std::time::Instant::now());
                 out.changed = true;
             }
@@ -2891,49 +3246,95 @@ impl SuggestionsFeed {
                     self.dismissing.clear();
                     self.restoring.clear();
                     self.held_trust = None;
-                    self.batch = None;
+                    self.abandon_starts();
                 }
                 self.settle_dismissals();
                 self.loaded_at = Some(std::time::Instant::now());
                 out.changed = true;
             }
             Res::Prepared(Ok(prepared)) => {
-                if let Some(key) = self.prepare_key.take() {
-                    let start = start_for(self.snapshot.as_ref(), &key, prepared);
-                    out.start = Some((key, start));
+                if let Some(target) = self.prepare_key.take() {
+                    if self.target(&target.key) == target {
+                        let start = start_for(self.snapshot.as_ref(), &target, prepared);
+                        out.start = Some((target.key, start));
+                    } else {
+                        out.prepare_failed = Some(target.key);
+                        out.error = Some("The suggestion changed. Reload and try again.".into());
+                    }
                 } else {
                     // A profile switch dropped the request this answers.
                     out.error = Some("Profile changed, suggestion not started".into());
                 }
             }
             Res::Started(Ok(answer)) => match self.start_key.take() {
-                Some(key) => out.started.push((key, answer)),
-                None => out.error = Some("Profile changed, suggestion not started".into()),
+                Some(target) => out.started.push(StartReceipt {
+                    target,
+                    answer,
+                    batch: None,
+                }),
+                None => {
+                    out.error =
+                        Some("Suggestions changed while starting. Reload to see the result.".into())
+                }
             },
-            Res::StartedBatch(Ok(answers)) => out.started.extend(answers),
+            Res::StartedBatch(Ok(answers)) => {
+                if let Some(items) = in_flight_batch {
+                    // A missing, repeated or unexpected result cannot be counted
+                    // as success or used to start the remaining chunks blindly.
+                    let expected: HashSet<_> = items.iter().map(|target| &target.key).collect();
+                    let received: HashSet<_> = answers.iter().map(|(key, _)| key).collect();
+                    let complete = expected.len() == items.len()
+                        && received.len() == answers.len()
+                        && expected == received
+                        && self.batch.as_ref().is_some_and(|batch| {
+                            items.iter().all(|target| batch.pending.contains(target))
+                        });
+                    if !complete {
+                        self.abandon_batch();
+                        out.error =
+                            Some("Incomplete batch response. Reload before retrying.".into());
+                    } else {
+                        for (key, answer) in answers {
+                            let Some(target) =
+                                items.iter().find(|target| target.key == key).cloned()
+                            else {
+                                continue;
+                            };
+                            if let Some(batch) = self.batch_answer(&target, &answer) {
+                                out.started.push(StartReceipt {
+                                    target,
+                                    answer,
+                                    batch: Some(batch),
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    out.error = Some(
+                        "Suggestions changed while starting. Reload to see the result.".into(),
+                    );
+                }
+            }
             Res::Snapshot(Err(e))
             | Res::Refreshed(Err(e))
             | Res::Prepared(Err(e))
             | Res::Started(Err(e))
             | Res::StartedBatch(Err(e))
             | Res::PreTrusted(Err(e)) => {
-                if matches!(req_kind, ResKind::StartBatch) {
-                    // None of it started; a later chunk would only be answered with no batch to join.
-                    self.batch = None;
-                    self.queued
-                        .retain(|req| !matches!(req, Req::StartBatch { .. }));
-                }
-                if matches!(req_kind, ResKind::Prepare) {
-                    out.prepare_failed = self.prepare_key.take();
-                }
-                if matches!(req_kind, ResKind::Start) {
-                    if let (Some(key), Some(batch)) = (self.start_key.take(), self.batch.as_mut()) {
-                        batch.pending.retain(|k| *k != key);
-                        batch.failed += 1;
-                        if batch.pending.is_empty() {
-                            self.batch = None;
-                        }
+                let e = if matches!(req_kind, ResKind::StartBatch) {
+                    if in_flight_batch.is_some() {
+                        self.abandon_batch();
+                        format!("Could not confirm the batch result: {e}. Reload before retrying.")
+                    } else {
+                        "Suggestions changed while starting. Reload to see the result.".into()
                     }
+                } else if matches!(req_kind, ResKind::Start) && self.start_key.take().is_none() {
+                    "Suggestions changed while starting. Reload to see the result.".into()
+                } else {
+                    e
+                };
+                if matches!(req_kind, ResKind::Prepare) {
+                    out.prepare_failed = self.prepare_key.take().map(|target| target.key);
                 }
                 if let (ResKind::Snapshot, Some((key, dismissed, _))) =
                     (req_kind, in_flight_dismiss)
@@ -3049,6 +3450,7 @@ mod tests {
                 refreshing: false,
                 checks: vec![],
                 sources: vec![],
+                groups: None,
             }],
             items,
             prefs: shown_prefs(),
@@ -3173,6 +3575,7 @@ mod tests {
                 refreshing: false,
                 checks: vec![],
                 sources: vec![],
+                groups: None,
             }],
             items: vec![it],
             prefs: shown_prefs(),
@@ -3181,7 +3584,15 @@ mod tests {
         prep.title = hostile("a\nb");
         prep.initial_prompt = format!("{}\nsecond line", hostile("go"));
 
-        let start = start_for(Some(&snapshot), &("p".into(), "a".into()), prep);
+        let start = start_for(
+            Some(&snapshot),
+            &ActionTarget {
+                key: ("p".into(), "a".into()),
+                trigger: None,
+                origin: None,
+            },
+            prep,
+        );
         let clean = |s: &str| format!("{s}\u{fffd}[31m\u{fffd}x");
         assert_eq!(start.provider, clean("GitHub"));
         assert_eq!(start.source_ref, clean("ref"));
@@ -3217,6 +3628,113 @@ mod tests {
         });
         rig.view.sync(&rig.store);
         assert_eq!(rig.view.selected_key().unwrap().1, "b");
+    }
+
+    fn grouped_rig(worker: Worker<Req, Res>) -> Rig {
+        let mut rig = view_with(
+            vec![
+                item("base", Some("acme/repo"), false),
+                item("solo", Some("acme/repo"), false),
+                item("top", Some("acme/repo"), false),
+            ],
+            worker,
+        );
+        let provider = &mut rig.store.snapshot.as_mut().unwrap().providers[0];
+        provider.groups = Some(vec![crate::daemon::suggestions::Group {
+            member_ids: vec!["base".into(), "top".into()],
+            anchor_order: vec!["top".into(), "base".into()],
+        }]);
+        rig.view = SuggestionsView::new(&rig.store);
+        rig
+    }
+
+    #[test]
+    fn a_group_renders_at_its_best_rank_and_hidden_marks_do_not_start() {
+        let mut rig = grouped_rig(idle_worker());
+        assert_eq!(ids(&rig), ["top", "solo"]);
+        let collapsed = render_text(&rig);
+        assert!(row(&collapsed, "▸2 top").contains("top"));
+        assert!(!collapsed.contains("ref-base"));
+        press(&mut rig, KeyCode::Right, true);
+        assert_eq!(ids(&rig), ["top", "base", "solo"]);
+        let expanded = render_text(&rig);
+        assert!(row(&expanded, "▾2 top").contains("top"));
+        assert!(row(&expanded, "↳ base").contains("base"));
+        assert!(expanded.contains("Manual start"));
+        eprintln!("Collapsed group:\n{collapsed}\nExpanded group:\n{expanded}");
+
+        press(&mut rig, KeyCode::Down, true);
+        press(&mut rig, KeyCode::Char(' '), true);
+        press(&mut rig, KeyCode::Left, true);
+        assert_eq!(ids(&rig), ["top", "solo"]);
+        press(&mut rig, KeyCode::Enter, true);
+        assert_eq!(
+            rig.view.notice.as_deref(),
+            Some("The marked suggestions can no longer start.")
+        );
+        assert!(!rig.store.busy, "hidden member and anchor must not start");
+    }
+
+    #[test]
+    fn cross_repo_group_keeps_its_best_rank_and_one_heading() {
+        let mut items = vec![
+            item("a", Some("x"), false),
+            item("c", Some("x"), false),
+            item("b", Some("y"), false),
+            item("d", Some("y"), false),
+        ];
+        for (index, it) in items.iter_mut().enumerate() {
+            let repo = format!("owner/{}", it.project.as_deref().unwrap());
+            it.source_ref = format!("{repo}#{}", index + 1);
+            it.mapping_key = Some(repo);
+        }
+        let mut rig = view_with(items, idle_worker());
+        rig.store.snapshot.as_mut().unwrap().providers[0].groups =
+            Some(vec![crate::daemon::suggestions::Group {
+                member_ids: vec!["a".into(), "b".into()],
+                anchor_order: vec!["b".into(), "a".into()],
+            }]);
+        rig.view = SuggestionsView::new(&rig.store);
+        assert_eq!(ids(&rig), ["b", "d", "c"]);
+        press(&mut rig, KeyCode::Right, true);
+        assert_eq!(ids(&rig), ["b", "a", "d", "c"]);
+        let text = render_sized(&rig, None, 100, 36);
+        assert_eq!(text.matches("▾ y").count(), 1, "{text}");
+        assert_eq!(text.matches("▾ x").count(), 1, "{text}");
+        assert!(row(&text, "↳ a").contains("owner/x#1"), "{text}");
+    }
+
+    #[test]
+    fn prepare_keeps_its_member_and_occurrence_when_the_anchor_changes() {
+        let (sent, received) = std::sync::mpsc::channel();
+        let worker = Worker::spawn("group-prepare", move |req| {
+            let Req::Prepare { id, trigger, .. } = req else {
+                panic!("unexpected request")
+            };
+            sent.send((id, trigger)).unwrap();
+            Res::Prepared(Ok(prepared(Some("/repo"))))
+        });
+        let mut rig = grouped_rig(worker);
+        rig.store.snapshot.as_mut().unwrap().profile = Some("work".into());
+        press(&mut rig, KeyCode::Char('e'), true);
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ("top".into(), Some("trigger-top".into()))
+        );
+        rig.store.snapshot.as_mut().unwrap().providers[0]
+            .groups
+            .as_mut()
+            .unwrap()[0]
+            .anchor_order = vec!["base".into(), "top".into()];
+        rig.view.sync(&rig.store);
+        assert_eq!(rig.view.selected_key().unwrap().1, "top");
+        assert_eq!(ids(&rig), ["base", "top", "solo"]);
+        assert!(poll_until_settled(&mut rig));
+        let start = rig.view.take_prepared().unwrap();
+        let origin = start.suggestion.unwrap();
+        assert_eq!(origin.id, "top");
+        assert_eq!(origin.profile.as_deref(), Some("work"));
+        assert_eq!(start.suggestion_trigger.as_deref(), Some("trigger-top"));
     }
 
     #[test]
@@ -3313,7 +3831,7 @@ mod tests {
         let key = ("p".to_string(), "a".to_string());
         assert!(matches!(
             press(&mut rig, KeyCode::Enter, true),
-            SuggestionsAction::TryAgain(k, s) if k == key && s == "s1"
+            SuggestionsAction::TryAgain(k, s) if k.key == key && s == "s1"
         ));
     }
 
@@ -3753,7 +4271,7 @@ mod tests {
         press(&mut view, &mut store, KeyCode::Enter);
         assert_eq!(
             requests.recv_timeout(timeout).unwrap(),
-            "dismiss forever p/a on t1"
+            "dismiss forever p/a"
         );
     }
 
@@ -3924,7 +4442,7 @@ mod tests {
             vec![item("a", None, false)],
             Worker::seeded_for_test("t", Res::Snapshot(Err("x".into()))),
         );
-        rig.store.prepare_key = Some(("t".into(), "a".into()));
+        rig.store.prepare_key = Some(rig.store.target(&("t".into(), "a".into())));
         rig.store.snapshot.as_mut().unwrap().profile = Some("default".into());
         rig.store.profile = Some("default".into());
         rig.store.set_profile(Some("work".into()));
@@ -3966,6 +4484,322 @@ mod tests {
         assert!(rig.store.dismissing.is_empty());
         assert!(!rig.store.is_busy_for_test());
         assert_eq!(seen.try_iter().collect::<Vec<_>>(), ["load"]);
+    }
+
+    /// Hold a real worker request until the test supplies its reply: transitions
+    /// and further keypresses therefore happen before the first result.
+    fn held_starts() -> (
+        Rig,
+        std::sync::mpsc::Receiver<Req>,
+        std::sync::mpsc::Sender<Res>,
+    ) {
+        let (seen, requests) = std::sync::mpsc::channel();
+        let (answers, reply) = std::sync::mpsc::channel();
+        let worker = Worker::spawn("held-starts", move |req| {
+            let closed = failed(&req, "fixture closed".into());
+            if seen.send(req).is_err() {
+                return closed;
+            }
+            match reply.recv_timeout(Duration::from_secs(5)) {
+                Ok(response) => response,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => closed,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("fixture reply timed out")
+                }
+            }
+        });
+        let mut rig = view_with(vec![item("a", None, false), item("b", None, false)], worker);
+        // A legacy daemon may not name the publishing profile, so an A→B→A
+        // change can leave exactly the same item visible throughout.
+        rig.store.set_profile(Some("A".into()));
+        (rig, requests, answers)
+    }
+
+    fn next_start_result(store: &mut SuggestionsFeed) -> FeedPoll {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let polled = store.poll();
+            if polled.changed || !polled.started.is_empty() || polled.error.is_some() || !store.busy
+            {
+                return polled;
+            }
+            assert!(Instant::now() < deadline, "worker result did not arrive");
+            std::thread::yield_now();
+        }
+    }
+
+    fn reply_started(id: &str) -> StartAnswer {
+        StartAnswer::Started {
+            session_id: id.into(),
+            title: id.into(),
+        }
+    }
+
+    fn round_trip_profile(store: &mut SuggestionsFeed) {
+        store.set_profile(Some("B".into()));
+        store.set_profile(Some("A".into()));
+    }
+
+    #[test]
+    fn profile_round_trip_discards_the_old_batch_even_for_the_same_target() {
+        let (mut rig, requests, answers) = held_starts();
+        let key = ("p".into(), "a".into());
+        let target = rig.store.target(&key);
+        rig.store.start_batch(vec![target.clone()]);
+        assert!(matches!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Req::StartBatch { .. }
+        ));
+
+        round_trip_profile(&mut rig.store);
+        assert!(rig.store.target(&key) == target, "same visible occurrence");
+        rig.store.start_batch(vec![target.clone()]);
+        answers
+            .send(Res::StartedBatch(Ok(vec![(key, reply_started("old"))])))
+            .unwrap();
+        let old = next_start_result(&mut rig.store);
+        assert!(
+            old.started.is_empty(),
+            "old batch result attributed to the new batch"
+        );
+        assert!(rig
+            .store
+            .batch
+            .as_ref()
+            .is_some_and(|batch| batch.pending == [target]));
+        assert!(matches!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Req::StartBatch { .. }
+        ));
+    }
+
+    #[test]
+    fn a_second_batch_keeps_its_marks_until_the_first_settles() {
+        let (mut rig, requests, answers) = held_starts();
+        press(&mut rig, KeyCode::Char(' '), true);
+        press(&mut rig, KeyCode::Enter, true);
+        assert!(matches!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Req::StartBatch { .. }
+        ));
+        press(&mut rig, KeyCode::Down, true);
+        press(&mut rig, KeyCode::Char(' '), true);
+        press(&mut rig, KeyCode::Enter, true);
+        assert_eq!(rig.view.marked.len(), 1, "disjoint marks were lost");
+        assert_eq!(rig.view.marked[0].key.1, "b");
+        assert_eq!(rig.store.batch.as_ref().unwrap().pending[0].key.1, "a");
+        assert!(!rig
+            .store
+            .queued
+            .iter()
+            .any(|req| matches!(req, Req::StartBatch { .. })));
+        answers
+            .send(Res::StartedBatch(Ok(vec![(
+                ("p".into(), "a".into()),
+                reply_started("first"),
+            )])))
+            .unwrap();
+        let first = next_start_result(&mut rig.store);
+        assert_eq!(first.started.len(), 1);
+        assert_eq!(
+            first.started[0].batch.as_ref().unwrap().summary.as_deref(),
+            Some("Started 1.")
+        );
+        press(&mut rig, KeyCode::Enter, true);
+        let Req::StartBatch { items, .. } = requests.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected second batch")
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].key.1, "b");
+        assert!(rig.view.marked.is_empty());
+    }
+
+    #[test]
+    fn a_cancelled_batch_transport_error_cannot_erase_the_new_batch() {
+        let (mut rig, requests, answers) = held_starts();
+        let target = rig.store.target(&("p".into(), "a".into()));
+        rig.store.start_batch(vec![target.clone()]);
+        assert!(matches!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Req::StartBatch { .. }
+        ));
+        round_trip_profile(&mut rig.store);
+        rig.store.start_batch(vec![target.clone()]);
+        answers
+            .send(Res::StartedBatch(Err("connection lost".into())))
+            .unwrap();
+        let old = next_start_result(&mut rig.store);
+        assert!(old.started.is_empty());
+        assert!(
+            rig.store
+                .batch
+                .as_ref()
+                .is_some_and(|batch| batch.pending == [target]),
+            "the stale transport error erased the new batch"
+        );
+        assert!(matches!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Req::StartBatch { .. }
+        ));
+    }
+
+    #[test]
+    fn profile_round_trip_discards_the_old_single_start() {
+        let (mut rig, requests, answers) = held_starts();
+        let key = ("p".into(), "a".into());
+        rig.store.start(key.clone());
+        assert!(matches!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Req::Start { .. }
+        ));
+        round_trip_profile(&mut rig.store);
+        rig.store.start(key);
+        answers
+            .send(Res::Started(Ok(reply_started("old"))))
+            .unwrap();
+        let old = next_start_result(&mut rig.store);
+        assert!(
+            old.started.is_empty(),
+            "old individual result attributed after profile round trip"
+        );
+        assert!(matches!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Req::Start { .. }
+        ));
+    }
+
+    #[test]
+    fn an_individual_transport_error_does_not_consume_a_batch_item() {
+        let (mut rig, requests, answers) = held_starts();
+        let key = ("p".into(), "a".into());
+        rig.store.start(key.clone());
+        assert!(matches!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Req::Start { .. }
+        ));
+        let target = rig.store.target(&key);
+        rig.store.start_batch(vec![target.clone()]);
+        answers
+            .send(Res::Started(Err("connection lost".into())))
+            .unwrap();
+        let first = next_start_result(&mut rig.store);
+        assert!(first.error.is_some());
+        assert!(
+            rig.store
+                .batch
+                .as_ref()
+                .is_some_and(|batch| batch.pending == [target]),
+            "the individual error consumed the independently queued batch item"
+        );
+        assert!(matches!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Req::StartBatch { .. }
+        ));
+    }
+
+    #[test]
+    fn foreign_snapshot_cancels_the_batch_waiting_behind_it() {
+        let (mut rig, requests, answers) = held_starts();
+        rig.store.reload();
+        assert!(matches!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Req::Load
+        ));
+        let target = rig.store.target(&("p".into(), "a".into()));
+        rig.store.start_batch(vec![target]);
+        let mut foreign = rig.store.snapshot.clone().unwrap();
+        foreign.profile = Some("B".into());
+        answers.send(Res::Snapshot(Ok(foreign))).unwrap();
+        let reply = next_start_result(&mut rig.store);
+        assert!(reply.changed);
+        assert!(rig.store.snapshot.is_none());
+        assert!(rig.store.batch.is_none());
+        assert!(rig.store.queued.is_empty());
+        assert!(!rig.store.busy, "must not dispatch a stale chunk");
+    }
+
+    #[test]
+    fn a_profile_switch_cannot_start_a_row_from_a_dropped_snapshot() {
+        let (mut rig, _requests, _answers) = held_starts();
+        rig.store.snapshot.as_mut().unwrap().profile = Some("A".into());
+        rig.store.set_profile(Some("B".into()));
+        assert!(rig.store.snapshot.is_none());
+        assert!(
+            rig.view.selected_key().is_some(),
+            "view has not yet synchronized"
+        );
+        press(&mut rig, KeyCode::Enter, true);
+        assert!(!rig.store.busy, "no unbound Start from the old row");
+        press(&mut rig, KeyCode::Char('e'), true);
+        assert!(!rig.store.busy, "no unbound Prepare from the old row");
+    }
+
+    #[test]
+    fn an_individual_success_cannot_be_tallied_for_a_batch_with_the_same_key() {
+        let (mut rig, requests, answers) = held_starts();
+        let key = ("p".into(), "a".into());
+        rig.store.start(key.clone());
+        assert!(matches!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Req::Start { .. }
+        ));
+        let target = rig.store.target(&key);
+        rig.store.start_batch(vec![target.clone()]);
+        answers
+            .send(Res::Started(Ok(reply_started("single"))))
+            .unwrap();
+        let first = next_start_result(&mut rig.store);
+        assert_eq!(first.started.len(), 1);
+        assert!(first.started[0].batch.is_none());
+        assert!(rig
+            .store
+            .batch
+            .as_ref()
+            .is_some_and(|batch| batch.pending == [target]));
+        assert!(matches!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Req::StartBatch { .. }
+        ));
+        answers
+            .send(Res::StartedBatch(Ok(vec![(key, reply_started("batch"))])))
+            .unwrap();
+        let second = next_start_result(&mut rig.store);
+        assert_eq!(second.started.len(), 1);
+        assert_eq!(
+            second.started[0].batch.as_ref().unwrap().summary.as_deref(),
+            Some("Started 1.")
+        );
+        assert!(rig.store.batch.is_none());
+    }
+
+    #[test]
+    fn an_incomplete_batch_response_never_emits_partial_results_or_dispatches_the_next_chunk() {
+        let (mut rig, requests, answers) = held_starts();
+        let targets = (0..=MAX_START_BATCH)
+            .map(|index| rig.store.target(&("p".into(), index.to_string())))
+            .collect();
+        rig.store.start_batch(targets);
+        let Req::StartBatch { items, .. } = requests.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected first chunk")
+        };
+        assert_eq!(items.len(), MAX_START_BATCH);
+        answers
+            .send(Res::StartedBatch(Ok(vec![(
+                items[0].key.clone(),
+                reply_started("partial"),
+            )])))
+            .unwrap();
+        let first = next_start_result(&mut rig.store);
+        assert!(first.started.is_empty());
+        assert!(first
+            .error
+            .as_deref()
+            .is_some_and(|message| message.contains("Incomplete batch response")));
+        assert!(rig.store.batch.is_none());
+        assert!(rig.store.queued.is_empty());
+        assert!(!rig.store.busy);
     }
 
     #[test]

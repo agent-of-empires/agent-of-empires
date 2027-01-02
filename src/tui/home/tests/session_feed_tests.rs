@@ -791,6 +791,7 @@ fn active_profile_disappearance_requires_reselection() {
             tool: None,
             preset: Default::default(),
             suggestion: None,
+            suggestion_trigger: None,
         });
         assert!(!view.suggestions_focused);
         assert!(view.new_dialog.is_none());

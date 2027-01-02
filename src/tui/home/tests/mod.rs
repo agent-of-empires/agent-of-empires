@@ -776,6 +776,7 @@ fn creation_data(project_dir: &std::path::Path, title: &str, group: &str) -> New
         initial_prompt: None,
         issue_text: None,
         suggestion: None,
+        suggestion_trigger: None,
     }
 }
 

@@ -1,4 +1,5 @@
 import { prepareSuggestion } from "./api";
+import { memberArgs } from "./suggestionFilter";
 import { OFFLINE_TITLE } from "./connectionState";
 import { reportError, reportInfo } from "./toastBus";
 import type {
@@ -59,8 +60,10 @@ export function lockTitle(readOnly: boolean, offline: boolean, cityhall = false)
 }
 
 /** The kind's preset prompt for this item, on the clipboard. */
-export async function copySuggestionPrompt(item: Pick<SuggestionItem, "provider_id" | "id">) {
-  const r = await prepareSuggestion(item.provider_id, item.id);
+export async function copySuggestionPrompt(
+  item: Pick<SuggestionItem, "provider_id" | "id" | "memberGroup" | "trigger">,
+) {
+  const r = await prepareSuggestion(...memberArgs(item));
   if (!r.ok) return reportError(r.error);
   await copyPrompt(r.data.initial_prompt);
 }

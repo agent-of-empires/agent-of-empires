@@ -4829,16 +4829,24 @@ export const runSuggestionChecks = () => suggestionRequest("/api/suggestions/che
 
 /** `scope` is `trigger` to hide only the published occurrence, `item` to hide it for good.
  * `item` is left off, which older daemons read as their default. */
-export const dismissSuggestion = (providerId: string, id: string, scope: "item" | "trigger", trigger?: string) =>
+export const dismissSuggestion = (
+  providerId: string,
+  id: string,
+  scope: "item" | "trigger",
+  trigger?: string,
+  expected_profile?: string,
+) =>
   suggestionMutation("/api/suggestions/dismiss", "POST", {
     provider_id: providerId,
     id,
-    ...(scope === "trigger" ? { scope, trigger } : {}),
+    ...(scope === "trigger" ? { scope } : {}),
+    trigger,
+    expected_profile,
   });
 
 /** Restores an item hidden by either scope. */
-export const restoreSuggestion = (providerId: string, id: string) =>
-  suggestionMutation("/api/suggestions/undismiss", "POST", { provider_id: providerId, id });
+export const restoreSuggestion = (providerId: string, id: string, trigger?: string, expected_profile?: string) =>
+  suggestionMutation("/api/suggestions/undismiss", "POST", { provider_id: providerId, id, trigger, expected_profile });
 
 export const updateSuggestionSource = (providerId: string, criterion: string, enabled: boolean) =>
   suggestionMutation("/api/suggestions/sources", "PATCH", { provider_id: providerId, criterion, enabled });
@@ -4860,8 +4868,13 @@ export const putSuggestionAutoStart = (
   });
 
 /** Resolves the wizard prefill. Creates nothing. */
-export const prepareSuggestion = (providerId: string, id: string) =>
-  suggestionRequest<SuggestionPrepared>("/api/suggestions/prepare", "POST", { provider_id: providerId, id });
+export const prepareSuggestion = (providerId: string, id: string, trigger?: string, expected_profile?: string) =>
+  suggestionRequest<SuggestionPrepared>("/api/suggestions/prepare", "POST", {
+    provider_id: providerId,
+    id,
+    trigger,
+    expected_profile,
+  });
 
 export type SuggestionPrefsPatch = Partial<Omit<SuggestionPrefs, "provider_order">> & {
   provider_order?: string[];
@@ -4896,6 +4909,8 @@ export interface StartHooksReview {
 }
 
 export interface StartOptions {
+  trigger?: string;
+  expected_profile?: string;
   /** Links the item's repo to this registered Project, then starts. */
   project?: { path: string };
   approve_hooks?: boolean;
@@ -4974,12 +4989,15 @@ export const START_BATCH_MAX = 25;
  * Starts the items in one request, one after another on the daemon, never approving hooks.
  * The results come back in the order sent, each as `startSuggestion` would have answered it.
  */
-export async function startSuggestions(items: { provider_id: string; id: string }[]): Promise<StartResult[]> {
+export async function startSuggestions(
+  items: { provider_id: string; id: string; trigger?: string }[],
+  expected_profile?: string,
+): Promise<StartResult[]> {
   const failAll = (error: string): StartResult[] => items.map(() => ({ kind: "error", error }));
   let res: Response;
   let text: string;
   try {
-    res = await fetch("/api/suggestions/start-batch", jsonInit("POST", { items }));
+    res = await fetch("/api/suggestions/start-batch", jsonInit("POST", { items, expected_profile }));
     text = await res.text();
   } catch (error) {
     return failAll(`Network error: ${error instanceof Error ? error.message : "connection failed"}`);

@@ -1128,7 +1128,7 @@ Plugin [settings](#settings) whose key starts with `suggestion_` also show in Se
 | Method | Params | Result |
 |---|---|---|
 | `suggestions.sources` | `{}` | `{ sources: [{ criterion, enabled }] }` |
-| `suggestions.set` | `{ items }` | `{ ok, accepted, dropped }` |
+| `suggestions.set` | `{ items, groups? }` | `{ ok, accepted, dropped }` |
 | `suggestions.error` | `{ message, fix?: { label, method } }` | `{ ok }` |
 | `suggestions.checks.set` | `{ checks }` | `{ ok, stored }` |
 
@@ -1145,6 +1145,10 @@ An item is `{ id, title, reason, source_url, source_ref, preview, author?, proje
 - `previous_ids` has more than 32 IDs, an ID is empty or whitespace-only, is longer than 256 bytes or equals the item's own `id`, repeats within the publication, or the plugin's `api_version` is below 75;
 - there are more than 500 items, or a string exceeds its bound (`id` and `mapping_key` 256 bytes, `title`, `author` and `draft.title` 512, `reason`, `source_url`, `source_ref` and each variable value 2 KiB, `preview` 16 KiB, `draft.prompt` 64 KiB, `project` 4 KiB).
 
+With API 76 a provider may optionally publish `groups: [{ member_ids, anchor_order }]` beside the flat `items`. Each group has at least two unique current item IDs, no member belongs to two groups, and `anchor_order` is a permutation of `member_ids`. A group has no ID or independent action: member order is presentation order, anchor order chooses the first visible member, and the card takes its best visible rank. Never list a sibling in `previous_ids`, including after a split, omission or rank change: those are different members, not old IDs for this member. Before applying renames the host rejects invalid groups and aliases from a member of the incoming group or the last retained publication. It deliberately keeps no historical group identity and cannot infer a relationship after a group has disappeared. The 500 limit counts the flat member records, not references or cards. Items and metadata replace the provider publication atomically; omitted or empty groups clear the metadata. API 75 workers continue publishing flat items without `groups`. The host creates the metadata in data schema 95; older hosts refuse that newer schema rather than running auto-start without knowledge of grouping. As with other migrations, do not bypass the downgrade guard.
+
+Grouped members are manual-only; worker RPC starts are refused even with a matching trigger. The host excludes them from auto-start selection and rechecks at both the attempt and Session-link claim, so regrouping before a create is admitted cannot start one automatically. An already admitted Session stays attributed to the same member. Rank, grouping, splitting and rejoining never change a member's trigger, dismissal or Session link. A change to its draft (for example moving from a combined draft to its own draft) can release a trigger-scoped dismissal and make that member visible again; this is not caused by reordering. Clients use provider-local `groups` in the snapshot and the flat item's `id` and `trigger` for member actions. A filtered group may have only one remaining visible member, which is still manual-only. No action targets the card or substitutes a sibling for a stale member.
+
 After validation, items of a source that is not enabled are dropped and counted in `dropped`. `stale: true` marks an item whose source closed or changed; clients dim it and offer only Dismiss, and put the explanation in `reason`. Core drops a stale item, counted in `dropped`, at the first publish more than 24 hours after the one that first marked it stale, and keeps dropping it while the provider publishes it stale. Publishing it without `stale` starts it over. `suggestions.error` messages are limited to 4096 bytes.
 
 Each `suggestions.set` replaces the provider's whole set, so an empty `items` clears it and an item left out disappears. `suggestions.error` records the failure on the provider and keeps the last published items; the next successful `suggestions.set` clears it. A user's dismissal is stored by provider and item `id` and never changes the source, so reuse an `id` only for the same suggestion unless the rename is named in `previous_ids`. A permanent dismissal (`scope: "item"`, the default) survives republishing. A trigger-scoped one (`scope: "trigger"`) hides only the occurrence published when the user dismissed it: the item stays hidden while it is republished unchanged and returns when a later publish changes what it shows or would start (`title`, `reason`, `preview`, `source_url`, `source_ref`, `variables`, `draft`). Changes to `author`, `project`, `mapping_key`, `criterion` or `stale` are not a new occurrence.
@@ -1157,26 +1161,28 @@ Each call replaces the provider's whole list. It fails with invalid-params, and 
 
 ### Suggestions API
 
-Suggestions are stored per profile. The routes below list and act on them; only `POST /api/suggestions/start` and `start-batch` create sessions. Mutations return 403 `read_only` in read-only mode and are refused in CityHall mode; the `GET` routes below stay readable in both, and so does `POST /api/suggestions/prepare`, which mutates nothing (CityHall's "Start with changes" needs it, and `POST /api/sessions` is allowed there). `start` is refused. Item bodies name an item by `{ "provider_id", "id" }`, since an `id` is only unique within a provider.
+Suggestions are stored per profile. The routes below list and act on them; only `POST /api/suggestions/start` and `start-batch` create sessions. Mutations return 403 `read_only` in read-only mode and are refused in CityHall mode; the `GET` routes below stay readable in both, and so does `POST /api/suggestions/prepare`, which mutates nothing (CityHall's "Start with changes" needs it, and `POST /api/sessions` is allowed there). `start` is refused. Item bodies name an item by `{ "provider_id", "id" }`, since an `id` is only unique within a provider. For grouped members, send the snapshot's `profile` as `expected_profile` and each member's `trigger` on prepare, start, dismiss and undismiss. For a batch, send the profile once and the trigger on each item. A missing trigger for a grouped member or an outdated trigger yields 409 `stale_suggestion`. Flat legacy actions can omit it.
+
+When the wizard creates a Session, it passes `suggestion_trigger` on the request and the source profile in `suggestion.profile`. The Session's target `profile` is independent. A change of source profile must not retarget a selected member.
 
 | Route | Body | Result |
 |---|---|---|
-| `GET /api/suggestions` | none | `{ profile?, providers: [{ id, name, enabled, status, error?, updated_at?, refreshing, sources: [{ criterion, label, description, variables, enabled, preset, customized }], checks: [{ id, label, status, detail, fix }] }], items, prefs: { homepage, sidebar, refresh_minutes, show_source_ref, provider_order }, setup_offered }`; `setup_offered` says whether the host may offer suggested-session setup |
+| `GET /api/suggestions` | none | `{ profile?, providers: [{ id, name, enabled, status, error?, updated_at?, refreshing, sources: [{ criterion, label, description, variables, enabled, preset, customized }], checks: [{ id, label, status, detail, fix }], groups: [{ member_ids, anchor_order }] }], items, prefs: { homepage, sidebar, refresh_minutes, show_source_ref, provider_order }, setup_offered }`; `setup_offered` says whether the host may offer suggested-session setup |
 | `POST /api/suggestions/refresh` | none | `{ ok, notified }` |
 | `POST /api/suggestions/checks/run` | none | `{ ok, notified }` |
 | `POST /api/suggestions/push` | `{ title, prompt, reason?, project?, id?, pushed_by? }` | `{ ok, id }`; adds or replaces a built-in `builtin.agent` item. Used by `aoe suggest` and the `suggest_session` MCP tool |
-| `POST /api/suggestions/dismiss` | `{ provider_id, id, scope?: "item" \| "trigger", trigger? }` | `{ ok }`; an omitted `scope` is `"item"`. When `scope` is `"trigger"` and `trigger` is sent, a value that no longer matches the stored occurrence fails with 409 `stale_suggestion` and stores nothing |
-| `POST /api/suggestions/undismiss` | `{ provider_id, id }` | `{ ok }` |
+| `POST /api/suggestions/dismiss` | `{ expected_profile?, provider_id, id, scope?: "item" \| "trigger", trigger? }` | `{ ok }`; an omitted `scope` is `"item"`. When `trigger` is sent, a value that no longer matches the stored occurrence fails with 409 `stale_suggestion` and stores nothing |
+| `POST /api/suggestions/undismiss` | `{ expected_profile?, provider_id, id, trigger? }` | `{ ok }` |
 | `PATCH /api/suggestions/sources` | `{ provider_id, criterion, enabled }` | `{ provider_id, criterion, enabled }` |
 | `PATCH /api/suggestions/prefs` | any of `{ homepage, sidebar, refresh_minutes, show_source_ref, provider_order, provider_enabled }` | `{ ok }` |
 | `GET /api/suggestions/presets` | none | `{ presets: [{ provider_id, criterion, customized, preset, defaults }] }`, one per declared source |
 | `PUT /api/suggestions/presets` | `{ provider_id, criterion, preset }` | `{ provider_id, criterion, customized: true, preset, defaults }` |
 | `DELETE /api/suggestions/presets?provider_id=&criterion=` | none | 204 |
 | `PUT /api/suggestions/auto-start` | `{ provider_id, criterion, enabled, cap?, in_flight? }` | `{ provider_id, criterion, auto_start: { cap, in_flight } \| null }`; `cap` (per refresh) and `in_flight` (Sessions this kind auto started, running at once in one Project) are each 1 to 10, default 3; `builtin.agent` is refused with 400 |
-| `POST /api/suggestions/start` | `{ provider_id, id, project?: { path }, approve_hooks?, review_fingerprint? }` | 201 `{ session_id, title }` |
-| `POST /api/suggestions/start-batch` | `{ items: [{ provider_id, id }] }` (1 to 25) | 200 `{ results: [{ provider_id, id, status, body }] }`; each `status` and `body` is what `start` answers for that item |
+| `POST /api/suggestions/start` | `{ expected_profile?, provider_id, id, trigger?, project?: { path }, approve_hooks?, review_fingerprint? }` | 201 `{ session_id, title }` |
+| `POST /api/suggestions/start-batch` | `{ expected_profile?, items: [{ provider_id, id, trigger? }] }` (1 to 25) | 200 `{ results: [{ provider_id, id, status, body }] }`; each `status` and `body` is what `start` answers for that item |
 | `POST /api/suggestions/fix` | `{ provider_id }` | `{ ok, notified }` |
-| `POST /api/suggestions/prepare` | `{ provider_id, id }` | `{ title, initial_prompt, customized, source_ref, project, extra_projects, tool, view, yolo, sandbox, worktree }`; `view` is `structured` or `terminal` |
+| `POST /api/suggestions/prepare` | `{ expected_profile?, provider_id, id, trigger? }` | `{ title, initial_prompt, customized, source_ref, project, extra_projects, tool, view, yolo, sandbox, worktree }`; `view` is `structured` or `terminal` |
 | `GET /api/suggestions/mappings` | none | `{ mappings: [{ provider_id, mapping_key, projects }] }` |
 | `PUT /api/suggestions/mappings` | `{ provider_id, mapping_key, projects }` | `{ provider_id, mapping_key, projects }` |
 | `DELETE /api/suggestions/mappings?provider_id=&mapping_key=` | none | `{ ok, deleted }` |
@@ -1228,19 +1234,19 @@ the served profile, as the HTTP routes do: a mismatch is refused with
 |---|---|---|---|
 | `suggestions.get` | `suggestions.read` | `{}` | The `GET /api/suggestions` snapshot plus `links: [{ provider_id, item_id, session_id, started_via, started_prompt }]` (CityHall hides links of terminal Sessions) and `mappings: [{ provider_id, mapping_key, projects }]` |
 | `suggestions.projects` | `suggestions.read` | `{}` | `{ projects: [{ name, path, origin }] }`, the registered projects and their git origin slug for mappings |
-| `suggestions.prepare` | `suggestions.read` | `{ provider_id, id }` | The wizard prefill, as `POST /api/suggestions/prepare` |
+| `suggestions.prepare` | `suggestions.read` | `{ provider_id, id, trigger? }` | The wizard prefill, as `POST /api/suggestions/prepare`. Grouped members require their snapshot `trigger`. |
 | `suggestions.refresh` | `suggestions.write` | `{ provider_id? }` | `{ ok, notified }`; asks all enabled providers, or one, to refresh |
 | `suggestions.checks.run` | `suggestions.write` | `{}` | `{ ok, notified }` |
 | `suggestions.fix` | `suggestions.write` | `{ provider_id }` | `{ ok, notified }`; runs the provider's stored fix |
-| `suggestions.dismiss` | `suggestions.write` | `{ provider_id, id, scope?, trigger? }` | `{ ok }`; `scope` is `item` (default) or `trigger` |
-| `suggestions.restore` | `suggestions.write` | `{ provider_id, id }` | `{ ok }` |
+| `suggestions.dismiss` | `suggestions.write` | `{ provider_id, id, scope?, trigger? }` | `{ ok }`; `scope` is `item` (default) or `trigger`. Grouped members require their snapshot `trigger` for either scope. |
+| `suggestions.restore` | `suggestions.write` | `{ provider_id, id, trigger? }` | `{ ok }`. Grouped members require their snapshot `trigger`. |
 | `suggestions.source.set` | `suggestions.write` | `{ provider_id, criterion, enabled }` | `{ provider_id, criterion, enabled }`; notifies the provider to refresh |
 | `suggestions.prefs.set` | `suggestions.write` | Any of `{ homepage, sidebar, refresh_minutes, show_source_ref, provider_order, provider_enabled }` | `{ ok }`; notifies providers when `refresh_minutes` changes |
 | `suggestions.preset.set` | `suggestions.write` (+ `session.prompt` for a non-null `preset.prompt`) | `{ provider_id, criterion, preset }` | `{ provider_id, criterion, customized: true, preset, defaults, project_overrides }` |
 | `suggestions.preset.reset` | `suggestions.write` | `{ provider_id, criterion }` | `{}` |
 | `suggestions.mapping.set` | `suggestions.write` | `{ provider_id, mapping_key, projects }` | `{ provider_id, mapping_key, projects }` |
 | `suggestions.mapping.delete` | `suggestions.write` | `{ provider_id, mapping_key }` | `{ ok, deleted }` |
-| `suggestions.start` | `suggestions.write` (+ `session.unattended` for a YOLO start, + `session.prompt` when the start sends a non-empty initial prompt, preset or draft) | `{ provider_id, id, project?: { path } }` | `{ session_id, title }`; creates the Session as `POST /api/suggestions/start` does |
+| `suggestions.start` | `suggestions.write` (+ `session.unattended` for a YOLO start, + `session.prompt` when the start sends a non-empty initial prompt, preset or draft) | `{ provider_id, id, trigger?, project?: { path } }` | `{ session_id, title }`; creates the Session as `POST /api/suggestions/start` does. Workers cannot start grouped members, even with a matching `trigger`. |
 
 Values, defaults and validation match the [Suggestions API](#suggestions-api)
 routes. The host owns creation, profile checks and the hooks trust gate: a

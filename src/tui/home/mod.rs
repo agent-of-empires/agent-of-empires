@@ -843,9 +843,7 @@ pub(super) struct PendingExtensionDecision {
 /// A one-click start to repeat once the runtime accepts its blocked Session's Trash.
 pub(super) struct RetryAfterTrash {
     pub(super) session_id: String,
-    pub(super) key: (String, String),
+    pub(super) target: crate::tui::suggestions::ActionTarget,
     /// The runtime the Trash request went to.
     pub(super) epoch: String,
-    /// The suggestions daemon and profile the retry was asked from.
-    pub(super) origin: Option<crate::tui::suggestions::Origin>,
 }

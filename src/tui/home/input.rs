@@ -2625,15 +2625,13 @@ impl HomeView {
                         );
                     }
                 }
-                SuggestionsAction::TryAgain(key, session_id) => {
+                SuggestionsAction::TryAgain(target, session_id) => {
                     let epoch = self.session_feed.applied_epoch().map(str::to_owned);
-                    let origin = self.suggestions_feed.origin();
                     if let Some(epoch) = epoch.filter(|_| self.trash_session_by_id(&session_id)) {
                         self.start_after_trash = Some(super::RetryAfterTrash {
                             session_id,
-                            key,
+                            target,
                             epoch,
-                            origin,
                         });
                         if let Some(view) = &mut self.suggestions_view {
                             view.set_notice(

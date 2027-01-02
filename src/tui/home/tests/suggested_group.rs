@@ -940,9 +940,12 @@ fn a_second_try_again_is_refused_while_one_is_in_flight() {
     let mut commands = env.view.session_feed.request_driver_for_test();
     let pending = crate::tui::home::RetryAfterTrash {
         session_id: "other".into(),
-        key: ("gh".into(), "other".into()),
+        target: crate::tui::suggestions::ActionTarget {
+            key: ("gh".into(), "other".into()),
+            trigger: None,
+            origin: None,
+        },
         epoch: "test".into(),
-        origin: None,
     };
     env.view.start_after_trash = Some(pending);
     env.view.handle_key(key(KeyCode::Enter), None);
