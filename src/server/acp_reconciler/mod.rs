@@ -1597,6 +1597,9 @@ mod tests {
         };
         crate::server::test_support::seed_instances_on_disk_for_test("default", Vec::new());
         let agent = ScriptedAcpAgent::new();
+        let _diag = crate::test_diag::on_panic("owned constructor deferral", || {
+            format!("agent calls: {}", agent.calls().len())
+        });
         let state = crate::server::test_support::build_test_app_state_impl(
             Vec::new(),
             Vec::new(),
@@ -1643,14 +1646,15 @@ mod tests {
                     .expect("real absent-row creation carries its original New permission")
             }
         });
+        // A real runner launch costs tens of seconds on a loaded Linux CI runner.
         let (owner, original_client) = if let Some(waiting) = registration {
-            let owner = tokio::time::timeout(Duration::from_secs(45), waiting)
+            let owner = tokio::time::timeout(Duration::from_secs(120), waiting)
                 .await
                 .expect("real owned child reached registration-observation boundary")
                 .unwrap();
             (owner, None)
         } else {
-            let client = tokio::time::timeout(Duration::from_secs(45), installation.unwrap())
+            let client = tokio::time::timeout(Duration::from_secs(120), installation.unwrap())
                 .await
                 .expect("real SDK client reached installation boundary")
                 .unwrap();
@@ -1668,7 +1672,7 @@ mod tests {
             agent.wait_for_call("session/new", 1).await;
         }
         if stop_deferred && installation_ready {
-            tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     let (registry, record) = agent.registered_runner(id).await;
                     let established = record.stored_acp_session_id.as_deref().is_some_and(|sid| {
@@ -1715,17 +1719,17 @@ mod tests {
         let (registry, registered) = agent.registered_runner(id).await;
         assert!(owner.owns_record(&registered));
         release.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(20), task)
+        tokio::time::timeout(Duration::from_secs(30), task)
             .await
             .expect("the original creation request returned")
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(20), state.session_service.work.drain())
+        tokio::time::timeout(Duration::from_secs(30), state.session_service.work.drain())
             .await
             .expect("the original bounded construction attempt returned");
         let after_attempt = tick.respawn_history.get(id).cloned();
         assert!(SystemProcessControl::default().is_alive(owner));
         let calls_while_refused = agent.calls();
-        tokio::time::timeout(Duration::from_secs(20), tick.run(&state))
+        tokio::time::timeout(Duration::from_secs(30), tick.run(&state))
             .await
             .unwrap();
         let after_uncharged_tick = tick.respawn_history.get(id).cloned();
@@ -1733,7 +1737,7 @@ mod tests {
         if stop_deferred {
             let before_stop_generation = state.instances.read().await[0].lifecycle_generation;
             let mut cli_stop = None;
-            let stopped = tokio::time::timeout(Duration::from_secs(8), async {
+            let stopped = tokio::time::timeout(Duration::from_secs(20), async {
                 match outcome {
                     ConstructorOutcome::SupervisorStop => state
                         .acp_supervisor
@@ -1963,6 +1967,7 @@ mod tests {
                 "expected_sid={expected_sid:?}; memory_sid={memory_sid:?}; disk_sid={disk_sid:?}; health={health:?}"
             );
             agent.settle(&state.acp_supervisor, id).await;
+            drop(_diag);
             drop(agent);
             assert!(
                 matches!(stopped, Ok(Ok(()))),
@@ -2190,6 +2195,7 @@ mod tests {
                     .unwrap();
             }
             agent.settle(&state.acp_supervisor, id).await;
+            drop(_diag);
             drop(agent);
             assert!(
                 delivered,

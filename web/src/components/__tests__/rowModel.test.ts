@@ -28,6 +28,20 @@ describe("deriveRowModel plugin attention (#4446)", () => {
   });
 });
 
+describe("deriveRowModel grouped activity", () => {
+  it("takes activity from the Error session that gives a grouped row its status", () => {
+    const model = derive(
+      [
+        makeSession({ id: "idle", status: "Idle", activity: "Idle session activity" }),
+        makeSession({ id: "error", status: "Error", activity: "Error session activity" }),
+      ],
+      new Set(),
+    );
+    expect(model.status).toBe("Error");
+    expect(model.activity).toBe("Error session activity");
+  });
+});
+
 describe("rowSubagentGroups", () => {
   const kids = (prefix: string, n: number) =>
     Array.from({ length: n }, (_, i) => ({
