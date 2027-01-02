@@ -1912,7 +1912,6 @@ function AppContent({
       setWizardPrefill({
         path: repoPath,
         tool: latest?.tool,
-        yoloMode: latest?.yolo_mode,
         sandboxEnabled: latest?.is_sandboxed,
         profile,
         worktreeEnabled: registered?.overrides?.worktree_enabled,
