@@ -2798,6 +2798,8 @@ export interface AgentInstallInfo {
   display_name: string;
   install_command: string | null;
   npm_installable: boolean;
+  /** A current admitted launch confirmed this connector was missing. */
+  current_missing_connector?: boolean;
   /** Full sentences on why AoE won't install the connector (a refused plugin, a command override), and what to do;
    *  null when it will. */
   install_refused: string | null;

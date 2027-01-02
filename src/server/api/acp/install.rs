@@ -409,7 +409,7 @@ async fn launch_unchanged(
         return false;
     };
     launch_options(&instance).await == options
-        && matches!(session_adapter(state, &instance).await.1, Ok(current) if current == *resolved)
+        && matches!(session_adapter(state, &instance).await.target, Ok(current) if current == *resolved)
 }
 
 /// Install inside the session's running sandbox container via `<runtime> exec`.
@@ -540,14 +540,14 @@ async fn install_in_container(
 
 const UNKNOWN_REPAIR_TARGET: &str = "AoE cannot confirm which connector failed. Start the agent again before installing its connector.";
 
+struct SessionAdapter {
+    agent: String,
+    target: Result<(String, Option<AdapterRef>), SupervisorError>,
+    current_missing_connector: bool,
+}
+
 /// The agent a session's Structured view spawns as, and its adapter binary and owner.
-async fn session_adapter(
-    state: &AppState,
-    instance: &crate::session::Instance,
-) -> (
-    String,
-    Result<(String, Option<AdapterRef>), SupervisorError>,
-) {
+async fn session_adapter(state: &AppState, instance: &crate::session::Instance) -> SessionAdapter {
     let agent = pick_agent(state, instance, instance.agent_name.as_deref()).await;
     let adapter = state
         .acp_supervisor
@@ -580,6 +580,10 @@ async fn session_adapter(
                 command_override.as_ref(),
             )
             .await;
+    let missing_connector = failed
+        .as_ref()
+        .is_some_and(|failed| failed.missing_connector);
+    let failed = failed.map(|failed| (failed.spec, failed.fallback_baseline));
     let adapter = adapter.and_then(|spec| install_adapter(instance, &agent, spec, failed));
     let adapter = adapter.map(|spec| {
         let owner = spec.adapter_ref();
@@ -620,7 +624,11 @@ async fn session_adapter(
     } else {
         adapter
     };
-    (agent, adapter)
+    SessionAdapter {
+        agent,
+        current_missing_connector: missing_connector && adapter.is_ok(),
+        target: adapter,
+    }
 }
 
 /// Validate today's launch baselines before selecting a retained failed target.
@@ -674,6 +682,9 @@ pub struct AgentInstallInfo {
     /// Why aoe won't install the adapter, such as a plugin's unapproved lock or a command
     /// override, and what to do about it.
     pub install_refused: Option<String>,
+    /// The latest launch found this connector missing and it is still the repair target.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_missing_connector: Option<bool>,
     /// Whether `install-agent` accepts requests for this Session.
     pub install_allowed: bool,
     /// Why it doesn't, when it doesn't.
@@ -699,9 +710,13 @@ pub async fn agent_install_info(
     let Some(instance) = find_instance(&state, &id).await else {
         return session_not_found();
     };
-    let (agent, resolved) = session_adapter(&state, &instance).await;
+    let SessionAdapter {
+        agent,
+        target,
+        current_missing_connector,
+    } = session_adapter(&state, &instance).await;
     // A host Session runs only aoe's own copy of a pinned adapter, never a global one.
-    let (binary, owner, unavailable) = match resolved {
+    let (binary, owner, unavailable) = match target {
         Ok((binary, owner)) => (Some(binary), owner, None),
         Err(SupervisorError::AgentUnavailable(reason)) => (None, None, Some(reason)),
         Err(_) => (None, None, None),
@@ -748,6 +763,8 @@ pub async fn agent_install_info(
             .to_string(),
         install_command: hint,
         npm_installable,
+        current_missing_connector: (current_missing_connector && install_refused.is_none())
+            .then_some(true),
         install_refused,
         install_allowed: install_blocked.is_none(),
         install_blocked,
@@ -881,8 +898,8 @@ pub async fn install_agent(
         return session_not_found();
     };
 
-    let (agent, resolved) = session_adapter(&state, &instance).await;
-    let resolved = match resolved {
+    let SessionAdapter { agent, target, .. } = session_adapter(&state, &instance).await;
+    let resolved = match target {
         Ok(resolved) => resolved,
         Err(SupervisorError::AgentUnavailable(reason)) => {
             return api_error(StatusCode::BAD_REQUEST, "adapter_refused", reason);
@@ -1054,7 +1071,7 @@ mod tests {
             .acp_event_store
             .unassigned_compatibility_failure("repair")
             .unwrap());
-        assert!(session_adapter(&state, &instance).await.1.is_ok());
+        assert!(session_adapter(&state, &instance).await.target.is_ok());
     }
 
     #[test]
@@ -1149,6 +1166,7 @@ mod tests {
             let body = info(state, id).await;
             assert_eq!(body["install_refused"], UNKNOWN_REPAIR_TARGET);
             assert_eq!(body["npm_installable"], false);
+            assert!(body.get("current_missing_connector").is_none(), "{body}");
             for field in [
                 "install_command",
                 "container_install_command",
@@ -1174,6 +1192,7 @@ mod tests {
         async fn fail_start(
             state: Arc<AppState>,
             id: &str,
+            agent: &str,
             calls: &std::sync::atomic::AtomicUsize,
         ) -> String {
             let before = calls.load(std::sync::atomic::Ordering::SeqCst);
@@ -1182,7 +1201,7 @@ mod tests {
                 Path(id.into()),
                 Ok(Json(super::super::worker::SpawnAcpRequest {
                     recovery: None,
-                    agent: Some("gemini".into()),
+                    agent: Some(agent.into()),
                     model: None,
                     additional_dirs: Vec::new(),
                     provider_env: Vec::new(),
@@ -1302,11 +1321,11 @@ mod tests {
         overridden.command = "pi-acp".into();
         assert!(session_adapter(&state, &overridden)
             .await
-            .1
+            .target
             .unwrap_err()
             .to_string()
             .contains("command override"));
-        fail_start(state.clone(), &id, &calls).await;
+        fail_start(state.clone(), &id, "gemini", &calls).await;
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(state
             .acp_event_store
@@ -1318,6 +1337,7 @@ mod tests {
             "fresh proxy remediation: {body}"
         );
         assert_eq!(body["npm_installable"], true);
+        assert!(body.get("current_missing_connector").is_none(), "{body}");
         assert!(state
             .acp_supervisor
             .failed_adapter(
@@ -1369,7 +1389,7 @@ mod tests {
         {
             let _skip_fixed = crate::acp::acp_client::skip_fixed_search_dirs();
             let _missing = crate::session::test_support::EnvGuard::set(&[("PATH", fake.path())]);
-            let body = fail_start(state.clone(), &id, &calls).await;
+            let body = fail_start(state.clone(), &id, "gemini", &calls).await;
             assert!(body.contains("binary `gemini` not found"), "{body}");
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
@@ -1399,6 +1419,7 @@ mod tests {
         assert!(body["install_refused"].is_null(), "{body}");
         assert_eq!(body["install_allowed"], true, "{body}");
         assert_eq!(body["npm_installable"], true, "{body}");
+        assert_eq!(body["current_missing_connector"], true, "{body}");
         assert_eq!(
             body["install_command"],
             "npm install -g @google/gemini-cli  (then `gemini --acp`)"
@@ -1433,6 +1454,7 @@ mod tests {
             .sandbox_info = Some(sandbox);
         let body = info(&state, &id).await;
         assert!(body["install_refused"].is_null(), "{body}");
+        assert_eq!(body["current_missing_connector"], true, "{body}");
         assert!(
             body["container_install_command"]
                 .as_str()
@@ -1503,7 +1525,13 @@ mod tests {
         let override_state =
             support::build_test_app_state_with_launcher(vec![override_instance], override_launcher);
         support::refresh_canonical_metadata_for_test(&override_state).await;
-        fail_start(override_state.clone(), &override_id, &override_calls).await;
+        fail_start(
+            override_state.clone(),
+            &override_id,
+            "gemini",
+            &override_calls,
+        )
+        .await;
         assert_eq!(override_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(
             override_state
@@ -1517,7 +1545,7 @@ mod tests {
                 )
                 .await
                 .unwrap()
-                .0
+                .spec
                 .command,
             "pi-acp"
         );
@@ -1565,6 +1593,64 @@ mod tests {
                 "changed/restored override must not install the stale Pi target"
             );
         }
+        drop(override_state);
+
+        let alias = "repair-alias";
+        let set_base = |base: &str| {
+            crate::session::config::update_config(|c| {
+                c.session.agent_detect_as.insert(alias.into(), base.into());
+            })
+            .unwrap();
+        };
+        set_base("gemini");
+        let mut instance =
+            crate::session::Instance::new("alias-repair", project.path().to_str().unwrap());
+        instance.tool = "gemini".into();
+        instance.command = "gemini".into();
+        instance.agent_name = Some(alias.into());
+        instance.source_profile = "default".into();
+        instance.runtime = crate::session::View::Structured;
+        instance.resume_intent = crate::session::ResumeIntent::Use("retained-alias-repair".into());
+        let id = instance.id.clone();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let launched = calls.clone();
+        let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, _| {
+            assert_eq!(config.agent_key, alias);
+            assert_eq!(config.spec.command, "gemini");
+            launched.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {
+                let detail = StartupErrorDetail::MissingAgentInfo {
+                    expected_package: "@google/gemini-cli".into(),
+                    required: None,
+                    install_command: "npm install -g @google/gemini-cli".into(),
+                    auto_install: false,
+                };
+                Err(AcpError::IncompatibleAgent(Box::new(
+                    IncompatibleAgentError {
+                        message: detail.user_message(),
+                        detail,
+                    },
+                )))
+            })
+        });
+        let state = support::build_test_app_state_with_launcher(vec![instance], launcher);
+        support::seed_native_rows_for_test(&state).await;
+        fail_start(state.clone(), &id, alias, &calls).await;
+        assert!(state
+            .acp_event_store
+            .unassigned_compatibility_failure(&id)
+            .unwrap());
+        let body = info(&state, &id).await;
+        assert_eq!(body["npm_installable"], true);
+        assert!(body.get("current_missing_connector").is_none(), "{body}");
+        assert_installed(&state, &id, &log).await;
+        std::fs::remove_file(&log).unwrap();
+        set_base("codex");
+        assert_refused(&state, &id).await;
+        assert!(
+            !log.exists(),
+            "changed alias must not install the stale Gemini target"
+        );
     }
 
     /// The banner's install command and Agent name come from the session's
@@ -1870,7 +1956,8 @@ package_dir = "adapter"
 
         // An approval withdrawn during npm keeps the install from going live.
         let instance = session("plugin", "zeta", Some("zeta"), true);
-        let Ok((_, Some(AdapterRef::Plugin(adapter)))) = session_adapter(&state, &instance).await.1
+        let Ok((_, Some(AdapterRef::Plugin(adapter)))) =
+            session_adapter(&state, &instance).await.target
         else {
             panic!("the plugin owns the adapter");
         };

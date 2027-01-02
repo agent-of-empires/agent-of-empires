@@ -456,6 +456,12 @@ enum RepairEvidence {
     NeutralFallback,
 }
 
+pub struct FailedAdapter {
+    pub spec: AgentSpec,
+    pub fallback_baseline: Option<AgentSpec>,
+    pub missing_connector: bool,
+}
+
 /// The repair evidence left by a failed launch.
 struct IncompatibleAdapter {
     agent: String,
@@ -1250,7 +1256,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         profile: &str,
         project_path: &Path,
         command_override: Option<&AgentCommandOverride>,
-    ) -> Option<(AgentSpec, Option<AgentSpec>)> {
+    ) -> Option<FailedAdapter> {
         if !lock_recover(&self.incompatible_adapters)
             .get(session_id)
             .is_some_and(|failure| {
@@ -1261,38 +1267,37 @@ impl<S: BroadcastSink> Supervisor<S> {
         {
             return None;
         }
-        let resolved = self.launched_row(agent, profile, project_path).await;
-        let admitted = resolved
-            .as_ref()
-            .filter(|row| row.source != super::resolved_agent::AcpAgentSource::Builtin);
+        let resolved = self.launched_row(agent, profile, project_path).await?;
         lock_recover(&self.incompatible_adapters)
             .get(session_id)
             .and_then(|adapter| {
                 if !adapter.matches_override(command_override) {
                     return None;
                 }
+                let admitted = (resolved.source != super::resolved_agent::AcpAgentSource::Builtin)
+                    .then_some(&resolved);
                 let failed = adapter.spec_for(agent, admitted)?;
-                let baseline = if adapter.fallback {
+                let fallback_baseline = if adapter.fallback {
                     admitted
                         .and_then(|row| row.proxy.as_ref())
-                        .and_then(|proxy| proxy.bundled.as_ref())
+                        .and_then(|proxy| proxy.bundled.clone())
                 } else {
                     None
                 };
-                let target = if adapter.evidence == RepairEvidence::MissingConnector {
-                    // A builtin is admitted without a plugin row, so detect-as can change the
-                    // resolved connector while the agent key and admitted row still match.
-                    let current = baseline.or(resolved.as_ref().map(|row| &row.spec))?;
-                    if failed.command != current.command
-                        || failed.adapter_ref() != current.adapter_ref()
-                    {
-                        return None;
-                    }
-                    current
-                } else {
-                    failed
-                };
-                Some((target.clone(), baseline.cloned()))
+                // A builtin's admission omits the row, so detect-as can change the connector
+                // without changing the agent key or admitted row.
+                let mut current = fallback_baseline.clone().unwrap_or(resolved.spec);
+                agents::prepare_agent_command(agent, true, command_override, &mut current).ok()?;
+                if failed.command != current.command
+                    || failed.adapter_ref() != current.adapter_ref()
+                {
+                    return None;
+                }
+                Some(FailedAdapter {
+                    spec: failed.clone(),
+                    fallback_baseline,
+                    missing_connector: adapter.evidence == RepairEvidence::MissingConnector,
+                })
             })
     }
 
@@ -2306,19 +2311,21 @@ mod tests {
             )
             .await
             .expect("a fresh builtin failure identifies its target");
-        assert_eq!(failed, (config.spec.clone(), None));
+        assert_eq!(failed.spec, config.spec);
+        assert!(failed.fallback_baseline.is_none());
         IncompatibleAdapter::record(&sup.incompatible_adapters, "repair", &config, None);
-        assert_eq!(
-            sup.failed_adapter(
+        let failed = sup
+            .failed_adapter(
                 "repair",
                 "opencode",
                 "default",
                 Path::new("/tmp/repair"),
                 None,
             )
-            .await,
-            Some((config.spec.clone(), None))
-        );
+            .await
+            .unwrap();
+        assert_eq!(failed.spec, config.spec);
+        assert!(failed.fallback_baseline.is_none());
         assert_eq!(
             sup.incompatible_sessions_for_binary(&config.spec.command)
                 .await,
@@ -2327,17 +2334,18 @@ mod tests {
         // Neutral boot without a bundled replacement keeps the primary spec as its baseline.
         config.degraded = Some("Proxy unavailable".into());
         IncompatibleAdapter::record(&sup.incompatible_adapters, "repair", &config, None);
-        assert_eq!(
-            sup.failed_adapter(
+        let failed = sup
+            .failed_adapter(
                 "repair",
                 "opencode",
                 "default",
                 Path::new("/tmp/repair"),
-                None
+                None,
             )
-            .await,
-            Some((config.spec.clone(), None)),
-        );
+            .await
+            .unwrap();
+        assert_eq!(failed.spec, config.spec);
+        assert!(failed.fallback_baseline.is_none());
         config.degraded = None;
         IncompatibleAdapter::record(&sup.incompatible_adapters, "repair", &config, None);
         assert!(sup
@@ -2411,7 +2419,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn missing_connector_evidence_cannot_repair_an_old_detect_as_base() {
+    async fn repair_evidence_cannot_repair_an_old_detect_as_base() {
         let _guard = crate::session::test_support::isolate_app_dir();
         let agent = "repair-alias";
         let set_base = |base: &str| {
@@ -2423,35 +2431,40 @@ mod tests {
             })
             .unwrap();
         };
-        set_base("gemini");
         let sup = Supervisor::new(VecSink::new());
         let project = Path::new("/tmp/repair");
         let mut config = runner_config(PathBuf::from("unused"));
         config.agent_key = agent.into();
-        config.spec = sup.resolve_agent(agent, "default", project).await.unwrap();
-        IncompatibleAdapter::record_launch_failure(
-            &sup.incompatible_adapters,
-            "s",
-            &config,
-            &AcpError::ConnectorMissing("fixture".into()),
-        );
-        assert_eq!(
-            sup.failed_adapter("s", agent, "default", project, None)
-                .await,
-            Some((config.spec, None))
-        );
-        set_base("codex");
-        assert_eq!(
-            sup.resolve_agent(agent, "default", project)
+        for evidence in [
+            RepairEvidence::Compatibility,
+            RepairEvidence::MissingConnector,
+        ] {
+            set_base("gemini");
+            config.spec = sup.resolve_agent(agent, "default", project).await.unwrap();
+            IncompatibleAdapter::record(&sup.incompatible_adapters, "s", &config, Some(evidence));
+            let failed = sup
+                .failed_adapter("s", agent, "default", project, None)
                 .await
-                .unwrap()
-                .command,
-            "codex-acp"
-        );
-        assert!(sup
-            .failed_adapter("s", agent, "default", project, None)
-            .await
-            .is_none());
+                .unwrap();
+            assert_eq!(failed.spec, config.spec);
+            assert!(failed.fallback_baseline.is_none());
+            assert_eq!(
+                failed.missing_connector,
+                evidence == RepairEvidence::MissingConnector
+            );
+            set_base("codex");
+            assert_eq!(
+                sup.resolve_agent(agent, "default", project)
+                    .await
+                    .unwrap()
+                    .command,
+                "codex-acp"
+            );
+            assert!(sup
+                .failed_adapter("s", agent, "default", project, None)
+                .await
+                .is_none());
+        }
     }
 
     #[test]

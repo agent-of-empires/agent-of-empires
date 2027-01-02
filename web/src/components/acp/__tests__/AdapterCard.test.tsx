@@ -27,6 +27,8 @@ vi.mock("../../../lib/api", async (importOriginal) => ({
 
 const CLAUDE_NPM = "npm install -g @agentclientprotocol/claude-agent-acp@latest";
 const IN_CONTAINER = "podman exec aoe-sandbox-s1 npm install -g @agentclientprotocol/claude-agent-acp@latest";
+const GEMINI_NPM = "npm install -g @google/gemini-cli";
+const GEMINI_IN_CONTAINER = `podman exec aoe-sandbox-s1 ${GEMINI_NPM}`;
 // The catalogue hint, with the note that isn't part of the command.
 const OPENCODE = "curl -fsSL https://opencode.ai/install | bash  (then `opencode acp`)";
 const OPENCODE_COMMAND = "curl -fsSL https://opencode.ai/install | bash";
@@ -65,6 +67,11 @@ const info = (over: Partial<AgentInstallInfo> = {}): AgentInstallInfo => ({
 });
 const allowed = { install_allowed: true, install_blocked: null } as const;
 const sandbox = { sandboxed: true, container_install_command: IN_CONTAINER } as const;
+const gemini = info({
+  agent: "gemini",
+  display_name: "Gemini",
+  install_command: `${GEMINI_NPM}  (then \`gemini --acp\`)`,
+});
 const opencode = info({
   agent: "opencode",
   display_name: "OpenCode",
@@ -628,6 +635,105 @@ describe("AdapterCard", () => {
     expect(queryByTestId("startup-error-update-restart")).toBeNull();
     expect(queryByTestId("startup-error-install-command")).toBeNull();
     expect(installAcpAgent).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    "uses the fresh missing-connector result over saved proxy advice (sandbox: %s)",
+    async (sandboxed) => {
+      const detail: IncompatibleAgentDetail = { kind: "invalid_proxy_hello", reason: "saved hello rejection" };
+      const restored = {
+        ...gemini,
+        install_command: null,
+        install_refused: "Start the agent again to identify the connector.",
+        npm_installable: false,
+      };
+      const view = await renderScreen(detail, restored);
+      expect(view.getByTestId("startup-error-refused").textContent).toBe(restored.install_refused);
+      expect(view.queryByTestId("startup-error-update-restart")).toBeNull();
+
+      const answer = Promise.withResolvers<AgentInstallInfo>();
+      fetchAgentInstallInfo.mockReturnValue(answer.promise);
+      vi.mocked(fetch).mockResolvedValueOnce(new Response("binary `gemini` not found", { status: 500 }));
+      fireEvent.click(view.getByRole("button", { name: "Check again" }));
+      await waitFor(() => expect(fetchAgentInstallInfo).toHaveBeenCalledTimes(2));
+      expect(view.queryByTestId("startup-error-copy-command")).toBeNull();
+      expect(view.queryByTestId("startup-error-install-command")).toBeNull();
+      await act(async () =>
+        answer.resolve({
+          ...gemini,
+          ...allowed,
+          sandboxed,
+          container_install_command: sandboxed ? GEMINI_IN_CONTAINER : null,
+          current_missing_connector: true,
+        }),
+      );
+
+      expect(view.getByRole("heading").textContent).toBe(
+        `Gemini's connector wasn't found${sandboxed ? " in this sandbox" : ""}`,
+      );
+      expect(view.queryByText("Agent proxy rejected")).toBeNull();
+      expect(view.queryByText("Update the agent plugin or aoe")).toBeNull();
+      expect(view.getByText("Earlier compatibility check:")).toBeTruthy();
+      expect(view.getByTestId("startup-error-install-command").textContent).toBe(
+        sandboxed ? GEMINI_IN_CONTAINER : GEMINI_NPM,
+      );
+      const install = view.getByRole("button", {
+        name: sandboxed ? "Install in sandbox and retry" : "Install and retry",
+      });
+      installAcpAgent.mockResolvedValue({ ...installOk(), package: "@google/gemini-cli" });
+      fireEvent.click(install);
+      await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+      expect(installAcpAgent).toHaveBeenCalledExactlyOnceWith("s1");
+      spawnCall();
+    },
+  );
+
+  it("refreshes the saved protocol card when a new startup failure leaves the old detail intact", async () => {
+    const view = await renderScreen(ADAPTER_NEWER);
+    expect(view.getByText("Update AoE on the Daemon's machine")).toBeTruthy();
+    fetchAgentInstallInfo.mockResolvedValue(
+      info({
+        current_missing_connector: true,
+        install_command: null,
+        npm_installable: false,
+        install_blocked: "managed",
+        managed_by: "managed",
+      }),
+    );
+    view.rerender(<AdapterCard detail={ADAPTER_NEWER} sessionId="s1" restartEpoch={1} />);
+    await view.findByRole("heading", { name: "Claude's connector wasn't found" });
+    expect(view.queryByText("Update AoE on the Daemon's machine")).toBeNull();
+    expect(view.queryByRole("button", { name: "Install and retry" })).toBeNull();
+    expect(view.getByRole("button", { name: "Retry" })).toBeTruthy();
+  });
+
+  it.each(["local", "external"])(
+    "retries a sandbox install after a stale stopped-container refusal (%s launch)",
+    async (launch) => {
+      const running = info({ ...sandbox, ...allowed });
+      const detail = incompatible();
+      const view = await renderScreen(detail, running);
+      installAcpAgent.mockRejectedValueOnce(new InstallAgentError("Container stopped", "container_not_running"));
+      fireEvent.click(view.getByRole("button", { name: "Update & restart" }));
+      const start = await view.findByRole("button", { name: "Start the container" });
+      fetchAgentInstallInfo.mockResolvedValue({ ...running, current_missing_connector: true });
+      if (launch === "local") {
+        vi.mocked(fetch).mockResolvedValueOnce(new Response("binary `claude-agent-acp` not found", { status: 500 }));
+        fireEvent.click(start);
+      } else {
+        view.rerender(<AdapterCard detail={detail} sessionId="s1" restartEpoch={1} />);
+      }
+      await view.findByRole("button", { name: "Install in sandbox and retry" });
+      expect(view.queryByRole("button", { name: "Start the container" })).toBeNull();
+    },
+  );
+
+  it("shows a newer Retry error even when missing-connector evidence remains valid", async () => {
+    const view = await renderScreen(incompatible(), { ...gemini, ...allowed, current_missing_connector: true });
+    vi.mocked(fetch).mockResolvedValueOnce(new Response("Agent capacity full", { status: 503 }));
+    fireEvent.click(view.getByRole("button", { name: "Retry" }));
+    await view.findByText(/Retry failed:.*Agent capacity full/);
+    expect(view.getByRole("heading").textContent).toBe("Gemini's connector wasn't found");
   });
 
   describe.each([

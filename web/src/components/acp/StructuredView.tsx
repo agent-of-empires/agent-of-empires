@@ -66,7 +66,6 @@ import { useServerDown } from "../../lib/connectionState";
 import type { RecreateContainer } from "../sidebar/sessionActionTargets";
 import { ConfigOptionSwitchFailedNotice } from "./SessionConfigControls";
 import { AdapterCard } from "./AdapterCard";
-import { adapterFix } from "./adapterProtocol";
 import { focusAfterCard } from "./cardFocus";
 import { SystemNotices } from "./SystemNotices";
 import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
@@ -338,7 +337,7 @@ function AcpChrome({
   const hostRefused = useSandboxRequired(workerDown && state.workerStopped && view.isSandboxed === false);
   const session = sessionState({
     agent: agentName(state.agent ?? acpAgent),
-    incompatible: !nativeReady && state.incompatibleAgent ? `${adapterFix(state.incompatibleAgent)} to send.` : null,
+    incompatible: !nativeReady && state.incompatibleAgent ? "Fix the connector to send." : null,
     // A send would start the Session, which rebuilds the container without Recreate's warning.
     containerGone:
       !nativeReady && state.startupError && state.startupCause?.kind === "container_missing"
@@ -637,6 +636,7 @@ function AcpChrome({
                 <AdapterCard
                   detail={state.incompatibleAgent}
                   sessionId={sessionId}
+                  restartEpoch={state.restartEpoch}
                   isSandboxed={view.isSandboxed}
                   recreateContainer={view.recreateContainer}
                   onSwitchToTerminal={view.onSwitchToTerminal}

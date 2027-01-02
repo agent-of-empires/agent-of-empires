@@ -1164,6 +1164,11 @@ the install is the bundled agent's instead.
 A Session whose command override starts another program gets no install, since
 AoE would not change what runs: it answers like a refused connector, below.
 
+`install-info` includes `current_missing_connector: true` when the latest
+launch found the connector missing, it still matches the Session's repair
+target, and there is no `install_refused` reason. The field is otherwise omitted.
+It does not override `install_allowed` or `install_blocked`.
+
 When AoE refuses the plugin's connector, `npm_installable` is false,
 `install_refused` says why and what to do, and `install-agent` returns `400` with
 `error: "adapter_refused"` and the same text. That covers files that are not the
