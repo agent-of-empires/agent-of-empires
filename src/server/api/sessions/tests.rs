@@ -6439,18 +6439,29 @@ async fn a_sandboxed_fork_copies_a_session_that_still_has_the_conversation() {
     let [own_file, full_file] = [&own_store, &full_store]
         .map(|store| store.join(format!("projects/p/{FORK_PARENT_ACP_ID}.jsonl")));
     const CUT: &str = "{\"cut";
+    const HUGE: &str = "over the copy limit";
+    let write = |file: &std::path::Path, body: &str| {
+        std::fs::write(file, body).unwrap();
+        if body == HUGE {
+            let file = std::fs::File::options().write(true).open(file).unwrap();
+            file.set_len((2 << 30) + 1).unwrap();
+        }
+    };
     for (own, full, want) in [
         (Some(""), "{}\n", "full"),
         (Some(CUT), "{}\n", "full"),
         (Some(CUT), CUT, "own"),
+        (Some(HUGE), "{}\n", "full"),
+        (Some(HUGE), CUT, "full"),
         (None, "{}\n", "full"),
         (None, CUT, "full"),
+        (None, HUGE, "full"),
     ] {
         match own {
-            Some(body) => std::fs::write(&own_file, body).unwrap(),
+            Some(body) => write(&own_file, body),
             None => _ = std::fs::remove_file(&own_file),
         }
-        std::fs::write(&full_file, full).unwrap();
+        write(&full_file, full);
         let state = state_in_work(rows.to_vec()).await;
         let fork = fork_into_profile(&state, project.path(), "test", StatusCode::CREATED).await;
         let fork = fork.unwrap();

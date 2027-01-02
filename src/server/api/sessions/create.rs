@@ -362,7 +362,7 @@ async fn sandboxed_fork_source(
         use crate::session::conversation_carry::{fork_conversation_gap, ForkCopyRefusal};
         let mut refusal = None;
         // Ready, but with nothing to copy: the next reply can still complete an unfinished one.
-        let (mut unfinished, mut emptied) = (None, None);
+        let (mut unfinished, mut oversized, mut emptied) = (None, None, None);
         let source = rows.into_iter().find_map(|row| {
             match crate::session::conversation_carry::fork_source_store(&row) {
                 // The fork's sandbox has the store of its own tool.
@@ -372,12 +372,13 @@ async fn sandboxed_fork_source(
                 }
                 Ok(store) => match fork_conversation_gap(&row, &store) {
                     None => Some((store, row)),
-                    Some(ForkCopyRefusal::NoCompleteLine) => {
-                        unfinished.get_or_insert((store, row));
-                        None
-                    }
-                    Some(_) => {
-                        emptied.get_or_insert((store, row));
+                    Some(gap) => {
+                        let fallback = match gap {
+                            ForkCopyRefusal::NoCompleteLine => &mut unfinished,
+                            ForkCopyRefusal::TooBig => &mut oversized,
+                            _ => &mut emptied,
+                        };
+                        fallback.get_or_insert((store, row));
                         None
                     }
                 },
@@ -389,6 +390,7 @@ async fn sandboxed_fork_source(
         });
         let source = source
             .or(unfinished)
+            .or(oversized)
             .or(emptied)
             .map(|(store, row)| SandboxedForkSource {
                 sandbox: (&row).into(),

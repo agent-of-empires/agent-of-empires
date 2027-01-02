@@ -1532,7 +1532,7 @@ pub fn fork_source_store(source: &Instance) -> Result<PathBuf, &'static str> {
 }
 
 /// Why `store`, which [`fork_source_store`] gave for `source`, certainly holds nothing a fork can
-/// copy of its ACP conversation: [`ForkCopyRefusal::Missing`] or
+/// copy of its ACP conversation: [`ForkCopyRefusal::Missing`], [`ForkCopyRefusal::TooBig`] or
 /// [`ForkCopyRefusal::NoCompleteLine`]. `None` when it does, or when that can't be told.
 pub fn fork_conversation_gap(source: &Instance, store: &Path) -> Option<ForkCopyRefusal> {
     let (Some(id), Some(layout)) = (
@@ -1559,7 +1559,7 @@ pub fn fork_conversation_gap(source: &Instance, store: &Path) -> Option<ForkCopy
     }
     let newest = read_directly(store, layout, id).ok()?;
     if newest.len > TRANSCRIPT_MAX_BYTES as u64 {
-        return None;
+        return Some(ForkCopyRefusal::TooBig);
     }
     let refusal = complete_lines(newest.file, newest.len).err()?;
     matches!(
