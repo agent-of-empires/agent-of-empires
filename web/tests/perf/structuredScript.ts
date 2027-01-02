@@ -6,6 +6,8 @@ import { HOLD, chunk, endTurn, script } from "../helpers/acp";
 export const HISTORY_DONE = "PERF_HISTORY_DONE";
 export const MEASURED_DONE = "PERF_MEASURED_DONE";
 export const MEASURED_CHUNKS = 500;
+export const BURST_HISTORY_CHUNKS = 10_000;
+export const BURST_CHUNKS = 2_000;
 export const HISTORY_FENCE_SEED = "history";
 export const MEASURED_FENCE_SEED = "measured";
 
@@ -91,4 +93,18 @@ function measuredUpdates(): Update[] {
 
 export function structuredScript(): object {
   return script(endTurn(...historyUpdates()), endTurn(...measuredUpdates()));
+}
+
+const thoughts = (label: string, n: number) =>
+  Array.from({ length: n }, (_, i) => ({
+    sessionUpdate: "agent_thought_chunk",
+    content: { type: "text", text: `${label} ${i} ` },
+  }));
+
+/** A long history of thought chunks, then a gated turn that sends its chunks without waits (issue #8578). */
+export function burstScript(): object {
+  return script(
+    endTurn(...thoughts("history", BURST_HISTORY_CHUNKS), chunk(`\n\n${HISTORY_DONE}`)),
+    endTurn(HOLD, { sessionUpdate: "burst", updates: thoughts("burst", BURST_CHUNKS) }, chunk(`\n\n${MEASURED_DONE}`)),
+  );
 }

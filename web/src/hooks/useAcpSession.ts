@@ -8,6 +8,7 @@ import {
   useMemo,
   useReducer,
   useRef,
+  useState,
   useSyncExternalStore,
   type Dispatch,
 } from "react";
@@ -43,6 +44,7 @@ import {
   type RuntimeCursor,
   type ServerQueuedPrompt,
 } from "../lib/api";
+import { createActionBuffer } from "./acpSession/actionBuffer";
 import { classifyResolveResponse, reducer, type Action } from "./acpSession/reducer";
 import { ACP_MAX_RETRIES, useAcpConnection } from "./acpSession/useAcpConnection";
 import { useRetryStop } from "./acpSession/useRetryStop";
@@ -957,12 +959,18 @@ export function useAcpSession(
   sessionCursor?: RuntimeCursor,
 ) {
   sweepExpiredStorage();
-  const [state, dispatch] = useReducer(reducer, sessionId, initialState);
+  const [state, apply] = useReducer(reducer, sessionId, initialState);
+  const [buffer] = useState(() => createActionBuffer(apply));
+  const { dispatch } = buffer;
+  useLayoutEffect(() => {
+    buffer.observeCommit(state);
+  }, [buffer, state]);
+  // Retry settlement dispatches during render; do not drain the socket buffer there.
   useRetryStop(
     sessionId,
     sessionStopped,
     state,
-    dispatch,
+    apply,
     sessionRuntimeEpoch,
     sessionStopAttempt,
     sessionGeneration,
@@ -1009,7 +1017,7 @@ export function useAcpSession(
     [sessionId],
   );
   const queuedPromptsRef = useLatestRef(state.queuedPrompts);
-  const connection = useAcpConnection(sessionId, sessionIdRef, state, dispatch);
+  const connection = useAcpConnection(sessionId, sessionIdRef, state, buffer);
   const { status, lastActivityRef } = connection;
   const inputStateRef = useRef(state);
   const connectionStatusRef = useRef(status);
@@ -1036,7 +1044,7 @@ export function useAcpSession(
       dispatch({ kind: "error", message: NATIVE_INPUT_UNCONFIRMED, target });
       return false;
     },
-    [inputStateRef, connectionStatusRef, archivedAtRef],
+    [inputStateRef, connectionStatusRef, archivedAtRef, dispatch],
   );
 
   // Reject failures so the card rolls back and the same nonce remains retryable.
@@ -1068,7 +1076,7 @@ export function useAcpSession(
       dispatch({ kind: "error", message: outcome.message, target: { kind: "approval", nonce } });
       throw new Error(outcome.message);
     },
-    [sessionId, requireNativeInput],
+    [sessionId, requireNativeInput, dispatch],
   );
 
   const resolveElicitation = useCallback(
@@ -1095,7 +1103,7 @@ export function useAcpSession(
       dispatch({ kind: "error", message: outcome.message, target: { kind: "elicitation", nonce } });
       throw new Error(outcome.message);
     },
-    [sessionId, requireNativeInput],
+    [sessionId, requireNativeInput, dispatch],
   );
 
   // POST a prompt behind an optimistic overlay row keyed by its prompt_id and report the outcome.
@@ -1449,7 +1457,7 @@ export function useAcpSession(
       if (outcome.rowId) dispatchQueueAction(sessionId, { kind: "unsent_prompt_restored", id: outcome.rowId, message });
       else dispatchQueueAction(sessionId, { kind: "error", message });
     },
-    [sendPrompt, sessionId],
+    [sendPrompt, sessionId, dispatch],
   );
 
   // Start replays once per Session. Polls share the same deadline while the replays continue in order.
@@ -1463,7 +1471,7 @@ export function useAcpSession(
       targets.delete(dispatch);
       if (!targets.size && queueAckTargets.get(sessionId) === targets) queueAckTargets.delete(sessionId);
     };
-  }, [sessionId]);
+  }, [sessionId, dispatch]);
   useEffect(() => {
     if (!sessionId || !queueMigrationEligible) return;
     const resume = (ids: Iterable<string>) => {
@@ -1554,6 +1562,7 @@ export function useAcpSession(
     queueClearState,
     queueRefresh,
     queueMigrationEligible,
+    dispatch,
   ]);
   const shownSentKey = useMemo(() => JSON.stringify(pendingIdsShownSent(state)), [state]);
   // Runs after the effect above, so the first replay of stored rows comes first. A turn change or a reconnect asks again.
@@ -1622,7 +1631,7 @@ export function useAcpSession(
       };
       trackQueueWrite(sessionId, remove());
     },
-    [sessionId, queuedPromptsRef],
+    [sessionId, queuedPromptsRef, dispatch],
   );
 
   // A state rebuilt from the cache starts without the rows this tab still holds.
@@ -1630,7 +1639,7 @@ export function useAcpSession(
     for (const id of queueRemovalHolds.get(sessionId ?? "")?.keys() ?? []) {
       dispatch({ kind: "removal_unresolved", id, unresolved: true });
     }
-  }, [sessionId]);
+  }, [sessionId, dispatch]);
 
   const editQueuedPrompt = useCallback(
     async (id: string, text: string): Promise<boolean> => {
@@ -1678,7 +1687,7 @@ export function useAcpSession(
       trackQueueWrite(sessionId, write, id);
       return write;
     },
-    [sessionId, queuedPromptsRef],
+    [sessionId, queuedPromptsRef, dispatch],
   );
 
   const clearQueue = useCallback(
@@ -1714,7 +1723,7 @@ export function useAcpSession(
     const message = await postErrorMessage(acpUrl(sessionId, "cancel"), request, ["cancel", "cancelling"]);
     if (message && ownsLiveAcpActions(sessionId, actionOwner)) dispatch({ kind: "error", message });
     return message;
-  }, [sessionId, actionOwner, hostPromptIntent, requireNativeInput]);
+  }, [sessionId, actionOwner, hostPromptIntent, requireNativeInput, dispatch]);
   const cancelPrompt = useCallback(async () => (await performCancelPrompt()) === null, [performCancelPrompt]);
 
   const performCancelSubagent = useCallback(
@@ -1725,7 +1734,7 @@ export function useAcpSession(
       if (message && ownsLiveAcpActions(sessionId, actionOwner)) dispatch({ kind: "error", message });
       return message;
     },
-    [sessionId, actionOwner, requireNativeInput],
+    [sessionId, actionOwner, requireNativeInput, dispatch],
   );
   const cancelSubagentById = useCallback(
     async (childId: string) => {
@@ -1781,7 +1790,7 @@ export function useAcpSession(
       });
       if (!admitted) reportError(CLEAR_UNCONFIRMED_MESSAGE);
     },
-    [sessionIdRef, state.turnActive, steerable, cancelPrompt, dispatchPromptNow, requireNativeInput],
+    [sessionIdRef, state.turnActive, steerable, cancelPrompt, dispatchPromptNow, requireNativeInput, dispatch],
   );
 
   // Pessimistic: the value changes when the adapter confirms; pending only dims the clicked option.
@@ -1798,7 +1807,7 @@ export function useAcpSession(
       );
       if (message) dispatch({ kind: "error", message });
     },
-    [sessionId, requireNativeInput],
+    [sessionId, requireNativeInput, dispatch],
   );
 
   // The server publishes the resulting Stopped event; no client-side Stopped is fabricated.
@@ -1812,7 +1821,7 @@ export function useAcpSession(
       "forcing end turn",
     ]);
     if (message && ownsLiveAcpActions(sessionId, actionOwner)) dispatch({ kind: "error", message });
-  }, [sessionId, actionOwner, hostOnlyForceRefused, hostPromptIntent, inputStateRef, lastActivityRef]);
+  }, [sessionId, actionOwner, hostOnlyForceRefused, hostPromptIntent, inputStateRef, lastActivityRef, dispatch]);
 
   const dismissers = useMemo(
     () => ({
@@ -1828,7 +1837,7 @@ export function useAcpSession(
       markRestartFailed: (epoch: number, message: string, code?: string) =>
         dispatch({ kind: "restart_failed", epoch, message, code }),
     }),
-    [],
+    [dispatch],
   );
 
   // What a caller does with an unsent prompt's row: drop it once the text is back in the field, or label it. A send refused before it had a row gets one, labelled,

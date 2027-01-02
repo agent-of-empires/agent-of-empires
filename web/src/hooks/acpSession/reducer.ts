@@ -36,6 +36,10 @@ import {
 } from "../../lib/acpTypes";
 import type { ServerQueuedPrompt } from "../../lib/api";
 
+// A client-only receipt: it never enters persisted Session state.
+export const acceptedControlSnapshot = Symbol("acceptedControlSnapshot");
+export type AcpReducerState = AcpState & { [acceptedControlSnapshot]?: symbol };
+
 export type Action =
   | { kind: "frame"; frame: AcpFrame }
   | {
@@ -43,6 +47,7 @@ export type Action =
       state: ReducedState;
       unchanged: string[];
       seq?: number;
+      receipt?: symbol;
     }
   | { kind: "native_authority_pending" }
   | {
@@ -54,6 +59,8 @@ export type Action =
   | { kind: "prepend"; rows: ActivityRow[]; oldestSeq: number }
   | { kind: "handshake"; frames: AcpFrame[] }
   | { kind: "transcript_snapshot"; rows: ActivityRow[]; keepExisting?: boolean }
+  /** Streamed chunk actions and the control snapshots behind them, oldest first: only the appends touch `activity`. */
+  | { kind: "batch"; actions: Action[] }
   | { kind: "transcript_append"; row: ActivityRow }
   | { kind: "transcript_patch"; row: ActivityRow }
   | { kind: "transcript_remove"; id: string }
@@ -370,15 +377,31 @@ export function canRetireRetry(state: AcpState): boolean {
   );
 }
 
-export function reducer(state: AcpState, action: Action): AcpState {
+/** Merges the batch's rows once: a merge per row re-reads every row held. */
+function applyBatch(state: AcpState, actions: readonly Action[]): AcpState {
+  let next = state;
+  const rows: ActivityRow[] = [];
+  for (const action of actions) {
+    if (action.kind === "transcript_append") rows.push(action.row);
+    else next = reducer(next, action);
+  }
+  return rows.length === 0 ? next : withServerRows(next, mergeServerRows(next.activity, rows));
+}
+
+export function reducer(state: AcpReducerState, action: Action): AcpReducerState {
   switch (action.kind) {
+    case "batch":
+      return applyBatch(state, action.actions);
     case "frame": {
       const failed = failedHandoffsIn([action.frame]);
       const next = applyEvent(state, action.frame);
       return failed.length > 0 ? labelFailedHandoffs(next, failed) : next;
     }
-    case "reduced_state":
-      return applyReducedState(state, action.state, action.unchanged, action.seq);
+    case "reduced_state": {
+      const next: AcpReducerState = applyReducedState(state, action.state, action.unchanged, action.seq);
+      if (next !== state && action.receipt !== undefined) next[acceptedControlSnapshot] = action.receipt;
+      return next;
+    }
     case "native_authority_pending":
       return revokeNativeAuthority(state);
     case "frames": {

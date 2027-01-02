@@ -34,6 +34,7 @@ import { onSendFailure } from "../lib/sendFailure";
 import { reportError } from "../lib/toastBus";
 import type { SessionResponse } from "../lib/types";
 import { cacheGet, cacheSet, loadPersistedState } from "./acpSession/stateCache";
+import { FLUSH_FALLBACK_MS } from "./acpSession/actionBuffer";
 import { ACP_DIAL_TIMEOUT_MS, ACP_MAX_RETRIES, ACP_WS_STALE_MS, acpRetryDelayMs } from "./acpSession/useAcpConnection";
 import { RESUME_HIDDEN_MIN_MS } from "./domEvents";
 import {
@@ -80,8 +81,9 @@ beforeEach(() => {
 
 afterEach(() => {
   Reflect.deleteProperty(document, "visibilityState");
-  vi.useRealTimers();
+  // Globals first: one stubbed under fake timers restores to a fake, which useRealTimers then replaces.
   vi.unstubAllGlobals();
+  vi.useRealTimers();
   clearAcpCache();
 });
 
@@ -595,6 +597,155 @@ describe("persisted state hydration", () => {
     expect(result.current.snapshotSeen).toBe(false);
     sockets[1]!.message(snapshot);
     expect(result.current.snapshotSeen).toBe(true);
+  });
+});
+
+describe("live message batching (#8578)", () => {
+  const row = (id: string) => ({ id, kind: "thinking" as const, at: "t", text: id });
+  const delta = (id: string, seq: number) => ({ kind: "transcript_delta", seq, delta: { Append: row(id) } });
+  const ids = (hook: { result: { current: { state: { activity: { id: string }[] } } } }) =>
+    hook.result.current.state.activity.map((r) => r.id);
+
+  it.each([
+    ["on the next frame", () => vi.advanceTimersToNextFrame()],
+    [
+      "by timer while no frame runs",
+      () => vi.advanceTimersByTime(FLUSH_FALLBACK_MS),
+      () => vi.stubGlobal("requestAnimationFrame", () => 0),
+    ],
+  ])("applies buffered chunks %s, and before a later snapshot", async (_when, elapse, hide?: () => void) => {
+    vi.useFakeTimers();
+    hide?.();
+    const hook = await openSession("sess-batch");
+    // A thought's snapshot moves only these; one that applied at once would empty the buffer each time.
+    const control = (seq: number) => ({
+      kind: "reduced_state",
+      seq,
+      state: {
+        pending_approvals: [],
+        pending_elicitations: [],
+        last_seq: seq,
+        updated_at: `t${seq}`,
+        thinking: { started_at: `t${seq}` },
+        turn_active: true,
+      },
+    });
+    lastSocket().deliver(control(0));
+    const thought = (id: string, seq: number) => {
+      lastSocket().deliver({ session_id: "sess-batch", seq, event: { AgentThoughtChunk: { text: id } } });
+      lastSocket().deliver(control(seq));
+      lastSocket().deliver(delta(id, seq));
+    };
+
+    thought("a", 1);
+    thought("b", 2);
+    expect(ids(hook)).toEqual([]);
+    act(() => void elapse());
+    expect(ids(hook)).toEqual(["a", "b"]);
+
+    lastSocket().deliver(delta("c", 3));
+    lastSocket().deliver({ kind: "transcript_snapshot", seq: 4, rows: [row("d")] });
+    expect(ids(hook)).toEqual(["a", "b", "c", "d"]);
+  });
+
+  it("applies a turn-opening thought after earlier rows and batches the following thought", async () => {
+    vi.useFakeTimers();
+    const hook = await openSession("sess-batch-turn-opening");
+    lastSocket().deliver(delta("earlier", 1));
+    lastSocket().deliver({
+      session_id: "sess-batch-turn-opening",
+      seq: 2,
+      event: { AgentThoughtChunk: { text: "opening" } },
+    });
+    expect(hook.result.current.state.turnActive).toBe(true);
+    expect(ids(hook)).toEqual(["earlier"]);
+
+    lastSocket().deliver(delta("opening", 2));
+    lastSocket().deliver({
+      session_id: "sess-batch-turn-opening",
+      seq: 3,
+      event: { AgentThoughtChunk: { text: "following" } },
+    });
+    lastSocket().deliver(delta("following", 3));
+    expect(hook.result.current.state.lastSeq).toBe(2);
+    expect(ids(hook)).toEqual(["earlier"]);
+    act(() => void vi.advanceTimersToNextFrame());
+    expect(hook.result.current.state.lastSeq).toBe(3);
+    expect(ids(hook)).toEqual(["earlier", "opening", "following"]);
+  });
+
+  // A turn end folded together with the next prompt would never render, and the queue re-list waits for it.
+  it("applies anything but a chunk at once, after the chunks waiting before it", async () => {
+    vi.useFakeTimers();
+    const hook = await openSession("sess-batch-turn");
+    const frame = (seq: number, event: object | string) => ({ session_id: "sess-batch-turn", seq, event });
+
+    lastSocket().deliver(frame(1, { UserPromptSent: { text: "go" } }));
+    expect(hook.result.current.state.turnActive).toBe(true);
+    lastSocket().deliver(delta("a", 2));
+    lastSocket().deliver(frame(3, { Stopped: { reason: "end_turn" } }));
+    expect(ids(hook)).toEqual(["a"]);
+    expect(hook.result.current.state.turnActive).toBe(false);
+  });
+
+  it.each([
+    ["worker readiness", { connection_ready: false }],
+    ["a lost connection", { connection_unavailable: { source: "runner_record" } }],
+    ["an offered card", { connection_ready: true, pending_approvals: [{ nonce: "n" }] }],
+  ])("applies a change of %s at once, after the chunks waiting before it", async (_what, change) => {
+    vi.useFakeTimers();
+    const hook = await openSession("sess-batch-gate");
+    const control = (seq: number, patch: object) => ({
+      kind: "reduced_state",
+      seq,
+      state: { pending_approvals: [], pending_elicitations: [], connection_ready: true, ...patch },
+    });
+    const offered = () => {
+      const { state } = hook.result.current;
+      return [nativeInputAvailable(state), state.pendingApprovals.length];
+    };
+    lastSocket().deliver(control(0, {}));
+    expect(offered()).toEqual([true, 0]);
+
+    lastSocket().deliver(delta("a", 1));
+    lastSocket().deliver(control(1, change));
+    expect(ids(hook)).toEqual(["a"]);
+    expect(offered()).not.toEqual([true, 0]);
+  });
+
+  it("does not let a snapshot older than the replay delay the change it carried", async () => {
+    vi.useFakeTimers();
+    const hook = await openSession("sess-batch-stale");
+    const control = (seq: number, ready: boolean) => ({
+      kind: "reduced_state",
+      seq,
+      state: { pending_approvals: [], pending_elicitations: [], connection_ready: ready },
+    });
+    lastSocket().deliver(control(0, true));
+    lastSocket().deliver({ session_id: "sess-batch-stale", seq: 5, event: "ThinkingStarted" });
+
+    lastSocket().deliver(delta("a", 5));
+    lastSocket().deliver(control(3, false));
+    lastSocket().deliver(delta("b", 5));
+    lastSocket().deliver(control(5, false));
+    expect(nativeInputAvailable(hook.result.current.state)).toBe(false);
+  });
+
+  it("drops a buffered chunk when the Session is left", async () => {
+    vi.useFakeTimers();
+    const hook = renderHook((id: string | null) => useAcpSession(id), {
+      wrapper: profileWrapper,
+      initialProps: "sess-batch-a" as string | null,
+    });
+    await flushAsync();
+    lastSocket().open();
+
+    lastSocket().deliver(delta("a", 1));
+    // No Session follows, so no `hydrate` replaces the state a late flush would write to.
+    hook.rerender(null);
+    await flushAsync();
+    act(() => void vi.advanceTimersByTime(FLUSH_FALLBACK_MS));
+    expect(ids(hook)).toEqual([]);
   });
 });
 

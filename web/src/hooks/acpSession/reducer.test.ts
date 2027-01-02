@@ -1020,3 +1020,46 @@ describe("bounded reset rows (#6787)", () => {
     });
   });
 });
+
+describe("a batch of live actions (#8578)", () => {
+  const row = (id: string, kind: ActivityRow["kind"] = "thinking"): ActivityRow => ({ id, kind, at: "t", text: id });
+  const append = (r: ActivityRow): Action => ({ kind: "transcript_append", row: r });
+  const thought = (seq: number): Action => ({
+    kind: "frame",
+    frame: { session_id: "s", seq, event: { AgentThoughtChunk: { text: "x" } } },
+  });
+  const chunks = (from: number, to: number) =>
+    Array.from({ length: to - from }, (_, i) => [thought(from + i), append(row(`thought-${from + i}`))]).flat();
+
+  it("ends at the state the actions reach one at a time", () => {
+    const held = { ...empty(), activity: [row("thought-0"), row("old", "message")] };
+    const actions: Action[] = [
+      ...chunks(1, 3),
+      append(row("thought-0")), // a replay overlap
+      append(row("msg-3", "message")),
+      ...chunks(4, 6),
+    ];
+
+    const batched = run(held, { kind: "batch", actions });
+
+    expect(batched).toEqual(run(held, ...actions));
+    expect(batched.activity.map((r) => r.id)).toEqual([
+      "thought-0",
+      "old",
+      "thought-1",
+      "thought-2",
+      "msg-3",
+      "thought-4",
+      "thought-5",
+    ]);
+  });
+
+  it("indexes the transcript once for a backlog of chunks", () => {
+    let reads = 0;
+    const first = Object.defineProperty(row("held"), "id", { get: () => ((reads += 1), "held") });
+    const next = run({ ...empty(), activity: [first] }, { kind: "batch", actions: chunks(1, 500) });
+
+    expect(next.activity).toHaveLength(500);
+    expect(reads).toBe(1);
+  });
+});
