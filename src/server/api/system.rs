@@ -1585,18 +1585,46 @@ pub async fn get_settings_schema(
     Json(runtime_schema())
 }
 
-/// `GET /api/settings/resolved` returns every setting's effective value plus
-/// its provenance chain (user value > highest-priority plugin default > schema
-/// default for core; stored value > manifest default for plugin settings). The
-/// dashboard uses it to show where a value comes from. Pure metadata derived
-/// from the same schema the surfaces render, so only normal authentication.
+/// `GET /api/settings/resolved[?profile=&layer=]` returns every setting's effective value plus
+/// its provenance chain (runtime constraint > profile override > user value > schema default for core, plugin
+/// defaults listed but not applied; stored value > manifest default for plugin settings).
+/// The queries pick the layer as they do for [`get_settings`]; a `profile` that doesn't exist
+/// is refused. Pure metadata derived from the same schema the surfaces render, so only normal
+/// authentication.
 pub async fn get_settings_resolved(
-) -> Json<Vec<crate::session::config::settings_schema::ResolvedSetting>> {
-    Json(
-        tokio::task::spawn_blocking(crate::session::config::settings_schema::resolve_all)
-            .await
-            .unwrap_or_default(),
-    )
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(query): axum::extract::Query<SettingsQuery>,
+) -> axum::response::Response {
+    let _namespace = state.profile_namespace.read().await;
+    let profile = match SettingsLayer::resolve(&query, &state.served_profile()) {
+        Ok(SettingsLayer::Profile(name)) => name,
+        Ok(SettingsLayer::Machine) => String::new(),
+        Err(message) => return bad_request(message),
+    };
+    // The served profile may have no directory yet, so only a named one has to be listed.
+    let named = query.profile.is_some();
+    let result = tokio::task::spawn_blocking(move || {
+        if named {
+            super::mcp::require_listed_profile(&profile)?;
+        }
+        crate::session::config::settings_schema::resolve_all(&profile).map_err(|e| {
+            tracing::error!(target: "http.api.system", error = %e, "Failed to resolve settings");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "load_failed",
+                "Failed to resolve settings",
+            )
+        })
+    })
+    .await;
+    match result {
+        Ok(Ok(settings)) => Json(settings).into_response(),
+        Ok(Err(resp)) => resp,
+        Err(e) => {
+            tracing::error!(target: "http.api.system", error = %e, "Resolved settings read panicked");
+            internal_error()
+        }
+    }
 }
 
 /// Body of `PATCH /api/theme`. An omitted field stays unchanged.
@@ -4073,6 +4101,7 @@ mod tests {
                 Ok(Json(crate::server::api::SendMessageRequest {
                     message: "profile B still receives".into(),
                     revive: false,
+                    recovery_expected: None,
                 })),
             ),
         )
@@ -4820,6 +4849,112 @@ mod tests {
             panic!("an unknown profile must not list agents");
         };
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn resolved_settings_follow_the_requested_layer() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        // The test Daemon serves `test`.
+        for (profile, volume) in [("test", 1.5), ("work", 0.25)] {
+            crate::session::create_profile(profile).unwrap();
+            std::fs::write(
+                crate::session::config::profile_config::get_profile_config_path(profile).unwrap(),
+                format!("sound.server_volume = {volume}\n"),
+            )
+            .unwrap();
+        }
+        crate::session::config::update_config(|c| c.sound.server_volume = 0.5).unwrap();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        for (query, expected) in [
+            ("", Ok((1.5, "profile"))),
+            ("?profile=work", Ok((0.25, "profile"))),
+            ("?layer=machine", Ok((0.5, "user"))),
+            ("?profile=gone", Err(StatusCode::NOT_FOUND)),
+            ("?profile=../work", Err(StatusCode::BAD_REQUEST)),
+            ("?profile=", Err(StatusCode::BAD_REQUEST)),
+            ("?layer=machine&profile=work", Err(StatusCode::BAD_REQUEST)),
+            ("?layer=unknown", Err(StatusCode::BAD_REQUEST)),
+        ] {
+            let uri: axum::http::Uri = format!("/{query}").parse().unwrap();
+            let query = axum::extract::Query::try_from_uri(&uri).unwrap();
+            let resp = get_settings_resolved(State(state.clone()), query).await;
+            let status = resp.status();
+            let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+            let got = (status == StatusCode::OK).then(|| {
+                let all: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+                let one = all.into_iter().find(|s| s["key"] == "sound.server_volume");
+                let one = one.expect("the volume setting");
+                (one["value"].clone(), one["source"]["kind"].clone())
+            });
+            match expected {
+                Ok((value, kind)) => assert_eq!(got, Some((value.into(), kind.into())), "{uri}"),
+                Err(refused) => assert_eq!(status, refused, "{uri}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn resolved_settings_match_cityhall_runtime_but_not_the_machine_layer() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _mode = crate::session::test_support::EnvGuard::set(&[("AOE_CITYHALL_MODE", "1")]);
+        for (profile, enabled, workers) in [("test", false, 9), ("work", true, 50)] {
+            crate::session::create_profile(profile).unwrap();
+            std::fs::write(
+                crate::session::config::profile_config::get_profile_config_path(profile).unwrap(),
+                format!("worktree.enabled = {enabled}\nacp.max_concurrent_workers = {workers}\n"),
+            )
+            .unwrap();
+        }
+        crate::session::config::update_config(|c| {
+            c.worktree.enabled = false;
+            c.acp.max_concurrent_workers = 7;
+        })
+        .unwrap();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        for query in ["", "?profile=work", "?layer=machine"] {
+            let uri: axum::http::Uri = format!("/{query}").parse().unwrap();
+            let config = get_settings(
+                State(state.clone()),
+                axum::extract::Query::try_from_uri(&uri).unwrap(),
+            )
+            .await;
+            let config: serde_json::Value =
+                serde_json::from_slice(&to_bytes(config.into_body(), 1 << 20).await.unwrap())
+                    .unwrap();
+            let resp = get_settings_resolved(
+                State(state.clone()),
+                axum::extract::Query::try_from_uri(&uri).unwrap(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let all: Vec<serde_json::Value> =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 1 << 20).await.unwrap())
+                    .unwrap();
+            let machine = query == "?layer=machine";
+            for (section, field, expected) in [
+                ("worktree", "enabled", serde_json::json!(!machine)),
+                (
+                    "acp",
+                    "max_concurrent_workers",
+                    serde_json::json!(if machine { 7 } else { 50 }),
+                ),
+            ] {
+                let key = format!("{section}.{field}");
+                let setting = all.iter().find(|s| s["key"] == key).unwrap();
+                assert_eq!(setting["value"], expected, "{uri}: {key}");
+                assert_eq!(setting["value"], config[section][field], "{uri}: {key}");
+                assert_eq!(
+                    setting["source"]["kind"] == "runtime",
+                    !machine,
+                    "{uri}: {key}"
+                );
+                if !machine {
+                    assert_eq!(setting["source"]["policy"], "cityhall");
+                }
+            }
+        }
     }
 
     #[tokio::test]

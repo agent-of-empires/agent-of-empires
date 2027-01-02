@@ -141,6 +141,7 @@ pub(super) fn session_response_from_instance_with_plan(
         last_idle_at: timestamp(row.last_idle_at),
         last_error: row.last_error.map(str::to_string),
         last_error_evidence: row.last_error_evidence,
+        recovery: row.recovery.clone(),
         initial_prompt_error: reported_initial_turn.and_then(|turn| turn.error.clone()),
         initial_prompt_error_code: reported_initial_turn.and_then(|turn| turn.error_code.clone()),
         branch: row.worktree.map(|w| w.branch.clone()),
@@ -392,7 +393,9 @@ pub(super) fn context_resume_with<'a>(
             }
         } else {
             match inst.acp_load_session_capable {
-                Some(true) => ContextResumeAvailability::Available,
+                Some(true) => ContextResumeAvailability::Indeterminate {
+                    reason: ContextResumeIndeterminateReason::AgentHandshakeRequired,
+                },
                 Some(false) => ContextResumeAvailability::Unavailable {
                     reason: ContextResumeUnavailableReason::AgentUnsupported,
                 },
@@ -404,10 +407,11 @@ pub(super) fn context_resume_with<'a>(
     }
 
     match inst.terminal_context_resume_cached_with(profile_config) {
-        TerminalContextResume::Available => ContextResumeAvailability::Available,
-        TerminalContextResume::RuntimeCheckRequired => ContextResumeAvailability::Indeterminate {
-            reason: ContextResumeIndeterminateReason::RuntimeCheckRequired,
-        },
+        TerminalContextResume::Available | TerminalContextResume::RuntimeCheckRequired => {
+            ContextResumeAvailability::Indeterminate {
+                reason: ContextResumeIndeterminateReason::RuntimeCheckRequired,
+            }
+        }
         TerminalContextResume::NoTarget => ContextResumeAvailability::Unavailable {
             reason: ContextResumeUnavailableReason::NoTarget,
         },

@@ -3,7 +3,9 @@
 
 use crate::acp::fs_handler::SandboxPathMap;
 use crate::containers::container_interface::VolumeMount;
+use crate::containers::RuntimeExecutionSnapshot;
 use crate::session::{SandboxInfo, WorkspaceInfo};
+use anyhow::Context as _;
 use std::path::{Path, PathBuf};
 
 use super::errors::AcpError;
@@ -11,6 +13,39 @@ use super::spawn::{
     adapter_default_env_pairs, allowlisted_env_pairs, allowlisted_env_pairs_for,
     is_host_only_path_env, request_env_denyreason, SpawnConfig,
 };
+
+const SAVE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+const REPLY_RECORDS_SCRIPT: &str = r#"c=$(printenv "$1")
+[ -n "$c" ] || c=$HOME/$2
+for f in "$c/$3"/*/"$4"; do
+  [ -f "$f" ] || continue
+  n=$(grep -n -m 1 -F -- "$5" "$f") || { [ $? -eq 1 ] && continue; exit 2; }
+  tail -n "+${n%%:*}" "$f" || exit
+done
+"#;
+
+/// Claude saves a reply block by block, each on its own line with the same id, and always
+/// has more to come after a thinking block.
+fn has_whole_reply(records: &[u8], reply_id: &str) -> bool {
+    let records: Result<Vec<serde_json::Value>, _> = records
+        .split(|byte| *byte == b'\n')
+        .filter(|record| !record.is_empty())
+        .map(serde_json::from_slice)
+        .collect();
+    let Ok(records) = records else {
+        return false;
+    };
+    let blocks: Vec<_> = records
+        .iter()
+        .map(|record| &record["message"])
+        .filter(|message| message["id"] == reply_id)
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter_map(|block| block["type"].as_str())
+        .collect();
+    blocks.contains(&"text") && !blocks.ends_with(&["thinking"])
+}
 
 /// Sandbox handles a connection task needs to route ACP fs/* and
 /// terminal/* requests across the container boundary.
@@ -57,6 +92,59 @@ impl SessionSandbox {
             },
             SandboxPathMap::new(mounts),
         ))
+    }
+
+    /// Blocking. A failure to tell counts as not saved.
+    pub fn has_saved(&self, agent_key: &str, conversation_id: &str, reply_id: &str) -> bool {
+        use crate::session::capture::store;
+        let container = self
+            .sandbox_info
+            .container_id
+            .as_ref()
+            .unwrap_or(&self.container_name);
+        let check = || -> anyhow::Result<()> {
+            let declared =
+                store::declared_store(agent_key).context("the agent declares no store")?;
+            let layout = declared
+                .transcript_layout()
+                .context("the agent declares no transcript")?;
+            let args = [
+                "/bin/sh",
+                "-c",
+                REPLY_RECORDS_SCRIPT,
+                "sh",
+                &declared.config_dir_env,
+                &declared.default_dir,
+                layout.directory,
+                &store::transcript_name(layout, conversation_id)?,
+                &format!("\"id\":{}", serde_json::to_string(reply_id)?),
+            ]
+            .map(String::from);
+            let runtime = crate::containers::get_container_runtime();
+            let output = RuntimeExecutionSnapshot::capture(&runtime)?.exec_output(
+                container,
+                &args,
+                SAVE_CHECK_TIMEOUT,
+            )?;
+            anyhow::ensure!(
+                output.status.success(),
+                "container exec failed, {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            anyhow::ensure!(
+                has_whole_reply(&output.stdout, reply_id),
+                "latest reply not in a saved transcript: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            Ok(())
+        };
+        check()
+            .inspect_err(|error| {
+                tracing::debug!(target: "acp.supervisor", %container, %error,
+                    "sandbox conversation not confirmed saved");
+            })
+            .is_ok()
     }
 
     /// Re-resolved on every `terminal/create` so rotated host values reach the
@@ -356,6 +444,116 @@ mod tests {
         let mut config = env_test_spawn_config(cwd.to_path_buf());
         config.sandbox_info = Some(info.clone());
         config
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn only_a_transcript_with_the_latest_reply_counts_as_saved() {
+        use crate::session::capture::store;
+        use crate::session::test_support::{
+            isolate_app_dir, local_exec_container_runtime, write_script, EnvGuard,
+        };
+        let _app = isolate_app_dir();
+        let tmp = tempfile::tempdir().unwrap();
+        let (_runtime, _, failing) = local_exec_container_runtime(tmp.path());
+        let config_dir = tmp.path().join("claude config");
+        let _env = EnvGuard::set(&[("CLAUDE_CONFIG_DIR", &config_dir)]).and_set("HOME", tmp.path());
+        let info = sandbox("aoe-sandbox-saved01", Some("/workspace/proj"));
+        let (resources, _map) =
+            SessionSandbox::from_info(&info, tmp.path(), tmp.path(), None).unwrap();
+        let layout = store::transcript_layout("claude").unwrap();
+        let earlier = concat!(
+            r#"{"message":{"id":"msg_1","content":[{"type":"text","text":"a"}]}}"#,
+            "\n",
+            r#"{"message":{"id":"msg_20","content":[{"type":"text","text":"b"}]}}"#,
+        );
+        let thinking = concat!(
+            r#"{"type":"data-flow-records","records":[{"response_id":"msg_2"}]}"#,
+            "\n",
+            r#"{"message":{"id":"msg_2","content":[{"type":"thinking","thinking":"c"}]}}"#,
+        );
+        let latest = r#"{"message":{"id":"msg_2","content":[{"type":"text","text":"c"}]}}"#;
+        let in_text = &latest[..latest.len() - 6];
+        let last_brace = latest.strip_suffix('}').unwrap();
+        let whole = format!("{thinking}\n{latest}\n{{\"type\":\"system\"}}\n");
+        let rest_missing = format!("{whole}{thinking}");
+        let cut_early = format!("{whole}{{\"message\":{{");
+        let cut_then_more = format!("{cut_early}\n{{\"type\":\"system\"}}\n");
+        let quoted =
+            r#"{"message":{"id":"msg_9","content":[{"type":"text","of":{"id":"msg_2"}}]}}"#;
+        for (case, written, exec_fails, saved) in [
+            ("missing", None, false, false),
+            ("empty", Some(("sid", "")), false, false),
+            (
+                "another conversation",
+                Some(("other", latest)),
+                false,
+                false,
+            ),
+            ("without the reply", Some(("sid", earlier)), false, false),
+            ("only its thinking", Some(("sid", thinking)), false, false),
+            ("cut off in the text", Some(("sid", in_text)), false, false),
+            ("no last brace", Some(("sid", last_brace)), false, false),
+            (
+                "rest cut before id",
+                Some(("sid", &cut_early)),
+                false,
+                false,
+            ),
+            (
+                "cut, then more",
+                Some(("sid", &cut_then_more)),
+                false,
+                false,
+            ),
+            ("rest missing", Some(("sid", &rest_missing)), false, false),
+            ("another reply", Some(("sid", quoted)), false, false),
+            ("saved", Some(("sid", &whole)), false, true),
+            ("exec fails", Some(("sid", latest)), true, false),
+        ] {
+            _ = std::fs::remove_dir_all(&config_dir);
+            if let Some((id, contents)) = written {
+                let path = store::transcript_path(layout, &config_dir, "/any/project", id);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, contents).unwrap();
+            }
+            if exec_fails {
+                std::fs::write(&failing, "").unwrap();
+            }
+            let got = resources.has_saved("claude", "sid", "msg_2");
+            assert_eq!(got, saved, "{case}");
+        }
+        std::fs::remove_file(&failing).unwrap();
+        std::fs::rename(&config_dir, tmp.path().join(".claude")).unwrap();
+        let _env = _env.and_unset(&["CLAUDE_CONFIG_DIR"]);
+        assert!(
+            resources.has_saved("claude", "sid", "msg_2"),
+            "default folder"
+        );
+        let bin = tmp.path().join("runtime-bin");
+        let other = tmp.path().join(".claude/projects/other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("sid.jsonl"), earlier).unwrap();
+        assert!(
+            resources.has_saved("claude", "sid", "msg_2"),
+            "another project without the reply"
+        );
+        let grep = bin.join("grep");
+        write_script(
+            &grep,
+            "case \"$*\" in */other/*) exit 2;; esac; PATH=${PATH#*:}; exec grep \"$@\"",
+        );
+        assert!(
+            !resources.has_saved("claude", "sid", "msg_2"),
+            "another project can't be read"
+        );
+        std::fs::remove_file(grep).unwrap();
+        write_script(&bin.join("tail"), &format!("echo '{latest}'; exit 1"));
+        assert!(
+            !resources.has_saved("claude", "sid", "msg_2"),
+            "read fails after the reply's text"
+        );
     }
 
     /// #2414: the create-time pin must beat a live recompute, which collapses

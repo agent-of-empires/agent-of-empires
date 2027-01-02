@@ -307,7 +307,10 @@ mod tests {
 
         let response = crate::server::api::list_sessions(
             State(state.clone()),
-            axum::extract::Query(crate::daemon::ListSessionsQuery { state: None }),
+            axum::extract::Query(crate::daemon::ListSessionsQuery {
+                state: None,
+                profile: None,
+            }),
             axum::http::HeaderMap::new(),
         )
         .await;

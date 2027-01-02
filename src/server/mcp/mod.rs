@@ -105,6 +105,7 @@ impl McpServer {
             group: params.group,
             children_of: params.children_of,
             ids: None,
+            profile: None,
         };
         let mut confined = None;
         if let Some(caller) = scoped_caller_id(&context) {

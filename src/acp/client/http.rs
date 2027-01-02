@@ -149,6 +149,8 @@ pub enum HttpError {
     AcpWorkerKillUnsupported,
     #[error("ACP stop committed; Worker retirement is pending")]
     AcpWorkerRetirementPending,
+    #[error("The current recovery no longer allows Retry; no input sent")]
+    RecoveryRetryRefused,
     #[error("structured view session {0} not found on the daemon, or the daemon predates cancelling a named turn; check the id or restart it with `aoe serve --restart`")]
     NamedCancelNotFound(String),
     #[error("approval already resolved")]
@@ -575,6 +577,19 @@ impl HttpClient {
         no_revive: bool,
         origin: crate::daemon::PromptOrigin,
     ) -> Result<PromptDispatchWire, HttpError> {
+        self.prompt_with_recovery(session_id, text, prompt_id, no_revive, origin, None)
+            .await
+    }
+
+    pub async fn prompt_with_recovery(
+        &self,
+        session_id: &str,
+        text: &str,
+        prompt_id: Option<&str>,
+        no_revive: bool,
+        origin: crate::daemon::PromptOrigin,
+        recovery_expected: Option<&str>,
+    ) -> Result<PromptDispatchWire, HttpError> {
         let url = format!(
             "{}/api/sessions/{}/acp/prompt",
             self.endpoint.base_url,
@@ -586,6 +601,7 @@ impl HttpClient {
             prompt_id: prompt_id.map(str::to_owned),
             no_revive,
             queued_prompt_id: None,
+            recovery_expected: recovery_expected.map(str::to_owned),
         };
         let mut request = self.http.post(&url).json(&body);
         if let Some(origin) = origin.as_header_value() {
@@ -613,6 +629,30 @@ impl HttpClient {
             .execute(self.http.post(&url).json(&body).timeout(SEND_TIMEOUT))
             .await?;
         check_status(res, session_id)?;
+        Ok(())
+    }
+
+    /// Explicit composition for an existing owned terminal only; never revive or prepare a runtime.
+    pub async fn send_terminal_existing(
+        &self,
+        session_id: &str,
+        text: &str,
+        recovery_expected: &str,
+    ) -> Result<(), HttpError> {
+        let url = format!(
+            "{}/api/sessions/{}/send",
+            self.endpoint.base_url,
+            path_segment(session_id)?
+        );
+        let body = serde_json::json!({
+            "message": text,
+            "revive": false,
+            "recovery_expected": recovery_expected,
+        });
+        let response = self
+            .execute(self.http.post(&url).json(&body).timeout(SEND_TIMEOUT))
+            .await?;
+        check_status(response, session_id)?;
         Ok(())
     }
 
@@ -2071,6 +2111,9 @@ fn classify_code(
         (_, Some(ApiErrorCode::UnknownSession)) => HttpError::PluginCommandSessionNotFound,
         (_, Some(ApiErrorCode::NoHost)) => HttpError::PluginHostNotRunning,
         (_, Some(ApiErrorCode::NoRevive)) => HttpError::RevivalRequired,
+        (StatusCode::CONFLICT, Some(ApiErrorCode::RecoveryRetryRefused)) => {
+            HttpError::RecoveryRetryRefused
+        }
         (_, Some(ApiErrorCode::PendingTargetGone)) => HttpError::ApprovalGone,
         (_, Some(ApiErrorCode::SmartRenameSkipped)) => HttpError::SmartRenameSkipped,
         (_, Some(ApiErrorCode::SmartRenameFailed)) => HttpError::SmartRenameFailed,
@@ -2093,6 +2136,33 @@ mod tests {
 
     fn endpoint(base: &str, token: Option<&str>) -> DaemonEndpoint {
         DaemonEndpoint::new(base.to_string(), token.map(str::to_string), Source::Env)
+    }
+
+    #[test]
+    fn only_a_typed_retry_conflict_confirms_that_no_input_was_sent() {
+        let mut headers = header::HeaderMap::new();
+        assert!(matches!(
+            classify_status(StatusCode::CONFLICT, &headers, Some("session"), false),
+            HttpError::Server { .. }
+        ));
+
+        let code = crate::daemon::ApiErrorCode::RecoveryRetryRefused;
+        for (name, value) in code.header() {
+            headers.insert(name, header::HeaderValue::from_static(value));
+        }
+        assert!(matches!(
+            classify_status(StatusCode::CONFLICT, &headers, Some("session"), false),
+            HttpError::RecoveryRetryRefused
+        ));
+        assert!(matches!(
+            classify_status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &headers,
+                Some("session"),
+                false
+            ),
+            HttpError::Server { .. }
+        ));
     }
 
     #[tokio::test]
@@ -2623,6 +2693,48 @@ mod tests {
                 .find_map(|l| l.strip_prefix("x-aoe-prompt-origin: "))
                 .map(str::to_string);
             assert_eq!(sent.as_deref(), header, "{origin:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_revive_refusal_is_typed_without_waiting_for_its_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for structured in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                assert!(stream.read(&mut request).await.unwrap() > 0);
+                stream.write_all(b"HTTP/1.1 409 Conflict\r\nAoE-Error-Code: no_revive\r\nContent-Length: 100\r\n\r\n").await.unwrap();
+                std::future::pending::<()>().await;
+            });
+            let client =
+                HttpClient::new(endpoint(&format!("http://{address}"), Some("secret"))).unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(1), async {
+                if structured {
+                    client
+                        .prompt(
+                            "session",
+                            "explicit input",
+                            None,
+                            true,
+                            crate::daemon::PromptOrigin::Cli,
+                        )
+                        .await
+                        .map(|_| ())
+                } else {
+                    client
+                        .send_terminal_existing("session", "explicit input", "expected")
+                        .await
+                }
+            })
+            .await;
+            server.abort();
+            let error = result
+                .expect("classification must not wait for the stalled body")
+                .unwrap_err();
+            assert!(matches!(error, HttpError::RevivalRequired));
         }
     }
 

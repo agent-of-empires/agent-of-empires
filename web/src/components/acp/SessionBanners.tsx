@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { useRespawnSession } from "../../hooks/useRespawnSession";
 import { CancelButton, ConfirmButton, Dialog, Spinner } from "../Dialog";
@@ -9,6 +9,9 @@ import {
   type AcpState,
   type EstablishmentRevision,
 } from "../../lib/acpTypes";
+import type { RecoveryActions, RuntimeEvidence, SessionRecovery } from "../../lib/acpTypes";
+import { recoverSession, stopSession } from "../../lib/api";
+import { RecoveryActionRow, type RecoveryAction } from "./RecoveryActionRow";
 import { RATTLES } from "../../lib/rattles";
 import { IntegrationLostBanner } from "./IntegrationLostBanner";
 import { BUTTON_SECONDARY_SM, BUTTON_WARNING_SM } from "../../lib/surfaces";
@@ -32,9 +35,14 @@ export function SessionBanners({
   onSwitchToTerminal,
   dismissError,
   startingAgent,
-  canRestart,
+  canRestart = false,
   onRestarted,
   onRestartFailed,
+  recoveryCurrent = false,
+  readOnly = false,
+  onAttach,
+  onRetryOperation,
+  onRecoveryRestarted,
 }: {
   sessionId: string;
   /** The session's `tool`, for the sandbox login a startup error offers. */
@@ -45,7 +53,7 @@ export function SessionBanners({
   /** Set while a new Session starts: the Agent, as copy names it. */
   startingAgent: string | null;
   /** False where the server refuses a restart: read-only and CityHall dashboards. */
-  canRestart: boolean;
+  canRestart?: boolean;
   onRestarted?: (epoch: number, retriedError?: string) => void;
   onRestartFailed?: (epoch: number, message: string, code?: string) => void;
   acpWorkerState: "absent" | "resuming" | "running" | "stopping";
@@ -58,9 +66,16 @@ export function SessionBanners({
   onRestore?: () => Promise<boolean> | void;
   onSwitchToTerminal?: () => void;
   dismissError: () => void;
+  recoveryCurrent?: boolean;
+  readOnly?: boolean;
+  onAttach?: () => void;
+  onRetryOperation?: () => void;
+  onRecoveryRestarted?: () => void;
 }) {
   const nativeReady = nativeInputAvailable(state);
-  const startupDiagnosticOnly = nativeReady && state.startupCause?.kind !== "auth_required";
+  const sandboxLoginRequired = state.startupCause?.kind === "sandbox_login_required";
+  const signInRequired = state.startupCause?.kind === "auth_required" || sandboxLoginRequired;
+  const startupDiagnosticOnly = nativeReady && !signInRequired;
   const reason = state.integrationLost;
   const startupError = state.startupError;
   const variant = reason
@@ -80,7 +95,11 @@ export function SessionBanners({
     !state.connectionUnavailable &&
     (!startupError || nativeReady);
   const idle = healthy && !state.turnActive;
-  const errorMessage = state.interactionError?.message ?? state.lastError;
+  // An unresolved conversation has its own fenced recovery action. Unlike generic
+  // Fresh, it keeps unsent follow-ups queued when replacing a lost native channel.
+  const recoveringSelection = state.establishmentRevision !== null && state.connectionUnavailable?.source === "native";
+  const recovery = recoveringSelection ? null : (state.recovery ?? state.recoveryNotice);
+  const errorMessage = state.interactionError?.message ?? (recovery ? null : state.lastError);
   const currentSession = useRef(sessionId);
   useLayoutEffect(() => {
     currentSession.current = sessionId;
@@ -130,6 +149,7 @@ export function SessionBanners({
     state.promptWakeEligible &&
     (acpWorkerState === "absent" || acpWorkerState === "stopping");
   const needsRecovery =
+    !recovery &&
     !nativeReady &&
     state.establishmentRevision !== null &&
     (startupError !== null ||
@@ -153,6 +173,7 @@ export function SessionBanners({
       {/* A gone container and an incompatible adapter have their own card, which owns recovery. */}
       {startupError &&
         !startupDiagnosticOnly &&
+        (!recovery || signInRequired) &&
         state.startupCause?.kind !== "container_missing" &&
         !state.incompatibleAgent && (
           <StartupErrorBanner
@@ -160,8 +181,9 @@ export function SessionBanners({
             tool={tool}
             message={startupError}
             acpWorkerState={acpWorkerState}
-            canRecover={canRestart && !needsRecovery && state.connectionUnavailable === null}
-            recoveryLineOwnsRetry={needsRecovery}
+            canRecover={canRestart && !recovery && !needsRecovery && state.connectionUnavailable === null}
+            recoveryLineOwnsRetry={!!recovery || needsRecovery}
+            loginDisabled={readOnly}
             retriedError={state.retriedError}
             restartFailed={state.restartFailedStart}
             restartEpoch={state.restartEpoch}
@@ -173,7 +195,7 @@ export function SessionBanners({
           />
         )}
       {startupError && startupDiagnosticOnly && !needsRecovery && <InteractionErrorBanner message={startupError} />}
-      {state.connectionUnavailable ? (
+      {!recovery && state.connectionUnavailable ? (
         <NativeChannelNotice observation={state.connectionUnavailable} current>
           {state.connectionUnavailable.source === "runner_record" &&
             !needsRecovery &&
@@ -189,7 +211,7 @@ export function SessionBanners({
               />
             )}
         </NativeChannelNotice>
-      ) : state.connectionUnavailableNotice ? (
+      ) : !recovery && state.connectionUnavailableNotice ? (
         <NativeChannelNotice observation={state.connectionUnavailableNotice} current={false} />
       ) : null}
       {state.nativeSnapshotSeq !== null &&
@@ -205,13 +227,13 @@ export function SessionBanners({
             The agent is not ready to receive messages. You can still read your saved messages.
           </div>
         )}
-      {state.integrationLost && <IntegrationLostBanner reason={state.integrationLost} />}
+      {reason && <IntegrationLostBanner reason={reason} />}
       {variant === "trashed" && <TrashedWorkerStoppedBanner sessionId={sessionId} onRestore={onRestore} />}
       {variant === "archived" && <ArchivedWorkerStoppedBanner sessionId={sessionId} />}
       {variant === "snoozed" && snoozedUntil && (
         <SnoozedWorkerStoppedBanner sessionId={sessionId} snoozedUntil={snoozedUntil} />
       )}
-      {state.workerRestarting && !startupError && !reason && !state.workerStopped && (
+      {state.workerRestarting && !startupError && !reason && !state.workerStopped && !recovery && (
         <WorkerRestartingBanner agentUnresponsive={state.agentUnresponsive} agentOrphaned={state.agentOrphaned} />
       )}
       {(needsRecovery || clockAgent !== null) && (
@@ -228,6 +250,7 @@ export function SessionBanners({
           queuedPending={state.queuedPrompts.length > 0}
           canRestart={
             canRestart &&
+            !recovery &&
             !trashedAt &&
             !archivedAt &&
             !snoozedUntil &&
@@ -258,6 +281,19 @@ export function SessionBanners({
         <ChipBanner tone="violet" icon="👁" detail={state.monitorDescription}>
           Monitoring a background job
         </ChipBanner>
+      )}
+      {recovery && (
+        <SessionRecoveryBanner
+          key={sessionId}
+          sessionId={sessionId}
+          recovery={recovery}
+          current={recoveryCurrent && state.recovery !== null}
+          readOnly={readOnly}
+          requestBusy={state.inflightPromptIds.length > 0}
+          onAttach={onAttach}
+          onRetryOperation={onRetryOperation}
+          onRestarted={onRecoveryRestarted}
+        />
       )}
       {errorMessage && <InteractionErrorBanner message={errorMessage} onDismiss={dismissError} />}
     </>
@@ -649,17 +685,229 @@ function InteractionErrorBanner({
   title = "Action did not complete",
   message,
   onDismiss,
+  children,
 }: {
-  title?: string;
   message: string;
   onDismiss?: () => void;
+  children?: React.ReactNode;
+  title?: string;
 }) {
   return (
     <WarningStrip title={title} onDismiss={onDismiss}>
       <span className="block" data-testid="interaction-error">
         {message}
       </span>
+      {children}
     </WarningStrip>
+  );
+}
+
+function runtimeObservation(runtime: RuntimeEvidence): string {
+  if (typeof runtime === "object") {
+    const code = runtime.pane_exited.exit_code;
+    return `Terminal process exit observed${code === null ? "" : ` (code ${code})`}.`;
+  }
+  switch (runtime) {
+    case "pane_alive":
+      return "Terminal pane observed alive.";
+    case "acp_transport_ready":
+      return "Native channel ready. Channel readiness does not prove the OS process is alive.";
+    case "acp_transport_closed":
+      return "Native channel closed. Channel loss does not prove the OS process exited.";
+    case "unknown":
+      return "Runtime liveness is unknown.";
+  }
+}
+
+/** Render server diagnostics and admission without deriving another lifecycle policy. */
+export function SessionRecoveryBanner({
+  sessionId,
+  recovery,
+  current,
+  readOnly,
+  onAttach,
+  requestBusy = false,
+  onRetryOperation,
+  onRestarted,
+}: {
+  sessionId: string;
+  recovery: SessionRecovery;
+  current: boolean;
+  readOnly: boolean;
+  requestBusy?: boolean;
+  onAttach?: () => void;
+  onRetryOperation?: () => void;
+  onRestarted?: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const pending = useRef(false);
+  const [requestError, setRequestError] = useState<string | null>(null);
+  const [freshConsent, setFreshConsent] = useState<string | null>(null);
+  if (freshConsent !== null && (!current || readOnly || freshConsent !== recovery.expected)) setFreshConsent(null);
+  const admission = useRef({
+    sessionId,
+    recovery,
+    current,
+    readOnly,
+    requestBusy,
+    onAttach,
+    onRetryOperation,
+    onRestarted,
+  });
+  useLayoutEffect(() => {
+    admission.current = {
+      sessionId,
+      recovery,
+      current,
+      readOnly,
+      requestBusy,
+      onAttach,
+      onRetryOperation,
+      onRestarted,
+    };
+  });
+  useLayoutEffect(
+    () => () => {
+      admission.current.current = false;
+    },
+    [],
+  );
+  const run = useCallback(
+    async (action: keyof RecoveryActions) => {
+      const latest = admission.current;
+      if (
+        pending.current ||
+        latest.requestBusy ||
+        !latest.current ||
+        latest.sessionId !== sessionId ||
+        latest.recovery.expected !== recovery.expected ||
+        (action === "retry_operation" &&
+          (!recovery.observe_expected || latest.recovery.observe_expected !== recovery.observe_expected)) ||
+        !latest.recovery.actions[action] ||
+        (action !== "attach" && latest.readOnly)
+      )
+        return;
+      if (action === "attach") return latest.onAttach?.();
+      if (action === "retry_operation") return latest.onRetryOperation?.();
+      pending.current = true;
+      setBusy(true);
+      setRequestError(null);
+      setFreshConsent(null);
+      try {
+        const result: { ok: boolean; message?: string } =
+          action === "stop"
+            ? { ok: (await stopSession(sessionId)) !== null }
+            : await recoverSession(sessionId, action === "fresh" ? "fresh" : "same", recovery.expected);
+        if (admission.current.sessionId === sessionId) {
+          setRequestError(
+            result.ok
+              ? null
+              : (result.message ?? "Recovery request did not complete. Refresh the current observation."),
+          );
+          if (result.ok && action !== "stop") admission.current.onRestarted?.();
+        }
+      } finally {
+        pending.current = false;
+        setBusy(false);
+      }
+    },
+    [sessionId, recovery.expected, recovery.observe_expected],
+  );
+  const handleAction = useCallback(
+    (key: keyof RecoveryActions) => {
+      if (key === "fresh") setFreshConsent(recovery.expected);
+      else void run(key);
+    },
+    [recovery.expected, run],
+  );
+  const action = (key: keyof RecoveryActions, label: string, available = true): RecoveryAction => ({
+    label,
+    testId: `session-recovery-${key.replaceAll("_", "-")}`,
+    disabled: !current || busy || requestBusy || !recovery.actions[key] || !available || (key !== "attach" && readOnly),
+    onClick: () => handleAction(key),
+    describedBy: `session-recovery-guidance-${sessionId}`,
+  });
+  return (
+    <section data-testid="session-recovery" data-reason={recovery.reason} data-session-id={sessionId}>
+      <InteractionErrorBanner message={recovery.diagnostic}>
+        <div className="mt-1 space-y-1 text-xs text-text-secondary">
+          <p data-testid="session-recovery-reason">Reason: {recovery.reason.replaceAll("_", " ")}</p>
+          <p data-testid="session-recovery-scope">
+            Operation: {recovery.evidence?.operation.replaceAll("_", " ") ?? "unknown"}. Blocking scope:{" "}
+            {recovery.evidence?.blocking_scope ?? "unknown"}.
+          </p>
+          <p data-testid="session-recovery-runtime">
+            {current ? runtimeObservation(recovery.runtime) : "Current runtime observation is unavailable."}
+          </p>
+          <p data-testid="session-recovery-work">
+            {!current
+              ? "Current Agent work is unknown."
+              : recovery.work_in_progress
+                ? "Agent work or retry is ongoing."
+                : "No current Agent work is reported."}
+          </p>
+          {recovery.uncertainty && <p data-testid="session-recovery-uncertainty">{recovery.uncertainty}</p>}
+          {!current && (
+            <p data-testid="session-recovery-stale">
+              Previous diagnostic. Current recovery permissions are unavailable; wait for a current server observation.
+            </p>
+          )}
+          <p id={`session-recovery-guidance-${sessionId}`} data-testid="session-recovery-guidance">
+            {recovery.guidance}
+          </p>
+        </div>
+        <RecoveryActionRow
+          primary={action("attach", "Attach / observe", !!onAttach)}
+          secondary={[
+            action("retry_operation", "Compose retry", !!onRetryOperation && !!recovery.observe_expected),
+            action("restart_same", "Restart Same"),
+            action("stop", "Stop"),
+            action("fresh", "Fresh / launch without restore flags"),
+          ]}
+          install={{ error: null, output: null }}
+        />
+        {requestError && (
+          <p role="alert" className="mt-2 text-xs">
+            {requestError}
+          </p>
+        )}
+      </InteractionErrorBanner>
+      {freshConsent === recovery.expected && current && recovery.actions.fresh && !readOnly && (
+        <FreshRecoveryConfirm onCancel={() => setFreshConsent(null)} onConfirm={() => void run("fresh")} />
+      )}
+    </section>
+  );
+}
+
+function FreshRecoveryConfirm({ onCancel, onConfirm }: { onCancel: () => void; onConfirm: () => void }) {
+  const confirmRef = useRef<HTMLButtonElement | null>(null);
+  useDialogFocus(confirmRef);
+  useConfirmKeys(onCancel, onConfirm);
+  return (
+    <Dialog
+      id="session-recovery-fresh-dialog"
+      title="Launch without restore flags?"
+      onDismiss={onCancel}
+      footer={
+        <>
+          <CancelButton onClick={onCancel} />
+          <ConfirmButton
+            buttonRef={confirmRef}
+            onClick={onConfirm}
+            testId="session-recovery-fresh-confirm"
+            tone="danger"
+          >
+            Launch without restore flags
+          </ConfirmButton>
+        </>
+      }
+    >
+      <p className="text-[13px] text-text-secondary">
+        This stops the current runtime and launches without AoE restore flags. Existing native history is not deleted.
+        An undeclared wrapper may still restore its own history; this does not promise a new native conversation.
+        Pending AoE input is discarded. Blocked or possibly accepted prompts will not be replayed.
+      </p>
+    </Dialog>
   );
 }
 

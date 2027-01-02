@@ -564,6 +564,7 @@ async fn apply_ws_message(
             seq,
             state: reduced,
             unchanged,
+            recovery_present,
         }) => {
             let was_active = state.transcript.turn_active;
             let prior_host_intent = state.transcript.host_prompt_intent;
@@ -572,7 +573,7 @@ async fn apply_ws_message(
             let prior_assigned = state.transcript.session_assigned_seq;
             state
                 .transcript
-                .apply_reduced_state(seq, *reduced, &unchanged);
+                .apply_reduced_state(seq, *reduced, &unchanged, recovery_present);
             // A replacement worker can run something else under the same agent id. A switch
             // moves the row before its worker is ready.
             if state.transcript.session_assigned_seq != prior_assigned
@@ -3935,6 +3936,7 @@ mod tests {
                 seq,
                 state: Box::new(acp.clone()),
                 unchanged: Vec::new(),
+                recovery_present: false,
             })
         };
         let mut state = test_state();
@@ -4184,12 +4186,15 @@ mod tests {
             ..crate::acp::event_sender::EventMetadata::history()
         };
         acp.apply_scoped_event(1, &assigned(), &metadata).unwrap();
-        state.transcript.apply_reduced_state(1, acp.clone(), &[]);
+        state
+            .transcript
+            .apply_reduced_state(1, acp.clone(), &[], false);
         acp.apply_scoped_event(2, &assigned(), &metadata).unwrap();
         let frame = WsMessage::ReducedState {
             seq: 2,
             state: Box::new(acp),
             unchanged: Vec::new(),
+            recovery_present: false,
         };
         apply_ws_message(&mut state, &mut None, Ok(frame)).await;
 
@@ -4211,6 +4216,7 @@ mod tests {
                 state
             }),
             unchanged: Vec::new(),
+            recovery_present: false,
         })
     }
 
