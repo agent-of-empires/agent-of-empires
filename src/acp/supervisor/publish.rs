@@ -518,12 +518,15 @@ impl<S: BroadcastSink> Supervisor<S> {
             reason: reason.into(),
             initiator: None,
         });
-        let client = self
-            .workers
-            .lock()
-            .await
+        // The reconciler holds this Session's submission guard here, so a
+        // contended map declines until the next pass instead of waiting.
+        let Ok(workers) = self.workers.try_lock() else {
+            return false;
+        };
+        let client = workers
             .get(session_id)
             .map(|worker| Arc::clone(&worker.client));
+        drop(workers);
         let turn = TurnRepair { client, owner };
         self.publish_repair_if_seq(session_id, data, expected_seq, observed, false, Some(turn))
             .await
@@ -1636,6 +1639,12 @@ mod tests {
         assert_eq!(turns.current(), Some(live));
         assert!(repair(8, live).await);
         assert_eq!(turns.current(), None);
+        assert_eq!(sink.frames.lock().unwrap().len(), 2);
+
+        // A held worker map declines at once rather than waiting.
+        let workers = sup.workers.lock().await;
+        assert!(!repair(9, live).await);
+        drop(workers);
         assert_eq!(sink.frames.lock().unwrap().len(), 2);
     }
 

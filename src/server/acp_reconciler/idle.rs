@@ -1628,6 +1628,95 @@ mod tests {
         .await;
     }
 
+    /// #8162 through Native ingress: a proxy that claims `rate_limit` rejects
+    /// a window during an unprompted turn. Repair leaves the turn to the idle
+    /// tick, which parks it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_proxy_rejection_in_an_unprompted_turn_is_left_for_the_idle_tick_to_park() {
+        use crate::server::managed::with_managed;
+        with_managed(|scope| {
+            Box::pin(async move {
+                let mut live =
+                    managed_idle_session_with_autonomous(scope, "proxy-window", false).await;
+                let id = live.id().to_owned();
+                live.state.acp_supervisor.test_claim_rate_limit(&id).await;
+                let updates = [
+                    serde_json::json!({"sessionUpdate":"agent_message_chunk",
+                        "content":{"type":"text","text":"Still working on it."}}),
+                    serde_json::json!({"sessionUpdate":"usage_update","used":1,"size":10,
+                        "cost":{"amount":0.1,"currency":"USD"}}),
+                    serde_json::json!({"sessionUpdate":"agent_message_chunk",
+                        "content":{"type":"text","text":""},
+                        "_meta":{"aoe":{"v":4,"key":"window","ephemeral":true,
+                            "rate_limit":{"status":"rejected","window":"five_hour"}}}}),
+                ];
+                for update in updates {
+                    live.native
+                        .send(serde_json::json!({
+                            "jsonrpc":"2.0","method":"session/update",
+                            "params":{"sessionId":live.sid,"update":update}
+                        }))
+                        .await;
+                }
+                await_maintenance_usage(&mut live).await;
+                let state = live.state.clone();
+                let store = &state.acp_event_store;
+                // The ephemeral frame follows the usage; let the connection fold it in.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                state
+                    .acp_supervisor
+                    .flush_session_events(&id)
+                    .await
+                    .unwrap();
+                let before = store.highest_seq(&id).unwrap();
+                live.make_quota_due();
+                state
+                    .instances
+                    .write()
+                    .await
+                    .iter_mut()
+                    .find(|row| row.id == id)
+                    .unwrap()
+                    .status = crate::session::Status::Running;
+
+                repair_missing_terminal(&state).await;
+                let stops = |reason: &str| {
+                    store
+                        .replay_from(&id, before)
+                        .unwrap()
+                        .iter()
+                        .filter(|row| {
+                            matches!(row.event.as_ref(),
+                        Event::Stopped { reason: got, .. } if got == reason)
+                        })
+                        .count()
+                };
+                assert_eq!(
+                    stops("inferred_prompt_complete"),
+                    0,
+                    "repair left the turn open"
+                );
+
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    while stops("rate_limited") == 0 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                })
+                .await
+                .expect("the idle tick parks the turn on the proxy's window");
+                assert!(store
+                    .replay_from(&id, before)
+                    .unwrap()
+                    .iter()
+                    .any(|row| matches!(row.event.as_ref(), Event::RateLimit { .. })));
+                assert_eq!(stops("inferred_prompt_complete"), 0);
+                live.client.stop_session().await;
+            })
+        })
+        .await;
+    }
+
     /// Ten minutes into a wait the worker is past its idle limit, and only the wait holds it.
     #[tokio::test]
     #[serial_test::serial]

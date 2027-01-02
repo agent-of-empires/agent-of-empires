@@ -143,10 +143,15 @@ impl RepairHold<'_> {
         self.0.active
     }
 
-    /// Ends the repaired turn's tracking. Background agents keep their
-    /// entries until their tailers finish, so reset stays refused meanwhile.
-    pub(super) fn reset(mut self) {
-        self.0.reset();
+    /// Ends the repaired turn's tracking as [`BetweenPromptTracker::reset_for_prompt`]
+    /// does: Native keeps its open tools. Background agents keep their entries
+    /// until their tailers finish, so reset stays refused meanwhile.
+    pub(super) fn reset(mut self, native: bool) {
+        if native {
+            self.0.reset_idle_signals();
+        } else {
+            self.0.reset();
+        }
     }
 }
 

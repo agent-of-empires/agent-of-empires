@@ -654,7 +654,7 @@ impl Shared {
     /// Runs on the event writer, which must never wait, so every lock is only
     /// tried and a contended one declines until the next pass. Taken in the
     /// order publication, between-prompt state, Native idle signals, ingress
-    /// state (released at once), rate-limit captures, live turn; `publish`
+    /// state (released at once), turn text, rate-limit captures, live turn; `publish`
     /// then takes the Supervisor lifecycle and sequence slot. The captures and
     /// the live turn stay held through `publish`, so no rejection lands between
     /// the check and the terminal, and a stored terminal always ends its turn.
@@ -670,7 +670,7 @@ impl Shared {
             return false;
         };
         let native = self.control.is_some();
-        let native_idle = if native {
+        let mut native_idle = if native {
             match self.native_idle.try_lock() {
                 Ok(idle) => Some(idle),
                 Err(_) => return false,
@@ -678,11 +678,19 @@ impl Shared {
         } else {
             None
         };
-        let captures = match &native_idle {
-            Some(idle) => idle.rate_limit.try_lock(),
-            None => self.rate_limit_rejections.try_lock(),
+        // The turn's text, which the idle boundary would start over.
+        let mut turn_text = if native {
+            None
+        } else {
+            match self.agent_turn_text.try_lock() {
+                Ok(text) => Some(text),
+                Err(_) => return false,
+            }
         };
-        let Ok(captures) = captures else {
+        let Some(captures) = (match &native_idle {
+            Some(idle) => idle.rate_limit.try_lock().ok(),
+            None => self.rate_limit_rejections.try_lock().ok(),
+        }) else {
             return false;
         };
         // The same gates as `between_prompt_idle_tick`, which parks on a kept
@@ -711,10 +719,41 @@ impl Shared {
         if !publish() {
             return false;
         }
+        drop(captures);
         if owner.is_some_and(|owner| live_turn.end(owner)) {
-            tracking.reset();
+            // As the idle boundary does, without touching Native open tools.
+            tracking.reset(native);
+            match (&mut native_idle, &mut turn_text) {
+                (Some(idle), _) => idle.text = AgentTurnText::default(),
+                (None, Some(text)) => **text = AgentTurnText::default(),
+                (None, None) => {}
+            }
         }
         true
+    }
+
+    /// A proxy's rejected window in the current unprompted Native turn is the
+    /// idle watchdog's to park on, as unclaimed usage metadata is there.
+    fn capture_idle_proxy_window(
+        &self,
+        update: &IngressUpdate,
+        report: &crate::acp::aoe_meta::RateLimit,
+        received_ms: i64,
+    ) {
+        let Some(origin) = update.evidence.physical_source.map(|source| source.witness) else {
+            return;
+        };
+        if update.evidence.prompt_observation != Some(AcpPromptObservation::NoWrittenPrompt)
+            || update.original_source != Some(origin)
+            || self.prompt_in_flight.load(Ordering::Acquire)
+            || self.ingress.autonomous_negotiated()
+        {
+            return;
+        }
+        let idle = self.native_idle.lock().unwrap();
+        if idle.origin == Some(origin) {
+            record_primitive_rate_limit(&idle.rate_limit, report, received_ms / 1000);
+        }
     }
 
     pub(super) fn observe_turn_text(&self, event: &Event) {
@@ -1777,6 +1816,17 @@ impl Shared {
                     ) {
                         continue;
                     }
+                    if let Some(report) = envelope
+                        .rate_limit
+                        .as_ref()
+                        .filter(|_| self.aoe.handles(Primitive::RateLimit))
+                    {
+                        self.capture_idle_proxy_window(
+                            &frame.notification,
+                            report,
+                            frame.received_ms,
+                        );
+                    }
                     if let Some(error) = envelope
                         .turn_error
                         .as_ref()
@@ -2689,7 +2739,24 @@ mod tests {
             Some(owner),
             "a failed publish ends nothing"
         );
+
+        // The repaired turn's text starts over, so a lone limit sentence in
+        // the next turn still parks it.
+        shared.observe_turn_text(&Event::AgentMessageChunk {
+            text: "Here is the summary you asked for.".into(),
+            message_id: None,
+        });
         assert!(shared.try_repair_turn(Some(owner), || true));
+        shared.observe_turn_text(&Event::AgentMessageChunk {
+            text: "You've hit your 5-hour limit · resets 10pm (America/New_York) · out of usage credits".into(),
+            message_id: None,
+        });
+        assert!(shared
+            .agent_turn_text
+            .lock()
+            .unwrap()
+            .take_rate_limit()
+            .is_some());
     }
 
     fn decoded(notification: SessionNotification) -> IngressUpdate {
