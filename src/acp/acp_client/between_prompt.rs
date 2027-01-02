@@ -114,7 +114,7 @@ struct TrackerState {
     cost_seen: bool,
     last_lifecycle_at: i64,
     wake_at: i64,
-    /// Latched by a successful untracked background launch.
+    /// Latched by a successful untracked background launch until the turn's accounting.
     off_protocol: bool,
     /// Tool id to its `run_in_background` flag.
     tools: HashMap<String, bool>,
@@ -190,12 +190,13 @@ impl BetweenPromptTracker {
                     state.off_protocol = true;
                 }
             }
-            // A tool open across a reattach never reports its terminal frame
-            // here, so an adopted turn's accounting marker drops the inherited
-            // tool bookkeeping (#2899). Wakes and async agents keep theirs.
-            Some(LifecycleSignal::TerminalUsage) if adopted_turn_active => {
-                state.tools.clear();
+            Some(LifecycleSignal::TerminalUsage) => {
                 state.off_protocol = false;
+                // A tool open across a reattach never reports its terminal
+                // frame here (#2899).
+                if adopted_turn_active {
+                    state.tools.clear();
+                }
             }
             _ => {}
         }
@@ -396,6 +397,38 @@ mod tests {
             assert_eq!(between_prompt_stop_reason(true, false), "reattach_idle");
         }
     }
+    #[test]
+    fn accounting_ends_an_agent_started_turn_that_launched_a_background_command() {
+        let tracker = BetweenPromptTracker::default();
+        let claim = TerminalClaim::new();
+        let started = |id: &str, is_background_task| LifecycleSignal::ToolStarted {
+            id: id.into(),
+            is_background_task,
+        };
+        let completed = |id: &str| LifecycleSignal::ToolCompleted {
+            id: id.into(),
+            succeeded: true,
+            off_protocol_work: None,
+        };
+        for signal in [
+            started("launch", true),
+            completed("launch"),
+            started("open", false),
+            LifecycleSignal::TerminalUsage,
+        ] {
+            tracker.observe(Some(&signal), None, 1_000, false, &claim);
+        }
+        assert_eq!(tracker.take_idle_fire(1_000 + ms(FAST), false, false), None);
+
+        for signal in [completed("open"), LifecycleSignal::TerminalUsage] {
+            tracker.observe(Some(&signal), None, 2_000, false, &claim);
+        }
+        assert_eq!(
+            tracker.take_idle_fire(2_000 + ms(FAST), false, false),
+            Some(true)
+        );
+    }
+
     #[test]
     fn failed_main_outcome_fences_ambiguous_progress_but_keeps_background_bookkeeping() {
         for explicit_prompt in [true, false] {

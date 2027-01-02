@@ -5,6 +5,8 @@ import type { DirEntry } from "../lib/types";
 
 const LAST_DIR_KEY = "aoe-last-browse-dir";
 const BROWSE_PAGE_SIZE = 100;
+// While Home is pending, display changes can reuse the same lookup.
+type BrowseTarget = string | Promise<string | null>;
 
 interface Props {
   initialPath?: string;
@@ -23,7 +25,12 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
   const [showHidden, setShowHidden] = useState(false);
   const initialized = useRef(false);
   const loadSeq = useRef(0);
-  const loadedFilter = useRef("");
+  // Retain a failed target for Retry; the visible path only moves on success.
+  const requestedTarget = useRef<BrowseTarget>("");
+  const homeLookupResolved = useRef(false);
+  const requestedFilter = useRef("");
+  // Debounced callbacks can run before React commits the successful path.
+  const listedPath = useRef(initialPath || "");
   const filterDebounceHandle = useRef<number | null>(null);
 
   const clearFilterDebounce = useCallback(() => {
@@ -34,20 +41,29 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
 
   const loadPath = useCallback(
     async (
-      path: string,
+      target: BrowseTarget,
       limit: number,
       options: { filter?: string; resetFilter?: boolean; showHidden?: boolean } = {},
     ): Promise<boolean> => {
       const seq = loadSeq.current + 1;
       loadSeq.current = seq;
+      requestedTarget.current = target;
+      homeLookupResolved.current = false;
+      requestedFilter.current = options.filter ?? "";
       setLoading(true);
       setError(null);
       if (options.resetFilter) {
         clearFilterDebounce();
-        loadedFilter.current = "";
         setFilter("");
       }
       try {
+        const path = typeof target === "string" ? target : await target;
+        if (seq !== loadSeq.current) return false;
+        if (!path) {
+          setError("Couldn't find your home folder. Press Retry to try again.");
+          return false;
+        }
+        homeLookupResolved.current = typeof target !== "string";
         const resp = await browseFilesystem(path, limit, options.filter, options.showHidden ?? showHidden);
         if (seq !== loadSeq.current) return false;
         if (!resp.ok) {
@@ -58,8 +74,9 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
         setEntries(resp.entries);
         setHasMore(resp.has_more);
         setEntryLimit(limit);
+        listedPath.current = path;
+        requestedTarget.current = path;
         setCurrentPath(path);
-        loadedFilter.current = options.filter ?? "";
         return true;
       } catch {
         if (seq === loadSeq.current) {
@@ -74,9 +91,14 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
   );
 
   const navigate = useCallback(
-    async (path: string): Promise<boolean> => loadPath(path, BROWSE_PAGE_SIZE, { resetFilter: true }),
+    (target: BrowseTarget): Promise<boolean> => loadPath(target, BROWSE_PAGE_SIZE, { resetFilter: true }),
     [loadPath],
   );
+
+  const displayTarget = useCallback(() => {
+    const target = requestedTarget.current;
+    return typeof target === "string" ? listedPath.current : target;
+  }, []);
 
   // A toggle is a discrete action, unlike typing, so it reloads immediately instead of waiting out the filter
   // debounce.
@@ -84,8 +106,8 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
     const next = !showHidden;
     setShowHidden(next);
     clearFilterDebounce();
-    void loadPath(currentPath, BROWSE_PAGE_SIZE, { filter: filter.trim(), showHidden: next });
-  }, [clearFilterDebounce, currentPath, filter, loadPath, showHidden]);
+    void loadPath(displayTarget(), BROWSE_PAGE_SIZE, { filter: filter.trim(), showHidden: next });
+  }, [clearFilterDebounce, displayTarget, filter, loadPath, showHidden]);
 
   const loadMore = useCallback(() => {
     if (loading) return;
@@ -96,30 +118,35 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
   }, [clearFilterDebounce, currentPath, entryLimit, filter, loadPath, loading]);
 
   useEffect(() => {
-    if (!currentPath) return;
     const nextFilter = filter.trim();
-    if (nextFilter === loadedFilter.current) return;
+    if (nextFilter === requestedFilter.current) return;
     clearFilterDebounce();
     filterDebounceHandle.current = window.setTimeout(() => {
       filterDebounceHandle.current = null;
-      if (nextFilter === loadedFilter.current) return;
-      void loadPath(currentPath, BROWSE_PAGE_SIZE, { filter: nextFilter });
+      const target = displayTarget();
+      if (!target || nextFilter === requestedFilter.current) return;
+      void loadPath(target, BROWSE_PAGE_SIZE, { filter: nextFilter });
     }, 150);
     return clearFilterDebounce;
-  }, [clearFilterDebounce, currentPath, filter, loadPath]);
+    // Rearm a filter that expired before the first path was available.
+  }, [clearFilterDebounce, currentPath, displayTarget, filter, loadPath]);
 
   // Discover and navigate to a starting dir on mount.
-  // Priority: explicit initialPath -> last-used dir from localStorage -> home -> "/".
+  // Priority: explicit initialPath -> last-used dir from localStorage -> home -> root.
   useEffect(() => {
     if (initialized.current) return;
     initialized.current = true;
 
     queueMicrotask(async () => {
-      if (initialPath && (await navigate(initialPath))) return;
-      const lastDir = safeGetItem(LAST_DIR_KEY);
-      if (lastDir && (await navigate(lastDir))) return;
-      const home = await getHomePath();
-      await navigate(home || "/");
+      if (loadSeq.current !== 0) return;
+      for (const path of [initialPath, safeGetItem(LAST_DIR_KEY)]) {
+        if (!path) continue;
+        const attempt = navigate(path);
+        const seq: number = loadSeq.current;
+        // A superseded startup request must not start another navigation.
+        if ((await attempt) || seq !== loadSeq.current) return;
+      }
+      await navigate(getHomePath().then((path) => path || "/"));
     });
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -194,7 +221,7 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
       {/* Breadcrumbs */}
       <nav aria-label="Directory path" className="flex items-center flex-wrap gap-0.5 mb-3 min-h-[28px]">
         <button
-          onClick={() => navigate(currentPath.split("/").slice(0, 2).join("/") || "/")}
+          onClick={() => void navigate(getHomePath())}
           className="text-text-dim hover:text-text-secondary cursor-pointer text-sm"
           title="Go to home"
         >
@@ -245,7 +272,18 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
           <div className="px-4 py-6 text-center">
             <p className="text-sm text-status-error mb-3">{error}</p>
             <button
-              onClick={() => navigate(currentPath || "/")}
+              onClick={() => {
+                const target = requestedTarget.current;
+                if (typeof target === "string") {
+                  void navigate(target);
+                } else {
+                  clearFilterDebounce();
+                  // If only the listing failed, reuse the lookup (including the startup fallback).
+                  void loadPath(homeLookupResolved.current ? target : getHomePath(), BROWSE_PAGE_SIZE, {
+                    filter: filter.trim(),
+                  });
+                }
+              }}
               className="text-sm text-brand-600 hover:text-brand-500 cursor-pointer"
             >
               Retry
