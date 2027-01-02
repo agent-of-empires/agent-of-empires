@@ -5996,14 +5996,14 @@ async fn prepare_agent_session_inner(
     if preparation == AgentPreparation::Ensure && state.cityhall_mode {
         return crate::server::api::cityhall_response();
     }
-    let require_idle_evidence = matches!(&body, Ok(Some(Json(body))) if body.require_idle_evidence)
-        || send_admission.is_some();
     if state.read_only && preparation == AgentPreparation::Ensure {
         return super::ensure::agent_target_response(&state, &id, None, None, false, false).await;
     }
     if state.read_only {
         return crate::server::api::read_only_response();
     }
+    let require_idle_evidence = matches!(&body, Ok(Some(Json(body))) if body.require_idle_evidence)
+        || send_admission.is_some();
     let only_if_running = matches!(&body, Ok(Some(Json(body))) if body.only_if_running);
     if only_if_running && preparation == AgentPreparation::Ensure {
         return super::ensure::agent_target_response(
@@ -6448,7 +6448,6 @@ async fn prepare_agent_session_inner(
     let explicit_restart = matches!(restart_origin, RestartOrigin::Explicit);
     let worker_state = state.clone();
     let worker_claim = failover_claim.clone();
-    let require_idle_evidence = send_admission.is_some();
     let worker_send = send_admission.clone();
     let check_start_selection =
         preparation == AgentPreparation::Start && resume_reservation.is_none();

@@ -776,15 +776,18 @@ impl Instance {
             // mutates.
             let agent = hook_tool.to_string();
             let rules_tool = pane_tool.to_string();
-            return self.update_status_from_manifest(
+            let (evidence, idle) = self.update_status_from_manifest(
                 &session,
                 metadata,
                 (&agent, &rules_tool),
                 hook,
                 (is_dead, has_mode),
                 rules_generation,
-                captured_agent_idle,
             );
+            if let Some(idle) = idle {
+                *captured_agent_idle = Some(idle);
+            }
+            return evidence;
         }
 
         // Agents still on hand-written detectors: the hook file decides.
@@ -1430,8 +1433,7 @@ impl Instance {
         hook: Option<HookRead>,
         (is_dead, has_mode): (bool, bool),
         rules_generation: u64,
-        captured_agent_idle: &mut Option<ScreenIdleState>,
-    ) -> ModeEvidence {
+    ) -> (ModeEvidence, Option<ScreenIdleState>) {
         // An edited command can make a named remedy stale, or due again, without moving the
         // screen, so this runs before the returns below that reuse or keep the last verdict.
         if self.status == Status::Error {
@@ -1448,11 +1450,11 @@ impl Instance {
             // A plugin reload withdrew the declaration between selection and this read, so
             // nothing describes the screen now: keep the last verdict and let the next poll
             // select again.
-            return ModeEvidence::Kept { pane: None };
+            return (ModeEvidence::Kept { pane: None }, None);
         };
         let observed_hook = hook.map(HookRead::observation);
         if let Some(status) = plan.hook_before_pane(observed_hook) {
-            return self.apply_hook_status(status, session, metadata);
+            return (self.apply_hook_status(status, session, metadata), None);
         }
         let policy = plan.capture_policy();
         let fetched_title;
@@ -1498,7 +1500,7 @@ impl Instance {
         if screen_unchanged && self.detection.pane_dead == is_dead && !recheck_wait {
             self.detection.rule = Some("screen_unchanged");
             let pane = self.mode_pane(has_mode, metadata, session, is_dead, ownership);
-            return ModeEvidence::Kept { pane: Some(pane) };
+            return (ModeEvidence::Kept { pane: Some(pane) }, None);
         }
 
         // Stamped before the capture, never after.
@@ -1513,17 +1515,20 @@ impl Instance {
         let (pane_id, pane_content) = captured.unwrap_or_default();
         let clean = tmux::utils::strip_ansi(&pane_content);
         let detection = plan.detect(&clean, &observation);
-        if captured_authoritative_agent {
-            *captured_agent_idle = Some(
-                if detection.status == Some(Status::Idle)
-                    && detection.rule != tmux::detect::Detection::idle_by_default().rule
+        let captured_agent_idle = if captured_authoritative_agent && plan.screen_can_read_idle() {
+            let idle = plan.detect(&clean, &tmux::Observation::new("", None));
+            Some(
+                if idle.status == Some(Status::Idle)
+                    && idle.rule != tmux::detect::Detection::idle_by_default().rule
                 {
                     ScreenIdleState::Idle
                 } else {
                     ScreenIdleState::NotIdle
                 },
-            );
-        }
+            )
+        } else {
+            None
+        };
         let label = detection.mode.map(str::to_owned);
         let mode_evidence = if capture_ok {
             let pane = self.mode_pane(label.is_some(), metadata, session, is_dead, ownership);
@@ -1559,7 +1564,7 @@ impl Instance {
                 self.detection.rules_generation = rules_generation;
             }
             self.detection.hook = hook_stamp;
-            return mode_evidence;
+            return (mode_evidence, captured_agent_idle);
         };
 
         let declared_wait = !is_dead && plan.declared_wait(detection.status);
@@ -1626,7 +1631,7 @@ impl Instance {
         tracing::trace!(target: "session.store",
             "status '{}': manifest rule={} candidate={:?} visible={} -> {:?}",
             self.title, rule, candidate, detection.visible, self.status);
-        mode_evidence
+        (mode_evidence, captured_agent_idle)
     }
 
     /// A failed capture read nothing, so it leaves no stamp a later poll could skip on.
@@ -3611,6 +3616,40 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
             "one observation is all this caller gets, so its proposal decides (#3712)"
         );
         assert_eq!(once.detection.pending, None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn stale_title_idle_does_not_clear_the_sandbox_idle_hold() {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("stale-title-idle", "/tmp");
+        inst.tool = "claude".into();
+        inst.command = "claude".into();
+        inst.runtime = crate::session::View::Terminal;
+        inst.status = Status::Starting;
+        inst.sandbox_idle_required_generation = Some(inst.lifecycle_generation);
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        let _pane = spawn_pane(&name, "printf 'Claude Code starting...\\n'; exec cat");
+        assert!(wait_for_pane(&name, "Claude Code starting"));
+        let mut metadata = live_pane_metadata(&name, "claude", None);
+        metadata.pane_title = Some("\u{2733} stale title".into());
+        let cache = tmux::SessionCacheGuard::capture();
+        cache.force_present(&[name.as_str()]);
+        inst.update_status_with_metadata(Some(&metadata), Some(&name));
+        assert_eq!(
+            inst.status,
+            Status::Idle,
+            "the stale title still reads Idle"
+        );
+        assert_eq!(
+            inst.sandbox_idle_required_generation,
+            Some(inst.lifecycle_generation),
+            "screen-only idle must not accept the stale title"
+        );
     }
 
     #[test]
