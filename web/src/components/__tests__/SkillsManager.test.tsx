@@ -3,7 +3,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 
-import type { SkillDetail, SkillMutationResult, SkillSummary, SkillSyncResult, SkillsResponse } from "../../lib/api";
+import type {
+  SkillDetail,
+  SkillMutationResult,
+  SkillSummary,
+  SkillSyncOutcome,
+  SkillSyncResult,
+  SkillsResponse,
+} from "../../lib/api";
 
 const fetchSkills = vi.fn<[], Promise<SkillsResponse | null>>();
 const fetchSkill = vi.fn<[string, string], Promise<SkillDetail | null>>();
@@ -12,7 +19,7 @@ const updateSkill = vi.fn<[string, string], Promise<SkillMutationResult>>();
 const deleteSkill = vi.fn<[string], Promise<SkillMutationResult>>();
 const adoptSkill = vi.fn<[string, string, string?], Promise<SkillMutationResult>>();
 const syncSkills = vi.fn<
-  [{ roots?: string[]; replace?: string[]; directories?: string[] }?],
+  [{ roots?: string[]; replace?: string[]; directories?: string[]; locations?: Record<string, string> }?],
   Promise<SkillSyncResult>
 >();
 
@@ -22,8 +29,8 @@ vi.mock("../../lib/api", () => ({
   createSkill: (directory: string, description?: string) => createSkill(directory, description),
   updateSkill: (directory: string, content: string) => updateSkill(directory, content),
   deleteSkill: (directory: string) => deleteSkill(directory),
-  adoptSkill: (source: string, directory: string, destination?: string) => adoptSkill(source, directory, destination),
-  syncSkills: (options?: { roots?: string[]; replace?: string[]; directories?: string[] }) => syncSkills(options),
+  adoptSkill: (source: string, directory: string, location?: string) => adoptSkill(source, directory, location),
+  syncSkills: (options?: Parameters<typeof syncSkills>[0]) => syncSkills(options),
 }));
 
 import { SkillsManager } from "../SkillsManager";
@@ -46,15 +53,17 @@ const external: SkillSummary = {
   writable: false,
 };
 
-const response = (skills: SkillSummary[] = [managed, external]): SkillsResponse => ({
+const response = (skills: SkillSummary[] = [managed, external], location = "/seen/skills"): SkillsResponse => ({
   skills,
   roots: [
     {
       id: "claude-user",
       label: "Claude",
       relativePath: ".claude/skills",
+      location,
       consumers: ["claude"],
       legacy: false,
+      exists: true,
     },
   ],
 });
@@ -66,6 +75,7 @@ function detail(skill: SkillSummary): SkillDetail {
     description: skill.description,
     provenance: skill.provenance,
     content: `---\nname: ${skill.directory}\ndescription: ${skill.description}\n---\n\nbody\n`,
+    location: skill.writable ? undefined : "/read/skills",
   };
 }
 
@@ -95,7 +105,7 @@ beforeEach(() => {
   createSkill.mockResolvedValue({ ok: true, directory: "new-skill" });
   updateSkill.mockResolvedValue({ ok: true });
   deleteSkill.mockResolvedValue({ ok: true });
-  adoptSkill.mockResolvedValue({ ok: true, directory: "review" });
+  adoptSkill.mockResolvedValue({ ok: true, directory: "review", location: "/read/skills" });
   syncSkills.mockResolvedValue({ ok: true, outcomes: [] });
 });
 
@@ -109,9 +119,10 @@ describe("SkillsManager", () => {
     await screen.findByText("Available to adopt (1)");
     fireEvent.click(skillButton("review"));
     expect(await screen.findByText(/External skills are read-only/)).toBeTruthy();
+    await screen.findByDisplayValue(/name: review/);
     fireEvent.click(screen.getByText("Adopt into AoE"));
-    await waitFor(() => expect(adoptSkill).toHaveBeenCalledWith("claude-user", "review", undefined));
-    expect(await screen.findByText("Skill adopted into AoE's managed store.")).toBeTruthy();
+    await waitFor(() => expect(adoptSkill).toHaveBeenCalledWith("claude-user", "review", "/read/skills"));
+    expect(await screen.findByText("Skill adopted from /read/skills into AoE's managed store.")).toBeTruthy();
 
     // The adopted copy is now managed; the original external listing is
     // hidden by the "hide already managed" default.
@@ -199,30 +210,92 @@ describe("SkillsManager", () => {
       .mockResolvedValueOnce({
         ok: true,
         outcomes: [
-          { root: "claude-user", directory: "mine", status: "conflict", message: "user edited the propagated copy" },
+          {
+            root: "claude-user",
+            location: "/seen/skills",
+            directory: "mine",
+            status: "conflict",
+            replaceable: true,
+            message: "user edited the propagated copy",
+          },
+          {
+            root: "claude-user",
+            location: "/seen/skills",
+            directory: "gone",
+            status: "conflict",
+            replaceable: false,
+            message: "its managed source is gone",
+          },
         ],
       })
       .mockResolvedValueOnce({
         ok: true,
-        outcomes: [{ root: "claude-user", directory: "mine", status: "updated", message: "replaced on request" }],
+        outcomes: [
+          {
+            root: "claude-user",
+            location: "/seen/skills",
+            directory: "mine",
+            status: "updated",
+            replaceable: false,
+            message: "replaced on request",
+          },
+        ],
       });
+    // The list has moved on since the conflict was reported; Replace must name the reported location.
+    fetchSkills.mockResolvedValueOnce(response()).mockResolvedValue(response(undefined, "/moved/skills"));
     render(<SkillsManager />);
 
     fireEvent.click(await screen.findByText("Share with all agents"));
     const replaceButton = await screen.findByLabelText("Replace mine in claude-user");
+    expect(screen.queryByLabelText("Replace gone in claude-user")).toBeNull();
     fireEvent.click(replaceButton);
 
-    await waitFor(() => expect(syncSkills).toHaveBeenLastCalledWith({ roots: ["claude-user"], replace: ["mine"] }));
+    await waitFor(() =>
+      expect(syncSkills).toHaveBeenLastCalledWith({
+        roots: ["claude-user"],
+        directories: ["mine"],
+        replace: ["mine"],
+        locations: { "claude-user": "/seen/skills" },
+      }),
+    );
     // The row that was replaced no longer reports a conflict, so its Replace
     // button and the conflict/error list disappear; the summary reflects it.
-    expect(await screen.findByText("1 shared")).toBeTruthy();
+    expect(await screen.findByText("1 shared, 1 conflict")).toBeTruthy();
     expect(screen.queryByLabelText("Replace mine in claude-user")).toBeNull();
+  });
+
+  it("says how to bring a conflict back when the folder moved before Replace", async () => {
+    const conflict: SkillSyncOutcome = {
+      root: "claude-user",
+      location: "/seen/skills",
+      directory: "mine",
+      status: "conflict",
+      replaceable: true,
+      message: null,
+    };
+    syncSkills
+      .mockResolvedValueOnce({ ok: true, outcomes: [conflict] })
+      .mockResolvedValueOnce({ ok: false, status: 409, error: "The folder moved.", outcomes: [] });
+    render(<SkillsManager />);
+
+    fireEvent.click(await screen.findByText("Share with all agents"));
+    fireEvent.click(await screen.findByLabelText("Replace mine in claude-user"));
+    expect(await screen.findByText(/The folder moved\. .*select mine under Managed and press Share/)).toBeTruthy();
   });
 
   it("shares only the selected skill, scoping the sync request to its directory", async () => {
     syncSkills.mockResolvedValue({
       ok: true,
-      outcomes: [{ root: "claude-user", directory: "mine", status: "updated", message: null }],
+      outcomes: [
+        {
+          root: "claude-user",
+          location: "/seen/skills",
+          directory: "mine",
+          status: "updated",
+          replaceable: false,
+          message: null,
+        },
+      ],
     });
     render(<SkillsManager />);
 

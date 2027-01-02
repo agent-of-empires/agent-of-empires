@@ -9,6 +9,13 @@ tool = "opencode"
 display_name = "OpenCode"
 command = "opencode"
 
+[[agent_integrations.skill_roots]]
+id = "opencode-claude"
+label = "OpenCode (~/.claude)"
+home_dir = ".claude/skills"
+marker = "claude-user"
+on_launch = "refresh_only"
+
 [agent_integrations.launch]
 aliases = ["open-code"]
 oneshot_flag = "run"

@@ -44,7 +44,7 @@ capabilities = ["runtime.worker"]
 | `screenshots` | array | no | Up to 8. Requires `api_version >= 5`. See [Screenshots](#screenshots). |
 | `suggestions` | table | no | Suggested-session sources the worker publishes. Requires `api_version >= 23` and `runtime.worker`. See [Suggested sessions](#suggested-sessions). |
 | `setting_defaults` | table | no | Overrides for core host settings, keyed by canonical path (e.g. `"theme.idle_decay_minutes"`). Resolution is user value, then plugin override, then core default. |
-| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, and `acp.adapter_args` requires API 42, `extension` requires API 46, `launch.oneshot_flag_takes_prompt` requires API 48, `profile`'s `mcp_title_separator` requires API 49, and `launch.session_name_flag` and `launch.oneshot_cheap_model` require API 52, and a nonempty `launch.env` requires API 54, and `sandbox_mounts` requires API 55, and `profile`'s execution fields require API 57 and `acp`, and `json_named_groups` hooks, the `PreInvocation` and `PostInvocation` events and `root_conversation_id` require API 58, and `location = "home"` trust and list pointers require API 59, and `acp.profile.initial_mode` requires API 60, and `launch.capture.preassign` requires API 62, and `store` requires API 68, and `launch.resume_command` and `launch.managed_argv` require API 72, and `profile`'s `tool_presentations`, `use_agent_wording`, `sign_in` and `startup_error_hints` require API 74, and `profile`'s `startup_banner`, `store`'s `transcript`, `acp.adapter.agent_cli`, `acp.transcript_shared_with_cli`, `acp.structured_fork`, `launch.fork` and `launch.startup_turns` require API 75, and `launch.yolo` `either_generation` and a bare-subcommand `launch.oneshot_flag` require API 76, each with a host implementing them. Provider-native status and replies require `session.integration`. |
+| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, and `acp.adapter_args` requires API 42, `extension` requires API 46, `launch.oneshot_flag_takes_prompt` requires API 48, `profile`'s `mcp_title_separator` requires API 49, and `launch.session_name_flag` and `launch.oneshot_cheap_model` require API 52, and a nonempty `launch.env` requires API 54, and `sandbox_mounts` requires API 55, and `profile`'s execution fields require API 57 and `acp`, and `json_named_groups` hooks, the `PreInvocation` and `PostInvocation` events and `root_conversation_id` require API 58, and `location = "home"` trust and list pointers require API 59, and `acp.profile.initial_mode` requires API 60, and `launch.capture.preassign` requires API 62, and `store` requires API 68, and `launch.resume_command` and `launch.managed_argv` require API 72, and `profile`'s `tool_presentations`, `use_agent_wording`, `sign_in` and `startup_error_hints` require API 74, and `profile`'s `startup_banner`, `store`'s `transcript`, `acp.adapter.agent_cli`, `acp.transcript_shared_with_cli`, `acp.structured_fork`, `launch.fork` and `launch.startup_turns` require API 75, and `skills`, `skill_roots`, `launch.yolo` `either_generation` and a bare-subcommand `launch.oneshot_flag` require API 76, each with a host implementing them. Provider-native status and replies require `session.integration`. |
 | `provider_calls` | array of tables | no | Worker methods the host can call on request. Requires `api_version >= 30`, a `[runtime]` and `runtime.worker`. See [Provider calls](#provider-calls-api_version--30). |
 
 ## Agent integrations
@@ -443,6 +443,36 @@ transcript = "projects/{cwd}/{id}.jsonl"
 
 A host launch takes the store the conversation recorded, else `session.agent_config_dir`, else the ambient `config_dir_env`, else `<home>/<default_dir>`. The launch exports `config_dir_env` unless the store is the default one, left implicit, and `export_default` is off. A sandboxed launch always exports its isolated store.
 
+`[agent_integrations.skills]` (`api_version >= 76`, needs `store`) declares the agent's skills root inside that store. AoE lists it and writes managed skills into it, so it follows the `store` rule: it must equal the bundled fallback's, and a takeover that omits it inherits it.
+
+```toml
+[agent_integrations.skills]
+label = "Claude"
+dir = "skills"
+```
+
+- `label` names the root in skill listings.
+- `dir` is a directory relative to the store, with no `.` or `..` segment.
+
+### Supplemental skills roots (API 76)
+
+`[[agent_integrations.skill_roots]]` declares additional host-home-relative skills roots, independently of `store` and without changing the primary `skills` root. It requires `api_version >= 76` and a nonblank `command`. Only bundled fallback declarations or approved reserved-namespace takeovers of that bundled tool may supply these rows. A takeover's nonempty array must equal the fallback's entire array; omission or an empty array inherits the fallback. Other declarations grant no filesystem-write authority and are refused for both launch and `acp`, under the same rule as `store`.
+
+```toml
+[[agent_integrations.skill_roots]]
+id = "opencode-claude"
+label = "OpenCode (~/.claude)"
+home_dir = ".claude/skills"
+marker = "claude-user"
+on_launch = "refresh_only"
+```
+
+- `id` is a stable logical selector, unique within the agent. Both `id` and `marker` contain 1 to 64 lowercase ASCII letters, digits, hyphens or underscores and do not start with a hyphen.
+- `label` names the root in skill listings and must be nonblank without control characters.
+- `home_dir` is a nonempty relative directory under the host home, with no empty, `.` or `..` segment. It does not follow native-store relocation.
+- `marker` identifies AoE-managed copies. Roots sharing a physical directory share their recognized ownership markers.
+- `on_launch` is optional. Its only value, `refresh_only`, updates existing clean AoE copies on enabled host launches without deploying new skills. Omission does not automatically refresh that root. Sandboxed launches do not refresh host roots. When a primary root aliases a refresh-only root, refresh-only takes precedence for that physical destination at launch.
+
 ### Report and reply files
 
 The provider writes `integration-<plugin id>.json` in the session's private hook directory, `/tmp/aoe-hooks-<effective uid>/<instance id>/`. A sandboxed declaration receives this writable directory only if it requests `session.integration`, declares hook publishers, or publishes an extension sidecar from a sandbox. Host-only capture alone does not grant the mount. When mounted, a sandboxed session has only that one directory bind-mounted, at `/tmp/aoe-hooks/<instance id>`, and the launch sets `AOE_INTEGRATION_DIR` to that path so a provider inside the container writes where the host reads. AoE reads that report and writes `integration-<plugin id>.reply.json` in the same directory after the user responds. The daemon publishes an `Approval` from that report on the session row under a nonce, and answers `POST /api/sessions/{id}/acp/approvals/{nonce}` by writing the reply file and sending the report's `reply_keys` into the pane, so every client can answer the prompt the tui draws, not only the one that read the file. It publishes only while the declaration's `replies` is true and the session's configuration leaves the tool name to the plugin, which are the same checks the answer is validated against. A report it cannot read or trust is refused with `503` instead of being reported as answered, and an answer from a launch, provider version or approval that no longer matches the report is refused under its old nonce. One prompt takes one decision: the daemon holds the answer it published and refuses a second one under the same nonce, so two clients cannot each replace the reply file before the provider reads it, and a pane it could not wake keeps that decision rather than the answer being reported as unsent.
@@ -497,7 +527,7 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `composer.read` | Reading a click-scoped snapshot of the active ACP composer draft from a `composer-action`. |
 | `composer.write` | Publishing a host-validated draft edit from a `composer-action` UI-state payload. |
 | `acp.capabilities.read` | Discovering available agents and their advertised models/modes via `acp.capabilities.get` (`api_version >= 9`). |
-| `acp.capabilities.probe` | Triggering a handshake-only catalog probe via `acp.capabilities.probe`: the host spawns the agent adapter, runs initialize + `session/new` (no prompt turn, so no tokens), records the advertised models/modes/thought-levels, and tears it down. Distinct from `acp.capabilities.read` because it spawns a real process (`api_version >= 11`). An agent row that declares a proxy is not probed (the probe spawns the adapter directly), so its catalog appears only after a real session runs; a Claude takeover also does not offer the bundled disk import of Claude conversations, and `aoe session import --structured` refuses it. |
+| `acp.capabilities.probe` | Triggering a handshake-only catalog probe via `acp.capabilities.probe`: the host spawns the agent adapter, runs initialize + `session/new` (no prompt turn, so no tokens), records the advertised models/modes/thought-levels, and tears it down. Distinct from `acp.capabilities.read` because it spawns a real process (`api_version >= 11`). An agent row that declares a proxy is not probed (the probe spawns the adapter directly), so its catalog appears only after a real session runs; a Claude takeover also does not offer the bundled disk import of Claude conversations, and `aoe session import --structured` refuses it unless the plugin lists Claude's sessions with `sessions.list_native`. |
 | `session.create` | Creating a host-owned structured session via `sessions.create` (`api_version >= 9`). |
 | `session.prompt` | Delivering a turn to a session the plugin created via `sessions.turn.send`, and the initial turn on `sessions.create` (`api_version >= 9`). |
 | `session.unattended` | Creating a session in a host-classified *unattended* approval mode. A distinct, high-severity grant, never implied by `session.create` or `session.prompt` (`api_version >= 9`). See [Session-driving RPCs](#session-driving-rpcs). |
@@ -1004,6 +1034,21 @@ max_bytes = 1048576
 The host sends a JSON-RPC request with method `provider.<name>`, the params as sent, and a string id like `h-1`; answer with the same id. A worker that does not implement the method replies with JSON-RPC "method not found".
 
 Failures keep their cause and map to distinct statuses and `AoE-Error-Code` values: plugin not active or call not declared (404), params over `max_bytes` (413), reply over `max_bytes` (502), no running worker (503), worker exited, method not found or request rejected (502), timeout (504), worker launched from a different manifest (409).
+
+### Native sessions and MCP servers
+
+Two names are reserved for the plugin that owns an agent through `[[agent_integrations]]`. AoE calls them itself, and only on that plugin.
+
+| Name | Params | Reply |
+|---|---|---|
+| `sessions.list_native` | `{ agent, store }` | `{ sessions: [{ id, cwd, title?, updated_at? }], truncated? }`. `cwd` is absolute, `updated_at` RFC 3339. Fills the session import list when the agent cannot answer ACP `session/list`. |
+| `mcp.list_native` | `{ agent, cwd, store }`, `cwd` a string or `null` | `{ servers, disabled?, skipped? }`. `servers` maps each name to a standard `.mcp.json` entry. Names in `disabled` stay in `servers`; `skipped` names entries you could not read. |
+
+`store` is `{ dir, exported }`. `exported` is `false` when the agent runs on its default store with the variable unset, in which case Claude reads `.claude.json` in the parent of `dir` instead of `<dir>/.claude.json`; do not assume `~`, since a session can override `HOME`. AoE resolves the store, and ignores the declaration for an agent whose store it does not know; today it knows only Claude's. `servers` must not vary with `cwd`, only `disabled` may, because drift detection keeps one snapshot per config file for what you list.
+
+Once you declare a call, AoE no longer uses its own reader for that agent. The exception is a Daemon with no plugin host, such as `aoe serve --read-only`, which uses its own, as does the CLI when the Daemon refuses it before asking you. When the call fails, the import list shows the error, a session starts without the agent's own MCP servers and with a notice, and the MCP manager pauses drift detection. Report a failed read as an error, never as an empty list. For these two calls AoE waits at most 5 s for a worker that is not running, even when `timeout_ms` is longer. A launch waits for `mcp.list_native`, so that call has at most 10 s in all.
+
+The `mcp.list_native` reply holds secrets, so over the HTTP API and from a plugin page only the Daemon's owner on its Unix socket may call it; others get 403 `local_owner_required`.
 
 ## Checking a session's reach
 

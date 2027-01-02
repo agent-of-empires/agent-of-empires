@@ -62,6 +62,46 @@ pub struct AgentIntegrationContribution {
     /// only for a reserved-namespace takeover whose store equals the fallback's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<AgentStoreDeclaration>,
+    /// Requires API 76 and `store`: where the agent reads skills, which AoE
+    /// lists and writes. Honoured under the same rule as `store`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<AgentSkillsDeclaration>,
+    /// Requires API 76: supplemental home-relative skills roots, independent of
+    /// `store`. Honoured under the same fallback trust rule as `store`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_roots: Vec<AgentSkillRootDeclaration>,
+}
+
+/// A supplemental skills root under the host home directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentSkillRootDeclaration {
+    /// Stable logical root selector, unique within this agent.
+    pub id: String,
+    pub label: String,
+    pub home_dir: String,
+    /// Ownership marker used to recognize AoE-managed copies.
+    pub marker: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_launch: Option<AgentSkillLaunchPolicy>,
+}
+
+/// Automatic host-launch behavior for a supplemental skills root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentSkillLaunchPolicy {
+    /// Update existing clean AoE copies without deploying new skills.
+    RefreshOnly,
+}
+
+/// The agent's skills root inside its native store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentSkillsDeclaration {
+    /// How skill listings name the root.
+    pub label: String,
+    /// The directory under the store, such as `skills`.
+    pub dir: String,
 }
 
 /// The agent's native conversation store. A launch uses the store its

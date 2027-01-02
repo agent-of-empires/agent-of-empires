@@ -136,7 +136,16 @@ fn store_needs_api_68_a_safe_variable_and_a_home_relative_pinned_dir() {
     };
     let ok = body("EXAMPLE_HOME", ".example", true);
     assert!(parse(68, &ok).agent_integrations[0].store.is_some());
+    let skills = |dir: &str| {
+        format!("{ok}[agent_integrations.skills]\nlabel = \"Example\"\ndir = \"{dir}\"\n")
+    };
+    assert!(parse(76, &skills("skills")).agent_integrations[0]
+        .skills
+        .is_some());
     for (api, text, expected) in [
+        (75, skills("skills"), "skills requires api_version >= 76"),
+        (76, skills("/abs"), "skills.dir"),
+        (76, skills("../out"), "skills.dir"),
         (67, ok.clone(), "store requires api_version >= 68"),
         (
             68,
@@ -161,6 +170,57 @@ fn store_needs_api_68_a_safe_variable_and_a_home_relative_pinned_dir() {
             "{expected}: {errors:?}"
         );
     }
+}
+
+#[test]
+fn supplemental_skill_roots_need_api_76_and_confined_unique_rows_without_a_store() {
+    use aoe_plugin_api::agent_integration::AgentSkillLaunchPolicy;
+    let head = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n";
+    let row = "[[agent_integrations.skill_roots]]\nid = \"example-shared\"\n\
+               label = \"Shared\"\nhome_dir = \".shared/skills\"\nmarker = \"shared-user\"\n";
+    let body = format!("{head}{row}on_launch = \"refresh_only\"\n");
+    let parsed = parse(76, &body);
+    let entry = &parsed.agent_integrations[0];
+    assert!(entry.store.is_none());
+    assert_eq!(
+        entry.skill_roots[0].on_launch,
+        Some(AgentSkillLaunchPolicy::RefreshOnly)
+    );
+    for (api, text, expected) in [
+        (75, body.clone(), "skill_roots requires api_version >= 76"),
+        (76, format!("{head}{row}{row}"), ".id must be a unique"),
+        (76, body.replace("example-shared", ""), ".id"),
+        (76, body.replace("example-shared", "../shared"), ".id"),
+        (76, body.replace("Shared", " "), ".label"),
+        (76, body.replace("Shared", "Bad\\nLabel"), ".label"),
+        (76, body.replace("shared-user", ""), ".marker"),
+        (76, body.replace("shared-user", "../marker"), ".marker"),
+        (
+            76,
+            body.replace("command = \"example\"", "command = \" \""),
+            "non-blank command",
+        ),
+    ] {
+        let errors = invalid(api, &text);
+        assert!(errors.iter().any(|e| e.contains(expected)), "{errors:?}");
+    }
+    for dir in ["", "/abs", "../out", "a/../out", "a/./b", "a//b", "a/"] {
+        let errors = invalid(76, &body.replace(".shared/skills", dir));
+        assert!(
+            errors.iter().any(|e| e.contains(".home_dir")),
+            "{dir}: {errors:?}"
+        );
+    }
+    let roots = parse(76, &format!("{head}{row}"))
+        .agent_integrations
+        .remove(0)
+        .skill_roots;
+    assert!(roots[0].on_launch.is_none());
+    assert!(
+        PluginManifest::from_toml_str(&manifest(76, &body.replace("refresh_only", "sync")))
+            .is_err()
+    );
+    parse(75, &format!("{head}skill_roots = []\n"));
 }
 
 #[test]

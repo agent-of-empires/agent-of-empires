@@ -933,6 +933,14 @@ impl Instance {
                     crate::session::environment::native_context_notice_command(reason)
                 );
             }
+            if let (Some(notice), Some(command)) =
+                (self.skipped_skills_notice(), prepared.command.as_mut())
+            {
+                *command = format!(
+                    "{}\n{command}",
+                    crate::session::environment::native_context_notice_command(&notice)
+                );
+            }
             self.capture_started_at = Some(SystemTime::now());
             let handoff_launch = if let Some(key) = handoff_key {
                 self.validate_terminal_handoff(storage, key)?;

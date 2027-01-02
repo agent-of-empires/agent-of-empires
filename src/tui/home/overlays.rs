@@ -57,7 +57,7 @@ impl HomeView {
             changed |= dialog.tick();
         }
 
-        // Poll the skills manager's in-flight share.
+        // Poll the skills manager's in-flight refresh or share.
         if let Some(dialog) = &mut self.skills_manager_dialog {
             if dialog.tick() {
                 changed = true;

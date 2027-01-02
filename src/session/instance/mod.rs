@@ -51,6 +51,7 @@ pub use execution::{
 };
 mod flags;
 mod hooks;
+pub(super) use hooks::host_home;
 pub use hooks::HostHookApprovalRequired;
 pub use status_update::{ModeEvidence, CAPTURE_FAILED_RULE, PANE_UNREADABLE_RULE};
 mod identity_sidecar;

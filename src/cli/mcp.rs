@@ -16,7 +16,7 @@ use crate::server::exposure_auth::AuthMode;
 use crate::server::ip_discovery::IpKind;
 
 use crate::session::mcp::mcp_model::{
-    resolve_surface, resolve_surface_with, McpProvenance, McpSurfaceView,
+    resolve_surface, resolve_surface_with, McpProvenance, McpSurfaceView, NativeRead,
 };
 use crate::session::mcp::mcp_overrides::{
     self, classify_missing, McpServerInput, McpWriteError, SecretEntry,
@@ -243,9 +243,9 @@ pub struct McpListArgs {
 pub async fn run(profile: &str, profile_explicit: bool, command: McpCommands) -> Result<()> {
     match command {
         McpCommands::List(args) => list(profile, profile_explicit, args).await,
-        McpCommands::Add(args) => add(profile, args),
-        McpCommands::Edit(args) => edit(profile, args),
-        McpCommands::Remove(args) => remove(profile, args),
+        McpCommands::Add(args) => add(profile, args).await,
+        McpCommands::Edit(args) => edit(profile, args).await,
+        McpCommands::Remove(args) => remove(profile, args).await,
         McpCommands::Enable(args) => toggle(profile, profile_explicit, args, Some(true)).await,
         McpCommands::Disable(args) => toggle(profile, profile_explicit, args, Some(false)).await,
         McpCommands::Reset(args) => toggle(profile, profile_explicit, args, None).await,
@@ -1375,8 +1375,8 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
     if view.drift_paused {
         _ = writeln!(
             out,
-            "\nNote: drift detection is paused for `{agent}` because its native MCP \
-             config has a malformed entry."
+            "\nNote: drift detection is paused for `{agent}` because its own MCP servers \
+             could not all be read."
         );
     }
     out
@@ -1389,10 +1389,15 @@ fn default_agent(profile: &str) -> String {
 }
 
 /// Turns a write failure into the CLI error, saying "read-only" when another layer owns the name.
-fn write_failure(error: McpWriteError, profile: &str) -> anyhow::Error {
+async fn write_failure(error: McpWriteError, profile: &str) -> anyhow::Error {
     let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
     let profile_opt = (!profile.is_empty()).then_some(profile);
-    match classify_missing(error, &default_agent(profile), profile_opt, &cwd) {
+    let agent = default_agent(profile);
+    let provider = match &error {
+        McpWriteError::NotFound(_) => provided_servers(&agent, profile_opt, &cwd).await,
+        _ => None,
+    };
+    match classify_missing(error, &agent, profile_opt, &cwd, provider.as_ref()) {
         McpWriteError::Io(e) => e,
         McpWriteError::Exists(name) => {
             anyhow::anyhow!(
@@ -1422,7 +1427,7 @@ fn reject_flags(transport: &str, flags: &[(&str, bool)]) -> Result<()> {
     Ok(())
 }
 
-fn add(profile: &str, args: McpAddArgs) -> Result<()> {
+async fn add(profile: &str, args: McpAddArgs) -> Result<()> {
     let input = match args.transport {
         TransportArg::Stdio => {
             reject_flags(
@@ -1461,8 +1466,10 @@ fn add(profile: &str, args: McpAddArgs) -> Result<()> {
             }
         }
     };
-    let server = mcp_overrides::create_global_server(&args.name, &input)
-        .map_err(|e| write_failure(e, profile))?;
+    let server = match mcp_overrides::create_global_server(&args.name, &input) {
+        Ok(server) => server,
+        Err(e) => return Err(write_failure(e, profile).await),
+    };
     println!("Added {}", server.redacted_summary());
     Ok(())
 }
@@ -1485,14 +1492,17 @@ fn merged_secrets(
     kept.into_iter().chain(secrets(set)).collect()
 }
 
-fn edit(profile: &str, args: McpEditArgs) -> Result<()> {
-    let server = mcp_overrides::update_global_server_with(&args.name, |stored| {
+async fn edit(profile: &str, args: McpEditArgs) -> Result<()> {
+    let updated = mcp_overrides::update_global_server_with(&args.name, |stored| {
         let stored = stored.ok_or_else(|| {
             McpWriteError::Invalid(format!("\"{}\" in global mcp.json is malformed", args.name))
         })?;
         edit_input(stored, &args).map_err(|e| McpWriteError::Invalid(e.to_string()))
-    })
-    .map_err(|e| write_failure(e, profile))?;
+    });
+    let server = match updated {
+        Ok(server) => server,
+        Err(e) => return Err(write_failure(e, profile).await),
+    };
     println!("Updated {}", server.redacted_summary());
     Ok(())
 }
@@ -1548,8 +1558,10 @@ fn edit_input(stored: &ProjectMcpServer, args: &McpEditArgs) -> Result<McpServer
     })
 }
 
-fn remove(profile: &str, args: McpRemoveArgs) -> Result<()> {
-    mcp_overrides::delete_global_server(&args.name).map_err(|e| write_failure(e, profile))?;
+async fn remove(profile: &str, args: McpRemoveArgs) -> Result<()> {
+    if let Err(e) = mcp_overrides::delete_global_server(&args.name) {
+        return Err(write_failure(e, profile).await);
+    }
     println!("Removed {}", args.name);
     Ok(())
 }
@@ -1563,9 +1575,28 @@ async fn list(profile: &str, profile_explicit: bool, args: McpListArgs) -> Resul
     let toggles = toggle_rows(&agent, queried_profile.as_deref(), &cwd)
         .await
         .map_err(|e| format!("{e:#}"));
+    let provider = provided_servers(&agent, Some(&profile), &cwd).await;
+    if let Some(Err(e)) = &provider {
+        tracing::warn!(target: "acp.mcp", %agent, error = %format_args!("{e:#}"), "native MCP servers not listed");
+        let reason = match crate::plugin::native_data::PluginFailed::of(e) {
+            Some(failed) => format!(
+                " because the plugin that reads them failed. Run the command again. {}",
+                failed.advice()
+            ),
+            None => format!(": {e:#}"),
+        };
+        eprintln!(
+            "warning: {agent}'s own MCP servers are not listed{}",
+            printable(&reason)
+        );
+    }
+    let provider = provider.as_ref();
     let view = match &toggles {
-        Ok(list) => resolve_surface_with(&agent, Some(&profile), &cwd, &snapshot_layers(list)),
-        Err(_) => resolve_surface(&agent, Some(&profile), &cwd, Some(&cwd)),
+        Ok(list) => {
+            let layers = snapshot_layers(list);
+            resolve_surface_with(&agent, Some(&profile), &cwd, &layers, provider)
+        }
+        Err(_) => resolve_surface(&agent, Some(&profile), &cwd, Some(&cwd), provider),
     };
     let toggles = toggles.as_ref().map_err(String::as_str);
 
@@ -1610,18 +1641,129 @@ fn snapshot_layers(list: &McpToggleList) -> OwnedToggleLayers {
     }
 }
 
+/// The local daemon, for a command that works on this host's files.
+async fn local_daemon(why: &str) -> Result<crate::acp::client::HttpClient> {
+    let configured = crate::acp::client::discovery::discover_env().map(|e| e.base_url);
+    if let Some(url) = remote_daemon(configured.as_deref()) {
+        bail!("the daemon at {url} is remote, and {why}");
+    }
+    let endpoint = crate::cli::daemon_start::require_config_daemon().await?;
+    Ok(crate::acp::client::HttpClient::new(endpoint)?)
+}
+
+/// The local daemon when one already runs, for a read that must not start one.
+/// `None` also when the configured daemon is remote, which is said on stderr.
+pub(super) fn running_local_daemon(why: &str) -> Result<Option<crate::acp::client::HttpClient>> {
+    use crate::acp::client::discovery::{discover, DiscoveryError};
+
+    let configured = crate::acp::client::discovery::discover_env().map(|e| e.base_url);
+    if let Some(url) = remote_daemon(configured.as_deref()) {
+        eprintln!("note: the daemon at {url} is remote, and {why}");
+        return Ok(None);
+    }
+    match discover() {
+        Ok(endpoint) => Ok(Some(crate::acp::client::HttpClient::new(endpoint)?)),
+        Err(DiscoveryError::NoLocalDaemon) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The plugin's reply, or `None` when the daemon refuses before asking the plugin and the
+/// caller must use aoe's own reader. A declared provider stays authoritative otherwise.
+async fn ask_provider(
+    agent: &str,
+    client: &crate::acp::client::HttpClient,
+    plugin_id: &str,
+    name: &str,
+    params: &serde_json::Value,
+) -> Result<Option<serde_json::Value>, HttpError> {
+    match client.call_plugin_provider(plugin_id, name, params).await {
+        Ok(reply) => Ok(Some(reply)),
+        Err(
+            error @ (HttpError::ReadOnly
+            | HttpError::CityhallMode
+            | HttpError::LocalOwnerRequired
+            | HttpError::ProviderHostNotRunning),
+        ) => {
+            tracing::debug!(target: "acp.mcp", plugin = plugin_id, %error, "plugin not asked");
+            eprintln!("note: AoE read {agent}'s own config files directly");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the daemon asked the plugin and got no usable reply. Its answer then starts with one
+/// of the provider codes.
+fn plugin_failed(error: &HttpError) -> bool {
+    matches!(error, HttpError::Server { body, .. } if body.starts_with("provider_"))
+        && plugin_unusable(error, "").is_none()
+}
+
+/// What to tell the user when the daemon did not ask `plugin`, because it is not active there or
+/// does not offer the call.
+fn plugin_unusable(error: &HttpError, plugin: &str) -> Option<String> {
+    use crate::daemon::ApiErrorCode::{ProviderCallUndeclared, ProviderPluginInactive};
+    let HttpError::Server { body, .. } = error else {
+        return None;
+    };
+    [ProviderCallUndeclared, ProviderPluginInactive]
+        .iter()
+        .any(|code| body.starts_with(code.as_str()))
+        .then(|| {
+            format!(
+                "the Daemon cannot use the {plugin} plugin to read them. Check that the plugin \
+                 is enabled, then run the command again."
+            )
+        })
+}
+
+/// The MCP servers the plugin that owns `agent` lists, or `None` to use aoe's own reader.
+async fn provided_servers(
+    agent: &str,
+    profile: Option<&str>,
+    cwd: &std::path::Path,
+) -> Option<Result<NativeRead>> {
+    use crate::plugin::native_data::{surface_mcp_call, ProviderRead, SettingsChanged, ASKS};
+
+    let read = || async {
+        let Some(call) = surface_mcp_call(agent, profile, Some(cwd)).transpose()? else {
+            return Ok(None);
+        };
+        let client = local_daemon("this command reads this host's files").await?;
+        let reply = ask_provider(agent, &client, &call.plugin_id, call.name, &call.params).await;
+        match reply.map_err(|error| {
+            if plugin_failed(&error) {
+                call.failed(error.into())
+            } else if let Some(message) = plugin_unusable(&error, &call.plugin_name) {
+                tracing::warn!(target: "acp.mcp", plugin = %call.plugin_id, %error, "plugin not asked");
+                anyhow!(message)
+            } else {
+                error.into()
+            }
+        })? {
+            Some(reply) => ProviderRead::new(&call, call.servers(reply))
+                .if_current(agent, profile, Some(cwd))
+                .transpose(),
+            None => Ok(None),
+        }
+    };
+    let mut last = read().await;
+    for _ in 1..ASKS {
+        if !matches!(&last, Err(error) if error.is::<SettingsChanged>()) {
+            break;
+        }
+        last = read().await;
+    }
+    last.transpose()
+}
+
 async fn toggle_rows(
     agent: &str,
     profile: Option<&str>,
     cwd: &std::path::Path,
 ) -> Result<McpToggleList> {
-    let configured = crate::acp::client::discovery::discover_env().map(|e| e.base_url);
-    if let Some(url) = remote_daemon(configured.as_deref()) {
-        bail!("the daemon at {url} is remote, and this list reads this host's files");
-    }
-    let client = crate::acp::client::HttpClient::new(
-        crate::cli::daemon_start::require_config_daemon().await?,
-    )?;
+    let client = local_daemon("this list reads this host's files").await?;
     let project = match (registered_projects(&client, profile).await, profile) {
         (Ok(projects), _) => enclosing_project(&projects, &cwd.to_string_lossy()),
         (Err(_), None) => None,
@@ -1920,6 +2062,60 @@ mod tests {
         )
         .unwrap()
         .edit
+    }
+
+    #[tokio::test]
+    async fn only_a_refusal_before_the_plugin_falls_back_from_a_provider() {
+        use crate::daemon::{ApiErrorCode, DaemonEndpoint, Source};
+        use axum::{extract::Path, routing::post, Router};
+
+        let codes = [
+            (ApiErrorCode::ReadOnly, true),
+            (ApiErrorCode::CityhallMode, true),
+            (ApiErrorCode::LocalOwnerRequired, true),
+            (ApiErrorCode::NoHost, true),
+            (ApiErrorCode::ProviderWorkerGone, false),
+            (ApiErrorCode::ProviderPluginInactive, false),
+            (ApiErrorCode::ProviderCallUndeclared, false),
+        ];
+        let app = Router::new().route(
+            "/api/plugins/acme.gate/provider-calls/{name}",
+            post(move |Path(name): Path<String>| async move {
+                let (code, _) = codes[name.parse::<usize>().unwrap()];
+                (code.status(), code.header())
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let endpoint = DaemonEndpoint::new(url, None, Source::Env);
+        let client = crate::acp::client::HttpClient::new(endpoint).unwrap();
+
+        for (name, (code, falls_back)) in codes.iter().enumerate() {
+            let asked = ask_provider(
+                "claude",
+                &client,
+                "acme.gate",
+                &name.to_string(),
+                &Default::default(),
+            )
+            .await;
+            assert_eq!(
+                matches!(asked, Ok(None)),
+                *falls_back,
+                "{code:?}: {asked:?}"
+            );
+            if let Err(error) = asked {
+                let failed = *code == ApiErrorCode::ProviderWorkerGone;
+                assert_eq!(plugin_failed(&error), failed, "{code:?}");
+                assert_eq!(
+                    plugin_unusable(&error, "Gate").is_none(),
+                    failed,
+                    "{code:?}"
+                );
+            }
+        }
+        server.abort();
     }
 
     fn stdio_args(input: McpServerInput) -> Vec<String> {

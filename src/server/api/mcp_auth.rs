@@ -1,4 +1,6 @@
 use std::future::Future;
+use std::ops::ControlFlow;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
@@ -10,8 +12,8 @@ use axum::{
 use serde::Deserialize;
 
 use super::mcp::{
-    internal_error, non_empty, project_not_found, registered_project, require_listed_profile,
-    resolve_agent, JsonBody,
+    internal_error, non_empty, profile_not_found, project_not_found, registered_project,
+    require_listed_profile, resolve_agent, resolve_mcp_store, JsonBody,
 };
 use super::mutation_guard::ElevatedMutationGuard;
 use super::{api_error, api_error_with_code_header, AppState};
@@ -21,6 +23,7 @@ use crate::daemon::{
     McpLoginSupport, McpLoginUnusedReason, McpLogoutResult, McpRedirectMode, McpRedirectRequest,
 };
 use crate::mcp_oauth::OAuthError;
+use crate::plugin::native_data;
 use crate::server::auth::{CallerAddress, CredentialFreeCaller};
 use crate::server::mcp_auth::{AttemptStatus, CallbackInput, Completed, LoginError, RedirectMode};
 use crate::server::mcp_probe::{Probe, ProbeReason};
@@ -29,7 +32,7 @@ use crate::session::mcp::mcp_auth::{
     McpLoginIneligible,
 };
 use crate::session::mcp::mcp_auth_store::StoredLoginSummary;
-use crate::session::mcp::mcp_model::{self, McpProvenance, ResolvedMcpServer};
+use crate::session::mcp::mcp_model::{self, McpProvenance, NativeInput, ResolvedMcpServer};
 use crate::session::mcp::mcp_toggle::{self, McpToggles};
 
 macro_rules! dashboard_mcp_path {
@@ -311,59 +314,171 @@ fn pick(
     Ok((key, url.to_string()))
 }
 
+#[derive(PartialEq, Eq)]
+struct LoginSelection {
+    profile: Option<String>,
+    profile_identity: Option<(u64, u64)>,
+    project: Option<PathBuf>,
+    agent: String,
+    cwd: PathBuf,
+    provider: Option<native_data::McpSnapshot>,
+}
+
+impl LoginSelection {
+    fn capture(
+        request: &McpLoginStart,
+        served: &str,
+    ) -> Result<(Self, Option<crate::session::Storage>), Response> {
+        let profile = non_empty(request.profile.as_deref().unwrap_or(served).to_owned());
+        let name = profile.as_deref();
+        if let Some(name) = name.filter(|_| request.profile.is_some()) {
+            require_listed_profile(name)?;
+        }
+        let project = request
+            .project
+            .as_deref()
+            .map(|path| registered_project(name, path))
+            .transpose()?
+            .map(|project| PathBuf::from(project.path));
+        let cwd = match &project {
+            Some(path) => path.clone(),
+            None => crate::session::get_app_dir().map_err(|_| internal_error())?,
+        };
+        let agent = resolve_agent(name.unwrap_or_default(), request.agent.clone());
+        let provider = native_data::surface_mcp_snapshot(&agent, name, Some(&cwd));
+        let binding = provider.as_ref().and_then(|_| {
+            crate::session::Storage::open_reference(&crate::session::config::effective_profile(
+                name.unwrap_or_default(),
+            ))
+            .ok()
+        });
+        let profile_identity = binding
+            .as_ref()
+            .and_then(|storage| storage.bound_profile_identity().ok());
+        Ok((
+            Self {
+                profile,
+                profile_identity,
+                project,
+                agent,
+                cwd,
+                provider,
+            },
+            binding,
+        ))
+    }
+
+    fn require_current(&self, request: &McpLoginStart, served: &str) -> Result<(), Response> {
+        if request.profile.is_none() && self.profile.as_deref().unwrap_or_default() != served {
+            return Err(profile_not_found(
+                self.profile.as_deref().unwrap_or_default(),
+            ));
+        }
+        if Self::capture(request, served)?.0 != *self {
+            return Err(login_selection_changed());
+        }
+        Ok(())
+    }
+
+    fn pick(
+        self,
+        request: McpLoginStart,
+        provider: Option<anyhow::Result<mcp_model::NativeRead>>,
+    ) -> Result<(McpAuthKey, String), Response> {
+        let profile = self.profile.as_deref();
+        let project = self.project.as_deref();
+        let toggles = mcp_toggle::load_toggle_layers(&McpToggles::new(), profile, project);
+        let session_env = mcp_model::session_env_for_discovery(profile);
+        let mut effective = mcp_model::resolve_effective(
+            &self.agent,
+            profile,
+            &self.cwd,
+            &self.cwd,
+            &NativeInput {
+                session_env: &session_env,
+                config_override: None,
+                provider: provider.as_ref(),
+            },
+            &toggles,
+        );
+        effective.extend(mcp_model::resolve_disabled(profile, &toggles));
+        if let Some(Err(error)) = &provider {
+            if !effective
+                .iter()
+                .any(|found| found.def.name == request.server)
+            {
+                return Err(api_error_with_code_header(
+                    ApiErrorCode::McpServerNotFound,
+                    crate::session::mcp::mcp_overrides::unchecked(
+                        &request.server,
+                        &self.agent,
+                        error,
+                    ),
+                ));
+            }
+        }
+        pick(
+            effective,
+            project,
+            &request.server,
+            request.provenance.as_deref(),
+        )
+    }
+}
+
+fn login_selection_changed() -> Response {
+    api_error(
+        StatusCode::CONFLICT,
+        "mcp_login_selection_changed",
+        "The MCP sign-in selection changed. Start the sign-in again.",
+    )
+}
+
 async fn resolve_key(
     state: &AppState,
-    body: McpLoginStart,
+    request: McpLoginStart,
 ) -> Result<(McpAuthKey, String), Response> {
-    let McpLoginStart {
-        server,
-        profile,
-        project,
-        agent,
-        provenance,
-        redirect_mode: _,
-    } = body;
-    if project.is_none() && provenance.as_deref() == Some(&McpProvenance::ProjectLocal.label()) {
-        return Err(project_required(&server));
+    if request.project.is_none()
+        && request.provenance.as_deref() == Some(&McpProvenance::ProjectLocal.label())
+    {
+        return Err(project_required(&request.server));
     }
-    let explicit_profile = profile.is_some();
+    let route = state
+        .blocking_on_served_profile(move |served| {
+            let (selected, binding) = LoginSelection::capture(&request, served)?;
+            Ok::<_, Response>(if selected.provider.is_some() {
+                ControlFlow::Continue((selected, binding, request))
+            } else {
+                // The built-in reader needs no unlocked phase.
+                ControlFlow::Break(selected.pick(request, None))
+            })
+        })
+        .await
+        .map_err(|_| internal_error())??;
+    let (selected, binding, request) = match route {
+        ControlFlow::Break(result) => return result,
+        ControlFlow::Continue(route) => route,
+    };
+    let call = resolve_mcp_store(selected.provider.clone()).await?;
+    let (selected, request) = state
+        .blocking_on_served_profile(move |served| {
+            selected.require_current(&request, served)?;
+            Ok::<_, Response>((selected, request))
+        })
+        .await
+        .map_err(|_| internal_error())??;
+    let read = native_data::read_mcp(call).await;
+    let current = resolve_mcp_store(selected.provider.clone()).await?;
+    let provider = read.if_resolved(current);
+    if matches!(&provider, Some(Err(error)) if error.is::<native_data::SettingsChanged>()) {
+        return Err(login_selection_changed());
+    }
     state
         .blocking_on_served_profile(move |served| {
-            let profile = non_empty(profile.unwrap_or_else(|| served.to_string()));
-            if let Some(name) = profile.as_deref().filter(|_| explicit_profile) {
-                require_listed_profile(name)?;
-            }
-            let project_path = project
-                .map(|path| registered_project(profile.as_deref(), &path))
-                .transpose()?
-                .map(|project| std::path::PathBuf::from(project.path));
-            let cwd = match &project_path {
-                Some(path) => path.clone(),
-                None => crate::session::get_app_dir().map_err(|_| internal_error())?,
-            };
-            let agent = resolve_agent(profile.as_deref().unwrap_or_default(), agent);
-            let toggles = mcp_toggle::load_toggle_layers(
-                &McpToggles::new(),
-                profile.as_deref(),
-                project_path.as_deref(),
-            );
-            let session_env = mcp_model::session_env_for_discovery(profile.as_deref());
-            let mut effective = mcp_model::resolve_effective(
-                &agent,
-                profile.as_deref(),
-                &cwd,
-                &cwd,
-                &session_env,
-                None,
-                &toggles,
-            );
-            effective.extend(mcp_model::resolve_disabled(profile.as_deref(), &toggles));
-            pick(
-                effective,
-                project_path.as_deref(),
-                &server,
-                provenance.as_deref(),
-            )
+            // Hold the original directory open across both unlocked lookups and dispatch.
+            let _binding = binding;
+            selected.require_current(&request, served)?;
+            selected.pick(request, provider)
         })
         .await
         .map_err(|_| internal_error())?

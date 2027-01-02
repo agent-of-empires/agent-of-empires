@@ -157,6 +157,15 @@ pub enum HttpError {
     ApprovalGone,
     #[error("daemon is read-only (started with --read-only); request refused")]
     ReadOnly,
+    /// Only [`HttpClient::call_plugin_provider`] answers this; other calls keep `Server`.
+    #[error("daemon is in CityHall client mode; request refused")]
+    CityhallMode,
+    /// Only [`HttpClient::call_plugin_provider`] answers this; other calls keep `Server`.
+    #[error("this provider call returns secrets, so the daemon takes it only from its owner on the Unix socket; request refused")]
+    LocalOwnerRequired,
+    /// Only [`HttpClient::call_plugin_provider`] answers this.
+    #[error("the daemon runs no plugin host; request refused")]
+    ProviderHostNotRunning,
     #[error("local plugin directories and --dev require a verified local Daemon Unix socket peer; remote endpoints cannot read Client paths")]
     LocalPluginSourceRequired,
     #[error("plugin preview failed; check the source, manifest, host compatibility and GitHub access on the Daemon host{}", cause_suffix(.0))]
@@ -834,6 +843,15 @@ impl HttpClient {
             .execute(self.http.post(&url).json(params).timeout(transport))
             .await?;
         if !res.status().is_success() {
+            use crate::daemon::ApiErrorCode;
+            match ApiErrorCode::from_headers(res.status(), res.headers(), false) {
+                Some(ApiErrorCode::CityhallMode) => return Err(HttpError::CityhallMode),
+                Some(ApiErrorCode::LocalOwnerRequired) => {
+                    return Err(HttpError::LocalOwnerRequired)
+                }
+                Some(ApiErrorCode::NoHost) => return Err(HttpError::ProviderHostNotRunning),
+                _ => {}
+            }
             let error = status_error(&res, None, false);
             let code = match &error {
                 HttpError::Server { body, .. } if !body.is_empty() => Some(body.clone()),

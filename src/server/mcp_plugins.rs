@@ -35,9 +35,7 @@ pub(super) fn service(state: Arc<AppState>) -> axum::routing::MethodRouter {
 /// Ceiling for one forwarded request. The daemon keeps no per-server state, so the worker
 /// enforces any tighter limit itself.
 pub const MCP_SERVE_CALL_TIMEOUT: Duration = Duration::from_millis(600_000);
-/// How long a request waits for a worker that is not running yet, so a plugin whose worker
-/// is gone fails fast instead of holding the call for the whole ceiling.
-pub const MCP_SERVE_START_WAIT: Duration = Duration::from_secs(5);
+pub const MCP_SERVE_START_WAIT: Duration = crate::plugin::worker_call::START_WAIT;
 const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
 const CALL_FAILED_TEXT: &str = "The plugin MCP server could not complete this call.";
 const LIST_FAILED_TEXT: &str = "The plugin MCP server is unavailable.";

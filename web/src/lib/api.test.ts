@@ -739,8 +739,8 @@ const requestCases: RequestCase[] = [
   ],
   [
     "POST /api/skills/claude-user/review/adopt",
-    () => api.adoptSkill("claude-user", "review", "adopted"),
-    { body: { destination: "adopted" } },
+    () => api.adoptSkill("claude-user", "review", "/store/skills"),
+    { body: { location: "/store/skills" } },
   ],
   ["DELETE /api/skills/mine", () => api.deleteSkill("mine"), { result: { ok: true, status: 200 } }],
   [
@@ -750,8 +750,8 @@ const requestCases: RequestCase[] = [
   ],
   [
     "POST /api/skills/sync",
-    () => api.syncSkills({ roots: ["r"], replace: ["x"], directories: ["d"] }),
-    { body: { roots: ["r"], replace: ["x"], directories: ["d"] } },
+    () => api.syncSkills({ roots: ["r"], replace: ["x"], directories: ["d"], locations: { r: "/r" } }),
+    { body: { roots: ["r"], replace: ["x"], directories: ["d"], locations: { r: "/r" } } },
   ],
   ["GET /api/plugins", () => api.fetchPlugins(), { respond: json(plugins), result: plugins }],
   ["GET /api/plugins/commands", () => api.fetchPluginCommands()],
@@ -2392,4 +2392,9 @@ describe("explicit shared recovery", () => {
     offline();
     expect(await api.recoverSession("original", "same", "opaque")).toEqual({ ok: false });
   });
+});
+
+it("returns the folder an adopted skill was copied from", async () => {
+  fetchSpy.mockResolvedValueOnce(json({ ok: true, directory: "review", location: "/read/skills" }));
+  expect(await api.adoptSkill("claude-user", "review")).toMatchObject({ location: "/read/skills" });
 });

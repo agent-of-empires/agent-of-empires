@@ -113,9 +113,11 @@ before taking further action.
 
 ## Importing a Claude Code conversation
 
-`aoe session import` requires the local Unix socket. It scans the Daemon host's
-Claude Code store and honors a `CLAUDE_CONFIG_DIR` override from the CLI
-environment. Use `--all` to skip path filtering. If `--launch` reports an
+`aoe session import` requires the local Unix socket. It lists the Daemon host's
+Claude Code store, through the plugin that provides Claude when it
+[declares that](../plugin-api.md#native-sessions-and-mcp-servers), and honors a
+`CLAUDE_CONFIG_DIR` override from the CLI environment. A read-only Daemon asks
+no plugin. Use `--all` to skip path filtering. If `--launch` reports an
 unconfirmed start, inspect the named Session on that Daemon before retrying.
 
 ## Pinning or resetting a conversation
@@ -364,10 +366,10 @@ The list hides conversations not worth importing: ones AoE already owns, scratch
 
 ### Claude
 
-Claude conversations come from the Claude Code store on disk (under `$CLAUDE_CONFIG_DIR` or `~/.claude/projects`). The tab reads `CLAUDE_CONFIG_DIR` from AoE's own process environment and consults neither `agent_config_dir` nor a recorded store, so a conversation held in the store the entry points at is not listed. Imports bind the selected store for both terminal and structured resumes; later profile routing and hook output do not replace it.
+Claude conversations come from the Claude Code store on disk (under `$CLAUDE_CONFIG_DIR` or `~/.claude/projects`), read by the plugin that provides Claude when it [declares that](../plugin-api.md#native-sessions-and-mcp-servers), else by AoE. The tab reads `CLAUDE_CONFIG_DIR` from AoE's own process environment and consults neither `agent_config_dir` nor a recorded store, so a conversation held in the store the entry points at is not listed. Imports bind the selected store for both terminal and structured resumes; later profile routing and hook output do not replace it.
 
 ### Other agents
 
-Every other built-in agent is asked through ACP `session/list`. AoE starts the adapter each time the picker opens and again to check the pick on create, both under the profile selected in the wizard. The adapter gets that profile's host `[environment]` and `before_session` output, and stops after listing. It never creates or loads a session in that process. For an agent whose plugin adds a proxy, only the adapter is started to list; the imported session runs through the proxy. Import is refused when your settings or the project's start that agent another way (`agent_acp_cmd`, `agent_detect_as` or a command override), because that command may keep its conversations elsewhere, and when the adapter's name or version is outside what the plugin supports. An agent that does not advertise both `session/list` and `session/load` shows "This agent can't list sessions". `agent_config_dir` is not consulted.
+Every other built-in agent is asked through ACP `session/list`. AoE starts the adapter each time the picker opens and again to check the pick on create, both under the profile selected in the wizard. The adapter gets that profile's host `[environment]` and `before_session` output, and stops after listing. It never creates or loads a session in that process. For an agent whose plugin adds a proxy, only the adapter is started to list; the imported session runs through the proxy. Import is refused when your settings or the project's start that agent another way (`agent_acp_cmd`, `agent_detect_as` or a command override), because that command may keep its conversations elsewhere, and when the adapter's name or version is outside what the plugin supports. If the adapter does not advertise both `session/list` and `session/load`, AoE asks the owning plugin when it declares the native list call and AoE knows the agent's store; otherwise it shows "This agent can't list sessions". `agent_config_dir` is not consulted.
 
 The list spawn runs its hooks in a temporary directory with `AOE_SESSION_ID=__list__<agent>`, while the later load runs them in the project with the real session id. Route the agent's store with values that do not depend on that context, such as static `[environment]` entries. A hook that picks the store from the project path or session id can list from one store and load from another. For pi, set a custom store with `PI_CODING_AGENT_DIR` and a wrapper with `PI_ACP_PI_COMMAND` in `[environment]`.

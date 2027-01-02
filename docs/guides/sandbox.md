@@ -274,6 +274,22 @@ that launch. A running sandbox carries on on the shared store; a stopped one
 cannot start until its store has moved. Relaunch the Daemon without this variable,
 or stop it and run `aoe migrate` before launching the session.
 
+### Skills and symlinks
+
+With `skills.auto_propagate` on, a sandboxed launch copies AoE's skills into the
+session's own store only; the agent's skills folder on the host is filled by
+sessions without a sandbox and by `aoe skill sync`. A sandbox can write its store
+and could replace the skills folder there with a symlink to anywhere on the host,
+so AoE does not follow symlinks from `sandbox-v2` down: when `sandbox-v2`, the
+session's store in it, or the skills folder there is a symlink, AoE copies
+nothing, and a skill whose own entry is a symlink is left alone. The session
+still starts and says what was skipped. Symlinks above that, such as a
+`~/.claude` that points into a dotfiles folder, are followed. Sessions without a
+sandbox, and `aoe skill sync`, also follow a symlinked skills folder.
+
+A sandboxed Codex session does not get AoE's skills: they go into
+`~/.agents/skills`, which is not part of its store.
+
 ### Shared credentials
 
 Claude Code rotates refresh tokens and invalidates the old token, so per-session credential copies would log each other out. All Claude sandboxes mount `sandbox-v2/.credentials.json`; login or refresh in one reaches all. Conversation stores remain private.

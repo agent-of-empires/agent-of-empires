@@ -644,14 +644,39 @@ pub struct ImportableSessionsQuery {
     pub profile: Option<String>,
 }
 
-/// Native sessions `agent` can import, newest first, minus the ones AoE owns. Claude reads its
-/// disk store; any other built-in agent answers ACP `session/list`. `import` is the create the
-/// list is for, if any.
+/// Namespace-protected inputs only: no native store resolution or worktree scan.
+#[derive(PartialEq, Eq)]
+struct NativeImportSettings {
+    profile: String,
+    identity: Option<(u64, u64)>,
+    call: Option<crate::plugin::native_data::SessionsSnapshot>,
+}
+
+fn native_import_settings(
+    agent: &str,
+    profile: &str,
+) -> (NativeImportSettings, Option<crate::session::Storage>) {
+    let profile = crate::session::config::effective_profile(profile);
+    let storage = crate::session::Storage::open_reference(&profile).ok();
+    let settings = NativeImportSettings {
+        identity: storage
+            .as_ref()
+            .and_then(|storage| storage.bound_profile_identity().ok()),
+        call: crate::plugin::native_data::sessions_snapshot(agent, &profile),
+        profile,
+    };
+    (settings, storage)
+}
+
+/// Lists sessions the agent can import for the picker or for the proposed `import` launch.
+/// Claude needs a store binding, so its plugin answers or AoE scans its disk store.
+/// Release `namespace` before native store resolution, scans, or a provider call.
 pub(crate) async fn importable_sessions(
     state: &AppState,
     agent: &str,
     profile: &str,
     import: Option<crate::acp::session_listing::ImportLaunch>,
+    namespace: Option<tokio::sync::RwLockReadGuard<'_, ()>>,
 ) -> Result<crate::session::import::ImportableList, crate::acp::acp_client::ListSessionsError> {
     use crate::acp::acp_client::ListSessionsError;
     use crate::session::import::{retain_importable, worktree_dir_markers, Owned};
@@ -659,6 +684,26 @@ pub(crate) async fn importable_sessions(
         return Err(ListSessionsError::NotAllowed);
     }
     let join_failed = |e: tokio::task::JoinError| ListSessionsError::Failed(e.to_string());
+    let snapshot = || {
+        let (agent, profile) = (agent.to_string(), profile.to_string());
+        tokio::task::spawn_blocking(move || native_import_settings(&agent, &profile))
+    };
+    let namespace = match namespace {
+        Some(namespace) => namespace,
+        None => state.profile_namespace.read().await,
+    };
+    // Keep the original directory open so deletion cannot recycle its inode
+    // into a replacement profile while native filesystem work is in flight.
+    let (selected, _profile_binding) = snapshot().await.map_err(join_failed)?;
+    let claude = matches!(agent, "claude" | "claude-code");
+    // The adapter listing path retains its existing namespace contract. Native
+    // providers must release it even before the worktree scan and store lookup.
+    let namespace = if claude {
+        drop(namespace);
+        None
+    } else {
+        Some(namespace)
+    };
     let markers = tokio::task::spawn_blocking(worktree_dir_markers)
         .await
         .map_err(join_failed)?;
@@ -666,21 +711,77 @@ pub(crate) async fn importable_sessions(
         let instances = state.instances.read().await;
         Owned::new(&instances, markers)
     };
-    if !matches!(agent, "claude" | "claude-code") {
-        let listed =
-            crate::acp::session_listing::list_agent_sessions(agent, profile, import, &owned)
-                .await?;
+    if !claude {
+        match crate::acp::session_listing::list_agent_sessions(agent, profile, import, &owned).await
+        {
+            Err(ListSessionsError::Unsupported) => {}
+            listed => {
+                let listed = listed?;
+                return Ok(retain_importable(listed.sessions, &owned, listed.truncated));
+            }
+        }
+    }
+    drop(namespace);
+    let failed = |e: anyhow::Error| {
+        use crate::plugin::native_data::{PluginFailed, SettingsChanged};
+        tracing::warn!(target: "plugin.host", agent, error = %format_args!("{e:#}"), "native sessions not listed");
+        let retry = "Open the Import session tab again to retry.";
+        ListSessionsError::Failed(if let Some(failed) = PluginFailed::of(&e) {
+            format!(
+                "The plugin that lists this agent's sessions failed. {retry} {}",
+                failed.advice()
+            )
+        } else if e.is::<SettingsChanged>() {
+            format!("This agent's settings changed while its sessions were listed. {retry}")
+        } else {
+            "AoE could not list this agent's sessions. The Daemon's log says why.".to_string()
+        })
+    };
+    if let Some(call) = selected.call.clone() {
+        let call = tokio::task::spawn_blocking(move || call.resolve())
+            .await
+            .map_err(join_failed)?;
+        let call = call.map_err(failed)?;
+        let reply = call.dispatch().await.map_err(failed)?;
+        let question = call.question();
+        // Stats every entry, then resolves the current route without namespace exclusion.
+        let listed = tokio::task::spawn_blocking(move || call.sessions(reply))
+            .await
+            .map_err(join_failed)?
+            .map_err(failed)?;
+        let (resolved, _) = snapshot().await.map_err(join_failed)?;
+        let now = resolved.call.clone();
+        let now = tokio::task::spawn_blocking(move || now.map(|call| call.resolve()).transpose())
+            .await
+            .map_err(join_failed)?
+            .map_err(failed)?;
+        // A profile may have been renamed/replaced, or settings changed while the
+        // filesystem lookup was blocked. Only config/profile reads belong under this guard.
+        let _namespace = state.profile_namespace.read().await;
+        let (current, _) = snapshot().await.map_err(join_failed)?;
+        if current != selected
+            || current != resolved
+            || now.map(|now| now.question()) != Some(question)
+        {
+            return Err(failed(crate::plugin::native_data::SettingsChanged.into()));
+        }
         return Ok(retain_importable(listed.sessions, &owned, listed.truncated));
     }
-    if !crate::session::claude_import::disk_import_allowed(
-        &crate::acp::AgentRegistry::with_defaults(),
-        agent,
-    ) {
+    if !claude
+        || !crate::session::claude_import::disk_import_allowed(
+            &crate::acp::AgentRegistry::with_defaults(),
+            agent,
+        )
+    {
         return Err(ListSessionsError::Unsupported);
     }
     let scanned = tokio::task::spawn_blocking(crate::session::claude_import::scan_sessions)
         .await
         .map_err(join_failed)?;
+    let _namespace = state.profile_namespace.read().await;
+    if snapshot().await.map_err(join_failed)?.0 != selected {
+        return Err(failed(crate::plugin::native_data::SettingsChanged.into()));
+    }
     Ok(retain_importable(
         scanned.into_iter().map(Into::into).collect(),
         &owned,
@@ -713,7 +814,7 @@ pub async fn list_importable_sessions(
     if let Some(resp) = read_only_block(&state) {
         return resp;
     }
-    let _namespace = state.profile_namespace.read().await;
+    let namespace = state.profile_namespace.read().await;
     let profile = q.profile.filter(|p| !p.is_empty());
     if let Some(resp) = profile
         .as_deref()
@@ -722,7 +823,7 @@ pub async fn list_importable_sessions(
         return resp;
     }
     let profile = profile.unwrap_or_else(|| state.served_profile().clone());
-    match importable_sessions(&state, &q.agent, &profile, None).await {
+    match importable_sessions(&state, &q.agent, &profile, None, Some(namespace)).await {
         Ok(list) => Json(list).into_response(),
         Err(e) => list_error_response(e),
     }
@@ -987,6 +1088,162 @@ done
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body["error"], "agent_not_allowed");
         assert!(!ran.exists(), "a denied adapter must not be spawned");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn importable_sessions_come_from_the_owning_plugin_bound_to_the_resolved_store() {
+        use crate::plugin::native_data::test_support::FakeProvider;
+        let home = tempfile::tempdir().unwrap();
+        let home_dir = home.path().canonicalize().unwrap();
+        let _env = crate::session::test_support::isolate_home(&home_dir)
+            .and_set("CLAUDE_CONFIG_DIR", home_dir.join("store"));
+        let decoy = home_dir.join("store/projects/p");
+        std::fs::create_dir_all(&decoy).unwrap();
+        std::fs::write(
+            decoy.join("decoy.jsonl"),
+            r#"{"type":"user","cwd":"/tmp","message":{"content":"hi"}}"#,
+        )
+        .unwrap();
+        let (provider, _slot, _registry) = FakeProvider::install();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+
+        provider.answer(Some(serde_json::json!({ "sessions": [
+            { "id": "good", "cwd": "/work", "title": "T" },
+            { "id": "--flag", "cwd": "/work" },
+            { "id": "relative", "cwd": "work" },
+            { "cwd": "/work" },
+        ] })));
+        let list = importable_sessions(&state, "claude", "", None, None)
+            .await
+            .unwrap();
+        let [session] = list.sessions.as_slice() else {
+            panic!("{list:?}");
+        };
+        assert_eq!(session.session_id, "good");
+        let binding = session.conversation_binding.as_ref().unwrap();
+        let execution = binding.execution.as_ref().unwrap();
+        assert_eq!(execution.stores, [home_dir.join("store")]);
+        assert_eq!(
+            provider.params.lock().unwrap()[0]["store"],
+            serde_json::json!({ "dir": home_dir.join("store"), "exported": true })
+        );
+
+        // Nothing is listed for a store the settings left during the call.
+        *provider.during_call.lock().unwrap() = Some(|| std::env::remove_var("CLAUDE_CONFIG_DIR"));
+        let moved = importable_sessions(&state, "claude", "", None, None).await;
+        assert!(moved.unwrap_err().to_string().contains("settings"));
+
+        // Neither a failed call nor a reply with no usable entry reads as an empty store.
+        for reply in [
+            None,
+            Some(serde_json::json!({ "sessions": [{ "cwd": "/work" }] })),
+        ] {
+            provider.answer(reply);
+            let error = importable_sessions(&state, "claude", "", None, None)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("disable the Takeover plugin"), "{error}");
+            assert!(!error.contains("list_native"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn native_store_lookup_releases_namespace_and_refuses_stale_profiles() {
+        use crate::plugin::native_data::test_support::{on_next_store_resolution, FakeProvider};
+        let home = tempfile::tempdir().unwrap();
+        let home_dir = home.path().canonicalize().unwrap();
+        let _env = crate::session::test_support::isolate_home(&home_dir)
+            .and_set("CLAUDE_CONFIG_DIR", home_dir.join("store"));
+        let (provider, _slot, _registry) = FakeProvider::install();
+        provider.answer(Some(serde_json::json!({ "sessions": [
+            { "id": "accepted", "cwd": "/work" }
+        ] })));
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        for change in [
+            "unchanged",
+            "store-changed",
+            "renamed",
+            "replaced",
+            "recreated",
+        ] {
+            let profile = format!("lookup-{change}");
+            drop(crate::session::Storage::new_unwatched(&profile).unwrap());
+            let root = crate::session::get_profile_dir_path(&profile).unwrap();
+            let (entered_tx, entered) = tokio::sync::oneshot::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            on_next_store_resolution(move || {
+                _ = entered_tx.send(());
+                released
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            });
+            let reading_state = state.clone();
+            let reading_profile = profile.clone();
+            let listing = tokio::spawn(async move {
+                let namespace = reading_state.profile_namespace.read().await;
+                importable_sessions(
+                    &reading_state,
+                    "claude",
+                    &reading_profile,
+                    None,
+                    Some(namespace),
+                )
+                .await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(2), entered)
+                .await
+                .unwrap()
+                .unwrap();
+            let namespace = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                state.profile_namespace.write(),
+            )
+            .await
+            .expect("native store lookup must not hold the namespace");
+            match change {
+                "store-changed" => {
+                    std::env::set_var("CLAUDE_CONFIG_DIR", home_dir.join("relocated"));
+                }
+                "renamed" | "replaced" => {
+                    std::fs::rename(&root, root.with_extension("moved")).unwrap();
+                    if change == "replaced" {
+                        std::fs::create_dir(&root).unwrap();
+                    }
+                }
+                "recreated" => {
+                    std::fs::remove_dir_all(&root).unwrap();
+                    std::fs::create_dir(&root).unwrap();
+                }
+                _ => {}
+            }
+            drop(namespace);
+            release.send(()).unwrap();
+            let listed = listing.await.unwrap();
+            if change == "unchanged" {
+                let listed = listed.unwrap();
+                assert_eq!(listed.sessions[0].session_id, "accepted");
+                assert_eq!(
+                    listed.sessions[0]
+                        .conversation_binding
+                        .as_ref()
+                        .unwrap()
+                        .execution
+                        .as_ref()
+                        .unwrap()
+                        .stores,
+                    [home_dir.join("store")]
+                );
+            } else {
+                assert!(
+                    listed.unwrap_err().to_string().contains("settings"),
+                    "{change}"
+                );
+            }
+            std::env::set_var("CLAUDE_CONFIG_DIR", home_dir.join("store"));
+        }
     }
 
     /// A rows page that opens on a new agent message marks it, from the

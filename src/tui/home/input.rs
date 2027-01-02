@@ -3996,7 +3996,9 @@ impl HomeView {
                 self.plugin_manager_dialog = Some(crate::tui::dialogs::PluginManagerDialog::new());
             }
             ActionId::Skills => {
-                self.skills_manager_dialog = Some(crate::tui::dialogs::SkillsManagerDialog::new());
+                self.skills_manager_dialog = Some(crate::tui::dialogs::SkillsManagerDialog::new(
+                    &self.config_profile(),
+                ));
             }
             ActionId::SandboxLogin => self.open_sandbox_login(),
             ActionId::McpLogin => {

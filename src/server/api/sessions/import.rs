@@ -1,4 +1,8 @@
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -14,6 +18,7 @@ use crate::{
         SessionImportCandidate, SessionImportOutcome, SessionImportPlan, SessionImportPlanBody,
         TerminalSize,
     },
+    plugin::native_data::{import_sessions_snapshot, NativeCall, PluginFailed, Question},
     server::{
         api::{api_error_with_code_header, cityhall_block, read_only_block},
         principal::Principal,
@@ -21,8 +26,11 @@ use crate::{
         AppState,
     },
     session::{
-        claude_import::{scan_sessions_in_checked, sessions_under_paths, ClaudeSessionSummary},
-        import::{worktree_dir_markers, Owned, MAX_SESSIONS},
+        claude_import::scan_sessions_in_checked,
+        import::{
+            sessions_under_paths, worktree_dir_markers, ImportableList, ImportableSession, Owned,
+            MAX_SESSIONS,
+        },
         GroupTree, Instance, ResumeIntent, SessionStore,
     },
 };
@@ -34,12 +42,169 @@ use super::{
 
 pub(in crate::server) struct ImportPlan {
     profile: BoundProfile,
-    candidates: Vec<ClaudeSessionSummary>,
+    candidates: Vec<ImportableSession>,
     config_dir: PathBuf,
+    /// What the plugin was asked for the preview, `None` when aoe scanned.
+    asked: Option<Question>,
     structured: bool,
     group: String,
     launch: bool,
     size: Option<TerminalSize>,
+}
+
+/// The call to the plugin that owns Claude, and what it listed.
+type Provided = Option<(NativeCall, ImportableList)>;
+
+fn question(provided: &Provided) -> Option<Question> {
+    provided.as_ref().map(|(call, _)| call.question())
+}
+
+/// The plugin that lists the sessions, or its settings, changed at the time this names.
+#[derive(Debug, thiserror::Error)]
+#[error("The plugin or its settings changed {0}.")]
+struct ProviderChanged(&'static str);
+
+async fn provided_sessions(call: NativeCall) -> Result<(NativeCall, ImportableList)> {
+    let reply = call.dispatch().await?;
+    // Stats every entry.
+    tokio::task::spawn_blocking(move || {
+        let listed = call.sessions(reply)?;
+        Ok((call, listed))
+    })
+    .await?
+}
+
+struct ImportListing {
+    namespace: tokio::sync::OwnedRwLockReadGuard<()>,
+    store: NativeSessionStore,
+    provided: Provided,
+}
+
+/// Pin the destination profile while the provider and its store are resolved. Neither
+/// resolution may hold the namespace, including the second lookup that detects a store move.
+async fn checked_listing(
+    state: &Arc<AppState>,
+    requested: Option<String>,
+    config_dir: &Path,
+    structured: bool,
+    plan: Option<&ImportPlan>,
+) -> Result<ImportListing, Response> {
+    let profile_failed = if plan.is_some() {
+        maintenance::apply_failed
+    } else {
+        maintenance::preview_failed
+    };
+    let namespace = state.profile_namespace.clone().read_owned().await;
+    let name = maintenance::profile(state, requested).await?;
+    let snapshot = || {
+        let (name, config_dir) = (name.clone(), config_dir.to_path_buf());
+        tokio::task::spawn_blocking(move || import_sessions_snapshot(&name, &config_dir))
+    };
+    let selected = if state.read_only {
+        None
+    } else {
+        snapshot()
+            .await
+            .map_err(|error| listing_failed(error.into()))?
+    };
+    let check_preview = |asked: Option<&Question>| {
+        if plan.is_some_and(|plan| plan.asked.as_ref() != asked) {
+            Err(listing_failed(ProviderChanged("after the preview").into()))
+        } else {
+            Ok(())
+        }
+    };
+    // No provider (or read-only): keep the namespace for the existing disk scan.
+    if selected.is_none() {
+        check_preview(None)?;
+        if structured {
+            if let Some(message) =
+                structured_import_refusal(&crate::acp::AgentRegistry::with_defaults())
+            {
+                return Err(api_error_with_code_header(
+                    ApiErrorCode::ImportRefused,
+                    message,
+                ));
+            }
+        }
+    }
+    let store = tokio::task::spawn_blocking({
+        let (state, name) = (state.clone(), name.clone());
+        // If Apply is about to leave the namespace, check that it pinned the preview's
+        // destination. apply_import checks it again after the namespace is reacquired.
+        let expected = plan
+            .filter(|_| selected.is_some())
+            .map(|plan| plan.profile.clone());
+        move || {
+            let store = NativeSessionStore::open(state, &name, None)
+                .context(maintenance::ProfileReadFailed)?;
+            if let Some(expected) = expected {
+                expected.verify(store.storage())?;
+            }
+            anyhow::Ok(store)
+        }
+    })
+    .await
+    .map_err(|error| profile_failed(error.into()))?
+    .map_err(profile_failed)?;
+
+    let (namespace, provided) = if let Some(selected) = selected {
+        drop(namespace);
+        let resolve = || {
+            let selected = selected.clone();
+            tokio::task::spawn_blocking(move || selected.resolve())
+        };
+        let call = resolve()
+            .await
+            .map_err(|error| listing_failed(error.into()))?
+            .map_err(listing_failed)?;
+        let provided = provided_sessions(call).await.map_err(listing_failed)?;
+        let asked = provided.0.question();
+        check_preview(Some(&asked))?;
+        // The same inputs must still resolve to the same store. Only compare against
+        // current settings once the namespace is held again.
+        let now = resolve()
+            .await
+            .map_err(|error| listing_failed(error.into()))?
+            .map_err(listing_failed)?;
+        let namespace = state.profile_namespace.clone().read_owned().await;
+        // Resolve an omitted profile once, not again against a possibly different default.
+        maintenance::profile(state, Some(name.clone())).await?;
+        let current = snapshot()
+            .await
+            .map_err(|error| listing_failed(error.into()))?;
+        if current.as_ref() != Some(&selected) || now.question() != asked {
+            return Err(listing_failed(
+                ProviderChanged("while the sessions were listed").into(),
+            ));
+        }
+        (namespace, Some(provided))
+    } else {
+        (namespace, None)
+    };
+    Ok(ImportListing {
+        namespace,
+        store,
+        provided,
+    })
+}
+
+fn listing_failed(error: anyhow::Error) -> Response {
+    tracing::warn!(target: "plugin.host", error = %format_args!("{error:#}"), "session import listing failed");
+    let reason = if let Some(failed) = PluginFailed::of(&error) {
+        format!(
+            "The plugin that lists Claude's sessions failed. Run the command again. {}",
+            failed.advice()
+        )
+    } else if let Some(changed) = error.downcast_ref::<ProviderChanged>() {
+        format!("{changed} Run the command again.")
+    } else {
+        "AoE could not list Claude's sessions. The Daemon's log says why.".to_string()
+    };
+    api_error_with_code_header(
+        ApiErrorCode::MaintenanceUnavailable,
+        format!("Nothing was changed. {reason}"),
+    )
 }
 
 pub async fn plan_session_import(
@@ -70,25 +235,32 @@ pub async fn plan_session_import(
             "Import paths must be absolute",
         );
     }
-    if body.structured {
-        if let Some(message) =
-            structured_import_refusal(&crate::acp::AgentRegistry::with_defaults())
-        {
-            return api_error_with_code_header(ApiErrorCode::ImportRefused, message);
-        }
-    }
-    let namespace = state.profile_namespace.clone().read_owned().await;
-    let profile = match maintenance::profile(&state, body.profile.clone()).await {
-        Ok(profile) => profile,
+    let ImportListing {
+        namespace,
+        store,
+        provided,
+    } = match checked_listing(
+        &state,
+        body.profile.clone(),
+        &body.claude_config_dir,
+        body.structured,
+        None,
+    )
+    .await
+    {
+        Ok(listing) => listing,
         Err(response) => return response,
     };
     let prepare_apply = body.prepare_apply;
-    let worker = state.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _namespace = namespace;
-        let store = NativeSessionStore::open(worker, &profile, None)
-            .context(maintenance::ProfileReadFailed)?;
-        preview_import(&store, body)
+        if provided.is_some() {
+            store
+                .storage()
+                .verify_bound_profile()
+                .context(maintenance::StalePlan)?;
+        }
+        preview_import(&store, body, provided)
     })
     .await;
     let (plan, mut preview) = match result {
@@ -129,23 +301,25 @@ pub async fn apply_session_import(
     else {
         return maintenance::stale_plan();
     };
-    if plan.structured {
-        if let Some(message) =
-            structured_import_refusal(&crate::acp::AgentRegistry::with_defaults())
-        {
-            return api_error_with_code_header(ApiErrorCode::ImportRefused, message);
-        }
-    }
-    let namespace = state.profile_namespace.clone().read_owned().await;
-    if let Err(response) = maintenance::profile(&state, Some(plan.profile.name.clone())).await {
-        return response;
-    }
-    let worker = state.clone();
+    let ImportListing {
+        namespace,
+        store,
+        provided,
+    } = match checked_listing(
+        &state,
+        Some(plan.profile.name.clone()),
+        &plan.config_dir,
+        plan.structured,
+        Some(&plan),
+    )
+    .await
+    {
+        Ok(listing) => listing,
+        Err(response) => return response,
+    };
     let result = tokio::task::spawn_blocking(move || {
         let _namespace = namespace;
-        let store = NativeSessionStore::open(worker, &plan.profile.name, None)
-            .context(maintenance::ProfileReadFailed)?;
-        apply_import(&store, plan)
+        apply_import(&store, plan, provided)
     })
     .await;
     let mut outcome = match result {
@@ -271,15 +445,32 @@ async fn launch_failure(response: Response) -> Option<String> {
     Some(code.map_or_else(|| status.to_string(), |code| code.as_str().into()))
 }
 
+/// The plugin's listing when one was asked, else aoe's own scan of `config_dir`.
+fn inventory(config_dir: &Path, provided: Provided) -> Result<Vec<ImportableSession>> {
+    Ok(match provided {
+        Some((_, listed)) => listed.sessions,
+        None => scan_sessions_in_checked(config_dir)
+            .context(maintenance::ImportInventoryFailed)?
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+    })
+}
+
 fn preview_import(
     store: &dyn SessionStore,
     body: SessionImportPlanBody,
+    provided: Provided,
 ) -> Result<(ImportPlan, SessionImportPlan)> {
     let profile = BoundProfile::from_storage(store.storage())?;
     let existing = store.load()?;
     let provisioned = Owned::new(&[], worktree_dir_markers());
-    let mut discovered = scan_sessions_in_checked(&body.claude_config_dir)
-        .context(maintenance::ImportInventoryFailed)?;
+    let partial_from = provided
+        .as_ref()
+        .filter(|(_, listed)| listed.truncated)
+        .map(|(call, _)| call.plugin_name.clone());
+    let asked = question(&provided);
+    let mut discovered = inventory(&body.claude_config_dir, provided)?;
     discovered.retain(|row| !provisioned.excludes(&row.session_id, &row.cwd));
     if let Some(roots) = body.roots {
         let roots: Vec<_> = roots
@@ -296,6 +487,7 @@ fn preview_import(
         already_imported: 0,
         missing_cwd: 0,
         limit: None,
+        partial_from,
     };
     for row in discovered {
         if !row.cwd_exists {
@@ -320,6 +512,7 @@ fn preview_import(
             profile,
             candidates,
             config_dir: body.claude_config_dir,
+            asked,
             structured: body.structured,
             group: body.group.unwrap_or_default(),
             launch: body.launch && !body.structured,
@@ -332,23 +525,23 @@ fn preview_import(
 fn apply_import(
     store: &dyn SessionStore,
     plan: ImportPlan,
+    provided: Provided,
 ) -> Result<SessionImportOutcome<ImportLaunchIdentity>> {
     use crate::git::GitWorktree;
-    use std::path::Path;
 
     plan.profile.verify(store.storage())?;
-    let discovered =
-        scan_sessions_in_checked(&plan.config_dir).context(maintenance::ImportInventoryFailed)?;
+    let discovered = inventory(&plan.config_dir, provided)?;
     let sources: HashSet<_> = discovered
         .iter()
         .filter(|row| row.cwd_exists)
-        .map(|row| (&row.session_id, &row.cwd, &row.config_dir))
+        .map(|row| (&row.session_id, &row.cwd, &row.conversation_binding))
         .collect();
+    let previewed = plan.candidates.len();
     let mut prepared = plan
         .candidates
         .into_iter()
         .filter_map(|row| {
-            if !sources.contains(&(&row.session_id, &row.cwd, &row.config_dir)) {
+            if !sources.contains(&(&row.session_id, &row.cwd, &row.conversation_binding)) {
                 return None;
             }
             let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
@@ -364,6 +557,7 @@ fn apply_import(
     let mut outcome = SessionImportOutcome {
         created_ids: Vec::new(),
         skipped_paths: Vec::new(),
+        unlisted: previewed - prepared.len(),
         launch_selection: None,
         reconciliation_required: false,
     };
@@ -439,7 +633,7 @@ fn already_imported(instances: &[Instance], id: &str) -> bool {
 }
 
 fn build_import_instance(
-    s: &crate::session::claude_import::ClaudeSessionSummary,
+    s: &ImportableSession,
     structured: bool,
     group: &str,
     session_config: &crate::session::config::SessionConfig,
@@ -458,34 +652,16 @@ fn build_import_instance(
     inst
 }
 
-fn apply_import_mode(
-    inst: &mut Instance,
-    s: &crate::session::claude_import::ClaudeSessionSummary,
-    structured: bool,
-) {
-    let binding = crate::session::ConversationBinding {
-        session_id: s.session_id.clone(),
-        execution: Some(crate::session::ExecutionBinding {
-            agent: "claude".into(),
-            stores: vec![s.config_dir.clone()],
-            configuration: Vec::new(),
-            cwd: crate::session::capture::canonicalize_or_raw(&s.cwd),
-            filesystem: "host".into(),
-            cwd_filesystem: "host".into(),
-            exported_default_store: Some(true),
-        }),
-        provenance: crate::session::ConversationProvenance::Imported,
-        transcript_path: None,
-    };
+fn apply_import_mode(inst: &mut Instance, s: &ImportableSession, structured: bool) {
     if structured {
         inst.runtime = crate::session::View::Structured;
         inst.acp_session_id = Some(s.session_id.clone());
         inst.agent_session_id = Some(s.session_id.clone());
-        inst.agent_session_binding = Some(binding);
+        inst.agent_session_binding = s.conversation_binding.clone();
         inst.import_pending = Some(true);
     } else {
         inst.resume_intent = ResumeIntent::Use(s.session_id.clone());
-        inst.resume_binding = Some(binding);
+        inst.resume_binding = s.conversation_binding.clone();
     }
 }
 
@@ -562,10 +738,11 @@ mod import_tests {
                     launch: false,
                     size: None,
                 },
+                None,
             )
             .unwrap();
             if !dry_run && !preview.candidates.is_empty() {
-                apply_import(&store, plan).unwrap();
+                apply_import(&store, plan, None).unwrap();
             }
             assert_eq!(count(), expected);
         }
@@ -697,12 +874,13 @@ mod import_tests {
                     launch: true,
                     size: None,
                 },
+                None,
             )
             .unwrap();
             crate::server::session_store::before_next_adoption_for_test(move || {
                 state.canonical_metadata.blocking_write().profiles.clear();
             });
-            let receipt = apply_import(&store, plan).unwrap();
+            let receipt = apply_import(&store, plan, None).unwrap();
             let imported = store.storage().load().unwrap().pop().unwrap();
             assert_eq!(receipt.created_ids, [imported.id]);
             assert!(receipt.reconciliation_required);
@@ -710,6 +888,249 @@ mod import_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failing_provider_stops_the_import_instead_of_scanning_the_named_store() {
+        use crate::plugin::native_data::test_support::FakeProvider;
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let named = home.path().join("named");
+        std::fs::create_dir_all(named.join("projects/p")).unwrap();
+        let row =
+            serde_json::json!({"cwd": home.path(), "type": "user", "message": {"content": "x"}});
+        std::fs::write(named.join("projects/p/on-disk.jsonl"), row.to_string()).unwrap();
+        let storage = Storage::new_unwatched("default").unwrap();
+        let state = crate::server::test_support::build_native_test_app_state(vec![]).await;
+        let (provider, _slot, registry) = FakeProvider::install();
+        let mut headers = HeaderMap::new();
+        headers.insert(crate::daemon::RUNTIME_EPOCH_HEADER, "test".parse().unwrap());
+        let local = || Some(Extension(Principal::LocalPeer { uid: 1000 }));
+        let plan = || {
+            let body = Json(SessionImportPlanBody {
+                profile: Some("default".into()),
+                roots: None,
+                claude_config_dir: named.clone(),
+                structured: false,
+                group: None,
+                prepare_apply: true,
+                launch: false,
+                size: None,
+            });
+            plan_session_import(State(state.clone()), headers.clone(), local(), body)
+        };
+        let failed = ApiErrorCode::MaintenanceUnavailable.status();
+        let refused = plan().await;
+        assert_eq!(refused.status(), failed);
+        let refused = axum::body::to_bytes(refused.into_body(), 8192)
+            .await
+            .unwrap();
+        let refused = String::from_utf8(refused.to_vec()).unwrap();
+        assert!(refused.contains("disable the Takeover plugin"), "{refused}");
+        assert!(!refused.contains("list_native"), "{refused}");
+
+        let listed = serde_json::json!({"sessions": [{"id": "on-disk", "cwd": home.path()}]});
+        provider.answer(Some(listed));
+        let preview = axum::body::to_bytes(plan().await.into_body(), 8192);
+        let preview: SessionImportPlan = serde_json::from_slice(&preview.await.unwrap()).unwrap();
+        provider.answer(None);
+        let body = Json(ApplyMaintenancePlanBody {
+            plan_id: preview.plan_id.unwrap(),
+        });
+        let applied = apply_session_import(State(state.clone()), headers.clone(), local(), body);
+        assert_eq!(applied.await.status(), failed);
+        assert!(storage.load().unwrap().is_empty());
+        // Nor does a preview the plugin made, once aoe would scan the store itself.
+        let listed = serde_json::json!({"sessions": [{"id": "on-disk", "cwd": home.path()}]});
+        provider.answer(Some(listed));
+        let preview = axum::body::to_bytes(plan().await.into_body(), 8192);
+        let preview: SessionImportPlan = serde_json::from_slice(&preview.await.unwrap()).unwrap();
+        drop(registry);
+        let body = Json(ApplyMaintenancePlanBody {
+            plan_id: preview.plan_id.unwrap(),
+        });
+        let applied = apply_session_import(State(state.clone()), headers.clone(), local(), body);
+        assert_eq!(applied.await.status(), failed);
+        assert!(storage.load().unwrap().is_empty());
+        let dir = named.canonicalize().unwrap();
+        {
+            let params = provider.params.lock().unwrap();
+            assert_eq!(params.len(), 4);
+            for params in params.iter() {
+                assert_eq!(
+                    params["store"],
+                    serde_json::json!({"dir": dir, "exported": true})
+                );
+            }
+        }
+
+        // A preview made before the plugin took over is not applicable either.
+        let preview = axum::body::to_bytes(plan().await.into_body(), 8192);
+        let preview: SessionImportPlan = serde_json::from_slice(&preview.await.unwrap()).unwrap();
+        let (provider, _slot, _registry) = FakeProvider::install();
+        provider.answer(Some(
+            serde_json::json!({"sessions": [{"id": "on-disk", "cwd": home.path()}]}),
+        ));
+        let body = Json(ApplyMaintenancePlanBody {
+            plan_id: preview.plan_id.unwrap(),
+        });
+        let applied = apply_session_import(State(state.clone()), headers.clone(), local(), body);
+        assert_eq!(applied.await.status(), failed);
+        assert!(storage.load().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn plan_releases_namespace_during_both_store_lookups_and_rejects_drift() {
+        assert_store_lookup_isolation(false).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn apply_releases_namespace_during_both_store_lookups_and_rejects_drift() {
+        assert_store_lookup_isolation(true).await;
+    }
+
+    async fn assert_store_lookup_isolation(apply: bool) {
+        use crate::plugin::native_data::test_support::{on_next_store_resolution, FakeProvider};
+        use axum::{body::to_bytes, http::StatusCode};
+        use std::{os::unix::fs::symlink, time::Duration};
+
+        for (recheck, change) in [
+            (false, "profile"),
+            (false, "settings"),
+            (true, "profile"),
+            (true, "settings"),
+            (true, "store"),
+        ] {
+            let home = crate::session::test_support::isolate_app_dir();
+            let first = home.path().join("first-store");
+            let second = home.path().join("second-store");
+            let named = home.path().join("client-store");
+            std::fs::create_dir(&first).unwrap();
+            std::fs::create_dir(&second).unwrap();
+            symlink(&first, &named).unwrap();
+            drop(Storage::new_unwatched("default").unwrap());
+            let root = crate::session::get_profile_dir_path("default").unwrap();
+            let moved = root.with_extension("moved");
+            let data = |root: &Path| {
+                ["sessions.json", "groups.json"].map(|file| match std::fs::read(root.join(file)) {
+                    Ok(bytes) => Some(bytes),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => panic!("could not read {file}: {error}"),
+                })
+            };
+            let before = data(&root);
+            let state = crate::server::test_support::build_native_test_app_state(vec![]).await;
+            let (provider, _slot, registry) = FakeProvider::install();
+            provider.answer(Some(serde_json::json!({"sessions": [
+                {"id": "importable", "cwd": home.path()}
+            ]})));
+            let mut headers = HeaderMap::new();
+            headers.insert(crate::daemon::RUNTIME_EPOCH_HEADER, "test".parse().unwrap());
+            let local = || Some(Extension(Principal::LocalPeer { uid: 1000 }));
+            let body = || {
+                Json(SessionImportPlanBody {
+                    profile: None,
+                    roots: None,
+                    claude_config_dir: named.clone(),
+                    structured: false,
+                    group: Some("not-created".into()),
+                    prepare_apply: true,
+                    launch: false,
+                    size: None,
+                })
+            };
+            let plan_id = if apply {
+                let preview =
+                    plan_session_import(State(state.clone()), headers.clone(), local(), body())
+                        .await;
+                assert_eq!(preview.status(), StatusCode::OK);
+                let preview: SessionImportPlan =
+                    serde_json::from_slice(&to_bytes(preview.into_body(), 8192).await.unwrap())
+                        .unwrap();
+                Some(preview.plan_id.unwrap())
+            } else {
+                None
+            };
+            let body = body();
+            let (entered_tx, entered) = tokio::sync::oneshot::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            let pause = move || {
+                entered_tx.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(5)).unwrap();
+            };
+            if recheck {
+                on_next_store_resolution(move || on_next_store_resolution(pause));
+            } else {
+                on_next_store_resolution(pause);
+            }
+            let worker = state.clone();
+            let request = tokio::spawn(async move {
+                if let Some(plan_id) = plan_id {
+                    apply_session_import(
+                        State(worker),
+                        headers,
+                        local(),
+                        Json(ApplyMaintenancePlanBody { plan_id }),
+                    )
+                    .await
+                } else {
+                    plan_session_import(State(worker), headers, local(), body).await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(2), entered)
+                .await
+                .expect("request must reach the gated store lookup")
+                .unwrap();
+            let namespace =
+                tokio::time::timeout(Duration::from_secs(2), state.profile_namespace.write())
+                    .await
+                    .expect("profile writer must enter while the store lookup is blocked");
+            let mut registry = Some(registry);
+            match change {
+                "profile" => {
+                    std::fs::rename(&root, &moved).unwrap();
+                    drop(Storage::new_unwatched("default").unwrap());
+                }
+                "settings" => drop(registry.take()),
+                "store" => {
+                    std::fs::remove_file(&named).unwrap();
+                    symlink(&second, &named).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let current = data(&root);
+            drop(namespace);
+            release.send(()).unwrap();
+            let response = request.await.unwrap();
+            let expected = if apply && change == "profile" {
+                ApiErrorCode::StaleTarget
+            } else {
+                ApiErrorCode::MaintenanceUnavailable
+            };
+            assert_eq!(
+                ApiErrorCode::from_headers(response.status(), response.headers(), false),
+                Some(expected),
+                "recheck={recheck}, change={change}"
+            );
+            let body = to_bytes(response.into_body(), 8192).await.unwrap();
+            let body = std::str::from_utf8(&body).unwrap();
+            let reason = match (apply, change) {
+                (true, "profile") => "The plan is no longer applicable",
+                (false, "profile") => "could not prepare the preview",
+                _ => "changed while the sessions were listed",
+            };
+            assert!(
+                body.contains(reason),
+                "recheck={recheck}, change={change}: {body}"
+            );
+            assert_eq!(data(&root), current, "the current profile was written");
+            if change == "profile" {
+                assert_eq!(data(&moved), before, "the moved profile was written");
+            }
+        }
     }
 
     #[test]
@@ -738,8 +1159,8 @@ mod import_tests {
         assert!(serde_json::to_vec(&selection).unwrap().len() < 1024 * 1024);
     }
 
-    fn summary(id: &str, cwd: &str, title: Option<&str>) -> ClaudeSessionSummary {
-        ClaudeSessionSummary {
+    fn summary(id: &str, cwd: &str, title: Option<&str>) -> ImportableSession {
+        crate::session::claude_import::ClaudeSessionSummary {
             session_id: id.to_string(),
             config_dir: std::path::PathBuf::from("/claude-import-store"),
             cwd: cwd.to_string(),
@@ -747,9 +1168,11 @@ mod import_tests {
             last_modified_ms: 0,
             cwd_exists: true,
         }
+        .into()
     }
 
     #[test]
+    #[serial_test::serial]
     fn build_import_instance_pins_the_replay_target_for_each_view() {
         let defaults = crate::session::config::SessionConfig::default();
         let terminal = build_import_instance(

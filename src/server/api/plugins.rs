@@ -1131,6 +1131,7 @@ pub async fn invoke_plugin_action(
 pub async fn invoke_plugin_provider_call(
     State(state): State<std::sync::Arc<AppState>>,
     Path((id, name)): Path<(String, String)>,
+    principal: Option<axum::Extension<Principal>>,
     body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     if state.read_only {
@@ -1139,14 +1140,22 @@ pub async fn invoke_plugin_provider_call(
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
+    // The reply holds env and header values, which `/api/mcp/servers` redacts.
+    if name == plugin::native_data::LIST_MCP
+        && !principal.is_some_and(|axum::Extension(principal)| principal.is_local_peer())
+    {
+        return super::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::LocalOwnerRequired,
+            "This provider call returns secrets, so only a local client may make it",
+        );
+    }
     let Json(params) = match body {
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };
     let Some(host) = state.plugin_host.as_ref() else {
-        return api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "no_host",
+        return super::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::NoHost,
             "Plugin host is not running",
         );
     };
@@ -2555,6 +2564,30 @@ mod tests {
         assert!(raw.contains("hunter2"));
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn native_mcp_provider_call_is_for_the_local_owner_only() {
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        for (principal, status) in [
+            (None, StatusCode::FORBIDDEN),
+            (Some(Principal::Device), StatusCode::FORBIDDEN),
+            (Some(Principal::TokenHolder), StatusCode::FORBIDDEN),
+            (
+                Some(Principal::LocalPeer { uid: 0 }),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            let response = invoke_plugin_provider_call(
+                State(state.clone()),
+                Path(("acme.p".into(), "mcp.list_native".into())),
+                principal.map(axum::Extension),
+                Ok(Json(json!({}))),
+            )
+            .await;
+            assert_eq!(response.status(), status);
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
@@ -2572,6 +2605,7 @@ mod tests {
             invoke_plugin_provider_call(
                 State(state.clone()),
                 Path((id.to_string(), "status".to_string())),
+                None,
                 Ok(Json(json!({}))),
             )
         };

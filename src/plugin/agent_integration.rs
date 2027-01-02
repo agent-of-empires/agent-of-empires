@@ -174,33 +174,41 @@ fn claims_bundled(entry: &AgentIntegrationContribution) -> bool {
         && entry.command.is_some()
 }
 
-/// An omitted `transcript` is the fallback's: stores declared before it existed stay valid.
+/// Whether declared stores and skills roots equal the fallback's. An omitted
+/// `transcript` is the fallback's: stores declared before it existed stay valid.
 fn matches_bundled_store(entry: &AgentIntegrationContribution) -> bool {
-    let Some(declared) = &entry.store else {
-        return true;
-    };
-    super::bundled_agents::definition(&entry.tool)
-        .and_then(|fallback| fallback.native_store)
-        .is_some_and(|bundled| {
-            let mut declared = declared.clone();
-            if declared.transcript.is_none() {
-                declared.transcript.clone_from(&bundled.transcript);
-            }
-            declared == *bundled
-        })
+    let fallback = super::bundled_agents::definition(&entry.tool);
+    let store_matches = entry.store.as_ref().is_none_or(|declared| {
+        fallback
+            .and_then(|fallback| fallback.native_store)
+            .is_some_and(|bundled| {
+                let mut declared = declared.clone();
+                if declared.transcript.is_none() {
+                    declared.transcript.clone_from(&bundled.transcript);
+                }
+                declared == *bundled
+            })
+    });
+    store_matches
+        && (entry.skills.is_none()
+            || fallback.and_then(|fallback| fallback.native_skills) == entry.skills.as_ref())
+        && (entry.skill_roots.is_empty()
+            || fallback.is_some_and(|fallback| fallback.native_skill_roots == entry.skill_roots))
 }
 
 const STORE_REFUSAL: &str =
-    "a store is only allowed on a reserved-namespace takeover and must equal the bundled fallback's";
+    "a store or skills root is only allowed on a reserved-namespace takeover and must equal the bundled fallback's";
 const BUNDLED_REFUSAL: &str =
     "only plugin ids in the reserved aoe.* or agent-of-empires.* namespace can replace a bundled fallback";
 
+/// Only a reserved-namespace takeover may declare store or skills metadata,
+/// and any such declaration must match the bundled fallback.
 fn store_allowed(id: &aoe_plugin_api::PluginId, entry: &AgentIntegrationContribution) -> bool {
-    entry.store.is_none() || (id.is_reserved_namespace() && matches_bundled_store(entry))
+    (entry.store.is_none() && entry.skills.is_none() && entry.skill_roots.is_empty())
+        || (id.is_reserved_namespace() && matches_bundled_store(entry))
 }
 
-/// Whether `entry`'s `store` is refused: only a reserved-namespace takeover of a
-/// bundled tool may declare one, and it must equal the fallback's.
+/// Warn when ACP admission refuses declared store or skills metadata.
 fn store_refused(plugin: &super::LoadedPlugin, entry: &AgentIntegrationContribution) -> bool {
     let allowed = store_allowed(&plugin.manifest.id, entry);
     if !allowed {
@@ -643,9 +651,13 @@ impl DeclaredAgent {
                 kept_fork_flags = fork_flags(fallback.fork_strategy);
             }
             definition.native_store = fallback.native_store;
+            definition.native_skills = fallback.native_skills;
+            definition.native_skill_roots = fallback.native_skill_roots;
             definition.argv_grammar = fallback.argv_grammar();
         } else {
             definition.native_store = None;
+            definition.native_skills = None;
+            definition.native_skill_roots = &[];
         }
         definition.spans_agent_generations = matches!(
             definition.yolo,
@@ -1102,6 +1114,8 @@ fn claims_host_terminal(plugin_id: &str, entry: &AgentIntegrationContribution) -
         && entry.extension.is_none()
         && entry.sandbox_mounts.is_empty()
         && entry.store.is_none()
+        && entry.skills.is_none()
+        && entry.skill_roots.is_empty()
 }
 
 /// Select an approved first-wave takeover without admitting it to ACP, sandbox, or resume.
@@ -7323,6 +7337,76 @@ switches = ["--verbose", "--session"]
     }
 
     #[test]
+    fn supplemental_skill_roots_inherit_only_through_approved_bundled_takeovers() {
+        let fallback = super::super::bundled_agents::definition("opencode").unwrap();
+        for (id, tool, rows, approved, applies) in [
+            ("aoe.x", "opencode", "omitted", true, true),
+            ("agent-of-empires.x", "opencode", "matching", true, true),
+            ("aoe.x", "opencode", "path", true, false),
+            ("aoe.x", "opencode", "policy", true, false),
+            ("aoe.x", "opencode", "extra", true, false),
+            ("acme.x", "opencode", "matching", true, false),
+            ("aoe.x", "example", "matching", true, false),
+            ("acme.x", "example", "matching", true, false),
+            ("aoe.x", "opencode", "matching", false, false),
+        ] {
+            let source = bundled_manifest(id, 76, tool, "launch command status");
+            let mut plugin = loaded_plugin(&source, true);
+            plugin.granted = approved;
+            let entry = &mut plugin.manifest.agent_integrations[0];
+            if rows != "omitted" {
+                entry.skill_roots = fallback.native_skill_roots.to_vec();
+                match rows {
+                    "path" => entry.skill_roots[0].home_dir = ".other/skills".into(),
+                    "policy" => entry.skill_roots[0].on_launch = None,
+                    "extra" => entry.skill_roots.push(entry.skill_roots[0].clone()),
+                    _ => {}
+                }
+            }
+            if approved {
+                let entry = &plugin.manifest.agent_integrations[0];
+                assert_eq!(
+                    launch_declaration_applies(&plugin, entry),
+                    applies,
+                    "{id} {tool} {rows}"
+                );
+                assert_eq!(
+                    acp_declaration_applies(&plugin, entry),
+                    applies,
+                    "{id} {tool} {rows}"
+                );
+            }
+            let entry = &plugin.manifest.agent_integrations[0];
+            assert_eq!(
+                sandbox_report_tools(
+                    id,
+                    plugin.manifest.api_version,
+                    std::slice::from_ref(entry),
+                    &["session.integration".into()],
+                )
+                .contains(&entry.tool),
+                applies || !approved,
+                "consent before approval: {id} {tool} {rows}"
+            );
+            let registry =
+                std::sync::Arc::new(super::super::PluginRegistry::from_test_plugins(vec![
+                    plugin,
+                ]));
+            let agent = declared_agent(registry, tool, std::iter::empty());
+            assert_eq!(agent.is_some(), applies, "{id} {tool} {rows}");
+            if let Some(agent) = agent {
+                agent
+                    .with_definition(|definition| {
+                        assert!(definition.native_store.is_none());
+                        assert_eq!(definition.native_skill_roots, fallback.native_skill_roots);
+                        assert_eq!(definition.native_skill_roots[0].home_dir, ".claude/skills");
+                    })
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn report_consent_matches_launch_admission() {
         for (id, api, tool, shape) in [
             ("aoe.x", 28, "claude", "launch command status"),
@@ -7353,15 +7437,14 @@ switches = ["--verbose", "--session"]
 
     #[test]
     fn a_store_that_differs_from_the_bundled_fallback_refuses_the_declaration() {
-        let layout = |value: &str| format!("transcript = \"{value}\"\n");
-        let bundled = layout("projects/{cwd}/{id}.jsonl");
-        let other = layout("sessions/{cwd}/{id}.jsonl");
-        for (tool, id, var, dir, extra, applies) in [
+        let (bundled, other) = ("projects/{cwd}/{id}.jsonl", "sessions/{cwd}/{id}.jsonl");
+        for (tool, id, var, dir, transcript, skills, applies) in [
             (
                 "claude",
                 "aoe.x",
                 "CLAUDE_CONFIG_DIR",
                 ".claude",
+                Some(bundled),
                 None,
                 true,
             ),
@@ -7370,32 +7453,111 @@ switches = ["--verbose", "--session"]
                 "aoe.x",
                 "CLAUDE_CONFIG_DIR",
                 ".claude",
-                Some(&bundled),
-                true,
-            ),
-            (
-                "claude",
-                "aoe.x",
-                "CLAUDE_CONFIG_DIR",
-                ".claude",
-                Some(&other),
+                Some(other),
+                None,
                 false,
             ),
-            ("claude", "aoe.x", "CODEX_HOME", ".ssh", None, false),
+            ("claude", "aoe.x", "CODEX_HOME", ".ssh", None, None, false),
             (
                 "claude",
                 "acme.x",
                 "CLAUDE_CONFIG_DIR",
                 ".claude",
                 None,
+                None,
                 false,
             ),
-            ("example", "acme.x", "EXAMPLE_HOME", ".example", None, false),
+            (
+                "example",
+                "acme.x",
+                "EXAMPLE_HOME",
+                ".example",
+                None,
+                None,
+                false,
+            ),
+            (
+                "claude",
+                "aoe.x",
+                "CLAUDE_CONFIG_DIR",
+                ".claude",
+                None,
+                None,
+                true,
+            ),
+            (
+                "claude",
+                "aoe.x",
+                "CLAUDE_CONFIG_DIR",
+                ".claude",
+                None,
+                Some("skills"),
+                true,
+            ),
+            (
+                "claude",
+                "aoe.x",
+                "CLAUDE_CONFIG_DIR",
+                ".claude",
+                None,
+                Some("other"),
+                false,
+            ),
+            (
+                "claude",
+                "aoe.x",
+                "CLAUDE_CONFIG_DIR",
+                ".claude",
+                Some(bundled),
+                Some("skills"),
+                true,
+            ),
+            (
+                "claude",
+                "aoe.x",
+                "CLAUDE_CONFIG_DIR",
+                ".claude",
+                Some(other),
+                Some("skills"),
+                false,
+            ),
+            (
+                "claude",
+                "aoe.x",
+                "CODEX_HOME",
+                ".ssh",
+                None,
+                Some("skills"),
+                false,
+            ),
+            (
+                "claude",
+                "acme.x",
+                "CLAUDE_CONFIG_DIR",
+                ".claude",
+                None,
+                Some("skills"),
+                false,
+            ),
+            (
+                "example",
+                "acme.x",
+                "EXAMPLE_HOME",
+                ".example",
+                None,
+                Some("skills"),
+                false,
+            ),
         ] {
-            let extra = extra.map_or("", String::as_str);
+            let transcript = transcript.map_or(String::new(), |transcript| {
+                format!("transcript = \"{transcript}\"\n")
+            });
+            let skills = skills.map_or(String::new(), |skills| {
+                format!("[agent_integrations.skills]\nlabel = \"Claude\"\ndir = \"{skills}\"\n")
+            });
             let manifest = format!(
-                "{}[agent_integrations.store]\nconfig_dir_env = \"{var}\"\ndefault_dir = \"{dir}\"\npin_per_conversation = true\n{extra}",
-                bundled_manifest(id, 75, tool, "launch command status")
+                "{}[agent_integrations.store]\nconfig_dir_env = \"{var}\"\ndefault_dir = \"{dir}\"\npin_per_conversation = true\n{transcript}{skills}",
+                bundled_manifest(id, if skills.is_empty() { 75 } else { 76 }, tool, "launch command status")
             );
             let registry = test_registry(&[(manifest, true)]);
             let plugin = &registry.all()[0];
@@ -7403,17 +7565,17 @@ switches = ["--verbose", "--session"]
             assert_eq!(
                 launch_declaration_applies(plugin, entry),
                 applies,
-                "{id} {var} {extra}"
+                "{id} {var} {transcript}{skills}"
             );
             assert_eq!(
                 acp_declaration_applies(plugin, entry),
                 applies,
-                "{id} {var} {extra}"
+                "{id} {var} {transcript}{skills}"
             );
             let agent = declared_agent(registry.clone(), tool, std::iter::empty());
-            assert_eq!(agent.is_some(), applies, "{id} {var} {extra}");
+            assert_eq!(agent.is_some(), applies, "{id} {var} {transcript}{skills}");
             let mounts = agent.is_some_and(|agent| agent.writes_session_hook_dir());
-            assert_eq!(mounts, applies, "{id} {var} {extra}");
+            assert_eq!(mounts, applies, "{id} {var} {transcript}{skills}");
             let capabilities: Vec<_> = plugin
                 .manifest
                 .capabilities
@@ -7429,7 +7591,7 @@ switches = ["--verbose", "--session"]
                 )
                 .contains(&entry.tool),
                 mounts,
-                "{id} {var} {extra}"
+                "{id} {var} {transcript}{skills}"
             );
         }
     }
