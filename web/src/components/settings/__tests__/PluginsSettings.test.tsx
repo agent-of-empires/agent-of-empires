@@ -33,8 +33,9 @@ const reportInfo = vi.hoisted(() => vi.fn());
 vi.mock("../../../lib/api", () => api);
 vi.mock("../../../lib/toastBus", () => ({ reportInfo }));
 const registryRevision = vi.hoisted(() => ({ current: 0 }));
+const daemonGeneration = vi.hoisted(() => ({ current: 0 }));
 vi.mock("../../../lib/pluginUiContext", () => ({
-  usePluginUiGeneration: () => 0,
+  usePluginUiGeneration: () => daemonGeneration.current,
   usePluginUiRegistryRevision: () => registryRevision.current,
 }));
 
@@ -130,6 +131,7 @@ const WIDGET = {
 
 beforeEach(() => {
   localStorage.clear();
+  daemonGeneration.current = 0;
   Object.values(api).forEach((fn) => fn.mockReset());
   reportInfo.mockReset();
   api.fetchPlugins.mockResolvedValue(list());
@@ -482,6 +484,27 @@ describe("updates", () => {
     await click("plugin-open-example.plugin");
     await screen.findByText(/no replacement yet/);
     expect(screen.getByRole("button", { name: "Check for updates" })).toBeTruthy();
+  });
+
+  it("only shows a withdrawn plugin's host upgrade guidance for the checked host", async () => {
+    outdated({ available: null, needs_update: false, withdrawn: "update", reason: "requires_newer_host" });
+    const plugins = [STATUS, { ...EXAMPLE, withdrawn: true }];
+    const view = renderWith(plugins);
+    await click("plugins-check-updates");
+    const row = await screen.findByTestId("plugin-example.plugin");
+    await within(row).findByText(/Upgrade AoE to install it/);
+    expect(within(row).queryByTestId("plugin-update-example.plugin")).toBeNull();
+    await click("plugin-open-example.plugin");
+    await screen.findByText(/Upgrade AoE to install it/);
+    expect(screen.getByRole("button", { name: "Check for updates" })).toBeTruthy();
+
+    daemonGeneration.current += 1;
+    view.rerender(<Host initial={null} />);
+    expect(screen.queryByText(/Upgrade AoE to install it/)).toBeNull();
+    view.unmount();
+    renderWith(plugins, EXAMPLE.id);
+    await screen.findByTestId("plugin-page-example.plugin");
+    expect(screen.queryByText(/Upgrade AoE to install it/)).toBeNull();
   });
 
   it.each([null, EXAMPLE.id])("a check that withdraws an active plugin updates the open page (%s)", async (open) => {

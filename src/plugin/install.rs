@@ -17,7 +17,7 @@ use super::changelog::UpdateChangelog;
 use super::featured::{FeaturedIndex, PinMismatch, VerifiedEntry};
 use super::fetch::{self, FetchedPlugin};
 use super::lockfile::{LockedPlugin, Lockfile};
-use super::registry::{LoadedPlugin, ValidationState};
+use super::registry::ValidationState;
 use super::source::PluginSource;
 use super::NodeEnv;
 
@@ -102,6 +102,7 @@ pub(super) fn log_recovery<T>(result: &Result<T>) {
                 None
             }
         };
+        super::request_registry_reload();
         let mut cause = crate::logging::redact(&format!("{error:#}"));
         tracing::error!(target: "plugin.install", error = %cause, "plugin mutation ownership retained for recovery");
         cause.push('\n');
@@ -122,6 +123,7 @@ pub(super) fn log_recovery<T>(result: &Result<T>) {
 }
 
 pub(crate) const OPERATION_LOCK: &str = ".plugin-operation.lock";
+const REGISTRY_SNAPSHOT_LOCK: &str = ".plugin-registry-snapshot.lock";
 pub(crate) const STAGING_MARKER: &str = ".plugin-staging-active";
 pub(crate) const RECOVERY_MARKER: &str = ".plugin-recovery-required";
 /// How to lift the fence that [`RECOVERY_MARKER`] keeps.
@@ -599,23 +601,84 @@ fn check_recovery_evidence_inner(allow_live_staging: bool) -> Result<()> {
     check_not_fenced_by_this_process(&root)?;
     let live = LIVE_STAGING.lock();
     for name in [RECOVERY_MARKER, STAGING_MARKER, publication::MARKER] {
-        let evidence = root.join(name);
-        if name == STAGING_MARKER && allow_live_staging && live.contains(&evidence) {
+        if name == STAGING_MARKER && allow_live_staging && live.contains(&root.join(name)) {
             continue;
         }
-        match std::fs::symlink_metadata(&evidence) {
-            Ok(_) => {
-                return Err(RecoveryPending(format!(
-                    "plugin recovery evidence exists at {}",
-                    evidence.display()
-                ))
-                .into())
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("checking plugin recovery evidence"),
-        }
+        check_recovery_marker(&root, name)?;
     }
     Ok(())
+}
+
+// Order: operation, snapshot, per-plugin publication, then config and featured cache.
+fn lock_registry_publication() -> Result<StorageFlock> {
+    crate::session::acquire_storage_flock(&crate::session::get_app_dir()?, REGISTRY_SNAPSHOT_LOCK)
+}
+
+/// The follower never waits for a build or attempts recovery.
+pub(super) fn try_registry_snapshot() -> Result<Option<StorageFlock>> {
+    let root = crate::session::get_app_dir()?;
+    check_not_fenced_by_this_process(&root)?;
+    check_recovery_marker(&root, RECOVERY_MARKER)?;
+    let Some(snapshot) = crate::session::try_acquire_storage_flock(&root, REGISTRY_SNAPSHOT_LOCK)?
+    else {
+        return Ok(None);
+    };
+    check_recovery_marker(&root, RECOVERY_MARKER)?;
+    check_recovery_marker(&root, publication::MARKER)?;
+    // Foreign staging may be live preparation, not abandoned publication.
+    if !LIVE_STAGING.lock().contains(&root.join(STAGING_MARKER)) {
+        if let Err(evidence) = check_recovery_marker(&root, STAGING_MARKER) {
+            if !is_fenced(&evidence) {
+                return Err(evidence);
+            }
+            let Some(_operation) =
+                crate::session::try_acquire_storage_flock(&root, OPERATION_LOCK)?
+            else {
+                return Ok(None);
+            };
+            check_recovery_marker(&root, STAGING_MARKER)?;
+        }
+    }
+    Ok(Some(snapshot))
+}
+
+fn check_recovery_marker(root: &Path, name: &str) -> Result<()> {
+    let path = root.join(name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => Err(RecoveryPending(format!(
+            "plugin recovery evidence exists at {}",
+            path.display()
+        ))
+        .into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error)
+            .with_context(|| format!("checking plugin recovery evidence at {}", path.display())),
+    }
+}
+
+// Keep the snapshot lock until a failed publication is fenced or staging cleanup settles.
+fn finish_publication<T, P>(
+    operation: Arc<StorageFlock>,
+    prepared: P,
+    apply: impl FnOnce(&P) -> Result<T>,
+    close: impl FnOnce(P) -> Result<()>,
+) -> Result<T> {
+    let _snapshot = match lock_registry_publication() {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            close(prepared)?;
+            return Err(error);
+        }
+    };
+    let result = super::execution::catch_panic(|| apply(&prepared));
+    if super::execution::needs_recovery(&result) {
+        log_recovery(&result);
+        std::mem::forget(prepared);
+        std::mem::forget(operation);
+    } else {
+        close(prepared)?;
+    }
+    result
 }
 
 /// Plugins whose old version is set aside: an update puts the new files in place before their approval.
@@ -641,6 +704,7 @@ pub fn recover_stale_publication() -> Result<()> {
     }
     let _operation = crate::session::try_acquire_storage_flock(&app, OPERATION_LOCK)?
         .context("another plugin operation owns publication recovery")?;
+    let _snapshot = lock_registry_publication()?;
     publication::recover(&app)
 }
 
@@ -661,7 +725,10 @@ pub fn begin_operation() -> Result<Arc<StorageFlock>> {
         bail!("another plugin operation is running; inspect its outcome before retrying");
     };
     let pending = |marker| RecoveryPending(format!("cannot recover from {marker}"));
-    publication::recover(&root).map_err(|error| error.context(pending(publication::MARKER)))?;
+    if publication::exists(&root)? {
+        let _snapshot = lock_registry_publication()?;
+        publication::recover(&root).map_err(|error| error.context(pending(publication::MARKER)))?;
+    }
     if !LIVE_STAGING.lock().contains(&root.join(STAGING_MARKER))
         && std::fs::symlink_metadata(root.join(STAGING_MARKER)).is_ok()
     {
@@ -1181,6 +1248,10 @@ fn apply_prepared_install(
     log: &OperationLog,
 ) -> Result<InstallReport> {
     let final_dir = super::plugins_dir()?.join(&p.id);
+    let _publication = crate::session::acquire_storage_flock(
+        &crate::session::get_app_dir()?,
+        &publication_lock_name(&p.id),
+    )?;
     let prior = PriorMetadata::capture(&p.id)?;
     if final_dir.exists() {
         bail!(
@@ -1204,7 +1275,7 @@ fn apply_prepared_install(
         move_into_place(&p.fetched, &final_dir)?;
         settle_install(p, &final_dir, node_env, log, &prior, None)?;
     }
-    super::reload_registry();
+    refresh_after_publication();
     log.line(&format!(
         "installed {} {}",
         p.id, p.fetched.manifest.version
@@ -1382,17 +1453,12 @@ pub async fn install_bundle_plugin(
     }
     let node_env = apply_node_env(&prepared.fetched.manifest).await;
     tokio::task::spawn_blocking(move || {
-        let _operation = operation;
-        let result =
-            super::execution::catch_panic(|| apply_prepared_install(&prepared, &node_env, &log));
-        if super::execution::needs_recovery(&result) {
-            log_recovery(&result);
-            std::mem::forget(prepared);
-            std::mem::forget(_operation);
-        } else {
-            prepared.fetched.close()?;
-        }
-        result
+        finish_publication(
+            operation,
+            prepared,
+            |p| apply_prepared_install(p, &node_env, &log),
+            |p| p.fetched.close(),
+        )
     })
     .await
     .context("plugin install task failed")?
@@ -1435,18 +1501,12 @@ pub async fn install(input: &str, assume_yes: bool, dev: bool) -> Result<Install
     }
     let node_env = apply_node_env(&prepared.fetched.manifest).await;
     tokio::task::spawn_blocking(move || {
-        let _operation = operation;
-        let result = super::execution::catch_panic(|| {
-            apply_prepared_install(&prepared, &node_env, &OperationLog::Inherit)
-        });
-        if super::execution::needs_recovery(&result) {
-            log_recovery(&result);
-            std::mem::forget(prepared);
-            std::mem::forget(_operation);
-        } else {
-            prepared.fetched.close()?;
-        }
-        result
+        finish_publication(
+            operation,
+            prepared,
+            |p| apply_prepared_install(p, &node_env, &OperationLog::Inherit),
+            |p| p.fetched.close(),
+        )
     })
     .await
     .context("plugin install task failed")?
@@ -1492,17 +1552,12 @@ pub async fn apply_install(
     }
     let node_env = apply_node_env(&prepared.fetched.manifest).await;
     tokio::task::spawn_blocking(move || {
-        let _operation = operation;
-        let result =
-            super::execution::catch_panic(|| apply_prepared_install(&prepared, &node_env, &log));
-        if super::execution::needs_recovery(&result) {
-            log_recovery(&result);
-            std::mem::forget(prepared);
-            std::mem::forget(_operation);
-        } else {
-            prepared.fetched.close()?;
-        }
-        result
+        finish_publication(
+            operation,
+            prepared,
+            |p| apply_prepared_install(p, &node_env, &log),
+            |p| p.fetched.close(),
+        )
     })
     .await
     .context("plugin install task failed")?
@@ -1702,13 +1757,23 @@ async fn prepare_update(
         .get(id)
         .map(|locked| locked.version.clone())
         .or_else(|| installed_manifest(id).map(|(manifest, _)| manifest.version));
-    let withdrawn = !dev
-        && installed.as_deref().is_some_and(|version| {
-            FeaturedIndex::load().is_ok_and(|index| index.is_revoked(id, version))
-        });
+    let withdrawn = if let Some(version) = installed.as_deref().filter(|_| !dev) {
+        FeaturedIndex::load()?.is_revoked(id, version)
+    } else {
+        false
+    };
     // Missing version metadata does not authorize an unordered fallback.
     let floor = (!withdrawn).then_some(installed.as_deref().unwrap_or_default());
-    let resolved = resolve_source(source, false, floor, dev, operation.clone()).await?;
+    let resolved = match resolve_source(source, false, floor, dev, operation.clone()).await {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            if let Some(blocked) = error.downcast_ref::<fetch::ReplacementRequiresNewerHost>() {
+                anyhow::ensure!(blocked.id == id,
+                    "source {source_str:?} now resolves to plugin {:?}, not {id}. Your plugins did not change.", blocked.id);
+            }
+            return Err(error);
+        }
+    };
     let mut staged = Some(match resolved.fetched {
         Some(fetched) => fetched,
         None => fetch::fetch(&resolved.source, operation).await?,
@@ -1950,9 +2015,10 @@ fn apply_prepared(
         prepared.fetched.manifest.version
     ));
     let prior = PriorMetadata::capture(id)?;
+    let installed = installed_manifest(id).map(|(manifest, _)| manifest);
     let cleanup = persist_suggestions_cleanup(
         id,
-        suggestions_spec_changed(super::registry().get(id), &prepared.fetched.manifest),
+        suggestions_spec_changed(installed.as_ref(), &prepared.fetched.manifest),
     )?;
     let granted = grant.is_some();
     // Held through a rollback, so no adapter publishes for a grant that does not stand.
@@ -2013,14 +2079,14 @@ fn apply_prepared(
                 }
             }
             // Defaults would turn off other plugins, so an unreadable config keeps the live registry.
-            if let Err(config_error) = super::reload_registry_if_config_reads() {
+            if let Err(config_error) = super::reload_after_publication() {
                 tracing::warn!(target: "plugin.install", plugin = %id, "registry kept after the rollback: {config_error:#}");
                 super::registry().forget_page_folders(id);
             }
         }
         return Err(error);
     }
-    super::reload_registry();
+    refresh_after_publication();
     tracing::info!(target: "plugin.install", plugin = %id, version = %prepared.fetched.manifest.version, "plugin updated");
 
     if prepared.caps_changed && !granted {
@@ -2137,18 +2203,12 @@ where
     }
     let node_env = provision(prepared.fetched.manifest.clone()).await;
     let report = tokio::task::spawn_blocking(move || {
-        let _operation = operation;
-        let result = super::execution::catch_panic(|| {
-            apply_prepared(&prepared, grant, &node_env, &OperationLog::Inherit)
-        });
-        if super::execution::needs_recovery(&result) {
-            log_recovery(&result);
-            std::mem::forget(prepared);
-            std::mem::forget(_operation);
-        } else {
-            prepared.fetched.close()?;
-        }
-        result
+        finish_publication(
+            operation,
+            prepared,
+            |p| apply_prepared(p, grant, &node_env, &OperationLog::Inherit),
+            |p| p.fetched.close(),
+        )
     })
     .await
     .context("plugin update task failed")??;
@@ -2267,17 +2327,12 @@ pub async fn apply_update(
     });
     let node_env = apply_node_env(&prepared.fetched.manifest).await;
     tokio::task::spawn_blocking(move || {
-        let _operation = operation;
-        let result =
-            super::execution::catch_panic(|| apply_prepared(&prepared, grant, &node_env, &log));
-        if super::execution::needs_recovery(&result) {
-            log_recovery(&result);
-            std::mem::forget(prepared);
-            std::mem::forget(_operation);
-        } else {
-            prepared.fetched.close()?;
-        }
-        result
+        finish_publication(
+            operation,
+            prepared,
+            |p| apply_prepared(p, grant, &node_env, &log),
+            |p| p.fetched.close(),
+        )
     })
     .await
     .context("plugin update task failed")?
@@ -2476,13 +2531,13 @@ fn skip_reason(prepared: &Prepared) -> String {
 pub fn uninstall(id: &str) -> Result<()> {
     PluginId::new(id.to_string()).map_err(|e| anyhow!("{e}"))?;
     let _operation = begin_operation()?;
+    let registry = super::registry();
+    let _snapshot = lock_registry_publication()?;
     let result = super::execution::catch_panic(|| {
         if !is_installed_external(id)? {
             bail!("{id} is not an installed external plugin");
         }
-        let version = super::registry()
-            .get(id)
-            .map(|p| p.manifest.version.clone());
+        let version = registry.get(id).map(|p| p.manifest.version.clone());
         remove_external(id)?;
         tracing::info!(target: "plugin.install", plugin = %id, ?version, "plugin uninstalled");
         Ok(())
@@ -2533,15 +2588,21 @@ fn remove_external(id: &str) -> Result<()> {
     if lock.remove(id) {
         lock.save()?;
     }
-    super::reload_registry();
+    refresh_after_publication();
     super::page_terminal::stop_undeclared();
     Ok(())
 }
 
+fn refresh_after_publication() {
+    if let Err(error) = super::reload_after_publication() {
+        tracing::warn!(target: "plugin.host", %error, "plugin registry reload remains pending");
+    }
+}
+
 /// Whether an update replaces the installed `[suggestions]` block; an
 /// unknown installed plugin counts as changed.
-fn suggestions_spec_changed(current: Option<&LoadedPlugin>, next: &PluginManifest) -> bool {
-    current.is_none_or(|p| p.manifest.suggestions != next.suggestions)
+fn suggestions_spec_changed(current: Option<&PluginManifest>, next: &PluginManifest) -> bool {
+    current.is_none_or(|p| p.suggestions != next.suggestions)
 }
 
 /// Marker for a published-suggestions cleanup that has not finished, so the
@@ -2702,9 +2763,30 @@ fn reject_withdrawn(featured: &FeaturedIndex, manifest: &PluginManifest) -> Resu
     bail!("{}", message());
 }
 
-/// Excludes replacing or removing a plugin's files while its page command starts.
+/// Excludes replacing or removing a plugin's files while they are being opened.
 pub(super) fn publication_lock_name(id: &str) -> String {
     format!(".plugin-publication-{id}.lock")
+}
+
+/// Keeps the installed tree in place while opening files, unless publication owns it.
+pub(super) fn try_hold_installed_tree(id: &str) -> Result<Option<std::fs::File>> {
+    let root = crate::session::get_app_dir()?;
+    check_not_fenced_by_this_process(&root)?;
+    check_recovery_marker(&root, RECOVERY_MARKER)?;
+    std::fs::create_dir_all(&root)?;
+    let mut options = std::fs::File::options();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(root.join(publication_lock_name(id)))?;
+    match fs2::FileExt::try_lock_shared(&file) {
+        Ok(()) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// What to do about an unpinned release. An installed plugin cannot be installed over.

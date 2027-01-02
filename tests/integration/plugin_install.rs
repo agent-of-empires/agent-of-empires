@@ -709,7 +709,7 @@ async fn outdated_advertises_only_featured_pinned_releases() {
     let status = status_of(id).await;
     assert_eq!(status.current, "1.0.0");
     assert_eq!(status.available.as_deref(), Some("1.1.0"), "{status:?}");
-    assert!(status.needs_update, "{status:?}");
+    assert!(status.needs_update && status.reason.is_none(), "{status:?}");
 
     let fingerprint = match install::preview_update(id, false).await.unwrap() {
         UpdatePreview::SafeUpdate {
@@ -761,18 +761,19 @@ async fn outdated_advertises_only_featured_pinned_releases() {
         !status.needs_update && status.available.is_none(),
         "{status:?}"
     );
-    assert!(status.withdrawn.is_none(), "{status:?}");
-    assert!(!matches!(
-        install::preview_update(id, false).await,
-        Ok(UpdatePreview::SafeUpdate { .. } | UpdatePreview::ConsentRequired { .. })
-    ));
-    if let Ok(report) = install::apply_update(id, None, false, install::OperationLog::Inherit).await
-    {
-        assert_eq!(
-            report.version, "1.1.0",
-            "apply must not downgrade a normal install"
-        );
-    }
+    assert!(
+        status.withdrawn.is_none() && status.error.is_none(),
+        "{status:?}"
+    );
+    assert_eq!(
+        status.reason,
+        Some(update_check::UpdateBlocker::RequiresNewerHost)
+    );
+    assert!(install::preview_update(id, false)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("Upgrade AoE"));
     assert_eq!(locked().version, "1.1.0");
     assert_eq!(locked().tree_hash, v11_hash);
 
@@ -796,10 +797,84 @@ async fn outdated_advertises_only_featured_pinned_releases() {
     assert!(listed.iter().any(|p| p.id == id && p.withdrawn));
     // The check also brings the live registry, which the Clients list, up to date.
     assert!(agent_of_empires::plugin::registry().get(id).is_some());
+
+    // Only the incompatible fallback is published; the compatible tag alone cannot replace it.
+    let compatible_api = std::env::var_os("AOE_UPDATE_API_BASE").unwrap();
+    let blocked = spawn_releases(
+        "agent-of-empires",
+        "pinned",
+        "v3.0.0",
+        &[ReleaseSpec::published("v2.0.0")],
+    )
+    .await;
+    let status = status_of(id).await;
+    assert_eq!(status.withdrawn, Some(Withdrawn::Update));
+    assert!(
+        !status.needs_update && status.available.is_none() && status.error.is_none(),
+        "{status:?}"
+    );
+    assert_eq!(
+        status.reason,
+        Some(update_check::UpdateBlocker::RequiresNewerHost)
+    );
+    assert_eq!(
+        serde_json::to_value(&status).unwrap()["reason"],
+        "requires_newer_host"
+    );
+    let preview_error = install::preview_update(id, false).await.unwrap_err();
+    let apply_error = install::apply_update(id, None, false, install::OperationLog::Inherit)
+        .await
+        .unwrap_err();
+    for error in [preview_error, apply_error] {
+        let message = error.to_string();
+        assert!(
+            message.contains("2.0.0") && message.contains("Upgrade AoE"),
+            "{message}"
+        );
+        assert!(message.contains("Your plugins did not change"), "{message}");
+    }
+    assert_eq!(locked().version, "1.1.0");
+    assert_eq!(locked().tree_hash, v11_hash);
+    blocked.abort();
+
+    // A matching host requirement on an unpinned tree, or unknown capabilities alone,
+    // cannot tell the user that an AoE upgrade will let them install a replacement.
+    let unverified = spawn_releases(
+        "agent-of-empires",
+        "pinned",
+        "v3.0.0",
+        &[ReleaseSpec::published("v2.0.0")],
+    )
+    .await;
+    write_featured_versions(
+        base.path(),
+        id,
+        source,
+        &[("3.0.0", &v3_hash), ("2.0.0", &v1_hash)],
+    );
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&index)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, b"revoked = [\"1.1.0\"]\n"))
+        .unwrap();
+    let status = status_of(id).await;
+    assert_eq!(status.withdrawn, Some(Withdrawn::Update));
+    assert!(
+        !status.needs_update && status.reason.is_none() && status.error.is_none(),
+        "{status:?}"
+    );
+    unverified.abort();
+    std::fs::write(&index, &revoked).unwrap();
+
+    // A compatible published replacement wins even when it predates the withdrawn version.
+    std::env::set_var("AOE_UPDATE_API_BASE", compatible_api);
     let status = status_of(id).await;
     assert_eq!(status.available.as_deref(), Some("1.0.0"), "{status:?}");
     assert_eq!(status.withdrawn, Some(Withdrawn::Update));
-    assert!(status.needs_update && status.error.is_none(), "{status:?}");
+    assert!(
+        status.needs_update && status.error.is_none() && status.reason.is_none(),
+        "{status:?}"
+    );
     assert!(agent_of_empires::plugin::registry().get(id).is_none());
     match install::preview_update(id, false).await.unwrap() {
         UpdatePreview::SafeUpdate { to_version, .. } => assert_eq!(to_version, "1.0.0"),
@@ -854,6 +929,16 @@ async fn the_pinned_tree_decides_between_two_refs_of_one_version() {
         }
         pins.push(agent_of_empires::plugin::integrity::tree_hash(&work).unwrap());
     }
+    // v1.4 points at a different pinned version. Its unprefixed alias is the 1.4.0 pin.
+    tag_bare_repo(base.path(), owner, repo, "v1.4", false);
+    push_new_commit(
+        base.path(),
+        owner,
+        repo,
+        &[("aoe-plugin.toml", &manifest("1.4.0"))],
+    );
+    tag_bare_repo(base.path(), owner, repo, "1.4", false);
+    let alias_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
     // The only ref of 1.3.0, on another tree than its pin.
     let toml = manifest("1.3.0");
     push_new_commit(base.path(), owner, repo, &[("aoe-plugin.toml", &toml)]);
@@ -904,7 +989,51 @@ async fn the_pinned_tree_decides_between_two_refs_of_one_version() {
     assert_eq!(status.available.as_deref(), Some("1.1.0"), "{status:?}");
     install::update(id, true).await.unwrap();
     assert_eq!(locked().tree_hash, pins[1]);
+    assert_eq!(locked().requested_ref.as_deref(), Some("1.1.0"));
+    release_server.abort();
 
+    write_featured_versions(
+        base.path(),
+        id,
+        source,
+        &[("1.1.0", &pins[1]), ("1.4.0", &alias_hash)],
+    );
+    let draft = spawn_releases(
+        owner,
+        repo,
+        "v1.4",
+        &[ReleaseSpec::published("1.1.0"), ReleaseSpec::draft("1.4")],
+    )
+    .await;
+    let status = status_of(id).await;
+    assert!(!status.needs_update && status.error.is_none(), "{status:?}");
+    let error = install::preview_update(id, false).await.unwrap_err();
+    assert!(
+        error.to_string().contains("expected pinned version 1.4.0"),
+        "{error}"
+    );
+    draft.abort();
+
+    let release_server =
+        spawn_releases(owner, repo, "v1.4", &[ReleaseSpec::published("1.4")]).await;
+    assert_eq!(status_of(id).await.available.as_deref(), Some("1.4.0"));
+    let UpdatePreview::SafeUpdate {
+        to_version,
+        fingerprint,
+        ..
+    } = install::preview_update(id, false).await.unwrap()
+    else {
+        panic!("expected a safe update from the published alias");
+    };
+    assert_eq!(to_version, "1.4.0");
+    let report =
+        install::apply_update(id, Some(fingerprint), false, install::OperationLog::Inherit)
+            .await
+            .unwrap();
+    assert_eq!(report.validation.as_str(), "featured");
+    assert_eq!(locked().version, "1.4.0");
+    assert_eq!(locked().tree_hash, alias_hash);
+    assert_eq!(locked().requested_ref.as_deref(), Some("1.4"));
     release_server.abort();
     server.abort();
     std::env::remove_var("AOE_FEATURED_INDEX_PATH");
@@ -1197,15 +1326,7 @@ async fn featured_update_fallback_refuses_tag_pointing_to_older_pinned_version()
     v27_server.abort();
 
     let fallback_server = fixture
-        .serve(
-            "v0.31.0",
-            &[
-                ReleaseSpec::published("v0.28"),
-                ReleaseSpec::published("v0.29.0"),
-                ReleaseSpec::published("v0.30.0"),
-                ReleaseSpec::published("v0.31.0"),
-            ],
-        )
+        .serve("v0.31.0", &[ReleaseSpec::published("v0.30.0")])
         .await;
     let status = status_of(id).await;
     assert!(
@@ -1256,6 +1377,27 @@ async fn featured_update_fallback_refuses_tag_pointing_to_older_pinned_version()
     assert_eq!(report.version, "0.28.0");
     assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "0.28.0");
     v28_server.abort();
+
+    let v30_hash = fixture.commit_tag("0.30.0", "0.30");
+    fixture.pin(&[("0.28.0", &v28_hash), ("0.30.0", &v30_hash)]);
+    let server = fixture
+        .serve(
+            "v0.31.0",
+            &[
+                ReleaseSpec::published("v0.30.0"),
+                ReleaseSpec::published("0.30"),
+            ],
+        )
+        .await;
+    assert_eq!(status_of(id).await.available.as_deref(), Some("0.30.0"));
+    let report = install::update(id, true).await.unwrap();
+    assert_eq!(report.validation.as_str(), "featured");
+    let lock = Lockfile::load().unwrap();
+    let installed = lock.get(id).unwrap();
+    assert_eq!(installed.version, "0.30.0");
+    assert_eq!(installed.requested_ref.as_deref(), Some("0.30"));
+    assert_eq!(installed.tree_hash, v30_hash);
+    server.abort();
 }
 
 #[tokio::test]

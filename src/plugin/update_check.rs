@@ -4,11 +4,39 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 use super::featured::{FeaturedIndex, Withdrawn};
-use super::fetch::FetchedPlugin;
+use super::fetch::{FetchedPlugin, ReplacementRequiresNewerHost};
 use super::install::{FallbackVersionMismatch, ReservedNamespaceRefusal};
 use super::lockfile::{LockedPlugin, Lockfile};
 use super::source::PluginSource;
 use crate::session::Config;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateBlocker {
+    RequiresNewerHost,
+}
+
+impl UpdateBlocker {
+    pub fn guidance(self) -> &'static str {
+        match self {
+            Self::RequiresNewerHost => {
+                "A verified replacement needs a newer version of AoE. Upgrade AoE to install it."
+            }
+        }
+    }
+}
+
+enum Availability {
+    None,
+    Update(String),
+    Blocked(UpdateBlocker),
+}
+
+impl From<Option<String>> for Availability {
+    fn from(version: Option<String>) -> Self {
+        version.map_or(Self::None, Self::Update)
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateStatus {
@@ -19,6 +47,8 @@ pub struct UpdateStatus {
     pub needs_update: bool,
     /// Set when the installed version was withdrawn, also when looking for its replacement failed.
     pub withdrawn: Option<Withdrawn>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<UpdateBlocker>,
     /// [`FeaturedIndex::revision`] when the check started.
     pub featured_revision: Option<String>,
     pub error: Option<String>,
@@ -115,6 +145,7 @@ async fn check_one(target: &Target, lock: Result<&Lockfile, &anyhow::Error>) -> 
             available: None,
             needs_update: false,
             withdrawn,
+            reason: None,
             featured_revision: None,
             error: None,
         };
@@ -136,20 +167,30 @@ async fn check_one(target: &Target, lock: Result<&Lockfile, &anyhow::Error>) -> 
         Ok(source @ PluginSource::Github { .. }) => {
             github_available(target, &source, locked, withdrawn.is_some()).await
         }
-        Ok(PluginSource::Local(path)) => local_available(&path, locked).await,
+        Ok(PluginSource::Local(path)) => {
+            local_available(&path, locked).await.map(Availability::from)
+        }
         Err(e) => Err(format!("unparseable source {:?}: {e:#}", target.source)),
     };
     match available {
-        Ok(available) => UpdateStatus {
-            id: target.id.clone(),
-            source: target.source.clone(),
-            current,
-            needs_update: available.is_some(),
-            available,
-            withdrawn,
-            featured_revision: None,
-            error: None,
-        },
+        Ok(outcome) => {
+            let (available, reason) = match outcome {
+                Availability::None => (None, None),
+                Availability::Update(version) => (Some(version), None),
+                Availability::Blocked(reason) => (None, Some(reason)),
+            };
+            UpdateStatus {
+                id: target.id.clone(),
+                source: target.source.clone(),
+                current,
+                needs_update: available.is_some(),
+                available,
+                withdrawn,
+                reason,
+                featured_revision: None,
+                error: None,
+            }
+        }
         Err(msg) => UpdateStatus {
             withdrawn,
             ..failure(target, msg)
@@ -166,6 +207,7 @@ fn failure(target: &Target, msg: String) -> UpdateStatus {
         available: None,
         needs_update: false,
         withdrawn: None,
+        reason: None,
         featured_revision: None,
         error: Some(crate::logging::redact(&msg)),
     }
@@ -176,14 +218,14 @@ async fn github_available(
     source: &PluginSource,
     locked: &LockedPlugin,
     withdrawn: bool,
-) -> Result<Option<String>, String> {
+) -> Result<Availability, String> {
     let PluginSource::Github {
         owner,
         repo,
         reference,
     } = source
     else {
-        return Ok(None);
+        return Ok(Availability::None);
     };
     let Some(url) = source.github_clone_url() else {
         return Err("github source without a clone url".to_string());
@@ -201,13 +243,22 @@ async fn github_available(
                 .await
             {
                 Ok(Some(release)) => release,
-                Ok(None) => return Ok(None),
-                Err(e)
-                    if e.is::<ReservedNamespaceRefusal>() || e.is::<FallbackVersionMismatch>() =>
-                {
-                    return Ok(None);
+                Ok(None) => return Ok(Availability::None),
+                Err(e) => {
+                    if let Some(blocked) = e.downcast_ref::<ReplacementRequiresNewerHost>() {
+                        if blocked.id != target.id {
+                            return Err(format!(
+                                "source now resolves to plugin {:?}, not {}",
+                                blocked.id, target.id
+                            ));
+                        }
+                        return Ok(Availability::Blocked(UpdateBlocker::RequiresNewerHost));
+                    }
+                    if e.is::<ReservedNamespaceRefusal>() || e.is::<FallbackVersionMismatch>() {
+                        return Ok(Availability::None);
+                    }
+                    return Err(format!("{e:#}"));
                 }
-                Err(e) => return Err(format!("{e:#}")),
             }
         }
     };
@@ -221,7 +272,7 @@ async fn github_available(
                     .map_err(|e| format!("ls-remote task failed: {e}"))?
                     .map_err(|e| format!("{e:#}"))?;
             if remote.eq_ignore_ascii_case(&current_commit) {
-                return Ok(None);
+                return Ok(Availability::None);
             }
             let candidate = PluginSource::Github {
                 owner: owner.clone(),
@@ -242,19 +293,17 @@ async fn github_available(
     let version = candidate_version(target, &fetched);
     fetched.cleanup().await.map_err(|e| format!("{e:#}"))?;
     let Some(version) = version.map_err(|e| format!("{e:#}"))? else {
-        return Ok(None);
+        return Ok(Availability::None);
     };
-    match reference {
-        Some(_) => Ok((!reported_commit.eq_ignore_ascii_case(&current_commit))
-            .then(|| short(&reported_commit))),
+    let moved = !reported_commit.eq_ignore_ascii_case(&current_commit);
+    let update = match reference {
+        Some(_) => moved.then(|| short(&reported_commit)),
         // A withdrawn version is replaced even by an older pin.
-        None => Ok((release_is_newer(
-            &version,
-            &locked.version,
-            !reported_commit.eq_ignore_ascii_case(&current_commit),
-        ) || withdrawn)
-            .then_some(version)),
-    }
+        None => {
+            (release_is_newer(&version, &locked.version, moved) || withdrawn).then_some(version)
+        }
+    };
+    Ok(update.into())
 }
 
 /// Whether the fetched release is an update of the locked one. A manifest may

@@ -345,12 +345,13 @@ async fn follow_featured_list(
             }
             sweep_due |= std::mem::take(&mut retry_due);
         }
-        // Also without a readable config, so that a withdrawn plugin's worker stops.
+        // Reconcile withdrawals even while a full reload is deferred.
+        let previously_applied = applied;
         if featured_remote::apply_stored(&mut applied).await {
             if let Some(host) = &host {
                 host.reconcile().await;
             }
-            sweep_due = !read_only;
+            sweep_due |= !read_only && applied != previously_applied;
         }
         if let Some(config) = config.filter(|_| sweep_due && sweep.is_empty()) {
             sweep_due = false;

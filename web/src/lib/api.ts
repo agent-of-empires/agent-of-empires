@@ -974,6 +974,8 @@ export function fetchPluginCommands(): Promise<PluginCommandsResponse | null> {
  *  or null when current. `error` is set when the check could not run. */
 export interface PluginUpdateStatus {
   id: string;
+  /** Specific to the AoE host that ran the check. */
+  reason?: "requires_newer_host";
   source: string;
   current: string;
   available: string | null;

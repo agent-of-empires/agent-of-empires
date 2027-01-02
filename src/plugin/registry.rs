@@ -229,12 +229,27 @@ pub struct PluginRegistry {
     withdrawal_notices: Vec<String>,
     load_errors: Vec<String>,
     paused_sandbox_rewrites: Vec<PausedRewrite>,
+    // A replacement may use the same path and manifest but has a different tree identity.
+    tree_identities: HashMap<String, (u64, u64)>,
     /// The hash of each page's file, by page URL.
     page_revisions: HashMap<String, String>,
     /// Listed when first asked for, by plugin and folder; `None` when it could not be.
     page_folders: std::sync::Mutex<HashMap<(String, String), Arc<FolderListing>>>,
     /// A granted plugin's approved adapter digests, by plugin id then ACP agent id.
     adapter_grants: HashMap<String, BTreeMap<String, String>>,
+}
+
+fn directory_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    meta.is_dir().then(|| (meta.dev(), meta.ino()))
+}
+
+fn tree_identities(plugins: &[LoadedPlugin]) -> HashMap<String, (u64, u64)> {
+    plugins
+        .iter()
+        .filter_map(|p| Some((p.id().to_owned(), directory_identity(p.dir.as_deref()?)?)))
+        .collect()
 }
 
 fn page_revisions(plugins: &[LoadedPlugin]) -> HashMap<String, String> {
@@ -255,6 +270,7 @@ impl PluginRegistry {
     #[cfg(any(test, debug_assertions))]
     pub fn from_test_plugins(plugins: Vec<LoadedPlugin>) -> Self {
         Self {
+            tree_identities: tree_identities(&plugins),
             plugins,
             edited: Vec::new(),
             withdrawn: Vec::new(),
@@ -277,7 +293,7 @@ impl PluginRegistry {
         self
     }
 
-    pub fn load(config: &Config) -> Self {
+    pub(super) fn load_builtins(config: &Config) -> Self {
         let mut plugins = Vec::new();
         let mut load_errors = Vec::new();
 
@@ -308,14 +324,42 @@ impl PluginRegistry {
             }
         }
 
-        let featured = FeaturedIndex::load().unwrap_or_else(|e| {
-            load_errors.push(format!("reading featured plugin index: {e:#}"));
-            FeaturedIndex::default()
-        });
-        let mut paused_sandbox_rewrites = Vec::new();
+        Self {
+            plugins,
+            load_errors,
+            tree_identities: HashMap::new(),
+            edited: Vec::new(),
+            withdrawn: Vec::new(),
+            withdrawal_notices: Vec::new(),
+            paused_sandbox_rewrites: Vec::new(),
+            page_revisions: HashMap::new(),
+            page_folders: Default::default(),
+            adapter_grants: HashMap::new(),
+        }
+    }
+
+    pub fn load(config: &Config) -> Self {
+        let index = FeaturedIndex::load();
+        let mut registry =
+            Self::load_with_index(config, index.as_ref().unwrap_or(&FeaturedIndex::default()));
+        if let Err(error) = index {
+            registry
+                .load_errors
+                .push(format!("reading featured plugin index: {error:#}"));
+        }
+        registry
+    }
+
+    pub(super) fn load_with_index(config: &Config, featured: &FeaturedIndex) -> Self {
+        let Self {
+            mut plugins,
+            mut load_errors,
+            mut paused_sandbox_rewrites,
+            ..
+        } = Self::load_builtins(config);
         let unpinned = load_external(
             config,
-            &featured,
+            featured,
             &mut plugins,
             &mut load_errors,
             &mut paused_sandbox_rewrites,
@@ -350,11 +394,12 @@ impl PluginRegistry {
             .collect();
         // A stale copy sorts after the installed one.
         withdrawn.dedup_by(|b, a| a.id() == b.id());
-        let withdrawal_notices = withdrawal_notices(&featured, &withdrawn);
+        let withdrawal_notices = withdrawal_notices(featured, &withdrawn);
         let mut registry = Self {
             edited,
             withdrawn,
             withdrawal_notices,
+            tree_identities: tree_identities(&plugins),
             page_revisions: page_revisions(&plugins),
             page_folders: Default::default(),
             adapter_grants,
@@ -398,44 +443,89 @@ impl PluginRegistry {
         registry
     }
 
-    /// This registry with the loaded versions that `featured` withdraws moved out; `None` when
-    /// there are none.
-    pub(super) fn without_withdrawn(&self, featured: &FeaturedIndex) -> Option<Self> {
-        let (gone, plugins): (Vec<_>, Vec<_>) = self.plugins.iter().cloned().partition(|p| {
-            p.validation != ValidationState::Dev && featured.is_revoked(p.id(), &p.manifest.version)
-        });
-        if gone.is_empty() {
+    /// Applies withdrawals and recovery fencing without consulting mutable plugin trees.
+    pub(super) fn retained(&self, featured: Option<&FeaturedIndex>, fenced: bool) -> Option<Self> {
+        let revoked = |p: &LoadedPlugin| {
+            p.validation != ValidationState::Dev
+                && featured.is_some_and(|index| index.is_revoked(p.id(), &p.manifest.version))
+        };
+        let blocked = |p: &LoadedPlugin| fenced && !p.builtin() && p.granted;
+        if !self.plugins.iter().any(|p| revoked(p) || blocked(p))
+            && !self.edited.iter().any(|p| fenced || revoked(p))
+        {
             return None;
         }
         let mut paused_sandbox_rewrites = self.paused_sandbox_rewrites.clone();
-        paused_sandbox_rewrites.extend(
-            gone.iter()
-                .filter(|p| p.enabled && p.granted)
-                .filter(|p| super::mcp_rewrite::declares_rewrite(&p.manifest))
-                .map(|p| PausedRewrite {
+        let mut plugins = Vec::with_capacity(self.plugins.len());
+        let mut withdrawn = self.withdrawn.clone();
+        for p in &self.plugins {
+            let gone = revoked(p);
+            let blocked = blocked(p);
+            if (gone || blocked)
+                && p.enabled
+                && p.granted
+                && super::mcp_rewrite::declares_rewrite(&p.manifest)
+            {
+                paused_sandbox_rewrites.push(PausedRewrite {
                     id: p.id().to_string(),
                     validation: p.validation,
                     skipped: true,
-                }),
-        );
-        let withdrawn = [self.withdrawn.clone(), gone].concat();
+                });
+            }
+            if gone {
+                withdrawn.push(p.clone());
+            } else {
+                let mut p = p.clone();
+                p.granted &= !blocked;
+                plugins.push(p);
+            }
+        }
         // The listed page folders stay: they were read with the release the pin checked.
         let page_folders = self
             .page_folders
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
+        let adapter_grants = plugins
+            .iter()
+            .filter(|p| p.granted)
+            .filter_map(|p| Some((p.id().to_owned(), self.adapter_grants.get(p.id())?.clone())))
+            .collect();
         Some(Self {
             plugins,
-            edited: self.edited.clone(),
-            withdrawal_notices: withdrawal_notices(featured, &withdrawn),
+            edited: self
+                .edited
+                .iter()
+                .filter(|p| !fenced && !revoked(p))
+                .cloned()
+                .collect(),
+            withdrawal_notices: featured.map_or_else(
+                || self.withdrawal_notices.clone(),
+                |index| withdrawal_notices(index, &withdrawn),
+            ),
             withdrawn,
             load_errors: self.load_errors.clone(),
             paused_sandbox_rewrites,
+            tree_identities: self.tree_identities.clone(),
             page_revisions: self.page_revisions.clone(),
             page_folders: page_folders.into(),
-            adapter_grants: self.adapter_grants.clone(),
+            adapter_grants,
         })
+    }
+
+    pub(super) fn same_installed_tree(&self, plugin: &LoadedPlugin) -> bool {
+        plugin
+            .dir
+            .as_deref()
+            .and_then(directory_identity)
+            .is_some_and(|id| self.tree_identities.get(plugin.id()) == Some(&id))
+    }
+
+    /// A page must not use a committed grant to open files from an in-flight replacement.
+    pub fn hold_page_tree(&self, plugin_id: &str) -> Option<std::fs::File> {
+        let plugin = self.get(plugin_id).filter(|p| p.active())?;
+        let tree = super::install::try_hold_installed_tree(plugin.id()).ok()??;
+        self.same_installed_tree(plugin).then_some(tree)
     }
 
     pub fn all(&self) -> &[LoadedPlugin] {

@@ -134,41 +134,38 @@ pub async fn stored() {
 /// How often a follower looks for a list or a plugin that another process stored.
 pub const FOLLOW_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Reloads the registry when the stored list is not the one `applied` names. Any aoe process
-/// may have stored it, also before this one loaded its registry, so start with `None`.
-/// While the config cannot be read, only the withdrawals apply, and the reload stays due.
-/// Without a due list it finishes a cleanup of terminal views that is still due, whoever ran it.
-/// Returns whether a list was due. The caller then reconciles its workers, even when another
-/// reload already took the withdrawn plugin out of the registry.
+/// Apply a new signed list or retry a deferred registry reload. Start with `None`.
+/// Returns whether to reconcile workers, including when only withdrawals could be applied.
 pub async fn apply_stored(applied: &mut Option<u64>) -> bool {
+    apply_pending(applied, false).await.is_some()
+}
+
+/// `None` means no reload was due; `Some(false)` means it is still pending.
+async fn apply_pending(applied: &mut Option<u64>, installation_changed: bool) -> Option<bool> {
     let stored = cached_serial();
-    if stored == *applied {
+    let pending = super::take_registry_reload_request();
+    if stored == *applied && !installation_changed && !pending {
         _ = tokio::task::spawn_blocking(super::page_terminal::retry_due_cleanup).await;
-        return false;
+        return None;
     }
     let reloaded = reload().await.is_some();
-    if reloaded {
+    if reloaded && cached_serial() == stored {
         *applied = stored;
     }
-    // Here, because a read-only Daemon and a TUI have no worker host to stop the views.
-    _ = tokio::task::spawn_blocking(move || {
-        if !reloaded {
-            super::withdraw_from_registry();
-        }
-        super::page_terminal::stop_undeclared();
-    })
-    .await;
-    true
+    // The TUI and a read-only Daemon have no worker host to clean up terminal views.
+    _ = tokio::task::spawn_blocking(super::page_terminal::stop_undeclared).await;
+    Some(reloaded)
 }
 
 pub(super) async fn reload() -> Option<Arc<super::PluginRegistry>> {
-    match tokio::task::spawn_blocking(super::reload_registry_if_config_reads).await {
-        Ok(Ok(registry)) => Some(registry),
+    match tokio::task::spawn_blocking(super::try_reload_registry).await {
+        Ok(Ok(registry)) => registry,
         Ok(Err(e)) => {
-            tracing::warn!(target: "plugin.host", "the plugins are not reloaded until the config is readable: {e:#}");
+            tracing::warn!(target: "plugin.host", "plugin registry reload remains pending: {e:#}");
             None
         }
         Err(e) => {
+            super::request_registry_reload();
             tracing::warn!(target: "plugin.host", "reloading the plugins failed: {e}");
             None
         }
@@ -185,7 +182,7 @@ pub async fn follow_stored() {
             _ = tokio::time::sleep(FOLLOW_INTERVAL) => {}
         }
         let now = super::lockfile::Lockfile::modified();
-        if apply_stored(&mut applied).await || (now != installed && reload().await.is_some()) {
+        if apply_pending(&mut applied, now != installed).await == Some(true) {
             installed = now;
         }
     }

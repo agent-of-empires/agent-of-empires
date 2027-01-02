@@ -871,6 +871,10 @@ impl PluginManagerDialog {
         if row.withdrawn {
             let next = match self.updates.get(&row.id) {
                 Some(u) if u.needs_update => "Press u to update it, or x to uninstall it.",
+                Some(UpdateStatus {
+                    reason: Some(reason),
+                    ..
+                }) => reason.guidance(),
                 Some(u) if u.withdrawn == Some(Withdrawn::NoReplacement) => {
                     "There is no replacement yet. Check again later, or press x to uninstall it."
                 }
@@ -1306,11 +1310,14 @@ impl PluginManagerDialog {
                     let shown = self.updates.values();
                     let outdated = shown.clone().filter(|s| s.needs_update).count();
                     let errors = shown.clone().filter(|s| s.error.is_some()).count();
+                    let blocked = shown.clone().filter(|s| s.reason.is_some()).count();
                     let stuck = shown
                         .clone()
                         .any(|s| s.withdrawn.is_some() && !s.needs_update);
                     self.info = Some(if empty {
                         "No external plugins installed.".to_string()
+                    } else if blocked > 0 {
+                        format!("{outdated} update(s), {errors} check error(s). Upgrade AoE to install {blocked} more.")
                     } else if dropped && outdated == 0 && errors == 0 {
                         "Plugins changed during the check. Press c to check again.".into()
                     } else if stuck && outdated == 0 && errors == 0 {
@@ -2306,9 +2313,15 @@ impl PluginManagerDialog {
                     ),
                     Span::styled(format!("{:<14}", state.0), Style::default().fg(state.1)),
                 ];
-                // Mark a row whose last `c` check found a newer version.
-                if self.updates.get(&row.id).is_some_and(|u| u.needs_update) {
-                    spans.push(Span::styled("update! ", Style::default().fg(theme.accent)));
+                if let Some(update) = self.updates.get(&row.id) {
+                    if update.needs_update {
+                        spans.push(Span::styled("update! ", Style::default().fg(theme.accent)));
+                    } else if update.reason.is_some() {
+                        spans.push(Span::styled(
+                            "upgrade AoE ",
+                            Style::default().fg(theme.waiting),
+                        ));
+                    }
                 }
                 // Distinct slot names only; ids are in the details popup.
                 if !row.ui_contributions.is_empty() {
@@ -2593,6 +2606,7 @@ mod mouse_tests {
             available: Some("bbbbbbbb".into()),
             needs_update: true,
             withdrawn: None,
+            reason: None,
             featured_revision: FeaturedIndex::load().unwrap().revision("acme.widget"),
             error: None,
         };
@@ -2651,6 +2665,7 @@ mod mouse_tests {
             available: Some("1.1.0".into()),
             needs_update: true,
             withdrawn: None,
+            reason: None,
             featured_revision: None,
             error: None,
         };

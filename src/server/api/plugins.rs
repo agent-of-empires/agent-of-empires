@@ -544,40 +544,37 @@ pub async fn serve_plugin_page(
         let registry = registry.clone();
         let page_id = page_id.clone();
         move || {
+            let _tree = registry.hold_page_tree(&id)?;
             let path = resolve_plugin_file(&dir, &rel, aoe_plugin_api::page_entry_path_ok)?;
+            let bytes = std::fs::read(path).ok()?;
             let plugin = registry.get(&id)?;
             let files = plugin
                 .manifest
                 .page_files(&page_id)
                 .and_then(|folder| registry.page_folder(plugin, folder))
                 .map(|folder| page_files_address(&id, folder.key()));
-            Some((path, files))
+            Some((bytes, files))
         }
     })
     .await;
-    let Ok(Some((path, files))) = resolved else {
+    let Ok(Some((mut bytes, files))) = resolved else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let files_source = files
         .as_deref()
         .and_then(|address| page_files_source(&headers, &uri, address));
-    match tokio::fs::read(&path).await {
-        Ok(mut bytes) => {
-            let web_images = vouched
-                .is_some_and(|revision| revision == plugin.page_revision_of(&page_id, &bytes));
-            let csp = plugin_page_csp(opens_links, files_source.as_deref(), web_images);
-            inline_page_bridge(&mut bytes);
-            if let (Some(address), Ok(html)) = (files, std::str::from_utf8(&bytes)) {
-                bytes = html.replace(PAGE_FILES_PREFIX, &address).into_bytes();
-            }
-            // With a ticket every address is new, so a copy would never be used again.
-            if uri.query().is_some() {
-                plugin_page_response_with(bytes, &csp)
-            } else {
-                revalidated_page_response(bytes, &csp, &headers)
-            }
-        }
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    let web_images =
+        vouched.is_some_and(|revision| revision == plugin.page_revision_of(&page_id, &bytes));
+    let csp = plugin_page_csp(opens_links, files_source.as_deref(), web_images);
+    inline_page_bridge(&mut bytes);
+    if let (Some(address), Ok(html)) = (files, std::str::from_utf8(&bytes)) {
+        bytes = html.replace(PAGE_FILES_PREFIX, &address).into_bytes();
+    }
+    // With a ticket every address is new, so a copy would never be used again.
+    if uri.query().is_some() {
+        plugin_page_response_with(bytes, &csp)
+    } else {
+        revalidated_page_response(bytes, &csp, &headers)
     }
 }
 

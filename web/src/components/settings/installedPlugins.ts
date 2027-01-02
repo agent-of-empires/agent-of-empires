@@ -32,8 +32,15 @@ export function loadUpdateCheck(): UpdateCheck | null {
   }
 }
 
+export function withoutHostBlockers(updates: UpdateCheck["updates"]): UpdateCheck["updates"] {
+  return Object.values(updates).some((update) => update.reason)
+    ? Object.fromEntries(Object.entries(updates).filter(([, update]) => !update.reason))
+    : updates;
+}
+
 export function saveUpdateCheck(check: UpdateCheck): void {
-  safeSetItem(LAST_CHECK_KEY, JSON.stringify(check));
+  // A blocked result must not become an "up to date" verdict on a different host.
+  safeSetItem(LAST_CHECK_KEY, JSON.stringify({ ...check, updates: withoutHostBlockers(check.updates) }));
 }
 
 /** The check's result for this plugin, unless its source, installed revision or featured pins changed since. */
@@ -46,8 +53,16 @@ export function updateFor(plugin: PluginView, update: CheckedUpdate | undefined)
     : undefined;
 }
 
+export function hostUpgradeHint(update: PluginUpdateStatus | undefined): string | null {
+  return update?.reason === "requires_newer_host"
+    ? "A verified replacement needs a newer version of AoE. Upgrade AoE to install it."
+    : null;
+}
+
 /** What replaces a withdrawn plugin, when its page has no button for it; null otherwise. */
 export function withdrawnHint(update: PluginUpdateStatus | undefined, readOnly: boolean): string | null {
+  const upgrade = hostUpgradeHint(update);
+  if (upgrade) return upgrade;
   switch (update?.withdrawn) {
     case "no_replacement":
       return `There is no replacement yet.${readOnly ? "" : " Check again later, or uninstall it."}`;

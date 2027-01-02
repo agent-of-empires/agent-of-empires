@@ -55,7 +55,8 @@ pub async fn serve_plugin_page_file(
     }
     let found = tokio::task::spawn_blocking(move || {
         let registry = plugin::registry();
-        let plugin = registry.active().find(|p| p.id() == id)?;
+        let _tree = registry.hold_page_tree(&id)?;
+        let plugin = registry.get(&id)?;
         let folder = plugin
             .manifest
             .page_folders()

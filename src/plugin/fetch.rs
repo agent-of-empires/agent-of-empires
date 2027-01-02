@@ -266,29 +266,10 @@ pub(super) async fn fetch(
     source: &PluginSource,
     operation: Option<Arc<crate::session::StorageFlock>>,
 ) -> Result<FetchedPlugin> {
-    let plugins_root = super::plugins_dir()?;
-    let clone_url = source.github_clone_url();
-    let source = source.clone();
-    let stage_operation = operation.clone();
-    let fetched = tokio::task::spawn_blocking(move || {
-        let result = super::execution::catch_panic(|| stage(source, plugins_root, clone_url));
-        if super::execution::needs_recovery(&result) {
-            super::install::log_recovery(&result);
-            std::mem::forget(stage_operation);
-            result
-        } else {
-            result.map(|mut fetched| {
-                fetched.operation = stage_operation;
-                fetched
-            })
-        }
-    })
-    .await
-    .context("plugin preparation task failed")??;
-
+    let fetched = fetch_source(source, operation.clone(), None).await?;
     if matches!(&fetched.source, PluginSource::Github { .. })
         && matches!(
-            &fetched.manifest.runtime,
+            fetched.manifest.runtime,
             Some(RuntimeSpec::ReleaseBinary { .. })
         )
     {
@@ -297,6 +278,40 @@ pub(super) async fn fetch(
     } else {
         Ok(fetched)
     }
+}
+
+async fn fetch_source(
+    source: &PluginSource,
+    operation: Option<Arc<crate::session::StorageFlock>>,
+    expected_tag_commit: Option<String>,
+) -> Result<FetchedPlugin> {
+    let plugins_root = super::plugins_dir()?;
+    let clone_url = source.github_clone_url();
+    let source = source.clone();
+    tokio::task::spawn_blocking(move || {
+        let result = super::execution::catch_panic(|| {
+            stage_with_commit(
+                source,
+                plugins_root,
+                clone_url,
+                STAGING_LIMIT,
+                STAGING_ENTRY_LIMIT,
+                expected_tag_commit.as_deref(),
+            )
+        });
+        if super::execution::needs_recovery(&result) {
+            super::install::log_recovery(&result);
+            std::mem::forget(operation);
+            result
+        } else {
+            result.map(|mut fetched| {
+                fetched.operation = operation;
+                fetched
+            })
+        }
+    })
+    .await
+    .context("plugin preparation task failed")?
 }
 
 async fn await_asset_download(
@@ -309,6 +324,7 @@ async fn await_asset_download(
     }
 }
 
+#[cfg(any(test, debug_assertions))]
 fn stage(
     source: PluginSource,
     plugins_root: PathBuf,
@@ -326,6 +342,7 @@ pub(super) fn stage_remote_fixture(source: PluginSource, repo: &Path) -> Result<
     )
 }
 
+#[cfg(any(test, debug_assertions))]
 fn stage_with_limit(
     source: PluginSource,
     plugins_root: PathBuf,
@@ -335,12 +352,24 @@ fn stage_with_limit(
     stage_with_limits(source, plugins_root, clone_url, limit, STAGING_ENTRY_LIMIT)
 }
 
+#[cfg(any(test, debug_assertions))]
 fn stage_with_limits(
     source: PluginSource,
     plugins_root: PathBuf,
     clone_url: Option<String>,
     limit: u64,
     entry_limit: usize,
+) -> Result<FetchedPlugin> {
+    stage_with_commit(source, plugins_root, clone_url, limit, entry_limit, None)
+}
+
+fn stage_with_commit(
+    source: PluginSource,
+    plugins_root: PathBuf,
+    clone_url: Option<String>,
+    limit: u64,
+    entry_limit: usize,
+    expected_tag_commit: Option<&str>,
 ) -> Result<FetchedPlugin> {
     let sandbox = crate::session::Config::load()?
         .session
@@ -360,15 +389,15 @@ fn stage_with_limits(
         test_gate::reach_observed(&staging.directory, &tree, "staging-ready");
         let (requested_ref, resolved_commit) = match &source {
             PluginSource::Github { reference, .. } => {
-                let sha = git_clone_checkout(
-                    clone_url
-                        .as_deref()
-                        .expect("github source yields a clone url"),
-                    reference.as_deref(),
-                    &tree,
-                    &staging,
-                    budget,
-                )?;
+                let url = clone_url
+                    .as_deref()
+                    .expect("github source yields a clone url");
+                let sha = match (reference.as_deref(), expected_tag_commit) {
+                    (Some(tag), Some(commit)) => {
+                        checkout_published_tag(url, tag, commit, &tree, &staging, budget)?
+                    }
+                    _ => git_clone_checkout(url, reference.as_deref(), &tree, &staging, budget)?,
+                };
                 (source.reference().map(String::from), Some(sha))
             }
             PluginSource::Local(path) => {
@@ -771,9 +800,65 @@ fn github_client() -> Result<GitHubClient> {
 pub async fn latest_release_tag(owner: &str, repo: &str) -> Result<Option<String>> {
     let client = github_client()?;
     match client.latest_release(owner, repo).await {
-        Ok(release) if !release.draft && !release.prerelease => Ok(Some(release.tag_name)),
+        Ok(release) if !release.draft && !release.prerelease => {
+            anyhow::ensure!(
+                !release.tag_name.is_empty(),
+                "published release of {owner}/{repo} has no tag name"
+            );
+            Ok(Some(release.tag_name))
+        }
         Ok(_) | Err(GitHubError::NotFound { .. }) => Ok(None),
         Err(e) => Err(e.into()),
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Featured release {id} {version} requires a newer host ({detail}). Upgrade AoE to install this replacement. Your plugins did not change.")]
+pub(super) struct ReplacementRequiresNewerHost {
+    pub(super) id: String,
+    version: String,
+    detail: String,
+}
+
+#[derive(Default)]
+struct ReleaseRefusals {
+    pin_mismatch: Option<anyhow::Error>,
+    newer_host: Option<ReplacementRequiresNewerHost>,
+}
+
+impl ReleaseRefusals {
+    fn record(&mut self, error: anyhow::Error, eligible: bool) -> Result<()> {
+        if error.is::<super::install::FallbackVersionMismatch>()
+            || matches!(
+                error.downcast_ref::<super::install::ReservedNamespaceRefusal>(),
+                Some(super::install::ReservedNamespaceRefusal::TreeHashMismatch { .. })
+            )
+        {
+            self.pin_mismatch.get_or_insert(error);
+        } else if error.is::<ReplacementRequiresNewerHost>() {
+            if eligible && self.newer_host.is_none() {
+                self.newer_host = Some(error.downcast()?);
+            }
+        } else {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn finish<T>(self, entry: &super::featured::FeaturedEntry) -> Result<Option<T>> {
+        if let Some(blocked) = self.newer_host {
+            let index = super::featured::FeaturedIndex::load()?;
+            let current = index
+                .get(&blocked.id)
+                .map(|entry| entry.verified_identity())
+                .transpose()?;
+            anyhow::ensure!(
+                current == Some(entry.verified_identity()?),
+                "The featured entry changed after the release was selected. Your plugins did not change. Check again."
+            );
+            return Err(blocked.into());
+        }
+        self.pin_mismatch.map_or(Ok(None), Err)
     }
 }
 
@@ -800,35 +885,12 @@ pub(super) async fn preferred_release(
     if entry.versions.is_empty() {
         bail!("{owner}/{repo} has no pinned release yet");
     }
-    let mut mismatch = None;
     let pinned_latest = entry.pinned_version_for_tag(&latest);
-    if let Some(version) = pinned_latest {
-        match fetch_pinned(owner, repo, &latest, version, entry, operation.clone()).await {
-            Ok(Some(fetched)) => return Ok(Some((latest, Some(fetched)))),
-            Ok(None) => (),
-            Err(error) if error.is::<super::install::ReservedNamespaceRefusal>() => {
-                mismatch = Some(error);
-            }
-            Err(error) => return Err(error),
-        }
-    } else if super::featured::parse_orderable_version(&latest).is_none() {
+    if pinned_latest.is_none() && super::featured::parse_orderable_version(&latest).is_none() {
         // An ordinary release with an opaque tag is checked against its manifest pin.
         return Ok(Some((latest, None)));
     }
-
-    let mut versions = entry.pinned_fallback_versions(&latest, installed, include_equal);
-    // Another spelling can point to the right tree without changing the selected version.
-    if let Some(version) = pinned_latest.filter(|version| {
-        installed.is_none_or(|installed| {
-            super::featured::version_ordering(version, installed)
-                .is_some_and(|order| order.is_gt() || (include_equal && order.is_eq()))
-        })
-    }) {
-        versions.insert(0, version.to_owned());
-    }
-    if versions.is_empty() {
-        return mismatch.map_or(Ok(None), Err);
-    }
+    entry.verified_identity()?;
     let source = PluginSource::Github {
         owner: owner.to_owned(),
         repo: repo.to_owned(),
@@ -837,6 +899,58 @@ pub(super) async fn preferred_release(
     let url = source
         .github_clone_url()
         .context("missing GitHub clone URL")?;
+    let mut refusals = ReleaseRefusals::default();
+    let eligible_latest = pinned_latest.filter(|version| {
+        installed.is_none_or(|installed| {
+            super::featured::version_ordering(version, installed)
+                .is_some_and(|order| order.is_gt() || (include_equal && order.is_eq()))
+        })
+    });
+    if let Some(version) = pinned_latest {
+        let probe_url = url.clone();
+        let reference = format!("refs/tags/{latest}");
+        let listing_operation = operation.clone();
+        let commit = tokio::task::spawn_blocking(move || {
+            let lease = match listing_operation {
+                Some(lease) => lease,
+                None => super::install::begin_operation()?,
+            };
+            let peeled = format!("{reference}^{{}}");
+            let stdout = run_ls_remote_with_operation(&probe_url, &[&reference, &peeled], lease)?;
+            let mut direct = None;
+            for (sha, name) in stdout.lines().filter_map(|line| line.split_once('\t')) {
+                if name == peeled {
+                    return Ok(sha.to_owned());
+                }
+                if name == reference {
+                    direct = Some(sha);
+                }
+            }
+            direct
+                .map(str::to_owned)
+                .with_context(|| format!("published tag {reference:?} not found on the remote"))
+        })
+        .await
+        .context("ls-remote task failed")??;
+        let candidate = MatchedReleaseTag {
+            tag: latest.clone(),
+            version: version.to_owned(),
+            commit,
+        };
+        match fetch_pinned(owner, repo, &candidate, &index, entry, operation.clone()).await {
+            Ok(Some(fetched)) => return Ok(Some((latest, Some(fetched)))),
+            Ok(None) => (),
+            Err(error) => refusals.record(error, eligible_latest.is_some())?,
+        }
+    }
+
+    let mut versions = entry.pinned_fallback_versions(&latest, installed, include_equal);
+    if let Some(version) = eligible_latest {
+        versions.insert(0, version.to_owned());
+    }
+    if versions.is_empty() {
+        return refusals.finish(entry);
+    }
     let listing_operation = operation.clone();
     let (versions, tags) = tokio::task::spawn_blocking(move || {
         let tags = ls_remote_matching_tags(&url, &versions, listing_operation)?;
@@ -846,109 +960,128 @@ pub(super) async fn preferred_release(
     .context("ls-remote task failed")??;
     let client = github_client()?;
     for version in versions {
-        if mismatch.is_some()
+        if refusals.pin_mismatch.is_some()
+            && eligible_latest != Some(version.as_str())
             && installed.is_some_and(|installed| {
                 !super::featured::version_ordering(&version, installed)
                     .is_some_and(|order| order.is_gt())
             })
         {
+            // An equal-version repair cannot mask a refusal of a newer pin.
             break;
         }
-        let has_tag = tags.iter().any(|tag| tag.version == version);
         for name in candidate_tag_names(&version) {
-            let tag = tags
-                .iter()
-                .find(|tag| tag.tag == name && tag.version == version);
-            if name == latest || (has_tag && tag.is_none()) {
+            if name == latest {
                 continue;
             }
             match client.release_by_tag(owner, repo, &name).await {
-                Ok(release) if !release.draft && !release.prerelease => (),
-                Ok(_) | Err(GitHubError::NotFound { .. }) => continue,
+                Ok(release) => {
+                    anyhow::ensure!(
+                        release.tag_name == name,
+                        "release lookup for {name:?} of {owner}/{repo} returned tag {:?}",
+                        release.tag_name
+                    );
+                    if release.draft || release.prerelease {
+                        continue;
+                    }
+                }
+                Err(GitHubError::NotFound { .. }) => continue,
                 Err(error) => return Err(error.into()),
             }
-            let tag = tag.with_context(|| {
-                format!("published release {name:?} of {owner}/{repo} has no Git tag")
-            })?;
-            match fetch_pinned(owner, repo, &tag.tag, &version, entry, operation.clone()).await {
-                Ok(Some(fetched)) => {
-                    if fetched.resolved_commit.as_deref() != Some(tag.commit.as_str()) {
-                        fetched.cleanup().await?;
-                        bail!(
-                            "release tag {:?} moved while it was fetched; check again",
-                            tag.tag
-                        );
-                    }
-                    return Ok(Some((name, Some(fetched))));
-                }
+            let tag = tags
+                .iter()
+                .find(|tag| tag.tag == name && tag.version == version)
+                .with_context(|| {
+                    format!("published release {name:?} of {owner}/{repo} has no Git tag")
+                })?;
+            match fetch_pinned(owner, repo, tag, &index, entry, operation.clone()).await {
+                Ok(Some(fetched)) => return Ok(Some((name, Some(fetched)))),
                 Ok(None) => (),
-                Err(error) if error.is::<super::install::ReservedNamespaceRefusal>() => {
-                    mismatch.get_or_insert(error);
-                }
-                Err(error) => return Err(error),
+                Err(error) => refusals.record(error, true)?,
             }
         }
     }
-    mismatch.map_or(Ok(None), Err)
+    refusals.finish(entry)
 }
 
-/// Refuse both a different pinned version and a different tree at the expected version.
 async fn fetch_pinned(
     owner: &str,
     repo: &str,
-    tag: &str,
-    version: &str,
+    candidate: &MatchedReleaseTag,
+    index: &super::featured::FeaturedIndex,
     entry: &super::featured::FeaturedEntry,
     operation: Option<Arc<crate::session::StorageFlock>>,
 ) -> Result<Option<FetchedPlugin>> {
+    let version = &candidate.version;
     let source = PluginSource::Github {
         owner: owner.to_owned(),
         repo: repo.to_owned(),
-        reference: Some(tag.to_owned()),
+        reference: Some(candidate.tag.clone()),
     };
     let operation = match operation {
         Some(operation) => operation,
         None => super::install::begin_operation()?,
     };
-    let mut fetched = match fetch(&source, Some(operation)).await {
-        Ok(fetched) => fetched,
-        Err(error)
-            if matches!(
-                error.downcast_ref::<ManifestError>(),
-                Some(ManifestError::UnsupportedApiVersion { .. })
-            ) =>
-        {
-            return Ok(None)
+    let mut fetched =
+        match fetch_source(&source, Some(operation), Some(candidate.commit.clone())).await {
+            Ok(fetched) => fetched,
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<ManifestError>(),
+                    Some(ManifestError::UnsupportedApiVersion { .. })
+                ) =>
+            {
+                return Ok(None)
+            }
+            Err(error) => return Err(error),
+        };
+    let result = (|| {
+        let manifest = &fetched.manifest;
+        let id = manifest.id.as_str();
+        if manifest.version != *version {
+            return Err(super::install::FallbackVersionMismatch {
+                id: id.to_owned(),
+                expected: version.clone(),
+                actual: manifest.version.clone(),
+            }
+            .into());
         }
-        Err(error) => return Err(error),
-    };
-    let result = if fetched.manifest.version != version {
-        Err(super::install::FallbackVersionMismatch {
-            id: fetched.manifest.id.as_str().to_owned(),
-            expected: version.to_owned(),
-            actual: fetched.manifest.version.clone(),
+        if entry.pin_mismatch(version, &fetched.tree_hash).is_some() {
+            return Err(super::install::ReservedNamespaceRefusal::TreeHashMismatch {
+                id: id.to_owned(),
+                version: version.clone(),
+            }
+            .into());
         }
-        .into())
-    } else if entry.pin_mismatch(version, &fetched.tree_hash).is_some() {
-        Err(super::install::ReservedNamespaceRefusal::TreeHashMismatch {
-            id: fetched.manifest.id.as_str().to_owned(),
-            version: version.to_owned(),
+        anyhow::ensure!(
+            index
+                .get(id)
+                .is_some_and(|pinned| std::ptr::eq(pinned, entry)),
+            "pinned release {version} of {owner}/{repo} has unexpected plugin id {id:?}"
+        );
+        anyhow::ensure!(
+            !super::registry::is_builtin_id(id),
+            "plugin id {id:?} collides with a builtin plugin"
+        );
+        super::install::featured_gate(index, &fetched)?;
+        let identity = entry.verified_identity()?;
+        if manifest.capabilities.iter().any(|cap| !cap.is_known()) {
+            return Ok(None);
         }
-        .into())
-    } else if fetched
-        .manifest
-        .host_compat(env!("CARGO_PKG_VERSION"))
-        .is_err()
-        || fetched
-            .manifest
-            .capabilities
-            .iter()
-            .any(|cap| !cap.is_known())
-    {
-        Ok(None)
-    } else {
-        entry.verified_identity().cloned().map(Some)
-    };
+        let host = env!("CARGO_PKG_VERSION");
+        if let Err(detail) = manifest.host_compat(host) {
+            if supports_later_host(manifest, host)? {
+                return Err(ReplacementRequiresNewerHost {
+                    id: id.to_owned(),
+                    version: version.clone(),
+                    detail,
+                }
+                .into());
+            }
+            return Ok(None);
+        }
+        Ok(Some(identity.clone()))
+    })();
     match result {
         Ok(Some(identity)) => {
             fetched.featured_identity = Some(identity);
@@ -959,6 +1092,62 @@ async fn fetch_pinned(
             other.map(|_| None)
         }
     }
+}
+
+/// Prove that a newer version satisfies the whole requirement, not just one comparator.
+fn supports_later_host(manifest: &PluginManifest, host: &str) -> Result<bool> {
+    let Some(requirement) = &manifest.aoe_version else {
+        return Ok(false);
+    };
+    let requirement = semver::VersionReq::parse(requirement)?;
+    let mut host = semver::Version::parse(host)?;
+    if host.pre.as_str().starts_with("nightly.") && host.patch > 0 {
+        host.pre = semver::Prerelease::EMPTY;
+        host.patch -= 1;
+    }
+    let matches = |version: &semver::Version| {
+        version.cmp_precedence(&host).is_gt() && requirement.matches(version)
+    };
+    Ok(
+        matches(&semver::Version::new(host.major, host.minor, host.patch))
+            || requirement.comparators.iter().any(|cmp| {
+                let minor = cmp.minor.unwrap_or(0);
+                let patch = cmp.patch.unwrap_or(0);
+                let mut boundary = semver::Version::new(cmp.major, minor, patch);
+                if matches(&boundary) {
+                    return true;
+                }
+                if !cmp.pre.is_empty() {
+                    boundary.pre = cmp.pre.clone();
+                    if matches(&boundary) {
+                        return true;
+                    }
+                    // Appending .0 gives the first prerelease above this boundary.
+                    if let Ok(next) = semver::Prerelease::new(&format!("{}.0", cmp.pre)) {
+                        boundary.pre = next;
+                        if matches(&boundary) {
+                            return true;
+                        }
+                    }
+                }
+                if cmp.op != semver::Op::Greater {
+                    return false;
+                }
+                let successor = match (cmp.minor, cmp.patch) {
+                    (Some(minor), Some(patch)) => patch
+                        .checked_add(1)
+                        .map(|patch| semver::Version::new(cmp.major, minor, patch)),
+                    (Some(minor), None) => minor
+                        .checked_add(1)
+                        .map(|minor| semver::Version::new(cmp.major, minor, 0)),
+                    _ => cmp
+                        .major
+                        .checked_add(1)
+                        .map(|major| semver::Version::new(major, 0, 0)),
+                };
+                successor.as_ref().is_some_and(matches)
+            }),
+    )
 }
 
 pub(crate) fn is_full_commit_sha(s: &str) -> bool {
@@ -1012,6 +1201,42 @@ fn pick_matching_tags(out: &str, versions: &[String]) -> Vec<MatchedReleaseTag> 
         }
     }
     matched
+}
+
+/// Fetch the release ref explicitly: a branch with the same name is not that tag.
+fn checkout_published_tag(
+    url: &str,
+    tag: &str,
+    expected: &str,
+    dest: &Path,
+    staging: &Staging,
+    budget: super::execution::Budget,
+) -> Result<String> {
+    let tree = staging.mount.join("tree");
+    run_git_discarding_stdout(&["init", "--", "tree"], &staging.mount, staging, budget)?;
+    let reference = format!("refs/tags/{tag}");
+    run_git_discarding_stdout(
+        &["fetch", "--depth", "1", "--no-tags", "--", url, &reference],
+        &tree,
+        staging,
+        budget,
+    )?;
+    let commit = run_git(
+        &["rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+        &tree,
+        staging,
+        budget,
+    )?;
+    anyhow::ensure!(
+        commit == expected,
+        "release tag {tag:?} moved while it was fetched; check again"
+    );
+    let checked_out = checkout_tree(&commit, dest, &tree, staging, budget)?;
+    anyhow::ensure!(
+        checked_out == expected,
+        "release tag {tag:?} changed during checkout; check again"
+    );
+    Ok(checked_out)
 }
 
 /// `core.autocrlf=false` keeps the checkout byte-identical so tree hashes match across platforms.
@@ -1079,20 +1304,30 @@ fn git_clone_checkout(
             budget,
         )?
     };
+    checkout_tree(&commit, dest, &native_tree, staging, budget)
+}
+
+fn checkout_tree(
+    commit: &str,
+    dest: &Path,
+    native_tree: &Path,
+    staging: &Staging,
+    budget: super::execution::Budget,
+) -> Result<String> {
     run_git_discarding_stdout(
         &[
             "-c",
             "advice.detachedHead=false",
             "checkout",
             "--detach",
-            &commit,
+            commit,
             "--",
         ],
-        &native_tree,
+        native_tree,
         staging,
         budget,
     )?;
-    let sha = run_git(&["rev-parse", "HEAD"], &native_tree, staging, budget)?;
+    let sha = run_git(&["rev-parse", "HEAD"], native_tree, staging, budget)?;
     #[cfg(any(test, debug_assertions))]
     test_gate::reach_observed(&staging.directory, dest, "git-checkout");
     super::install::remove_owned_tree(&dest.join(".git"))

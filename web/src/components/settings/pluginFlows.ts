@@ -18,7 +18,7 @@ import {
 } from "../../lib/api";
 import { usePluginUiGeneration, usePluginUiRegistryRevision } from "../../lib/pluginUiContext";
 import { reportInfo } from "../../lib/toastBus";
-import { loadUpdateCheck, saveUpdateCheck, startUpdateCheck } from "./installedPlugins";
+import { loadUpdateCheck, saveUpdateCheck, startUpdateCheck, withoutHostBlockers } from "./installedPlugins";
 
 export interface PluginJobRef {
   id: string;
@@ -85,7 +85,10 @@ export type PluginList = ReturnType<typeof usePluginList>;
 /** On-demand update checks and the preview, review and apply flow. */
 export function usePluginUpdates(setError: (e: string | null) => void, startJob: (job: PluginJobRef) => void) {
   const [lastCheck, setLastCheck] = useState(loadUpdateCheck);
-  const updates = lastCheck?.updates ?? {};
+  const generation = usePluginUiGeneration();
+  const [checkedGeneration, setCheckedGeneration] = useState<number | null>(null);
+  const checkedUpdates = lastCheck?.updates ?? {};
+  const updates = generation === checkedGeneration ? checkedUpdates : withoutHostBlockers(checkedUpdates);
   const [checking, setChecking] = useState(false);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [review, setReview] = useState<UpdateReview | null>(null);
@@ -123,6 +126,7 @@ export function usePluginUpdates(setError: (e: string | null) => void, startJob:
           return revision === undefined ? [] : [[s.id, { ...s, installed: revision }] as const];
         });
         const next = { at: Date.now(), seq, updates: Object.fromEntries(updates) };
+        setCheckedGeneration(generation);
         setLastCheck(next);
         saveUpdateCheck(next);
       } else {

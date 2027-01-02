@@ -7,7 +7,7 @@ import { OverflowMenu, type OverflowItem } from "../OverflowMenu";
 import { CopyCommand } from "../UpdateBanner";
 import { WARNING_PILL } from "./PluginBadges";
 import { PluginIdentityIcon } from "./PluginIdentityIcon";
-import { githubUrl, withdrawnHint } from "./installedPlugins";
+import { githubUrl, hostUpgradeHint, withdrawnHint } from "./installedPlugins";
 import { SuggestionSwitch } from "./suggestionsShared";
 
 export const WEB_PLUGIN_ID = "aoe.web";
@@ -38,7 +38,7 @@ export function PluginRow({
   onUninstall,
 }: Props) {
   const repo = githubUrl(plugin.source);
-  const hint = withdrawnHint(update, readOnly);
+  const hint = plugin.withdrawn ? withdrawnHint(update, readOnly) : hostUpgradeHint(update);
   const [row, setRow] = useState<HTMLDivElement | null>(null);
   const uninstall = () => onUninstall(row?.querySelector<HTMLElement>('[aria-haspopup="menu"]') ?? null);
   const menu: OverflowItem[] = [
@@ -100,7 +100,12 @@ export function PluginRow({
         ) : (
           <p className="mt-0.5 truncate text-meta text-text-secondary">{plugin.description}</p>
         )}
-        {hint && <p className="mt-0.5 text-meta text-text-secondary">This version was withdrawn. {hint}</p>}
+        {hint && (
+          <p className="mt-0.5 text-meta text-text-secondary">
+            {plugin.withdrawn && "This version was withdrawn. "}
+            {hint}
+          </p>
+        )}
         {update?.error && (
           <p className="mt-0.5 text-meta text-status-error-text">Update check failed: {update.error}</p>
         )}

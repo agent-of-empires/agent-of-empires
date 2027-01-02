@@ -86,6 +86,11 @@ fn active_worker_registry(
 }
 type WorkerCall<'a> = Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>>;
 const RESPAWN_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Debug, thiserror::Error)]
+#[error("plugin publication is busy")]
+struct WorkerPublicationBusy;
+
 /// Tests reap `sleep` workers that ignore SIGTERM, so they don't wait out the grace.
 fn reap_grace() -> Duration {
     if crate::test_mode::on() {
@@ -1161,6 +1166,11 @@ impl PluginHost {
         loop {
             match self.spawn_once(&plugin_id, supervisor_id).await {
                 Ok(()) => {}
+                Err(e) if e.is::<WorkerPublicationBusy>() => {
+                    self.remove_if_current(&plugin_id, supervisor_id).await;
+                    super::request_registry_reload();
+                    return;
+                }
                 Err(e) => {
                     tracing::error!(
                         target: "plugin.host",
@@ -1215,23 +1225,41 @@ impl PluginHost {
     /// registry each spawn so an enable/disable/regrant between restarts is
     /// honored.
     async fn spawn_once(&self, plugin_id: &str, supervisor_id: u64) -> Result<()> {
-        let external = crate::plugin::registry()
-            .get(plugin_id)
-            .is_some_and(|p| !p.builtin() && p.active());
-        if external {
-            let id = plugin_id.to_string();
-            tokio::task::spawn_blocking(move || crate::plugin::run_files::check_approved(&id))
-                .await??;
-        }
-        let registry = crate::plugin::registry();
+        let registry = super::registry();
         let plugin = registry
             .get(plugin_id)
             .filter(|p| p.active())
             .ok_or_else(|| anyhow::anyhow!("plugin {plugin_id} is no longer active"))?;
-        if !plugin.builtin() {
-            super::install::check_recovery_evidence()
-                .context("external plugin worker launch fenced pending manual recovery")?;
-        }
+        let node_env = if super::needs_node(&plugin.manifest) {
+            tokio::task::spawn_blocking(super::node_env).await?
+        } else {
+            super::NodeEnv::new()
+        };
+        let publication = if plugin.builtin() {
+            None
+        } else {
+            let registry = registry.clone();
+            let id = plugin_id.to_owned();
+            Some(
+                tokio::task::spawn_blocking(move || -> Result<_> {
+                    let publication = super::install::try_hold_installed_tree(&id)?
+                        .ok_or(WorkerPublicationBusy)?;
+                    super::install::check_recovery_evidence()
+                        .context("external plugin worker launch fenced pending manual recovery")?;
+                    super::run_files::check_approved(&id)?;
+                    let plugin = registry.get(&id).context("plugin not in registry")?;
+                    anyhow::ensure!(
+                        plugin.dir.as_deref() == Some(super::plugins_dir()?.join(&id).as_path())
+                            && registry.same_installed_tree(plugin)
+                            && super::install::installed_manifest(&id)
+                                .is_some_and(|(_, hash)| hash == plugin.manifest_hash),
+                        "plugin {id} changed before its worker could start"
+                    );
+                    Ok(publication)
+                })
+                .await??,
+            )
+        };
         let granted: Vec<String> = plugin
             .manifest
             .capabilities
@@ -1255,11 +1283,6 @@ impl PluginHost {
             .map(|u| u.id.clone())
             .collect();
 
-        let node_env = if crate::plugin::needs_node(&plugin.manifest) {
-            tokio::task::spawn_blocking(crate::plugin::node_env).await?
-        } else {
-            crate::plugin::NodeEnv::new()
-        };
         let launch = resolve_launch(plugin, &OsLaunchResolver::new(node_env.clone()))?;
         let prepared = self.sandbox.prepare(&launch)?;
 
@@ -1294,19 +1317,39 @@ impl PluginHost {
         }
         crate::process::close_descriptors_on_exec(cmd.as_std_mut());
 
-        if !plugin.builtin() {
-            if let Err(error) = super::install::check_recovery_evidence() {
-                _ = std::fs::remove_file(&log_path);
-                return Err(error)
-                    .context("external plugin worker launch fenced pending manual recovery");
+        let spawned = (|| -> Result<_> {
+            if !plugin.builtin() {
+                super::install::check_recovery_evidence()
+                    .context("external plugin worker launch fenced pending manual recovery")?;
+                anyhow::ensure!(
+                    plugin.validation == ValidationState::Dev
+                        || !super::featured::FeaturedIndex::load()?
+                            .is_revoked(plugin_id, &plugin.manifest.version),
+                    "plugin {plugin_id} was withdrawn before its worker could start"
+                );
             }
-        }
-        let mut child = match cmd.spawn() {
+            let live = super::hold_registry();
+            anyhow::ensure!(
+                live.as_ref()
+                    .and_then(|r| r.get(plugin_id))
+                    .is_some_and(|p| {
+                        p.active()
+                            && p.manifest_hash == plugin.manifest_hash
+                            && p.dir == plugin.dir
+                            && p.validation == plugin.validation
+                    }),
+                "plugin {plugin_id} changed before its worker could start"
+            );
+            cmd.spawn()
+                .with_context(|| format!("spawn worker for {plugin_id}"))
+        })();
+        drop(publication);
+        let mut child = match spawned {
             Ok(child) => child,
             Err(e) => {
                 // Keep the previous log as the newest one rather than an empty file.
                 _ = std::fs::remove_file(&log_path);
-                return Err(e).with_context(|| format!("spawn worker for {plugin_id}"));
+                return Err(e);
             }
         };
         worker_logs::prune_plugin(
@@ -3325,6 +3368,165 @@ rl.on('line', (line) => {
 
     fn install_worker(plugin_id: &str, command: &str) {
         crate::plugin::install_test_plugin(plugin_id, 8, &["runtime.worker"], command);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn featured_follower_keeps_the_committed_worker_until_replacement_settles() {
+        use crate::plugin::{
+            featured_remote, fetch::test_gate, install, integrity, lockfile::Lockfile,
+        };
+        use crate::session::test_support::{isolate_app_dir, EnvGuard};
+
+        const ID: &str = "acme.publication";
+        const WITHDRAWN: &str = "agent-of-empires.grok";
+        const DEADLINE: Duration = Duration::from_secs(10);
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let home = isolate_app_dir();
+        let node = crate::plugin::write_fake_node(home.path(), "fixture-node");
+        let _env = EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]).and_set("AOE_ACP_NODE", node);
+        let source = tempfile::tempdir().unwrap();
+        let manifest = |version| {
+            format!(
+                "id = \"{ID}\"\nname = \"Fixture\"\nversion = \"{version}\"\napi_version = 8\n\
+             capabilities = [\"runtime.worker\"]\n[runtime]\nkind = \"command\"\nsystem = true\n\
+             command = [\"sleep\", \"600\"]\n"
+            )
+        };
+        let old = manifest("1.0.0");
+        let manifest_path = source.path().join("aoe-plugin.toml");
+        std::fs::write(&manifest_path, &old).unwrap();
+        install::install(source.path().to_str().unwrap(), true, false)
+            .await
+            .unwrap();
+        let plugins = crate::plugin::plugins_dir().unwrap();
+        let installed = plugins.join(ID);
+        let prior = Lockfile::load().unwrap().get(ID).unwrap().clone();
+
+        install_sleeper(WITHDRAWN);
+        let official_source = "gh:agent-of-empires/plugin-grok";
+        crate::session::update_config(|config| {
+            config.plugins.get_mut(WITHDRAWN).unwrap().source = Some(official_source.into());
+        })
+        .unwrap();
+        let pinned = integrity::tree_hash(&plugins.join(WITHDRAWN)).unwrap();
+        let cache = featured_remote::test_support::Cache::new();
+        let mut list =
+            json!({(WITHDRAWN): {"source": official_source, "versions": {"1.0.0": pinned}}});
+        cache.store(1, list.clone());
+        let mut applied = None;
+        assert!(featured_remote::apply_stored(&mut applied).await);
+        assert_eq!(applied, Some(1));
+        let host = PluginHost::new(home.path(), "default", None, Arc::default()).unwrap();
+        host.reconcile().await;
+        let live_workers = tokio::time::timeout(DEADLINE, async {
+            loop {
+                if let (Some(kept), Some(withdrawn)) = (
+                    worker_pid(&host, ID).await,
+                    worker_pid(&host, WITHDRAWN).await,
+                ) {
+                    break (kept, withdrawn);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let Ok((kept_pid, withdrawn_pid)) = live_workers else {
+            host.shutdown().await;
+            panic!("both committed workers must start");
+        };
+
+        let next =
+            manifest("2.0.0") + "[[runtime.build]]\ncommand = [\"sh\", \"-c\", \"exit 23\"]\n";
+        std::fs::write(&manifest_path, &next).unwrap();
+        let mut build = test_gate::install(&installed, "command-observe");
+        let update = tokio::spawn(install::update(ID, true));
+        let during = tokio::time::timeout(DEADLINE, async {
+            (&mut build.entered).await.unwrap();
+            let disk = std::fs::read_to_string(installed.join("aoe-plugin.toml")).unwrap();
+            let locked = Lockfile::load().unwrap().get(ID).unwrap().clone();
+            let grant = crate::session::Config::load().unwrap().plugins[ID]
+                .grant
+                .clone()
+                .unwrap();
+            list["agent-of-empires.cron"] = json!({
+                "source": "gh:agent-of-empires/plugin-cron",
+                "versions": {"80.0.0": prior.tree_hash},
+            });
+            cache.store(2, list.clone());
+            let due = featured_remote::apply_stored(&mut applied).await;
+            host.reconcile().await;
+            let untouched = (
+                due,
+                applied,
+                worker_pid(&host, ID).await,
+                worker::is_pid_alive(kept_pid),
+            );
+            let registry = crate::plugin::registry();
+            let committed = registry.get(ID).cloned();
+            let candidate_unreadable = registry.hold_page_tree(ID).is_none();
+            list[WITHDRAWN]["versions"] = json!({});
+            list[WITHDRAWN]["revoked"] = json!(["1.0.0"]);
+            cache.store(3, list.clone());
+            let due = featured_remote::apply_stored(&mut applied).await;
+            host.reconcile().await;
+            let withdrawal = (
+                due,
+                applied,
+                worker_pid(&host, WITHDRAWN).await,
+                worker::is_process_group_alive(withdrawn_pid),
+            );
+            (
+                disk,
+                locked,
+                grant,
+                untouched,
+                committed,
+                candidate_unreadable,
+                withdrawal,
+            )
+        })
+        .await;
+        build.release();
+        let rolled_back = update.await.unwrap();
+        let due = featured_remote::apply_stored(&mut applied).await;
+        host.reconcile().await;
+        let still_running =
+            worker_pid(&host, ID).await == Some(kept_pid) && worker::is_pid_alive(kept_pid);
+        host.shutdown().await;
+
+        let (disk, locked, grant, untouched, committed, candidate_unreadable, withdrawal) =
+            during.expect("follower must reconcile before the build is released");
+        assert_eq!(disk, next);
+        assert_eq!(locked, prior);
+        assert_eq!(grant.manifest_hash, prior.manifest_hash);
+        assert_eq!(untouched, (true, Some(1), Some(kept_pid), true));
+        let committed = committed.expect("the committed plugin remains registered");
+        assert!(committed.active());
+        assert_eq!(committed.manifest_hash, prior.manifest_hash);
+        assert!(
+            candidate_unreadable,
+            "the committed grant cannot authorize candidate bytes"
+        );
+        assert_eq!(withdrawal, (true, Some(1), None, false));
+        assert!(format!("{:#}", rolled_back.unwrap_err()).contains("build step"));
+        assert!(due);
+        assert_eq!(applied, Some(3));
+        assert!(still_running, "rollback must keep the original worker");
+        assert_eq!(Lockfile::load().unwrap().get(ID), Some(&prior));
+        assert_eq!(integrity::tree_hash(&installed).unwrap(), prior.tree_hash);
+        assert_eq!(
+            std::fs::read_to_string(installed.join("aoe-plugin.toml")).unwrap(),
+            old
+        );
+        assert_eq!(
+            crate::plugin::registry().get(ID).unwrap().manifest_hash,
+            prior.manifest_hash
+        );
+        assert!(crate::plugin::registry().hold_page_tree(ID).is_some());
+        assert!(!plugins.join(format!("{ID}.bak")).exists());
+        assert!(install::begin_operation().is_ok());
     }
 
     #[cfg(unix)]

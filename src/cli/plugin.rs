@@ -599,6 +599,13 @@ async fn run_outdated() -> Result<()> {
             any_outdated = true;
             let available = s.available.as_deref().unwrap_or("modified");
             println!("needs update  {:<20} {} -> {}", s.id, s.current, available);
+        } else if let Some(reason) = s.reason {
+            let state = if s.withdrawn.is_some() {
+                "withdrawn"
+            } else {
+                "blocked"
+            };
+            println!("{state:<14}{:<20} {}", s.id, reason.guidance());
         } else if let Some(notice) = index
             .withdrawal_notice(&s.id, "", &s.current, Some(&s.source))
             .filter(|_| s.withdrawn.is_some())

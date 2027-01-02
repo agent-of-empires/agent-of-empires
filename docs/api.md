@@ -626,6 +626,12 @@ index has none). A Client drops an update check result once either differs from
 the one it was checked against. `GET /api/plugins/updates` answers `500
 config_unreadable` when `config.toml` cannot be read, rather than an empty list.
 
+An update check can return `reason: "requires_newer_host"` when a verified
+replacement needs a newer AoE and no compatible replacement was selected.
+The response has `available: null`, `needs_update: false`, and no check error.
+Upgrade AoE and check again. `withdrawn` still describes the installed version
+independently. The reason is specific to the host that ran the check.
+
 Install uses `POST /api/plugins/install/preview` with `source` and optional
 `dev` (default `false`), then `POST /api/plugins/install` with those fields
 and `expected_fingerprint` set to the preview's `fingerprint`. Update uses

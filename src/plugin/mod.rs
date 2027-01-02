@@ -195,6 +195,15 @@ impl<T> RwLockSafe<T> for RwLock<T> {
 static REGISTRY: RwLock<Option<Arc<PluginRegistry>>> = RwLock::new(None);
 static REGISTRY_RELOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static REGISTRY_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RELOAD_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn take_registry_reload_request() -> bool {
+    RELOAD_PENDING.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn request_registry_reload() {
+    RELOAD_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 
 fn bump_registry_revision() {
     REGISTRY_REVISION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -218,16 +227,10 @@ pub fn registry() -> Arc<PluginRegistry> {
     let _reload = REGISTRY_RELOAD
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let mut slot = REGISTRY.write_safe();
-    if let Some(reg) = slot.as_ref() {
-        return reg.clone();
+    if let Some(reg) = REGISTRY.read_safe().clone() {
+        return reg;
     }
-    let config = crate::session::Config::load_or_warn();
-    let reg = Arc::new(PluginRegistry::load(&config));
-    *slot = Some(reg.clone());
-    agent_integration::install_pane_rules(&reg);
-    bump_registry_revision();
-    reg
+    reload_or_keep()
 }
 
 pub fn active_plugin_themes() -> Vec<(String, PathBuf)> {
@@ -240,35 +243,86 @@ pub fn reload_registry() -> Arc<PluginRegistry> {
     let _reload = REGISTRY_RELOAD
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    publish_registry(&crate::session::Config::load_or_warn())
+    reload_or_keep()
 }
 
-/// Like `reload_registry`, but keeps the live registry when the config cannot be read.
+/// Reloads from settled storage. A deferred attempt still applies authenticated withdrawals.
 pub fn reload_registry_if_config_reads() -> anyhow::Result<Arc<PluginRegistry>> {
-    let _reload = REGISTRY_RELOAD
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    Ok(publish_registry(&crate::session::Config::load()?))
+    try_reload_registry()?
+        .context("a plugin publication is still settling; registry reload deferred")
 }
 
-/// Takes withdrawn versions out of the live registry without reading the config, and keeps every
-/// other plugin as it is.
-fn withdraw_from_registry() {
+fn try_reload_registry() -> anyhow::Result<Option<Arc<PluginRegistry>>> {
     let _reload = REGISTRY_RELOAD
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let live = REGISTRY.read_safe().clone();
-    let featured = featured::FeaturedIndex::load().ok();
-    if let Some(registry) = live
-        .zip(featured)
-        .and_then(|(live, featured)| live.without_withdrawn(&featured))
-    {
-        publish(registry);
+    reload_locked()
+}
+
+fn reload_or_keep() -> Arc<PluginRegistry> {
+    match reload_locked() {
+        Ok(Some(registry)) => registry,
+        result => {
+            if let Err(error) = result {
+                tracing::warn!(target: "plugin.host", %error, "plugin registry reload remains pending");
+            }
+            REGISTRY
+                .read_safe()
+                .as_ref()
+                .expect("retained snapshot")
+                .clone()
+        }
     }
 }
 
-fn publish_registry(config: &crate::session::Config) -> Arc<PluginRegistry> {
-    publish(PluginRegistry::load(config))
+// The reload mutex serializes publication, but must never wait for the installer.
+fn reload_locked() -> anyhow::Result<Option<Arc<PluginRegistry>>> {
+    match install::try_registry_snapshot() {
+        Ok(Some(_snapshot)) => load_and_publish().map(Some),
+        Ok(None) => {
+            retain_registry(false);
+            Ok(None)
+        }
+        Err(error) => {
+            retain_registry(install::is_fenced(&error));
+            Err(error)
+        }
+    }
+}
+
+// Called by the writer with the snapshot lock held, after the tree and metadata settle.
+fn reload_after_publication() -> anyhow::Result<Arc<PluginRegistry>> {
+    let _reload = REGISTRY_RELOAD
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    load_and_publish()
+}
+
+fn load_and_publish() -> anyhow::Result<Arc<PluginRegistry>> {
+    let snapshot = crate::session::Config::load().and_then(|config| {
+        let index = featured::FeaturedIndex::load()?;
+        Ok(PluginRegistry::load_with_index(&config, &index))
+    });
+    if snapshot.is_err() {
+        retain_registry(false);
+    }
+    snapshot.map(publish)
+}
+
+fn retain_registry(fenced: bool) {
+    request_registry_reload();
+    let live = REGISTRY.read_safe().clone();
+    if let Some(live) = live {
+        let index = featured::FeaturedIndex::load().ok();
+        if let Some(registry) = live.retained(index.as_ref(), fenced) {
+            publish(registry);
+        }
+    } else {
+        // Startup must not load in-flight external files even without a previous snapshot.
+        publish(PluginRegistry::load_builtins(
+            &crate::session::Config::load_or_warn(),
+        ));
+    }
 }
 
 fn publish(registry: PluginRegistry) -> Arc<PluginRegistry> {
