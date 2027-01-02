@@ -883,3 +883,25 @@ fn a_sessions_palette_row_ends_with_its_state_and_is_found_by_it() {
         assert_eq!(screen[find(&screen, "Waiting")].fg, theme.waiting);
     }
 }
+
+#[test]
+#[serial]
+fn system_health_keys_choose_the_cost_window_and_persist_it() {
+    let mut env = create_test_env_empty();
+    env.view.system_health_open = true;
+    let cases = [
+        ('1', crate::process::usage::CostWindow::Day),
+        ('2', crate::process::usage::CostWindow::SevenDays),
+        ('3', crate::process::usage::CostWindow::ThirtyDays),
+    ];
+    for (ch, window) in cases {
+        env.view.handle_key(key(KeyCode::Char(ch)), None);
+        assert_eq!(env.view.system_health_cost_window, window);
+        assert_eq!(
+            crate::session::config::AppStateConfig::load()
+                .unwrap()
+                .system_health_cost_window,
+            Some(window)
+        );
+    }
+}

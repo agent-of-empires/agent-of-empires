@@ -2488,6 +2488,8 @@ pub struct SystemHealthAgent {
     pub memory_bytes: Option<u64>,
     pub procs: Option<usize>,
     pub sandboxed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::process::usage::AgentUsage>,
 }
 
 /// Host headroom plus per-agent usage, as the system-health strip reads it.
@@ -2504,11 +2506,28 @@ pub struct SystemHealth {
     pub swap_total_bytes: u64,
     pub agent_count: usize,
     pub proc_count: usize,
+    /// Selected aggregate cost window: `24h`, `7d` or `30d`.
+    pub cost_window: &'static str,
+    /// Reported cost per currency across retained per-turn rows in
+    /// `cost_window`, so cumulative ACP sessions and per-turn plugin reports are
+    /// comparable. Never summed across currencies.
+    pub cost_totals: Vec<crate::process::usage::UsageCost>,
     pub agents: Vec<SystemHealthAgent>,
 }
 
-pub async fn system_health(State(state): State<Arc<AppState>>) -> axum::response::Response {
+#[derive(Deserialize, Default)]
+pub struct SystemHealthQuery {
+    /// Aggregate cost window: `24h`, `7d` or `30d`. Defaults to `7d`.
+    #[serde(default)]
+    window: Option<String>,
+}
+
+pub async fn system_health(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(query): axum::extract::Query<SystemHealthQuery>,
+) -> axum::response::Response {
     use crate::process::metrics::pressure_band;
+    use crate::process::usage::CostWindow;
 
     // The per-agent rows are the population CityHall hides: the sampler's
     // `eligible_instance` selects the non-structured sessions that
@@ -2517,6 +2536,19 @@ pub async fn system_health(State(state): State<Arc<AppState>>) -> axum::response
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
+    let cost_window = match query.window.as_deref() {
+        None => CostWindow::default(),
+        Some(raw) => match CostWindow::parse(raw) {
+            Some(window) => window,
+            None => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_window",
+                    "window must be one of 24h, 7d, 30d".to_string(),
+                )
+            }
+        },
+    };
 
     let instances = state.instances.read().await.clone();
     // Sampling walks the host process table, shells out to tmux, and may read
@@ -2525,13 +2557,54 @@ pub async fn system_health(State(state): State<Arc<AppState>>) -> axum::response
     // taken inside that work, not around it, so two concurrent polls still
     // cannot interleave their CPU deltas and report nonsense to both.
     let sampler_state = Arc::clone(&state);
-    let snapshot = tokio::task::spawn_blocking(move || {
-        let mut sampler = sampler_state.metrics_sampler.blocking_lock();
-        sampler.sample(&instances)
+    let store = Arc::clone(&state.acp_event_store);
+    let (snapshot, cost_totals) = tokio::task::spawn_blocking(move || {
+        let mut snapshot = {
+            let mut sampler = sampler_state.metrics_sampler.blocking_lock();
+            sampler.sample(&instances)
+        };
+        for agent in &mut snapshot.agents {
+            // Use the retained per-turn sum for every agent, live or after a
+            // restart, so plugin rows and ACP turns read the same total.
+            match store.session_usage_totals(&agent.id) {
+                Ok(Some(usage)) => agent.usage = Some(usage),
+                Ok(None) => agent.usage = None,
+                Err(error) => {
+                    tracing::warn!(
+                        target: "server.api",
+                        session = %agent.id,
+                        "read stored usage: {error}"
+                    );
+                    agent.usage = None;
+                }
+            }
+        }
+        let since_ms = crate::time::Timestamp::now().as_millis() - cost_window.millis();
+        let cost_totals = match store.usage_cost_totals(since_ms) {
+            Ok(costs) => costs,
+            Err(error) => {
+                tracing::warn!(target: "server.api", "read usage cost totals: {error}");
+                Vec::new()
+            }
+        };
+        (snapshot, cost_totals)
     })
     .await
     .unwrap_or_default();
 
+    let agents: Vec<SystemHealthAgent> = snapshot
+        .agents
+        .into_iter()
+        .map(|a| SystemHealthAgent {
+            id: a.id,
+            title: a.title,
+            cpu_fraction: a.cpu_fraction,
+            memory_bytes: a.rss_bytes,
+            procs: a.procs,
+            sandboxed: a.sandboxed,
+            usage: a.usage,
+        })
+        .collect();
     Json(SystemHealth {
         status: pressure_band(&snapshot.memory).as_str(),
         cpu_fraction: snapshot.system.cpu_fraction,
@@ -2542,20 +2615,88 @@ pub async fn system_health(State(state): State<Arc<AppState>>) -> axum::response
         swap_total_bytes: snapshot.system.swap_total_bytes,
         agent_count: snapshot.counts.agents,
         proc_count: snapshot.counts.procs,
-        agents: snapshot
-            .agents
-            .into_iter()
-            .map(|a| SystemHealthAgent {
-                id: a.id,
-                title: a.title,
-                cpu_fraction: a.cpu_fraction,
-                memory_bytes: a.rss_bytes,
-                procs: a.procs,
-                sandboxed: a.sandboxed,
-            })
-            .collect(),
+        cost_window: cost_window.as_str(),
+        cost_totals,
+        agents,
     })
     .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct SystemUsageQuery {
+    /// `day`, `folder`, `model` or `agent`.
+    #[serde(default)]
+    by: Option<String>,
+    /// Only count turns on or after this `YYYY-MM-DD` date (UTC).
+    #[serde(default)]
+    since: Option<String>,
+}
+
+/// `GET /api/system/usage[?by=day|folder|model|agent&since=YYYY-MM-DD]`:
+/// per-turn usage history aggregated by the chosen dimension.
+///
+/// Like the system-health reader, this stays closed in CityHall mode because
+/// it exposes session activity across the host.
+pub async fn system_usage(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(query): axum::extract::Query<SystemUsageQuery>,
+) -> axum::response::Response {
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    let Some(by) = crate::process::usage::UsageGroupBy::parse(query.by.as_deref().unwrap_or("day"))
+    else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_by",
+            "by must be one of day, folder, model, agent".to_string(),
+        );
+    };
+    let since_ms = match query.since.as_deref() {
+        None => None,
+        Some(raw) => match parse_since_date(raw) {
+            Some(ms) => Some(ms),
+            None => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_since",
+                    "since must be a date like 2026-01-31".to_string(),
+                )
+            }
+        },
+    };
+    let store = Arc::clone(&state.acp_event_store);
+    let stats = tokio::task::spawn_blocking(move || {
+        let turns = store.usage_turns(since_ms.unwrap_or(0))?;
+        Ok::<_, rusqlite::Error>(crate::process::usage::aggregate_usage(&turns, by, since_ms))
+    })
+    .await;
+    let stats = match stats {
+        Ok(Ok(stats)) => stats,
+        Ok(Err(error)) => {
+            tracing::warn!(target: "server.api", "read usage history: {error}");
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "usage_unavailable",
+                "usage history could not be read".to_string(),
+            );
+        }
+        Err(error) => {
+            tracing::warn!(target: "server.api", "usage aggregation task failed: {error}");
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "usage_unavailable",
+                "usage history could not be read".to_string(),
+            );
+        }
+    };
+    Json(stats).into_response()
+}
+
+/// Parse `YYYY-MM-DD` as midnight UTC in epoch milliseconds.
+fn parse_since_date(raw: &str) -> Option<i64> {
+    let date = crate::time::Timestamp::parse_rfc3339(&format!("{raw}T00:00:00Z")).ok()?;
+    (raw.len() == 10).then(|| date.as_millis())
 }
 
 #[derive(Serialize)]
@@ -5823,6 +5964,132 @@ mod tests {
         assert_eq!(got, StatusCode::NOT_FOUND, "{body}");
         assert_eq!(body["error"], "not_found");
         assert!(!profiles.join("fresh").exists());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn health_cost_totals_aggregate_plugin_and_cumulative_acp_turns() -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let now = crate::time::Timestamp::now().as_millis();
+        let plugin_row = |turn: &str, amount: f64| crate::process::usage::UsageTurnRecord {
+            session_id: "s-plugin".into(),
+            turn_id: turn.into(),
+            turn_key: turn.into(),
+            recorded_at_ms: now,
+            agent: None,
+            model: None,
+            project_path: None,
+            tokens: Default::default(),
+            cost: Some(crate::process::usage::UsageCost {
+                amount,
+                currency: "USD".into(),
+            }),
+            cost_is_prompt_level: false,
+            source: "plugin-omp".into(),
+        };
+        assert!(state
+            .acp_event_store
+            .record_plugin_usage_turn(&plugin_row("1", 0.25))?);
+        assert!(state
+            .acp_event_store
+            .record_plugin_usage_turn(&plugin_row("2", 0.75))?);
+        let reported = |amount: f64| crate::process::usage::ReportedUsage {
+            tokens: Default::default(),
+            cost: Some(crate::process::usage::UsageCost {
+                amount,
+                currency: "USD".into(),
+            }),
+            model: None,
+            models: Vec::new(),
+            tokens_are_turn: false,
+            source: "acp".into(),
+            as_of: now,
+        };
+        let attribution = crate::acp::event_store::UsageAttribution::default();
+        state
+            .acp_event_store
+            .record_acp_usage_turn("s-acp", 1, &reported(0.40), &attribution)?;
+        state
+            .acp_event_store
+            .record_acp_usage_turn("s-acp", 2, &reported(0.90), &attribution)?;
+
+        let response = system_health(
+            State(state.clone()),
+            axum::extract::Query(SystemHealthQuery::default()),
+        )
+        .await;
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await?)?;
+        let totals: Vec<crate::process::usage::UsageCost> =
+            serde_json::from_value(body["cost_totals"].clone())?;
+        assert_eq!(totals.len(), 1);
+        assert_eq!(totals[0].currency, "USD");
+        assert!((totals[0].amount - 1.90).abs() < 1e-9, "{totals:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn health_cost_window_limits_the_aggregate_and_rejects_unknown_windows(
+    ) -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let now = crate::time::Timestamp::now().as_millis();
+        let day = 24 * 60 * 60 * 1000_i64;
+        for (turn, ago, amount) in [
+            ("today", 0, 1.0),
+            ("two-days", 2 * day, 2.0),
+            ("ten-days", 10 * day, 4.0),
+        ] {
+            let row = crate::process::usage::UsageTurnRecord {
+                session_id: "s1".into(),
+                turn_id: turn.into(),
+                turn_key: turn.into(),
+                recorded_at_ms: now - ago,
+                agent: None,
+                model: None,
+                project_path: None,
+                tokens: Default::default(),
+                cost: Some(crate::process::usage::UsageCost {
+                    amount,
+                    currency: "USD".into(),
+                }),
+                cost_is_prompt_level: false,
+                source: "plugin-omp".into(),
+            };
+            assert!(state.acp_event_store.record_plugin_usage_turn(&row)?);
+        }
+        let total = |body: &serde_json::Value| -> f64 {
+            let costs: Vec<crate::process::usage::UsageCost> =
+                serde_json::from_value(body["cost_totals"].clone()).unwrap();
+            costs.iter().map(|cost| cost.amount).sum()
+        };
+        let request = |window: Option<&str>| {
+            let state = state.clone();
+            let window = window.map(str::to_string);
+            async move {
+                let query = axum::extract::Query(SystemHealthQuery { window });
+                let response = system_health(State(state), query).await;
+                let status = response.status();
+                let body: serde_json::Value =
+                    serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await?)?;
+                Ok::<_, anyhow::Error>((status, body))
+            }
+        };
+        let (status, body) = request(None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["cost_window"], "7d");
+        assert!((total(&body) - 3.0).abs() < 1e-9, "{body}");
+        let (_, body) = request(Some("24h")).await?;
+        assert_eq!(body["cost_window"], "24h");
+        assert!((total(&body) - 1.0).abs() < 1e-9, "{body}");
+        let (_, body) = request(Some("30d")).await?;
+        assert!((total(&body) - 7.0).abs() < 1e-9, "{body}");
+        let (status, body) = request(Some("1y")).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_window");
+        Ok(())
     }
 
     #[cfg(unix)]

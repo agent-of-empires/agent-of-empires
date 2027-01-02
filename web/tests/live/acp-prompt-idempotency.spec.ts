@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { appDirFor, resolveAoeBinary, seedSessionViaAoeAdd } from "../helpers/aoeServe";
+import { appDirFor, resolveAoeBinary, seedSessionViaAoeAdd, waitForSessions } from "../helpers/aoeServe";
 import { test, recordedTest, expect, type ServeHandle } from "../helpers/liveTest";
 import {
   HOLD,
@@ -384,6 +384,7 @@ for (const fault of ["malformed", "conflicting", "exit"]) {
       }
 
       await serve.restart();
+      await waitForSessions(serve.baseUrl);
       expect(await (await api.prompt(reset)).json()).toMatchObject({
         disposition: "replayed",
         outcome: "delivery_unknown",
@@ -408,8 +409,40 @@ for (const fault of ["malformed", "conflicting", "exit"]) {
       expect(sentBefore).not.toContain("after");
 
       // Removing the held prompt retires its ID, not the uncertain native request.
-      const stillBlocked = await api.prompt(sendNow);
+      let stillBlocked = await api.prompt(sendNow);
       expect(stillBlocked.status).toBe(409);
+      if (fault === "exit") {
+        // The restarted Daemon can briefly answer as an unresolved selection before
+        // its retained runner authority is observable; wait for that response.
+        await expect
+          .poll(
+            async () => {
+              const type = stillBlocked.headers.get("content-type") ?? "";
+              if (type.includes("application/json")) {
+                const body = await stillBlocked.clone().json();
+                if (
+                  body.disposition === "unavailable" &&
+                  body.unavailability?.source === "native" &&
+                  body.unavailability?.cause === "stdout_eof"
+                ) {
+                  return true;
+                }
+              }
+              stillBlocked = await api.prompt(sendNow);
+              expect(stillBlocked.status).toBe(409);
+              const nextType = stillBlocked.headers.get("content-type") ?? "";
+              if (!nextType.includes("application/json")) return false;
+              const body = await stillBlocked.clone().json();
+              return (
+                body.disposition === "unavailable" &&
+                body.unavailability?.source === "native" &&
+                body.unavailability?.cause === "stdout_eof"
+              );
+            },
+            { timeout: 10_000, intervals: [100, 200, 500] },
+          )
+          .toBe(true);
+      }
       const remaining = await api.queue();
       expect(remaining).toMatchObject([{ id: "after", text: "after the reset" }]);
       expect(remaining[0]).not.toHaveProperty("held");
@@ -453,7 +486,7 @@ for (const fault of ["malformed", "conflicting", "exit"]) {
         await page.getByTestId("startup-fresh-confirm").click();
         const response = await restarted;
         expect(response.status(), await response.text()).toBe(200);
-        await expect.poll(() => agentPrompts(serve)).toEqual(["start", "after the reset"]);
+        await expect.poll(() => agentPrompts(serve), { timeout: 15_000 }).toEqual(["start", "after the reset"]);
       } else if (stillBlocked.headers.get("content-type")?.includes("application/json")) {
         // The restarted Daemon checks retained runner authority before durable conversation selection.
         expect(await stillBlocked.json()).toEqual({

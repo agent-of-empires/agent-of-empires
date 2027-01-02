@@ -64,6 +64,7 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     "mcp.confirm",
     "session.transcript.read",
     "session.transcript.provide",
+    "session.usage.publish",
     "acp.agent.provide",
     "speech.input",
     "suggestions.read",

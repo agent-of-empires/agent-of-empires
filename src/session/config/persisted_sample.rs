@@ -116,6 +116,7 @@ pub(crate) fn app_state() -> Value {
         "home_list_width": 40_000_u16,
         "home_list_height": 50_000_u16,
         "home_sidebar_collapsed": true,
+        "system_health_cost_window": "24h",
         "diff_file_list_width": 60_000_u16,
         "show_preview_info": true,
         "home_split_terminal": true,

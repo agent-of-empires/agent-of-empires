@@ -605,6 +605,7 @@ pub struct HomeView {
     pub(super) metrics: crate::process::metrics::MetricsSnapshot,
     pub(super) system_health_open: bool,
     pub(super) system_health_scroll: usize,
+    pub(super) system_health_cost_window: crate::process::usage::CostWindow,
     pub(super) diagnostics_area: Rect,
     pub(super) diagnostics_hovered: bool,
     pub(super) system_health_tip_high_samples: u8,

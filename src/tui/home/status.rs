@@ -67,7 +67,12 @@ impl HomeView {
         if (self.show_diagnostics || self.system_health_open || tip_candidate)
             && !self.pending_metrics_refresh
         {
-            self.metrics_poller.request_refresh(instances);
+            let include_usage = self.show_diagnostics || self.system_health_open;
+            self.metrics_poller.request_refresh(
+                instances,
+                include_usage,
+                self.system_health_cost_window,
+            );
             self.pending_metrics_refresh = true;
         }
     }
@@ -137,6 +142,25 @@ impl HomeView {
         self.live_send = None;
         self.retained_focus = None;
         self.clear_preview_selection();
+        self.request_metrics_refresh();
+    }
+
+    pub(super) fn set_system_health_cost_window(
+        &mut self,
+        window: crate::process::usage::CostWindow,
+    ) {
+        if self.system_health_cost_window == window {
+            return;
+        }
+        self.system_health_cost_window = window;
+        self.system_health_scroll = 0;
+        if let Err(error) = update_app_state(|state| state.system_health_cost_window = Some(window))
+        {
+            tracing::warn!(
+                target: "tui.home",
+                "failed to persist the System Health cost window: {error}"
+            );
+        }
         self.request_metrics_refresh();
     }
 

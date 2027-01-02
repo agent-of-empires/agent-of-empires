@@ -738,6 +738,28 @@ export type SettingsResponse = SchemaSettings & {
   hooks?: HooksOverride;
 } & { [K in `plugin:${string}`]?: Record<string, unknown> };
 
+export interface UsageCost {
+  amount: number;
+  currency: string;
+}
+
+export interface UsageTokens {
+  input?: number;
+  output?: number;
+  cached_read?: number;
+  cached_write?: number;
+  reasoning?: number;
+}
+
+export interface AgentUsage {
+  tokens: UsageTokens;
+  cost?: UsageCost;
+  costs?: UsageCost[];
+  model?: string;
+  as_of: number;
+  source: string;
+}
+
 export interface SystemHealthAgent {
   id: string;
   title: string;
@@ -745,7 +767,10 @@ export interface SystemHealthAgent {
   memory_bytes: number | null;
   procs: number | null;
   sandboxed: boolean;
+  usage?: AgentUsage;
 }
+
+export type CostWindow = "24h" | "7d" | "30d";
 
 export interface SystemHealth {
   status: "ok" | "warn" | "critical";
@@ -757,11 +782,13 @@ export interface SystemHealth {
   swap_total_bytes: number;
   agent_count: number;
   proc_count: number;
+  cost_window: CostWindow;
+  cost_totals: UsageCost[];
   agents: SystemHealthAgent[];
 }
 
-export function fetchSystemHealth(): Promise<SystemHealth | null> {
-  return fetchJson<SystemHealth>("/api/system/health");
+export function fetchSystemHealth(window: CostWindow = "7d"): Promise<SystemHealth | null> {
+  return fetchJson<SystemHealth>(`/api/system/health?window=${window}`);
 }
 
 /** Settings as they apply: the served profile's overrides over the

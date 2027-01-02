@@ -1,10 +1,18 @@
 import { useRef, useState } from "react";
 import { ChevronRight } from "lucide-react";
-import type { SystemHealth } from "../lib/api";
+import type { CostWindow, SystemHealth, UsageCost } from "../lib/api";
 import { useSystemHealth } from "../hooks/useSystemHealth";
 import { useSidebarCompact } from "../lib/sidebarCompact";
+import { safeGetItem, safeSetItem } from "../lib/safeStorage";
 import { useOutsideDismiss } from "./useOutsideDismiss";
-import { formatBytes, formatPercent, useSystemHealthEnabled } from "../lib/systemHealth";
+import {
+  COST_WINDOWS,
+  COST_WINDOW_STORAGE_KEY,
+  formatBytes,
+  formatPercent,
+  parseCostWindow,
+  useSystemHealthEnabled,
+} from "../lib/systemHealth";
 
 /** Band colors mirror the TUI strip: calm reads as running green, warn as the
  *  waiting amber, critical as the error red. */
@@ -13,6 +21,30 @@ const STATUS_COLOR: Record<SystemHealth["status"], string> = {
   warn: "text-status-warning-text",
   critical: "text-status-error",
 };
+
+/** Format an amount with the currency's symbol, matching the TUI; an
+ *  unknown currency keeps its name so units are never mixed. */
+function formatCost(cost: UsageCost | undefined): string {
+  if (!cost) return "?";
+  const symbol = { USD: "$", EUR: "€", GBP: "£", JPY: "¥" }[cost.currency.toUpperCase()];
+  return symbol ? `${symbol}${cost.amount.toFixed(2)}` : `${cost.amount.toFixed(2)} ${cost.currency}`;
+}
+
+/** Each currency stays separate; never compare amounts in unlike units. */
+function formatAgentCost(cost: UsageCost | undefined, costs: UsageCost[] | undefined): string {
+  if (costs?.length) return costs.map((entry) => formatCost(entry)).join(", ");
+  return formatCost(cost);
+}
+
+/** Each currency stays separate; no currency is invented when none was reported. */
+function formatCostTotals(costs: UsageCost[] | undefined): string {
+  if (!costs?.length) return "?";
+  return costs.map((entry) => formatCost(entry)).join(", ");
+}
+
+function storedCostWindow(): CostWindow {
+  return parseCostWindow(safeGetItem(COST_WINDOW_STORAGE_KEY));
+}
 
 function DetailRow({ label, value }: { label: string; value: string }) {
   return (
@@ -34,9 +66,22 @@ export function SidebarSystemHealth() {
   // The disclosure state sets the poll rate, so it lives with the poll rather
   // than inside the strip: only an open drill-down needs a fast refresh.
   const [expanded, setExpanded] = useState(false);
-  const health = useSystemHealth(enabled && !compact, expanded);
+  const [costWindow, setCostWindow] = useState<CostWindow>(storedCostWindow);
+  const health = useSystemHealth(enabled && !compact, expanded, costWindow);
+  const changeCostWindow = (next: CostWindow) => {
+    setCostWindow(next);
+    safeSetItem(COST_WINDOW_STORAGE_KEY, next);
+  };
   if (!enabled || compact) return null;
-  return <SystemHealthStrip health={health} expanded={expanded} onToggle={() => setExpanded((v) => !v)} />;
+  return (
+    <SystemHealthStrip
+      health={health}
+      expanded={expanded}
+      onToggle={() => setExpanded((v) => !v)}
+      costWindow={costWindow}
+      onCostWindowChange={changeCostWindow}
+    />
+  );
 }
 
 /** Compact host-health readout on a line of its own above the sidebar's footer controls, with the per-agent table
@@ -45,10 +90,14 @@ export function SystemHealthStrip({
   health,
   expanded,
   onToggle,
+  costWindow,
+  onCostWindowChange,
 }: {
   health: SystemHealth | null;
   expanded: boolean;
   onToggle: () => void;
+  costWindow: CostWindow;
+  onCostWindowChange: (window: CostWindow) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   // The drill-down floats over the list, so a click elsewhere or Escape closes it.
@@ -58,6 +107,8 @@ export function SystemHealthStrip({
   const memoryKnown = health.memory_total_bytes > 0;
   const memory = memoryKnown ? formatPercent(health.memory_used_bytes / health.memory_total_bytes) : "?";
   const bandColor = STATUS_COLOR[health.status];
+  const aggregateCost = formatCostTotals(health.cost_totals);
+  const costLabel = health.cost_window ?? costWindow;
   const load = health.load_average ? health.load_average.map((v) => v.toFixed(2)).join(" / ") : "? / ? / ?";
   const swap =
     health.swap_total_bytes > 0
@@ -81,6 +132,9 @@ export function SystemHealthStrip({
           {/* As wide as three digits, so Mem stays in place as the figure changes. */}
           <span className="min-w-[5.1em]">CPU {formatPercent(health.cpu_fraction)}</span>
           <span className={bandColor}>Mem {memory}</span>
+          <span className="text-text-secondary">
+            Cost {aggregateCost}/{costLabel}
+          </span>
         </span>
         {/* Left out whole where it doesn't fit, like the TUI's: it then wraps past the empty item to a clipped line. */}
         <span className="flex h-[1lh] min-w-0 flex-1 flex-wrap justify-end overflow-hidden text-text-secondary tabular-nums">
@@ -115,6 +169,29 @@ export function SystemHealthStrip({
                   : "?"
               }
             />
+            <div className="flex items-center gap-2">
+              <span className="w-14 shrink-0 text-text-secondary">Cost</span>
+              <span className="tabular-nums">
+                {aggregateCost} ({costLabel})
+              </span>
+              <div className="ml-auto flex gap-1" role="group" aria-label="Cost time window">
+                {COST_WINDOWS.map((entry) => (
+                  <button
+                    key={entry}
+                    type="button"
+                    aria-pressed={costWindow === entry}
+                    onClick={() => onCostWindowChange(entry)}
+                    className={`px-1.5 py-0.5 rounded text-[11px] cursor-pointer ${
+                      costWindow === entry
+                        ? "bg-surface-700 text-text-primary font-medium"
+                        : "text-text-secondary hover:bg-surface-800/60"
+                    }`}
+                  >
+                    {entry}
+                  </button>
+                ))}
+              </div>
+            </div>
             <DetailRow label="Load" value={load} />
             <DetailRow label="Swap" value={swap} />
           </div>
@@ -131,6 +208,7 @@ export function SystemHealthStrip({
                   <th className="text-right font-medium">CPU</th>
                   <th className="text-right font-medium">Mem</th>
                   <th className="text-right font-medium">Procs</th>
+                  <th className="text-right font-medium">Cost</th>
                 </tr>
               </thead>
               <tbody>
@@ -143,6 +221,7 @@ export function SystemHealthStrip({
                     <td className="text-right">{formatPercent(agent.cpu_fraction)}</td>
                     <td className="text-right">{agent.memory_bytes == null ? "?" : formatBytes(agent.memory_bytes)}</td>
                     <td className="text-right">{agent.procs ?? "?"}</td>
+                    <td className="text-right">{formatAgentCost(agent.usage?.cost, agent.usage?.costs)}</td>
                   </tr>
                 ))}
               </tbody>

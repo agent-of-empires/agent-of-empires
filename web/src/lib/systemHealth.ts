@@ -1,4 +1,15 @@
+import type { CostWindow } from "./api";
 import { sessionFlagGate } from "./sessionFlagGate";
+
+/** Per-browser view state: the time window for the aggregate cost shown in
+ *  System Health. */
+export const COST_WINDOW_STORAGE_KEY = "aoe-system-health-cost-window";
+export const COST_WINDOWS: CostWindow[] = ["24h", "7d", "30d"];
+export const DEFAULT_COST_WINDOW: CostWindow = "7d";
+
+export function parseCostWindow(raw: string | null | undefined): CostWindow {
+  return raw === "24h" || raw === "7d" || raw === "30d" ? raw : DEFAULT_COST_WINDOW;
+}
 
 /** The system-health strip is off by default, matching the server's
  *  `session.show_diagnostics_pane` default. */

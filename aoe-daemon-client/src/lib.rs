@@ -512,6 +512,24 @@ impl DaemonClient {
         Ok(snapshot)
     }
 
+    /// `GET /api/system/health`: host health plus each agent's Daemon-owned
+    /// usage snapshot, as the system-health views read it.
+    pub async fn system_health(&self) -> Result<serde_json::Value, DaemonClientError> {
+        self.system_health_for_window("7d").await
+    }
+
+    /// `GET /api/system/health?window=24h|7d|30d`: aggregate cost over the chosen window.
+    pub async fn system_health_for_window(
+        &self,
+        window: &str,
+    ) -> Result<serde_json::Value, DaemonClientError> {
+        let url = self
+            .sessions_url
+            .join(&format!("system/health?window={window}"))
+            .map_err(|_| DaemonClientError::Transport)?;
+        self.request_json(self.http.get(url)).await
+    }
+
     /// `GET /api/settings`: the served profile resolved over the machine-wide values.
     pub async fn settings(&self) -> Result<serde_json::Value, DaemonClientError> {
         let url = self

@@ -246,13 +246,78 @@ pub struct AgentSwitchInfo {
     pub switched_at: Timestamp,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 /// The agent's last-reported context-window usage and cumulative cost.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionUsage {
     pub used: u64,
     pub size: u64,
+    /// False when the update carries only turn tokens, not a new context
+    /// reading. Reducers keep the previous context and never resurrect one
+    /// cleared at a compaction boundary.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub context_reading: bool,
     #[serde(default)]
     pub cost: Option<UsageCost>,
+    /// Per-session token counts when the adapter reports them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<crate::process::usage::TokenCounts>,
+    /// Model the adapter reported with usage, when it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Per-model token breakdown reported with the turn, when present.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<crate::process::usage::ModelUsage>,
+    /// True when `tokens` is this turn's count, not a cumulative session
+    /// total. Prompt-response usage is per prompt; `usage_update` meta is
+    /// cumulative.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tokens_are_turn: bool,
+}
+
+/// Keep known usage fields when a later update reports only some of them,
+/// such as prompt-end tokens after a cost-bearing `usage_update`.
+fn merge_usage(previous: Option<&SessionUsage>, usage: &SessionUsage) -> SessionUsage {
+    let Some(previous) = previous else {
+        return usage.clone();
+    };
+    let (used, size) = if usage.context_reading {
+        (usage.used, usage.size)
+    } else {
+        (previous.used, previous.size)
+    };
+    let tokens = usage.tokens.or(previous.tokens);
+    let (models, tokens_are_turn) = if usage.tokens.is_some() {
+        (usage.models.clone(), usage.tokens_are_turn)
+    } else {
+        (previous.models.clone(), previous.tokens_are_turn)
+    };
+    SessionUsage {
+        used,
+        size,
+        context_reading: usage.context_reading,
+        cost: usage.cost.clone().or_else(|| previous.cost.clone()),
+        tokens,
+        model: usage.model.clone().or_else(|| previous.model.clone()),
+        models,
+        tokens_are_turn,
+    }
+}
+
+/// Merge a token-only completion without creating a context reading after a
+/// boundary that cleared the previous one.
+fn apply_usage(previous: Option<&SessionUsage>, usage: &SessionUsage) -> Option<SessionUsage> {
+    if !usage.context_reading && previous.is_none() && usage.cost.is_none() {
+        return None;
+    }
+    Some(merge_usage(previous, usage))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2787,7 +2852,9 @@ impl AcpState {
                 {
                     self.armed_monitor = None;
                 }
-                Event::UsageUpdated { usage } => self.historical_usage = Some(usage.clone()),
+                Event::UsageUpdated { usage } => {
+                    self.historical_usage = apply_usage(self.historical_usage.as_ref(), usage);
+                }
                 // Pre-scope conversation boundaries still delimit display history.
                 // They cannot settle a turn, callback, park, or channel observation.
                 Event::SessionCleared
@@ -3105,7 +3172,9 @@ impl AcpState {
                     };
                 }
             }
-            Event::UsageUpdated { usage } => self.usage = Some(usage.clone()),
+            Event::UsageUpdated { usage } => {
+                self.usage = apply_usage(self.usage.as_ref(), usage);
+            }
             Event::ModeChanged { mode } => self.mode = *mode,
             Event::ModesAvailable {
                 current_mode_id,
@@ -4131,7 +4200,12 @@ mod tests {
         state.usage = Some(SessionUsage {
             used: 12,
             size: 100,
+            context_reading: true,
             cost: None,
+            tokens: None,
+            model: None,
+            models: Vec::new(),
+            tokens_are_turn: false,
         });
         let approval = crate::acp::permissions::build_approval(
             ToolCall {
@@ -6080,7 +6154,12 @@ mod tests {
                     usage: SessionUsage {
                         used: 1,
                         size: 2,
+                        context_reading: true,
                         cost: None,
+                        tokens: None,
+                        model: None,
+                        models: Vec::new(),
+                        tokens_are_turn: false,
                     },
                 },
             ]);
@@ -6305,5 +6384,85 @@ mod tests {
             );
             assert!(resumed.steering, "cut at {cut}");
         }
+    }
+
+    #[test]
+    fn token_only_usage_update_keeps_the_last_displayed_cost() {
+        let state = applied_current_session([
+            Event::UsageUpdated {
+                usage: SessionUsage {
+                    used: 10,
+                    size: 100,
+                    context_reading: true,
+                    cost: Some(UsageCost {
+                        amount: 3.0,
+                        currency: "USD".into(),
+                    }),
+                    tokens: None,
+                    model: Some("sonnet".into()),
+                    models: Vec::new(),
+                    tokens_are_turn: false,
+                },
+            },
+            Event::UsageUpdated {
+                usage: SessionUsage {
+                    used: 20,
+                    size: 100,
+                    context_reading: false,
+                    cost: None,
+                    tokens: Some(crate::process::usage::TokenCounts {
+                        input: Some(500),
+                        ..Default::default()
+                    }),
+                    model: None,
+                    models: Vec::new(),
+                    tokens_are_turn: true,
+                },
+            },
+        ]);
+        let usage = state.usage.expect("usage retained");
+        assert_eq!(usage.cost.unwrap().amount, 3.0);
+        assert_eq!(usage.model.as_deref(), Some("sonnet"));
+        assert_eq!(usage.tokens.unwrap().input, Some(500));
+        assert_eq!(usage.used, 10);
+        assert_eq!(usage.size, 100);
+    }
+
+    #[test]
+    fn token_only_usage_does_not_resurrect_a_compacted_context_reading() {
+        let state = applied_current_session([
+            Event::UsageUpdated {
+                usage: SessionUsage {
+                    used: 80,
+                    size: 100,
+                    context_reading: true,
+                    cost: Some(UsageCost {
+                        amount: 2.0,
+                        currency: "USD".into(),
+                    }),
+                    tokens: None,
+                    model: None,
+                    models: Vec::new(),
+                    tokens_are_turn: false,
+                },
+            },
+            Event::ConversationCompacted,
+            Event::UsageUpdated {
+                usage: SessionUsage {
+                    used: 0,
+                    size: 0,
+                    context_reading: false,
+                    cost: None,
+                    tokens: Some(crate::process::usage::TokenCounts {
+                        input: Some(500),
+                        ..Default::default()
+                    }),
+                    model: None,
+                    models: Vec::new(),
+                    tokens_are_turn: true,
+                },
+            },
+        ]);
+        assert!(state.usage.is_none());
     }
 }

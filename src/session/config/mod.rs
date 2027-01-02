@@ -1078,6 +1078,10 @@ pub struct AppStateConfig {
     #[serde(default)]
     pub used_system_health: bool,
 
+    /// Time window for the aggregate cost shown in System Health. Absent means 7d.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_health_cost_window: Option<crate::process::usage::CostWindow>,
+
     /// First run is over: the dashboard opened its New Session form, or the TUI welcome
     /// started a session. See `GET /api/setup`.
     #[serde(default)]

@@ -10,15 +10,17 @@ use unicode_width::UnicodeWidthStr;
 use crate::process::metrics::{
     pressure_band, AgentMetric, MemorySample, MetricsSnapshot, PressureBand,
 };
+use crate::process::usage::{format_cost, CostWindow, UsageCost};
 use crate::tui::components::truncate_to_width;
 use crate::tui::styles::Theme;
 
-const HEALTH_FIXED_ROWS: u16 = 6;
+const HEALTH_FIXED_ROWS: u16 = 7;
 const AGENT_TABLE_HEADER_ROWS: u16 = 1;
-/// Display width of the fixed metric block on the agent table, identical on the
-/// header and on each row. The name column takes what is left, so both lines
-/// must derive it the same way or the columns drift apart.
-const AGENT_METRICS_WIDTH: usize = 24;
+/// Display widths of the fixed metric block on the agent table, identical on
+/// the header and on each row. The name column takes what is left, so both
+/// lines must derive it the same way or the columns drift apart.
+const AGENT_METRICS_WIDTH_NO_COST: usize = 24;
+const MIN_AGENT_NAME_WIDTH: usize = 8;
 
 pub(crate) fn agent_table_visible_rows(preview_height: u16) -> usize {
     preview_height
@@ -39,10 +41,53 @@ fn health_padding(width: u16) -> u16 {
     }
 }
 
-fn agent_name_width(table_width: u16) -> usize {
+fn formatted_agent_cost(agent: &AgentMetric) -> String {
+    let Some(usage) = &agent.usage else {
+        return "?".to_string();
+    };
+    if !usage.costs.is_empty() {
+        return formatted_costs(&usage.costs);
+    }
+    usage
+        .cost
+        .as_ref()
+        .map_or_else(|| "?".to_string(), format_cost)
+}
+
+fn formatted_costs(costs: &[UsageCost]) -> String {
+    if costs.is_empty() {
+        return "?".to_string();
+    }
+    costs.iter().map(format_cost).collect::<Vec<_>>().join(", ")
+}
+
+fn cost_column_width(agents: &[AgentMetric]) -> usize {
+    agents
+        .iter()
+        .map(|agent| formatted_agent_cost(agent).width())
+        .chain(std::iter::once("Cost".width()))
+        .max()
+        .unwrap_or(4)
+}
+
+fn metrics_width(show_cost: bool, cost_width: usize) -> usize {
+    let base = AGENT_METRICS_WIDTH_NO_COST;
+    if show_cost {
+        base + 1 + cost_width
+    } else {
+        base
+    }
+}
+
+fn show_cost_column(table_width: u16, cost_width: usize) -> bool {
+    let minimum = MIN_AGENT_NAME_WIDTH + metrics_width(true, cost_width);
+    (table_width as usize) >= minimum
+}
+
+fn agent_name_width(table_width: u16, show_cost: bool, cost_width: usize) -> usize {
     (table_width as usize)
-        .saturating_sub(AGENT_METRICS_WIDTH)
-        .max(8)
+        .saturating_sub(metrics_width(show_cost, cost_width))
+        .max(MIN_AGENT_NAME_WIDTH)
 }
 
 /// Marker on a sandboxed row, matching the session list's `[container]` badge.
@@ -73,10 +118,10 @@ fn agent_name_spans<'a>(agent: &AgentMetric, width: usize, theme: &Theme) -> Vec
     spans
 }
 
-/// The fixed-width CPU / Mem / Procs block of an agent row. A figure the
+/// The fixed-width CPU / Mem / Procs / Cost block of an agent row. A figure the
 /// sampler has no reading for prints "?" rather than a zero, which would read
-/// as a measured idle.
-fn agent_metrics_cell(agent: &AgentMetric) -> String {
+/// as a measured idle; an unreported cost prints "?", never "$0".
+fn agent_metrics_cell(agent: &AgentMetric, cost_width: Option<usize>) -> String {
     let cpu = agent
         .cpu_fraction
         .map_or_else(|| "?".to_string(), |v| format!("{:.1}%", v * 100.0));
@@ -86,7 +131,12 @@ fn agent_metrics_cell(agent: &AgentMetric) -> String {
     let procs = agent
         .procs
         .map_or_else(|| "?".to_string(), |procs| procs.to_string());
-    format!(" {cpu:>6} {mem:>9} {procs:>6}")
+    let Some(cost_width) = cost_width else {
+        return format!(" {cpu:>6} {mem:>9} {procs:>6}");
+    };
+    let cost = formatted_agent_cost(agent);
+    let padding = " ".repeat(cost_width.saturating_sub(cost.width()));
+    format!(" {cpu:>6} {mem:>9} {procs:>6} {padding}{cost}")
 }
 
 fn format_agent_title(title: &str, width: usize) -> String {
@@ -184,6 +234,11 @@ fn readout_line<'a>(
     } else {
         "Mem ?".to_string()
     };
+    let cost = format!(
+        "Cost {}/{}",
+        formatted_costs(&snapshot.cost_totals),
+        snapshot.cost_window.as_str()
+    );
     let counts = format!(
         "{} agents · {} procs",
         snapshot.counts.agents, snapshot.counts.procs
@@ -191,7 +246,8 @@ fn readout_line<'a>(
     let separator = " · ";
     let detail_separator = "  │  ";
     let affordance = "  ›";
-    let primary_width = 1 + cpu.width() + separator.width() + memory.width();
+    let primary_width =
+        1 + cpu.width() + separator.width() + memory.width() + separator.width() + cost.width();
     let full_width = primary_width + detail_separator.width() + counts.width() + affordance.width();
     let affordance_color = if hovered { theme.title } else { theme.hint };
     let mut spans = vec![
@@ -199,6 +255,8 @@ fn readout_line<'a>(
         Span::styled(cpu, Style::default().fg(theme.text).bold()),
         Span::styled(separator, Style::default().fg(theme.dimmed)),
         Span::styled(memory, Style::default().fg(color).bold()),
+        Span::styled(separator, Style::default().fg(theme.dimmed)),
+        Span::styled(cost, Style::default().fg(theme.text)),
     ];
     if full_width <= avail {
         spans.extend([
@@ -266,9 +324,27 @@ pub fn render_system_health(
         "none".into()
     };
 
-    let rows = Layout::vertical([Constraint::Length(6), Constraint::Min(0)]).split(inner);
+    let rows = Layout::vertical([Constraint::Length(7), Constraint::Min(0)]).split(inner);
     let band = pressure_band(&snapshot.memory);
     let severity = band.as_str().to_ascii_uppercase();
+    let mut window_spans = vec![Span::styled("Window  ", Style::default().fg(theme.dimmed))];
+    for (index, entry) in CostWindow::ALL.iter().enumerate() {
+        if index > 0 {
+            window_spans.push(Span::raw(" "));
+        }
+        let selected = *entry == snapshot.cost_window;
+        let label = if selected {
+            format!("[{}]", entry.as_str())
+        } else {
+            entry.as_str().to_string()
+        };
+        window_spans.push(if selected {
+            Span::styled(label, Style::default().fg(theme.title).bold())
+        } else {
+            Span::raw(label)
+        });
+    }
+    window_spans.push(Span::styled("  (1/2/3)", Style::default().fg(theme.dimmed)));
     let lines = vec![
         Line::from(vec![
             Span::styled("Status  ", Style::default().fg(theme.dimmed)),
@@ -284,12 +360,20 @@ pub fn render_system_health(
         Line::from(vec![
             Span::styled("Memory  ", Style::default().fg(theme.dimmed)),
             Span::styled(memory, Style::default().fg(theme.text)),
+            Span::raw("   "),
+            Span::styled("Cost ", Style::default().fg(theme.dimmed)),
+            Span::styled(
+                formatted_costs(&snapshot.cost_totals),
+                Style::default().fg(theme.text).bold(),
+            ),
             Span::raw(format!(
-                "   {} / {}",
+                " ({})   {} / {}",
+                snapshot.cost_window.as_str(),
                 format_bytes(snapshot.memory.used_bytes()),
                 format_bytes(snapshot.memory.total_bytes)
             )),
         ]),
+        Line::from(window_spans),
         Line::from(vec![
             Span::styled("Load    ", Style::default().fg(theme.dimmed)),
             Span::raw(load),
@@ -319,7 +403,17 @@ pub fn render_system_health(
         );
         return;
     }
-    let name_width = agent_name_width(table_area.width);
+    let cost_width = cost_column_width(&snapshot.agents);
+    let show_cost = show_cost_column(table_area.width, cost_width);
+    let name_width = agent_name_width(table_area.width, show_cost, cost_width);
+    let metrics_header = if show_cost {
+        format!(
+            "{:>7} {:>9} {:>6} {:>cost_width$}",
+            "CPU", "Mem", "Procs", "Cost"
+        )
+    } else {
+        format!("{:>7} {:>9} {:>6}", "CPU", "Mem", "Procs")
+    };
     let mut table_lines = vec![Line::from(vec![
         Span::styled(
             format!("{:<name_width$}", "Agent"),
@@ -328,15 +422,174 @@ pub fn render_system_health(
         Span::styled(
             // "Mem", not "RSS": a sandboxed row reports the container's memory
             // usage, which is not a resident-set sum.
-            format!("{:>7} {:>9} {:>6}", "CPU", "Mem", "Procs"),
+            metrics_header,
             Style::default().fg(theme.hint).bold(),
         ),
     ])];
     let visible = table_area.height.saturating_sub(1) as usize;
     for agent in snapshot.agents.iter().skip(scroll).take(visible) {
         let mut spans = agent_name_spans(agent, name_width, theme);
-        spans.push(Span::raw(agent_metrics_cell(agent)));
+        spans.push(Span::raw(agent_metrics_cell(
+            agent,
+            show_cost.then_some(cost_width),
+        )));
         table_lines.push(Line::from(spans));
     }
     frame.render_widget(Paragraph::new(table_lines), table_area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::metrics::AgentCounts;
+    use crate::process::usage::{AgentUsage, UsageCost};
+    use ratatui::backend::TestBackend;
+
+    fn usage_snapshot(cost: UsageCost) -> MetricsSnapshot {
+        MetricsSnapshot {
+            memory: MemorySample {
+                total_bytes: 16 << 30,
+                available_bytes: 8 << 30,
+                ..MemorySample::default()
+            },
+            counts: AgentCounts {
+                agents: 1,
+                procs: 2,
+            },
+            agents: vec![AgentMetric {
+                id: "agent-1".into(),
+                title: "costly-agent".into(),
+                cpu_fraction: Some(0.1),
+                rss_bytes: Some(1 << 30),
+                procs: Some(2),
+                sandboxed: false,
+                usage: Some(AgentUsage {
+                    tokens: Default::default(),
+                    cost: Some(cost),
+                    costs: Vec::new(),
+                    model: None,
+                    as_of: 0,
+                    source: "acp".into(),
+                }),
+            }],
+            ..MetricsSnapshot::default()
+        }
+    }
+
+    fn usd(amount: f64) -> UsageCost {
+        UsageCost {
+            amount,
+            currency: "USD".into(),
+        }
+    }
+
+    fn render_snapshot(width: u16, height: u16, snapshot: &MetricsSnapshot) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| render_system_health(frame, frame.area(), &Theme::default(), snapshot, 0))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                screen.push_str(buffer[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+        screen
+    }
+
+    fn render_health(width: u16, height: u16, cost: UsageCost) -> String {
+        render_snapshot(width, height, &usage_snapshot(cost))
+    }
+
+    #[test]
+    fn system_health_hides_cost_when_the_formatted_values_cannot_fit() {
+        let narrow = render_health(40, 14, usd(1.25));
+        assert!(narrow.contains("costly-agent"));
+        assert!(narrow.contains("CPU"));
+        let row = narrow
+            .lines()
+            .find(|line| line.contains("costly-agent"))
+            .unwrap();
+        assert!(!row.contains('$'), "{row}");
+    }
+
+    #[test]
+    fn system_health_shows_aggregate_cost_next_to_memory_and_the_window_selector() {
+        let mut snapshot = usage_snapshot(usd(1.25));
+        snapshot.cost_totals = vec![
+            usd(3.50),
+            UsageCost {
+                amount: 100.0,
+                currency: "JPY".into(),
+            },
+        ];
+        snapshot.cost_window = CostWindow::Day;
+        let screen = render_snapshot(72, 14, &snapshot);
+        let memory = screen.lines().find(|line| line.contains("Memory")).unwrap();
+        assert!(memory.contains("Cost $3.50, ¥100.00 (24h)"), "{memory}");
+        assert!(screen.contains("[24h] 7d 30d"), "{screen}");
+    }
+
+    #[test]
+    fn compact_readout_shows_aggregate_cost_next_to_memory() {
+        let mut snapshot = usage_snapshot(usd(1.25));
+        snapshot.cost_totals = vec![usd(3.50)];
+        snapshot.cost_window = CostWindow::SevenDays;
+        let line = readout_line(
+            &Theme::default(),
+            Color::Reset,
+            &snapshot.memory,
+            &snapshot,
+            120,
+            false,
+        );
+        let text: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(text.contains("Mem 50% · Cost $3.50/7d"), "{text}");
+        assert!(text.contains("1 agents · 2 procs"), "{text}");
+    }
+
+    #[test]
+    fn system_health_shows_the_full_cost_when_it_fits() {
+        let at_48 = render_health(48, 14, usd(1.25));
+        assert!(at_48.contains("Cost"));
+        assert!(at_48.contains("$1.25"));
+    }
+
+    #[test]
+    fn system_health_pads_a_wide_currency_by_rendered_cells() {
+        let cost = UsageCost {
+            amount: 1.25,
+            currency: "积分".into(),
+        };
+        let screen = render_health(60, 14, cost);
+        assert!(screen.contains("1.25 积"), "{screen}");
+        let row = screen
+            .lines()
+            .find(|line| line.contains("costly-agent"))
+            .unwrap();
+        assert!(row.contains("1.25 积"), "{row}");
+    }
+
+    #[test]
+    fn system_health_sizes_the_cost_column_for_long_currencies() {
+        let long = UsageCost {
+            amount: 1000.25,
+            currency: "credits".into(),
+        };
+        let wide = render_health(60, 14, long.clone());
+        assert!(wide.contains("1000.25 credits"));
+        let narrow = render_health(52, 14, long);
+        assert!(!narrow.contains("credits"), "{narrow}");
+        let row = narrow
+            .lines()
+            .find(|line| line.contains("costly-agent"))
+            .unwrap();
+        assert!(!row.contains("credits"), "{row}");
+    }
 }

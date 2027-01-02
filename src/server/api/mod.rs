@@ -155,7 +155,7 @@ pub use system::{
     get_tips, get_update_status, get_web_ui_state, list_agents, list_groups, list_profiles,
     list_themes, mark_tip_seen, mark_volume_ignores_globs_acknowledged, patch_web_ui_state,
     post_dashboard_presence, rename_profile, serve_sound, set_agent_default_model, set_show_tips,
-    system_health, update_profile_settings, update_settings, update_theme,
+    system_health, system_usage, update_profile_settings, update_settings, update_theme,
 };
 pub use telemetry::{
     get_telemetry_status, post_telemetry_feature_use, post_telemetry_seen,

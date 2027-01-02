@@ -219,7 +219,7 @@ async fn runner_owns_handshake_and_caches_across_attaches() {
             _ => None,
         }).unwrap();
         assert!(matches!(original_completion,
-            crate::acp::control_protocol::PromptOutcome::Completed { stop_reason:Some(reason) }
+            crate::acp::control_protocol::PromptOutcome::Completed { stop_reason:Some(reason), .. }
                 if reason == "end_turn"));
         let mut client = scope.adopt(original, true).await;
         client.ready().await;

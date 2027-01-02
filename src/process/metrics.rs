@@ -119,6 +119,8 @@ pub struct AgentMetric {
     pub rss_bytes: Option<u64>,
     pub procs: Option<usize>,
     pub sandboxed: bool,
+    /// Latest agent usage/cost, when a source reported it.
+    pub usage: Option<crate::process::usage::AgentUsage>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -132,6 +134,9 @@ pub struct MetricsSnapshot {
     pub memory: MemorySample,
     pub system: SystemSample,
     pub counts: AgentCounts,
+    /// Aggregate cost per currency for `cost_window`.
+    pub cost_totals: Vec<crate::process::usage::UsageCost>,
+    pub cost_window: crate::process::usage::CostWindow,
     pub agents: Vec<AgentMetric>,
 }
 
@@ -244,6 +249,8 @@ impl MetricsSampler {
                 swap_used_bytes: swap.1,
             },
             counts,
+            cost_totals: Vec::new(),
+            cost_window: crate::process::usage::CostWindow::default(),
             agents,
         }
     }
@@ -376,6 +383,7 @@ fn aggregate_agents(
             rss_bytes,
             procs,
             sandboxed: sandbox_container.is_some(),
+            usage: crate::process::usage::cached_usage(&inst.id),
         });
     }
 
@@ -407,12 +415,13 @@ fn aggregate_agents(
             .map(|i| i.title.clone())
             .unwrap_or_else(|| rec.agent_name.clone());
         rows.push(AgentMetric {
-            id: rec.session_id,
+            id: rec.session_id.clone(),
             title,
             cpu_fraction,
             rss_bytes,
             procs,
             sandboxed: sandbox_container.is_some(),
+            usage: crate::process::usage::cached_usage(&rec.session_id),
         });
     }
 

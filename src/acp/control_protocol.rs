@@ -697,8 +697,15 @@ impl JsonRpcError {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum PromptOutcome {
-    /// Normal completion.
-    Completed { stop_reason: Option<String> },
+    /// Normal completion, carrying the response's typed usage and `_meta`
+    /// verbatim so end-of-turn parsers see what the agent sent.
+    Completed {
+        stop_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<serde_json::Value>,
+        #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
+        meta: Option<serde_json::Value>,
+    },
     /// The agent answered the prompt with a JSON-RPC error envelope.
     Error {
         code: i32,
@@ -901,6 +908,8 @@ mod tests {
             prompt_req_id: 1,
             outcome: PromptOutcome::Completed {
                 stop_reason: Some("cancelled".into()),
+                usage: None,
+                meta: None,
             },
             evidence: None,
         };

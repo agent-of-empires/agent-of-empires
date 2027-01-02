@@ -5434,7 +5434,7 @@ mod tests {
         let purge = |state: &Arc<AppState>, id: &str| {
             let (state, id) = (state.clone(), id.to_string());
             tokio::task::spawn_blocking(move || {
-                crate::server::api::sessions::forget_structured_topic(&state, &id, false)
+                crate::server::api::sessions::forget_structured_topic(&state, &id, false, false)
             })
         };
         async fn fail(state: &Arc<AppState>, id: &str) {

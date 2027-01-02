@@ -8753,7 +8753,8 @@ mod tests {
         }
         store.test_set_writes_failing(false);
 
-        crate::server::api::sessions::forget_structured_topic(&state, "switched", true).unwrap();
+        crate::server::api::sessions::forget_structured_topic(&state, "switched", true, false)
+            .unwrap();
         service.retry_prompt_outcomes().await;
         assert!(store.replay_from("switched", 0).unwrap().is_empty());
         assert_eq!(store.replay_from("kept", 0).unwrap().len(), 1);

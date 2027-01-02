@@ -648,7 +648,7 @@ mod tests {
                     supervisor.shutdown("s-mcp").await.unwrap();
                     match self.1 {
                         Meanwhile::Purged => {
-                            supervisor.purge_session("s-mcp", true).unwrap();
+                            supervisor.purge_session("s-mcp", true, false).unwrap();
                         }
                         Meanwhile::Replaced => {
                             supervisor.test_insert_worker("s-mcp").await;
@@ -776,9 +776,9 @@ mod tests {
         // A directory in the stamp's place cannot be removed as a file.
         let stamp = worker_registry::mcp_stamp_path("s-mcp").unwrap();
         std::fs::create_dir_all(&stamp).unwrap();
-        assert!(supervisor.purge_session("s-mcp", true).is_err());
+        assert!(supervisor.purge_session("s-mcp", true, false).is_err());
         std::fs::remove_dir(&stamp).unwrap();
-        supervisor.purge_session("s-mcp", true).unwrap();
+        supervisor.purge_session("s-mcp", true, false).unwrap();
 
         assert!(!supervisor.publish_notice(&fence, "s-mcp", "info", "late", ""));
         assert_eq!(notices(&state, "s-mcp"), [""; 0]);

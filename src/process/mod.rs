@@ -726,6 +726,7 @@ pub(crate) fn codex_managed_preferences_present() -> bool {
 
 /// System memory + agent-count sampling for the TUI diagnostics strip.
 pub mod metrics;
+pub mod usage;
 
 pub mod systemd;
 

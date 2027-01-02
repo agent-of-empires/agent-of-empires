@@ -35,6 +35,7 @@ mod search;
 mod transcript_checkpoint;
 pub mod transcript_grouping;
 mod turns;
+pub mod usage;
 mod wakeups;
 
 pub use wakeups::rebuild_waits;
@@ -64,6 +65,7 @@ pub use transcript_checkpoint::TRANSCRIPT_RUNGS_KEPT;
 pub use turns::{
     CompletedTurn, TerminalRepairLimit, TerminalRepairProbe, UnresolvedBackgroundAgentLaunch,
 };
+pub use usage::UsageAttribution;
 
 /// Lifecycle and metadata events that do not count as session activity. All
 /// but `PromptHandoffFailed` are also retention-pinned. `TurnStarted` is bookkeeping that every
@@ -503,6 +505,7 @@ impl EventStore {
                      ADD COLUMN known INTEGER NOT NULL DEFAULT 1 CHECK (known IN (0,1));",
                 )?;
                 Self::create_establishment_metadata(&tx)?;
+                usage::ensure_schema(&tx).context("create usage turns table")?;
                 tx.commit()?;
             }
             EventTableShape::Scoped => {
@@ -552,7 +555,7 @@ impl EventStore {
             cap = max_events_per_session,
             "structured view event store opened"
         );
-        Ok(Self {
+        let store = Self {
             conn: Mutex::new(conn),
             read_conn,
             readers: Mutex::new(Vec::new()),
@@ -575,7 +578,9 @@ impl EventStore {
             handoffs_fail: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, debug_assertions))]
             _temp_directory: None,
-        })
+        };
+        store.replay_pending_usage();
+        Ok(store)
     }
 
     pub fn control_cache(&self) -> &Arc<super::control_cache::ControlStateCache> {

@@ -2346,6 +2346,7 @@ pub(super) fn control_outcome_reason(
     match outcome {
         PromptOutcome::Completed {
             stop_reason: Some(r),
+            ..
         } => match r.as_str() {
             // The adapter spells it both ways.
             "rate_limited" | "rate_limit" => "rate_limited",
@@ -2355,7 +2356,9 @@ pub(super) fn control_outcome_reason(
             "max_turn_requests" => "max_turn_requests",
             _ => "prompt_complete",
         },
-        PromptOutcome::Completed { stop_reason: None } => "prompt_complete",
+        PromptOutcome::Completed {
+            stop_reason: None, ..
+        } => "prompt_complete",
         PromptOutcome::Error { .. } | PromptOutcome::Aborted => "prompt_failed",
     }
 }
@@ -2732,13 +2735,25 @@ pub(super) fn prompt_outcome_to_response(
 ) -> Result<PromptResponse, agent_client_protocol::Error> {
     use control_protocol::PromptOutcome;
     // `PromptResponse` is `#[non_exhaustive]`, so it is deserialized.
-    let build = |stop: &str| {
-        serde_json::from_value::<PromptResponse>(serde_json::json!({ "stopReason": stop }))
-            .map_err(|e| acp_internal_error(format!("build prompt response: {e}")))
-    };
     match outcome {
-        PromptOutcome::Completed { stop_reason } => {
-            build(stop_reason.as_deref().unwrap_or("end_turn"))
+        PromptOutcome::Completed {
+            stop_reason,
+            usage,
+            meta,
+        } => {
+            let mut response = serde_json::Map::new();
+            response.insert(
+                "stopReason".into(),
+                serde_json::Value::String(stop_reason.unwrap_or_else(|| "end_turn".into())),
+            );
+            if let Some(usage) = usage {
+                response.insert("usage".into(), usage);
+            }
+            if let Some(meta) = meta {
+                response.insert("_meta".into(), meta);
+            }
+            serde_json::from_value::<PromptResponse>(serde_json::Value::Object(response))
+                .map_err(|e| acp_internal_error(format!("build prompt response: {e}")))
         }
         PromptOutcome::Aborted => Err(acp_internal_error(
             "prompt aborted before completion".into(),

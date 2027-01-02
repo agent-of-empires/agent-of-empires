@@ -34,6 +34,7 @@ pub mod settings;
 pub mod setup;
 pub mod skill;
 pub mod sounds;
+pub mod stats;
 pub mod status;
 pub mod suggest;
 pub mod telemetry;

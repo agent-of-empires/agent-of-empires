@@ -643,7 +643,7 @@ async fn shim_usage_updates_preserve_cost_before_real_prompt_completion() {
                         .expect("actual producer control frame") {
                         ControlBody::PromptCompleted { prompt_req_id, outcome, .. } => {
                             assert!(matches!(outcome,
-                                PromptOutcome::Completed { stop_reason: Some(reason) } if reason == "end_turn"
+                                PromptOutcome::Completed { stop_reason: Some(reason), .. } if reason == "end_turn"
                             ), "only actual Node end_turn may settle these prompts");
                             Some(prompt_req_id)
                         }

@@ -2191,7 +2191,7 @@ fn render_status(
     }
     // Right-aligned in its own slice so a long hint can't push it off-screen.
     let mut left_area = area;
-    if let Some(usage) = &state.transcript.usage {
+    if let Some(usage) = state.transcript.usage.as_ref().filter(|u| u.size > 0) {
         let text = format!(" {} ", format_usage(usage));
         let width = text.chars().count() as u16;
         if area.width > width {
